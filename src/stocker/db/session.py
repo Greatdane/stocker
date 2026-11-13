@@ -33,7 +33,9 @@ def make_engine(settings: Settings) -> Engine:
     database = settings.data_dir / DATABASE_FILE
     # SQLite gives its journal, -wal and -shm files the permissions of the database file.
     create_private_file(database)
-    engine = create_engine(f"sqlite:///{database}")
+    # hide_parameters: a failed statement's error names the statement but not its values,
+    # which may be a notification address or an API key.
+    engine = create_engine(f"sqlite:///{database}", hide_parameters=True)
 
     @event.listens_for(engine, "connect")
     def _configure_sqlite(dbapi_connection: Any, _record: Any) -> None:

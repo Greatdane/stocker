@@ -150,6 +150,35 @@ def test_a_refusal_without_a_time_is_still_backing_off(board: HealthBoard) -> No
     assert board.get("made_up").state == "ok"
 
 
+def test_a_refusal_without_a_time_keeps_the_block_already_known(
+    board: HealthBoard, clock: ManualClock
+) -> None:
+    until = START + timedelta(minutes=5)
+    board.failure("made_up", RateLimited(), blocked_until=until)
+    clock.advance(10)
+    board.failure("made_up", RateLimited())
+    again = board.get("made_up")
+    assert (again.state, again.blocked_until) == ("backing_off", until)
+    assert again.last_failure_at == START + timedelta(seconds=10)
+
+    # Nor does an earlier time shorten it; a later one extends it.
+    board.failure("made_up", RateLimited(), blocked_until=START + timedelta(minutes=1))
+    assert board.get("made_up").blocked_until == until
+    longer = START + timedelta(minutes=9)
+    board.failure("made_up", RateLimited(), blocked_until=longer)
+    assert board.get("made_up").blocked_until == longer
+
+
+def test_a_refusal_without_a_time_after_the_block_ended_has_no_time(
+    board: HealthBoard, clock: ManualClock
+) -> None:
+    board.failure("made_up", RateLimited(), blocked_until=START + timedelta(minutes=1))
+    clock.advance(61)
+    board.failure("made_up", RateLimited())
+    assert board.get("made_up").state == "backing_off"
+    assert board.get("made_up").blocked_until is None
+
+
 def test_a_failure_after_the_block_ended_counts_from_where_it_was(
     board: HealthBoard, clock: ManualClock
 ) -> None:

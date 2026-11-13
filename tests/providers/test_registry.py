@@ -1,6 +1,7 @@
 """The provider registry: what each provider declares, and how the list of them is built."""
 
 import dataclasses
+import importlib
 import sys
 import types
 from collections.abc import AsyncIterator
@@ -53,6 +54,27 @@ async def context(tmp_path: Path) -> AsyncIterator[ProviderContext]:
         )
 
 
+def test_a_context_never_prints_its_key_or_the_passphrase(tmp_path: Path) -> None:
+    # Made up. A context ends up in tracebacks and test reports; a secret must not.
+    key = "madeupmadeup5678"
+    passphrase = "a made-up passphrase"
+    context = ProviderContext(
+        settings=Settings(data_dir=tmp_path, secret_key=passphrase),
+        clock=FixedClock(),
+        throttle=no_wait,
+        http=None,  # type: ignore[arg-type]
+        api_key=key,
+        exchanges=load_exchange_table(),
+    )
+    for printed in (repr(context), str(context), f"{context}", f"{context!r}"):
+        assert key not in printed
+        assert passphrase not in printed
+        assert "ProviderContext" in printed
+    # Still there for the provider that is built from it.
+    assert context.api_key == key
+    assert context.settings.secret_key == passphrase
+
+
 def spec(provider_id: str, **changes: object) -> ProviderSpec:
     made = ProviderSpec(
         id=provider_id,
@@ -92,8 +114,12 @@ def test_yahoo_declares_what_it_can_do_and_how_often_it_may_be_asked() -> None:
 
 
 def test_the_module_list_is_the_registry() -> None:
-    assert PROVIDER_MODULES == ("stocker.providers.market.yfinance_provider",)
-    assert [spec.id for spec in load_registry().all()] == ["yfinance"]
+    assert "stocker.providers.market.yfinance_provider" in PROVIDER_MODULES
+    assert len(set(PROVIDER_MODULES)) == len(PROVIDER_MODULES)
+    # One spec for each module, in the order of the list.
+    in_module_order = [importlib.import_module(name).SPEC.id for name in PROVIDER_MODULES]
+    assert [spec.id for spec in load_registry().all()] == in_module_order
+    assert "yfinance" in in_module_order
 
 
 def test_unknown_and_duplicate_providers_are_refused() -> None:

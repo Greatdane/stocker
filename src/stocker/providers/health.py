@@ -92,21 +92,26 @@ class HealthBoard:
 
         An unknown symbol, a missing capability and a request the limiter held back say
         nothing about the provider and change nothing. A refusal for asking too often
-        means backing off, until ``blocked_until`` when the caller knows it. Anything
-        else counts towards failing.
+        means backing off, until ``blocked_until`` when the caller knows it, or until the
+        end of a block already recorded if that is later. Anything else counts towards
+        failing.
         """
         if isinstance(error, _NOT_THE_PROVIDERS_FAULT):
             return
         now = self._clock.now()
         before = self.get(provider_id)
         failed = replace(before, last_failure_at=now, last_error=type(error).__name__)
+        still_blocked = _still_blocked(before, now)
         if isinstance(error, RateLimited):
+            # A block that is still running is never shortened or forgotten: a refusal
+            # that comes without a time says nothing about the one already known.
+            known = [until for until in (still_blocked, blocked_until) if until is not None]
             self._set(
-                provider_id, replace(failed, state="backing_off", blocked_until=blocked_until)
+                provider_id,
+                replace(failed, state="backing_off", blocked_until=max(known, default=None)),
             )
             return
         count = before.consecutive_failures + 1
-        still_blocked = _still_blocked(before, now)
         state: HealthState
         if count >= FAILING_AFTER:
             state = "failing"

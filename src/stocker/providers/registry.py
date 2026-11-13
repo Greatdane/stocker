@@ -44,15 +44,19 @@ class Credit:
 
 @dataclass(frozen=True)
 class ProviderContext:
-    """What a provider is built from."""
+    """What a provider is built from.
 
-    settings: Settings
+    The key, and the settings with their passphrase, are left out of what is printed
+    for a context, so neither can reach a log, a traceback or a test report that way.
+    """
+
+    settings: Settings = field(repr=False)
     clock: Clock
     # Awaited once before each request the provider sends.
     throttle: Throttle
     http: httpx.AsyncClient
     # A secret: a provider never logs it or puts it in an error.
-    api_key: str | None
+    api_key: str | None = field(repr=False)
     exchanges: ExchangeTable
 
 

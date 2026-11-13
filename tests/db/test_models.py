@@ -1,3 +1,4 @@
+import traceback
 from datetime import UTC, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -6,8 +7,8 @@ from typing import Any
 import pytest
 from alembic.autogenerate import compare_metadata
 from alembic.migration import MigrationContext
-from sqlalchemy import Engine, create_engine, func, inspect, select, text
-from sqlalchemy.exc import IntegrityError, StatementError
+from sqlalchemy import Engine, create_engine, func, insert, inspect, select, text
+from sqlalchemy.exc import DBAPIError, IntegrityError, StatementError
 from sqlalchemy.orm import Session
 
 from stocker.config import Settings
@@ -18,6 +19,7 @@ from stocker.db.models import (
     InstrumentSymbol,
     NotificationLog,
     Notifier,
+    ProviderSetting,
     Setting,
     User,
 )
@@ -187,6 +189,39 @@ def test_migration_builds_exactly_the_schema_the_models_describe(engine: Engine)
 
 
 # --- the local user ----------------------------------------------------------------------
+
+
+# Made up, and unlike anything else in an error message.
+SECRET_IN_A_ROW = "made-up-secret-in-a-row"
+
+
+def test_a_failed_statement_does_not_show_the_values_it_carried(session: Session) -> None:
+    """A stored API key or address must not come back out in an error's text."""
+    key_row = {"provider": "made_up", "api_key_sealed": f"plain:{SECRET_IN_A_ROW}"}
+    session.execute(insert(ProviderSetting).values(**key_row, options={}, updated_at=NOW))
+    with pytest.raises(IntegrityError) as twice:
+        session.execute(insert(ProviderSetting).values(**key_row, options={}, updated_at=NOW))
+    session.rollback()
+
+    # No such user: the foreign key refuses the row.
+    session.add(
+        Notifier(user_id=987, kind="apprise", name="made up", address_sealed=SECRET_IN_A_ROW)
+    )
+    with pytest.raises(IntegrityError) as no_user:
+        session.flush()
+    session.rollback()
+
+    with pytest.raises(DBAPIError) as no_table:
+        session.execute(
+            text("INSERT INTO no_such_table VALUES (:value)"), {"value": SECRET_IN_A_ROW}
+        )
+
+    for caught in (twice, no_user, no_table):
+        assert SECRET_IN_A_ROW not in str(caught.value)
+        assert SECRET_IN_A_ROW not in repr(caught.value)
+        assert SECRET_IN_A_ROW not in "".join(traceback.format_exception(caught.value))
+        # The statement is still named, so the failure can be understood.
+        assert "INSERT INTO" in str(caught.value)
 
 
 def test_ensure_local_user_is_idempotent(session: Session) -> None:

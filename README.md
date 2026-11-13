@@ -148,13 +148,16 @@ you save in stocker itself is used instead of the one in the variable.
 
 ### `STOCKER_SECRET_KEY`
 
-A notification address often contains a password or a private token. When
-`STOCKER_SECRET_KEY` is set, stocker encrypts each address with it before
-storing it. Without it, addresses are stored in plain form, protected only by
-the permissions on the files in the data folder.
+A notification address often contains a password or a private token, and an
+API key for a data source is a secret too. When `STOCKER_SECRET_KEY` is set,
+stocker encrypts each address and each API key you save in it with that
+passphrase before storing them. Without it, addresses and API keys are stored
+in plain form, protected only by the permissions on the files in the data
+folder.
 
 Keep the key somewhere safe. If you change or lose it, stocker can no longer
-read the addresses it encrypted, and you will have to enter them again.
+read the addresses and API keys it encrypted, and you will have to enter them
+again.
 
 ## Where the prices come from
 
