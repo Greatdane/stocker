@@ -11,6 +11,7 @@ from stocker.config import Settings
 from stocker.db.session import ensure_local_user, make_engine, make_session_factory, run_migrations
 from stocker.providers.market import make_provider
 from stocker.scheduler.runner import AlreadyRunning, start_scheduler, stop_scheduler
+from stocker.web.security import HostOriginMiddleware
 
 logger = logging.getLogger(__name__)
 
@@ -47,6 +48,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     app = FastAPI(title="Stocker", lifespan=lifespan)
     app.state.settings = settings
+    app.add_middleware(HostOriginMiddleware, allowed_hosts=settings.allowed_hosts)
 
     @app.get("/healthz")
     async def healthz() -> dict[str, str]:
