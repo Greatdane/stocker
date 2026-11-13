@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from stocker.config import Settings
 from stocker.db.session import make_engine, make_session_factory, run_migrations
 from stocker.main import create_app
+from stocker.providers.fake import FakeProvider
 
 
 @pytest.fixture
@@ -43,6 +44,14 @@ async def app(settings: Settings) -> AsyncIterator[FastAPI]:
     app = create_app(settings)
     async with app.router.lifespan_context(app):
         yield app
+
+
+@pytest.fixture
+def fake_provider(app: FastAPI) -> FakeProvider:
+    """The provider the running application uses, for a test to load with symbols and prices."""
+    provider = app.state.provider
+    assert isinstance(provider, FakeProvider)
+    return provider
 
 
 @pytest.fixture

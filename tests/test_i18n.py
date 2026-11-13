@@ -153,3 +153,13 @@ def test_templates_load_from_the_package() -> None:
     (searchpath,) = env.loader.searchpath
     assert Path(searchpath).is_dir()
     assert Path(searchpath).parts[-3:] == ("stocker", "web", "templates")
+
+
+def test_templates_know_the_language_and_its_direction() -> None:
+    page = "<html lang='{{ lang }}' dir='{{ dir }}'>"
+    assert make_jinja_env(Settings(locale="en_GB")).from_string(page).render() == (
+        "<html lang='en-GB' dir='ltr'>"
+    )
+    assert make_jinja_env(Settings(locale="ar_EG")).from_string(page).render() == (
+        "<html lang='ar-EG' dir='rtl'>"
+    )

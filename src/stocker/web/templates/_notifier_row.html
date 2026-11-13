@@ -1,0 +1,11 @@
+<li class="row notifier-row">
+  <span class="who">{{ notifier.name }}</span>
+  <span class="address">{{ notifier.masked_address }}</span>
+  <span class="result{% if notifier.test_delivered %} result-ok{% elif notifier.test_message %} result-failed{% endif %}" role="status">{{ notifier.test_message or "" }}</span>
+  <span class="acts">
+    <form method="post" action="/settings/notifiers/{{ notifier.id }}/test" hx-post="/settings/notifiers/{{ notifier.id }}/test" hx-target="closest li" hx-swap="outerHTML">
+      <button class="act">{{ _("Send a test") }}</button>
+    </form>
+    <button type="button" class="act" hx-delete="/settings/notifiers/{{ notifier.id }}" hx-target="closest li" hx-swap="outerHTML" hx-confirm="{{ _('Delete this place to send alerts?') }}">{{ _("Delete") }}</button>
+  </span>
+</li>

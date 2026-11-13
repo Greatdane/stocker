@@ -1,0 +1,456 @@
+/*
+ * The one stylesheet. Build it with the Tailwind standalone CLI:
+ *   bin/tailwindcss -i src/stocker/web/static/css/input.css \
+ *                   -o src/stocker/web/static/css/app.css --minify
+ *
+ * The design tokens are defined once, in @theme below, and everything else
+ * refers to them. Colour is used only for meaning: green for up, red for down
+ * and for mistakes, amber for alerts. Spacing and borders use logical
+ * properties, so the layout follows the direction the language is written in.
+ */
+
+@import "tailwindcss" source(none);
+@source "../../templates";
+
+@font-face {
+  font-family: "IBM Plex Sans";
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url("../fonts/IBMPlexSans-Regular-Latin1.woff2") format("woff2");
+  unicode-range: U+0000, U+000D, U+0020-007E, U+00A0-00A3, U+00A4-00FF, U+0131, U+0152-0153, U+02C6, U+02DA, U+02DC, U+2013-2014, U+2018-201A, U+201C-201E, U+2020-2022, U+2026, U+2030, U+2039-203A, U+2044, U+2074, U+20AC, U+2122, U+2212, U+FB01-FB02;
+}
+@font-face {
+  font-family: "IBM Plex Sans";
+  font-style: normal;
+  font-weight: 500;
+  font-display: swap;
+  src: url("../fonts/IBMPlexSans-Medium-Latin1.woff2") format("woff2");
+  unicode-range: U+0000, U+000D, U+0020-007E, U+00A0-00A3, U+00A4-00FF, U+0131, U+0152-0153, U+02C6, U+02DA, U+02DC, U+2013-2014, U+2018-201A, U+201C-201E, U+2020-2022, U+2026, U+2030, U+2039-203A, U+2044, U+2074, U+20AC, U+2122, U+2212, U+FB01-FB02;
+}
+@font-face {
+  font-family: "IBM Plex Sans";
+  font-style: normal;
+  font-weight: 600;
+  font-display: swap;
+  src: url("../fonts/IBMPlexSans-SemiBold-Latin1.woff2") format("woff2");
+  unicode-range: U+0000, U+000D, U+0020-007E, U+00A0-00A3, U+00A4-00FF, U+0131, U+0152-0153, U+02C6, U+02DA, U+02DC, U+2013-2014, U+2018-201A, U+201C-201E, U+2020-2022, U+2026, U+2030, U+2039-203A, U+2044, U+2074, U+20AC, U+2122, U+2212, U+FB01-FB02;
+}
+
+/* static: every token is written to :root, whether or not a utility class uses it. */
+@theme static {
+  /* Only these colours exist; Tailwind's own palette is switched off. */
+  --color-*: initial;
+  --color-page: #f4f6f8;
+  --color-sheet: #ffffff;
+  --color-ink: #17212b;
+  --color-soft: #5f6b78;
+  --color-faint: #98a2ad;
+  --color-rule: #e3e7ec;
+  --color-up: #17794c;
+  --color-down: #b83a2b;
+  --color-alert: #a8690c;
+  /* The pale amber behind an alert-coloured chip or message. */
+  --color-alert-wash: #fbf0d9;
+
+  --font-sans: "IBM Plex Sans", system-ui, sans-serif;
+
+  /* The type scale: 12, 13, 14, 15, 17, 20 and 22 pixels at the usual browser setting. */
+  --text-*: initial;
+  --text-tiny: 0.75rem;
+  --text-small: 0.8125rem;
+  --text-row: 0.875rem;
+  --text-base: 0.9375rem;
+  --text-brand: 1.0625rem;
+  --text-big: 1.25rem;
+  --text-title: 1.375rem;
+
+  /* The gap between the page edge and its content: small on a phone, wider on a desk. */
+  --spacing-pad: clamp(1rem, 2.4vw, 2rem);
+  /* The page grows with the window up to this width. */
+  --container-page: 102.5rem;
+
+  --radius-control: 0.375rem;
+  --radius-form: 0.5rem;
+  --radius-sheet: 0.625rem;
+}
+
+@layer base {
+  body {
+    background: var(--color-page);
+    color: var(--color-ink);
+    font-family: var(--font-sans);
+    font-size: var(--text-base);
+    line-height: 1.45;
+    font-variant-numeric: tabular-nums;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--color-ink);
+    outline-offset: 2px;
+  }
+
+  [x-cloak] {
+    display: none !important;
+  }
+}
+
+@layer components {
+  /* ---- The two-row top bar ---- */
+  .bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.75rem 1.75rem;
+    padding: 0.75rem var(--spacing-pad);
+    background: var(--color-sheet);
+    border-block-end: 1px solid var(--color-rule);
+  }
+  .brand {
+    font-size: var(--text-brand);
+    font-weight: 600;
+    letter-spacing: -0.01em;
+  }
+  /* On a phone the navigation takes a line of its own, under the name and the bell. */
+  .nav {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.25rem 1.375rem;
+    order: 1;
+    flex-basis: 100%;
+    color: var(--color-faint);
+  }
+  .nav a {
+    color: var(--color-soft);
+  }
+  .nav a:hover,
+  .nav .here {
+    color: var(--color-ink);
+  }
+  .nav .here {
+    font-weight: 500;
+  }
+  .markets {
+    min-block-size: 2.125rem;
+    padding: 0.5rem var(--spacing-pad);
+    background: var(--color-sheet);
+    border-block-end: 1px solid var(--color-rule);
+    font-size: var(--text-small);
+    color: var(--color-soft);
+  }
+
+  /* ---- The bell ---- */
+  .bell {
+    position: relative;
+    margin-inline-start: auto;
+    /* Keeps the bar the same height before the bell has loaded. */
+    min-block-size: 1.75rem;
+  }
+  .bell-button {
+    display: flex;
+    align-items: center;
+    gap: 0.375rem;
+    padding: 0.25rem;
+    border-radius: var(--radius-control);
+    color: var(--color-soft);
+    cursor: pointer;
+  }
+  .bell-button:hover {
+    color: var(--color-ink);
+  }
+  .bell-button:not([data-unread="0"]) {
+    color: var(--color-alert);
+  }
+  .bell-count {
+    padding: 0 0.4375rem;
+    border-radius: var(--radius-control);
+    background: var(--color-alert-wash);
+    font-size: var(--text-small);
+    font-weight: 500;
+  }
+  .bell-panel {
+    position: absolute;
+    inset-block-start: calc(100% + 0.5rem);
+    inset-inline-end: 0;
+    z-index: 10;
+    inline-size: min(24rem, calc(100vw - 2 * var(--spacing-pad)));
+    max-block-size: 70vh;
+    overflow-y: auto;
+    background: var(--color-sheet);
+    border: 1px solid var(--color-rule);
+    border-radius: var(--radius-sheet);
+  }
+  .bell-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 1rem;
+    padding: 0.75rem 1rem;
+  }
+  .bell-head h2 {
+    font-size: var(--text-small);
+    font-weight: 500;
+    color: var(--color-soft);
+  }
+  .bell-entry,
+  .bell-empty {
+    padding: 0.625rem 1rem;
+    border-block-start: 1px solid var(--color-rule);
+    font-size: var(--text-row);
+  }
+  .bell-empty {
+    color: var(--color-soft);
+  }
+  .bell-entry.unread .bell-title {
+    font-weight: 500;
+    color: var(--color-alert);
+  }
+  .bell-body {
+    /* The note an alert carries is on a line of its own. */
+    white-space: pre-line;
+    color: var(--color-soft);
+    font-size: var(--text-small);
+  }
+  .bell-when {
+    margin-block-start: 0.125rem;
+    color: var(--color-faint);
+    font-size: var(--text-tiny);
+  }
+
+  /* ---- The page and its one white sheet, divided by hairlines ---- */
+  .page {
+    max-inline-size: var(--container-page);
+    margin-inline: auto;
+    padding: var(--spacing-pad);
+  }
+  .sheet {
+    background: var(--color-sheet);
+    border: 1px solid var(--color-rule);
+    border-radius: var(--radius-sheet);
+  }
+  .head {
+    padding: 1.5rem var(--spacing-pad) 1.25rem;
+  }
+  .head h1 {
+    font-size: var(--text-title);
+    font-weight: 600;
+    letter-spacing: -0.01em;
+  }
+  .lede {
+    margin-block-start: 0.25rem;
+    max-inline-size: 65ch;
+    color: var(--color-soft);
+    font-size: var(--text-small);
+  }
+
+  /* ---- Rows: one column on a phone, a line of columns from tablet width up ---- */
+  .row {
+    display: grid;
+    gap: 0.125rem 1rem;
+    padding: 0.625rem var(--spacing-pad);
+    border-block-start: 1px solid var(--color-rule);
+    font-size: var(--text-row);
+  }
+  .row .who {
+    font-weight: 500;
+  }
+  .row .tick {
+    margin-inline-start: 0.25rem;
+    color: var(--color-faint);
+    font-weight: 400;
+  }
+  .row .target b {
+    font-weight: 500;
+    color: var(--color-alert);
+  }
+  .row .status,
+  .row .note,
+  .row .address,
+  .row .result {
+    color: var(--color-soft);
+    font-size: var(--text-small);
+    overflow-wrap: anywhere;
+  }
+  .row .status-fired {
+    color: var(--color-alert);
+    font-weight: 500;
+  }
+  .row .result-ok {
+    color: var(--color-up);
+  }
+  .row .result-failed {
+    color: var(--color-down);
+  }
+  .row .note:empty,
+  .row .result:empty {
+    display: none;
+  }
+  .acts {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.25rem 0.875rem;
+    margin-block-start: 0.25rem;
+  }
+  .empty {
+    padding: 0.875rem var(--spacing-pad);
+    border-block-start: 1px solid var(--color-rule);
+    color: var(--color-soft);
+    font-size: var(--text-row);
+  }
+  .adder {
+    padding: 0.875rem var(--spacing-pad) 1.25rem;
+    border-block-start: 1px solid var(--color-rule);
+  }
+
+  /* ---- Text that acts: Pause, Delete, Add an alert ---- */
+  .act {
+    font-size: var(--text-small);
+    font-weight: 500;
+    text-decoration: underline;
+    text-underline-offset: 3px;
+    cursor: pointer;
+  }
+  summary.add {
+    display: inline-block;
+    list-style: none;
+  }
+  summary.add::-webkit-details-marker {
+    display: none;
+  }
+  details[open] > summary.add {
+    color: var(--color-soft);
+  }
+
+  /* ---- The folded form ---- */
+  .form {
+    display: grid;
+    gap: 0.75rem;
+    justify-items: start;
+    max-inline-size: 30rem;
+    margin-block-start: 0.875rem;
+    padding: 0.875rem 1rem 1rem;
+    background: var(--color-page);
+    border-radius: var(--radius-form);
+    font-size: var(--text-row);
+  }
+  .fields {
+    display: grid;
+    gap: 0.75rem;
+    inline-size: 100%;
+  }
+  .field {
+    display: grid;
+    gap: 0.25rem;
+    inline-size: 100%;
+    min-inline-size: 0;
+  }
+  .field > label,
+  .field > legend {
+    color: var(--color-soft);
+    font-size: var(--text-small);
+  }
+  .field > legend {
+    margin-block-end: 0.25rem;
+  }
+  .input {
+    inline-size: 100%;
+    padding: 0.3125rem 0.75rem;
+    background: var(--color-sheet);
+    border: 1px solid var(--color-rule);
+    border-radius: var(--radius-control);
+  }
+  /* The typed price: the one large, dark-edged box in the form. */
+  .input.amount {
+    padding-block: 0.4375rem;
+    border-color: var(--color-ink);
+    font-size: var(--text-big);
+    font-weight: 500;
+  }
+  .input[aria-invalid="true"] {
+    border-color: var(--color-down);
+  }
+  .hint {
+    color: var(--color-soft);
+    font-size: var(--text-small);
+  }
+  .error {
+    color: var(--color-down);
+    font-size: var(--text-small);
+    font-weight: 500;
+  }
+  .confirm {
+    padding: 0.5rem 0.75rem;
+    border-radius: var(--radius-control);
+    background: var(--color-alert-wash);
+    color: var(--color-alert);
+    font-weight: 500;
+  }
+
+  /* The "Rises to / Falls to" switch: radio buttons drawn as one two-part control. */
+  .seg {
+    display: inline-flex;
+    justify-self: start;
+    background: var(--color-sheet);
+    border: 1px solid var(--color-rule);
+    border-radius: var(--radius-control);
+  }
+  .seg label {
+    position: relative;
+    cursor: pointer;
+  }
+  .seg input {
+    position: absolute;
+    inset: 0;
+    opacity: 0;
+    cursor: pointer;
+  }
+  .seg span {
+    display: block;
+    padding: 0.3125rem 0.875rem;
+    border-radius: calc(var(--radius-control) - 1px);
+    color: var(--color-soft);
+  }
+  .seg input:checked + span {
+    background: var(--color-ink);
+    color: var(--color-sheet);
+    font-weight: 500;
+  }
+  .seg:has(input:focus-visible) {
+    outline: 2px solid var(--color-ink);
+    outline-offset: 2px;
+  }
+
+  .btn {
+    padding: 0.5rem 1.125rem;
+    background: var(--color-ink);
+    border-radius: var(--radius-control);
+    color: var(--color-sheet);
+    font-weight: 500;
+    cursor: pointer;
+  }
+
+  @media (min-width: 48rem) {
+    .nav {
+      order: 0;
+      flex-basis: auto;
+    }
+    .row {
+      align-items: baseline;
+    }
+    .alert-row {
+      grid-template-columns: minmax(0, 1.3fr) minmax(0, 1.5fr) minmax(0, 1fr) minmax(0, 1.3fr) minmax(11rem, auto);
+    }
+    .notifier-row {
+      grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr) minmax(0, 2fr) minmax(11rem, auto);
+    }
+    /* An empty note or result still holds its column, so the columns line up down the list. */
+    .row .note:empty,
+    .row .result:empty {
+      display: block;
+    }
+    .acts {
+      justify-content: flex-end;
+      margin-block-start: 0;
+    }
+  }
+}

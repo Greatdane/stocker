@@ -1,0 +1,11 @@
+<div id="alerts-panel">
+  <ul class="rows">
+    {% for alert in alerts %}
+    {% include "_alert_row.html" %}
+    {% endfor %}
+  </ul>
+  {% if not alerts %}<p class="empty">{{ _("No alerts yet.") }}</p>{% endif %}
+  <div class="adder">
+    {% include "_alert_form.html" %}
+  </div>
+</div>

@@ -1,0 +1,357 @@
+"""Where notifications go (the notifier settings) and where they show up in the app (the bell)."""
+
+import re
+from dataclasses import dataclass, field
+from datetime import datetime
+from decimal import Decimal
+from typing import Annotated
+from urllib.parse import quote, urlsplit
+
+from fastapi import APIRouter, Form, HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import HTMLResponse, Response
+from sqlalchemy import func, select, update
+from sqlalchemy.orm import Session, sessionmaker
+
+from stocker.config import Settings
+from stocker.db.models import NotificationLog, Notifier
+from stocker.db.session import LOCAL_USER_ID
+from stocker.domain.errors import DeliveryError
+from stocker.i18n import _, format_number
+from stocker.providers.notify.apprise_notifier import AppriseNotifier, valid_apprise_address
+from stocker.secrets import SecretError, mask, seal, unseal
+from stocker.services.alert_dispatch import IN_APP_CHANNEL, redact
+from stocker.web.pages import is_htmx, render, see_other
+
+router = APIRouter()
+
+SETTINGS_PATH = "/settings/notifications"
+NOTIFIERS_PATH = "/settings/notifiers"
+DEFAULT_NTFY_SERVER = "https://ntfy.sh"
+MAX_NAME_LENGTH = 60
+BELL_ENTRIES = 20
+
+_NTFY_TOPIC = re.compile(r"[A-Za-z0-9_-]{1,64}")
+_HOST = re.compile(r"[A-Za-z0-9.-]{1,253}")
+_EMAIL = re.compile(r"[^@\s,;<>]+@[^@\s,;<>]+")
+
+
+@dataclass(frozen=True)
+class NotifierRow:
+    """One saved notifier as the list shows it. It never carries the address itself."""
+
+    id: int
+    name: str
+    masked_address: str
+    # Set after "Send a test": whether it arrived, and the message to show.
+    test_delivered: bool | None = None
+    test_message: str | None = None
+
+
+@dataclass(frozen=True)
+class NotifierForm:
+    """The "Add a place to send alerts" form. Only what is not secret is shown again."""
+
+    name: str = ""
+    kind: str = "ntfy"
+    server: str = DEFAULT_NTFY_SERVER
+    smtp_host: str = ""
+    smtp_port: str = "587"
+    smtp_user: str = ""
+    email_from: str = ""
+    email_to: str = ""
+    # Message by field name.
+    errors: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class BellEntry:
+    title: str
+    body: str
+    sent_at: datetime
+    unread: bool
+
+
+def _row(notifier: Notifier, settings: Settings) -> NotifierRow:
+    try:
+        masked = mask(unseal(notifier.address_sealed, settings))
+    except SecretError:
+        masked = mask("")
+    return NotifierRow(id=notifier.id, name=notifier.name, masked_address=masked)
+
+
+def _load_rows(session_factory: sessionmaker[Session], settings: Settings) -> list[NotifierRow]:
+    with session_factory() as session:
+        notifiers = session.scalars(select(Notifier).order_by(Notifier.id)).all()
+        return [_row(notifier, settings) for notifier in notifiers]
+
+
+def _ntfy_address(server: str, topic: str, errors: dict[str, str]) -> str | None:
+    parts = urlsplit(server)
+    try:
+        port = parts.port
+    except ValueError:
+        port = -1
+    plain_server = (
+        parts.scheme in ("http", "https")
+        and parts.hostname is not None
+        and _HOST.fullmatch(parts.hostname) is not None
+        and port != -1
+        and parts.username is None
+        and parts.password is None
+        and parts.path in ("", "/")
+        and not parts.query
+        and not parts.fragment
+    )
+    if not plain_server:
+        errors["server"] = _("Enter the server's address, like https://ntfy.sh.")
+    if not _NTFY_TOPIC.fullmatch(topic):
+        errors["topic"] = _("Enter the topic name: letters, digits, hyphens and underscores only.")
+    if "server" in errors or "topic" in errors:
+        return None
+    scheme = "ntfys" if parts.scheme == "https" else "ntfy"
+    host = parts.hostname if port is None else f"{parts.hostname}:{port}"
+    return f"{scheme}://{host}/{topic}"
+
+
+def _email_address(
+    host: str,
+    port_text: str,
+    user: str,
+    password: str,
+    sender: str,
+    recipient: str,
+    errors: dict[str, str],
+) -> str | None:
+    if not _HOST.fullmatch(host):
+        errors["smtp_host"] = _("Enter the mail server's name, like smtp.example.com.")
+    port = int(port_text) if port_text.isascii() and port_text.isdigit() else 0
+    if not 1 <= port <= 65535:
+        errors["smtp_port"] = _("Enter the mail server's port, like 587.")
+    if not user:
+        errors["smtp_user"] = _("Enter the user name for the mail server.")
+    if not password:
+        errors["smtp_password"] = _("Enter the password for the mail server.")
+    if not _EMAIL.fullmatch(sender):
+        errors["email_from"] = _("Enter the email address to send from.")
+    if not _EMAIL.fullmatch(recipient):
+        errors["email_to"] = _("Enter the email address to send to.")
+    if errors:
+        return None
+    # Port 465 speaks TLS from the first byte; the other ports start plain and upgrade.
+    mode = "ssl" if port == 465 else "starttls"
+    return (
+        f"mailtos://{quote(user, safe='')}:{quote(password, safe='')}@{host}:{port}"
+        f"?smtp={host}&from={quote(sender, safe='')}&to={quote(recipient, safe='')}&mode={mode}"
+    )
+
+
+def _save_notifier(
+    session_factory: sessionmaker[Session], settings: Settings, name: str, address: str
+) -> None:
+    with session_factory.begin() as session:
+        session.add(
+            Notifier(
+                user_id=LOCAL_USER_ID,
+                kind="apprise",
+                name=name,
+                address_sealed=seal(address, settings),
+            )
+        )
+
+
+def _settings_page(
+    request: Request,
+    form: NotifierForm,
+    status_code: int = 200,
+    tested: NotifierRow | None = None,
+) -> HTMLResponse:
+    """The list and the form: in their panel for HTMX, in the whole page otherwise.
+
+    ``tested`` replaces its row to show a test's result.
+    """
+    state = request.app.state
+    rows = _load_rows(state.session_factory, state.settings)
+    if tested is not None:
+        rows = [tested if row.id == tested.id else row for row in rows]
+    template = "_notifiers_panel.html" if is_htmx(request) else "notifications.html"
+    return render(request, template, status_code, notifiers=rows, form=form)
+
+
+@router.get(SETTINGS_PATH)
+def notification_settings(request: Request) -> HTMLResponse:
+    return _settings_page(request, NotifierForm())
+
+
+@router.post(NOTIFIERS_PATH)
+def create_notifier(
+    request: Request,
+    name: Annotated[str, Form()] = "",
+    kind: Annotated[str, Form()] = "",
+    server: Annotated[str, Form()] = "",
+    topic: Annotated[str, Form()] = "",
+    smtp_host: Annotated[str, Form()] = "",
+    smtp_port: Annotated[str, Form()] = "",
+    smtp_user: Annotated[str, Form()] = "",
+    smtp_password: Annotated[str, Form()] = "",
+    email_from: Annotated[str, Form()] = "",
+    email_to: Annotated[str, Form()] = "",
+    address: Annotated[str, Form()] = "",
+) -> Response:
+    state = request.app.state
+    settings: Settings = state.settings
+    name = name.strip()
+    errors: dict[str, str] = {}
+    typed = NotifierForm(
+        name=name,
+        kind=kind if kind in ("ntfy", "email", "apprise") else "ntfy",
+        server=server.strip() or DEFAULT_NTFY_SERVER,
+        smtp_host=smtp_host.strip(),
+        smtp_port=smtp_port.strip(),
+        smtp_user=smtp_user.strip(),
+        email_from=email_from.strip(),
+        email_to=email_to.strip(),
+        errors=errors,
+    )
+
+    built: str | None = None
+    if kind == "ntfy":
+        built = _ntfy_address(server.strip(), topic.strip(), errors)
+    elif kind == "email":
+        built = _email_address(
+            typed.smtp_host,
+            typed.smtp_port,
+            typed.smtp_user,
+            smtp_password,
+            typed.email_from,
+            typed.email_to,
+            errors,
+        )
+    elif kind == "apprise":
+        built = address.strip()
+    else:
+        errors["kind"] = _("Choose ntfy, email or another Apprise address.")
+    if built is not None and not valid_apprise_address(built):
+        built = None
+        errors["address"] = _("Apprise doesn't know how to deliver to that address.")
+    if not name or name == IN_APP_CHANNEL:
+        errors["name"] = _("Give it a name, like Phone.")
+    elif len(name) > MAX_NAME_LENGTH:
+        errors["name"] = _("Keep the name to {limit} characters or fewer.").format(
+            limit=format_number(Decimal(MAX_NAME_LENGTH), settings.locale)
+        )
+
+    if errors or built is None:
+        return _settings_page(request, typed, 422)
+
+    _save_notifier(state.session_factory, settings, name, built)
+    if not is_htmx(request):
+        return see_other(SETTINGS_PATH)
+    return _settings_page(request, NotifierForm())
+
+
+def _load_for_test(
+    session_factory: sessionmaker[Session], settings: Settings, notifier_id: int
+) -> tuple[NotifierRow, str | None] | None:
+    """The notifier's row and its address; no address if it cannot be unsealed."""
+    with session_factory() as session:
+        notifier = session.get(Notifier, notifier_id)
+        if notifier is None:
+            return None
+        try:
+            address: str | None = unseal(notifier.address_sealed, settings)
+        except SecretError:
+            address = None
+        return _row(notifier, settings), address
+
+
+@router.post(NOTIFIERS_PATH + "/{notifier_id}/test")
+async def send_test(request: Request, notifier_id: int) -> HTMLResponse:
+    state = request.app.state
+    found = await run_in_threadpool(
+        _load_for_test, state.session_factory, state.settings, notifier_id
+    )
+    if found is None:
+        raise HTTPException(status_code=404)
+    row, address = found
+
+    delivered = False
+    if address is None:
+        message = _("The saved address can't be read with the secret key Stocker has now.")
+    else:
+        try:
+            # A test is not an alert: it is sent, and nothing is written to the log.
+            await AppriseNotifier(row.name, address).send(
+                _("Test from stocker"), _("This is a test from stocker.")
+            )
+        except DeliveryError as error:
+            message = redact(str(error), address)
+        else:
+            delivered = True
+            message = _("Delivered.")
+
+    tested = NotifierRow(
+        id=row.id,
+        name=row.name,
+        masked_address=row.masked_address,
+        test_delivered=delivered,
+        test_message=message,
+    )
+    if is_htmx(request):
+        return render(request, "_notifier_row.html", notifier=tested)
+    return await run_in_threadpool(_settings_page, request, NotifierForm(), 200, tested)
+
+
+@router.delete(NOTIFIERS_PATH + "/{notifier_id}")
+def delete_notifier(request: Request, notifier_id: int) -> Response:
+    with request.app.state.session_factory.begin() as session:
+        notifier = session.get(Notifier, notifier_id)
+        if notifier is None:
+            raise HTTPException(status_code=404)
+        session.delete(notifier)
+    return Response(status_code=200)
+
+
+def _bell(request: Request) -> HTMLResponse:
+    in_app = NotificationLog.channel == IN_APP_CHANNEL
+    with request.app.state.session_factory() as session:
+        unread = session.scalar(
+            select(func.count())
+            .select_from(NotificationLog)
+            .where(in_app, NotificationLog.read_at.is_(None))
+        )
+        newest = session.scalars(
+            select(NotificationLog)
+            .where(in_app)
+            .order_by(NotificationLog.sent_at.desc(), NotificationLog.id.desc())
+            .limit(BELL_ENTRIES)
+        ).all()
+        entries = [
+            BellEntry(
+                title=entry.title,
+                body=entry.body,
+                sent_at=entry.sent_at,
+                unread=entry.read_at is None,
+            )
+            for entry in newest
+        ]
+    return render(request, "_bell.html", unread=Decimal(unread or 0), entries=entries)
+
+
+@router.get("/notifications/bell")
+def bell(request: Request) -> HTMLResponse:
+    return _bell(request)
+
+
+@router.post("/notifications/read")
+def mark_all_read(request: Request) -> Response:
+    state = request.app.state
+    with state.session_factory.begin() as session:
+        session.execute(
+            update(NotificationLog)
+            .where(NotificationLog.channel == IN_APP_CHANNEL, NotificationLog.read_at.is_(None))
+            .values(read_at=state.clock.now())
+        )
+    if is_htmx(request):
+        return _bell(request)
+    return see_other("/alerts")

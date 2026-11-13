@@ -1,0 +1,42 @@
+<details{% if form.unfolded %} open{% endif %}>
+  <summary class="act add">{{ _("Add an alert") }}</summary>
+  <form class="form" method="post" action="/alerts" hx-post="/alerts" hx-target="#alerts-panel" hx-swap="outerHTML" novalidate>
+    <div class="field">
+      <label for="alert-symbol">{{ _("Stock") }}</label>
+      <input class="input" id="alert-symbol" name="symbol" type="text" value="{{ form.symbol }}" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="32"
+             aria-describedby="alert-symbol-hint{% if form.errors.symbol %} alert-symbol-error{% endif %}"{% if form.errors.symbol %} aria-invalid="true"{% endif %}>
+      <p class="hint" id="alert-symbol-hint">{{ _("Yahoo symbol, like VOW3.DE or BTC-USD") }}</p>
+      {% if form.errors.symbol %}<p class="error" id="alert-symbol-error">{{ form.errors.symbol }}</p>{% endif %}
+    </div>
+
+    <fieldset class="field">
+      <legend>{{ _("Alert me when the price") }}</legend>
+      <div class="seg">
+        <label><input type="radio" name="direction" value="rises_to"{% if form.direction == "rises_to" %} checked{% endif %}><span>{{ _("Rises to") }}</span></label>
+        <label><input type="radio" name="direction" value="falls_to"{% if form.direction == "falls_to" %} checked{% endif %}><span>{{ _("Falls to") }}</span></label>
+      </div>
+      {% if form.errors.direction %}<p class="error">{{ form.errors.direction }}</p>{% endif %}
+    </fieldset>
+
+    <div class="field">
+      <label for="alert-price">{{ _("Price") }}</label>
+      <input class="input amount" id="alert-price" name="price" type="text" inputmode="decimal" value="{{ form.price }}" autocomplete="off"
+             {% if form.errors.price %}aria-invalid="true" aria-describedby="alert-price-error"{% endif %}>
+      {% if form.errors.price %}<p class="error" id="alert-price-error">{{ form.errors.price }}</p>{% endif %}
+    </div>
+
+    <div class="field">
+      <label for="alert-note">{{ _("Note to self") }}</label>
+      <input class="input" id="alert-note" name="note" type="text" value="{{ form.note }}" maxlength="200" autocomplete="off"
+             {% if form.errors.note %}aria-invalid="true" aria-describedby="alert-note-error"{% endif %}>
+      {% if form.errors.note %}<p class="error" id="alert-note-error">{{ form.errors.note }}</p>{% endif %}
+    </div>
+
+    {% if form.confirm %}
+    <p class="confirm" role="alert">{{ form.confirm }}</p>
+    <button class="btn" name="confirm_met" value="1">{{ _("Save anyway") }}</button>
+    {% else %}
+    <button class="btn">{{ _("Save alert") }}</button>
+    {% endif %}
+  </form>
+</details>

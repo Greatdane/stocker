@@ -1,0 +1,100 @@
+<div id="notifiers-panel">
+  <ul class="rows">
+    {% for notifier in notifiers %}
+    {% include "_notifier_row.html" %}
+    {% endfor %}
+  </ul>
+  {% if not notifiers %}<p class="empty">{{ _("Nowhere yet. Alerts only show up under the bell.") }}</p>{% endif %}
+  <div class="adder">
+    <details{% if form.errors %} open{% endif %}>
+      <summary class="act add">{{ _("Add a place to send alerts") }}</summary>
+      <form class="form" method="post" action="/settings/notifiers" hx-post="/settings/notifiers" hx-target="#notifiers-panel" hx-swap="outerHTML" novalidate
+            x-data="{ kind: '{{ form.kind }}' }">
+        <div class="field">
+          <label for="notifier-name">{{ _("Name") }}</label>
+          <input class="input" id="notifier-name" name="name" type="text" value="{{ form.name }}" maxlength="60" autocomplete="off"
+                 aria-describedby="notifier-name-hint{% if form.errors.name %} notifier-name-error{% endif %}"{% if form.errors.name %} aria-invalid="true"{% endif %}>
+          <p class="hint" id="notifier-name-hint">{{ _("What you call it, like Phone") }}</p>
+          {% if form.errors.name %}<p class="error" id="notifier-name-error">{{ form.errors.name }}</p>{% endif %}
+        </div>
+
+        <fieldset class="field">
+          <legend>{{ _("Send through") }}</legend>
+          <div class="seg">
+            <label><input type="radio" name="kind" value="ntfy" x-model="kind"{% if form.kind == "ntfy" %} checked{% endif %}><span>{{ _("ntfy") }}</span></label>
+            <label><input type="radio" name="kind" value="email" x-model="kind"{% if form.kind == "email" %} checked{% endif %}><span>{{ _("Email") }}</span></label>
+            <label><input type="radio" name="kind" value="apprise" x-model="kind"{% if form.kind == "apprise" %} checked{% endif %}><span>{{ _("Another service") }}</span></label>
+          </div>
+          {% if form.errors.kind %}<p class="error">{{ form.errors.kind }}</p>{% endif %}
+        </fieldset>
+
+        <div class="fields" x-show="kind === 'ntfy'">
+          <div class="field">
+            <label for="notifier-server">{{ _("ntfy server") }}</label>
+            <input class="input" id="notifier-server" name="server" type="url" value="{{ form.server }}" autocomplete="off" spellcheck="false"
+                   {% if form.errors.server %}aria-invalid="true" aria-describedby="notifier-server-error"{% endif %}>
+            {% if form.errors.server %}<p class="error" id="notifier-server-error">{{ form.errors.server }}</p>{% endif %}
+          </div>
+          <div class="field">
+            <label for="notifier-topic">{{ _("Topic") }}</label>
+            <input class="input" id="notifier-topic" name="topic" type="text" autocomplete="off" spellcheck="false" maxlength="64"
+                   aria-describedby="notifier-topic-hint{% if form.errors.topic %} notifier-topic-error{% endif %}"{% if form.errors.topic %} aria-invalid="true"{% endif %}>
+            <p class="hint" id="notifier-topic-hint">{{ _("Anyone who knows the topic can read your alerts, so pick one that is hard to guess.") }}</p>
+            {% if form.errors.topic %}<p class="error" id="notifier-topic-error">{{ form.errors.topic }}</p>{% endif %}
+          </div>
+        </div>
+
+        <div class="fields" x-show="kind === 'email'">
+          <div class="field">
+            <label for="notifier-smtp-host">{{ _("Mail server") }}</label>
+            <input class="input" id="notifier-smtp-host" name="smtp_host" type="text" value="{{ form.smtp_host }}" autocomplete="off" spellcheck="false"
+                   {% if form.errors.smtp_host %}aria-invalid="true" aria-describedby="notifier-smtp-host-error"{% endif %}>
+            {% if form.errors.smtp_host %}<p class="error" id="notifier-smtp-host-error">{{ form.errors.smtp_host }}</p>{% endif %}
+          </div>
+          <div class="field">
+            <label for="notifier-smtp-port">{{ _("Port") }}</label>
+            <input class="input" id="notifier-smtp-port" name="smtp_port" type="text" inputmode="numeric" value="{{ form.smtp_port }}" autocomplete="off"
+                   {% if form.errors.smtp_port %}aria-invalid="true" aria-describedby="notifier-smtp-port-error"{% endif %}>
+            {% if form.errors.smtp_port %}<p class="error" id="notifier-smtp-port-error">{{ form.errors.smtp_port }}</p>{% endif %}
+          </div>
+          <div class="field">
+            <label for="notifier-smtp-user">{{ _("User name") }}</label>
+            <input class="input" id="notifier-smtp-user" name="smtp_user" type="text" value="{{ form.smtp_user }}" autocomplete="off" spellcheck="false"
+                   {% if form.errors.smtp_user %}aria-invalid="true" aria-describedby="notifier-smtp-user-error"{% endif %}>
+            {% if form.errors.smtp_user %}<p class="error" id="notifier-smtp-user-error">{{ form.errors.smtp_user }}</p>{% endif %}
+          </div>
+          <div class="field">
+            <label for="notifier-smtp-password">{{ _("Password") }}</label>
+            <input class="input" id="notifier-smtp-password" name="smtp_password" type="password" autocomplete="off"
+                   {% if form.errors.smtp_password %}aria-invalid="true" aria-describedby="notifier-smtp-password-error"{% endif %}>
+            {% if form.errors.smtp_password %}<p class="error" id="notifier-smtp-password-error">{{ form.errors.smtp_password }}</p>{% endif %}
+          </div>
+          <div class="field">
+            <label for="notifier-email-from">{{ _("Send from") }}</label>
+            <input class="input" id="notifier-email-from" name="email_from" type="email" value="{{ form.email_from }}" autocomplete="off"
+                   {% if form.errors.email_from %}aria-invalid="true" aria-describedby="notifier-email-from-error"{% endif %}>
+            {% if form.errors.email_from %}<p class="error" id="notifier-email-from-error">{{ form.errors.email_from }}</p>{% endif %}
+          </div>
+          <div class="field">
+            <label for="notifier-email-to">{{ _("Send to") }}</label>
+            <input class="input" id="notifier-email-to" name="email_to" type="email" value="{{ form.email_to }}" autocomplete="off"
+                   {% if form.errors.email_to %}aria-invalid="true" aria-describedby="notifier-email-to-error"{% endif %}>
+            {% if form.errors.email_to %}<p class="error" id="notifier-email-to-error">{{ form.errors.email_to }}</p>{% endif %}
+          </div>
+        </div>
+
+        <div class="fields" x-show="kind === 'apprise'">
+          <div class="field">
+            <label for="notifier-address">{{ _("Apprise address") }}</label>
+            <input class="input" id="notifier-address" name="address" type="text" autocomplete="off" spellcheck="false"
+                   aria-describedby="notifier-address-hint">
+            <p class="hint" id="notifier-address-hint">{{ _("An address in the form Apprise uses, like tgram://token/chat. Once saved it is never shown again.") }}</p>
+          </div>
+        </div>
+
+        {% if form.errors.address %}<p class="error" role="alert">{{ form.errors.address }}</p>{% endif %}
+        <button class="btn">{{ _("Save") }}</button>
+      </form>
+    </details>
+  </div>
+</div>

@@ -5,12 +5,16 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
+from fastapi.staticfiles import StaticFiles
 
 from stocker.clock import SystemClock
 from stocker.config import Settings
 from stocker.db.session import ensure_local_user, make_engine, make_session_factory, run_migrations
+from stocker.i18n import make_jinja_env
 from stocker.providers.market import make_provider
 from stocker.scheduler.runner import AlreadyRunning, start_scheduler, stop_scheduler
+from stocker.web import routes_alerts, routes_api, routes_notifications
+from stocker.web.pages import STATIC_DIR
 from stocker.web.security import HostOriginMiddleware
 
 logger = logging.getLogger(__name__)
@@ -30,10 +34,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             app.state.engine = engine
             app.state.session_factory = session_factory
             app.state.scheduler = None
+            # One clock and one provider, shared by the pages and the alert check.
+            clock = SystemClock()
+            app.state.clock = clock
+            app.state.provider = make_provider(settings, clock)
             if settings.scheduler_enabled:
-                clock = SystemClock()
                 try:
-                    start_scheduler(app.state, settings, make_provider(settings, clock), clock)
+                    start_scheduler(app.state, settings, app.state.provider, clock)
                 except AlreadyRunning:
                     logger.error(
                         "Another Stocker is already checking alerts for this data directory. "
@@ -48,7 +55,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     app = FastAPI(title="Stocker", lifespan=lifespan)
     app.state.settings = settings
+    app.state.jinja = make_jinja_env(settings)
     app.add_middleware(HostOriginMiddleware, allowed_hosts=settings.allowed_hosts)
+    app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+    app.include_router(routes_alerts.router)
+    app.include_router(routes_notifications.router)
+    app.include_router(routes_api.router)
 
     @app.get("/healthz")
     async def healthz() -> dict[str, str]:

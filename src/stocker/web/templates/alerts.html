@@ -1,0 +1,12 @@
+{% extends "base.html" %}
+{% set section = "alerts" %}
+{% block title %}{{ _("Alerts") }}{% endblock %}
+{% block content %}
+<div class="sheet">
+  <div class="head">
+    <h1>{{ _("Alerts") }}</h1>
+    <p class="lede">{% trans %}An alert that fires shows up under the bell and is sent to the places listed in <a class="act" href="/settings/notifications">Settings</a>.{% endtrans %}</p>
+  </div>
+  {% include "_alerts_panel.html" %}
+</div>
+{% endblock %}

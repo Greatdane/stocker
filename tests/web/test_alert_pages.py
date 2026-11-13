@@ -1,0 +1,342 @@
+from collections.abc import Callable
+from decimal import Decimal
+from html import unescape
+
+import pytest
+from httpx import AsyncClient
+from sqlalchemy import select
+from sqlalchemy.orm import Session, sessionmaker
+
+from stocker.db.models import Alert, Instrument, InstrumentSymbol
+from stocker.domain.errors import ProviderUnavailable
+from stocker.providers.fake import FakeProvider
+
+HTMX = {"HX-Request": "true"}
+
+
+def stored_alerts(db: sessionmaker[Session]) -> list[Alert]:
+    with db() as session:
+        return list(session.scalars(select(Alert).order_by(Alert.id)))
+
+
+async def test_root_redirects_to_alerts(client: AsyncClient) -> None:
+    r = await client.get("/")
+    assert r.status_code in (302, 303, 307)
+    assert r.headers["location"] == "/alerts"
+
+
+async def test_page_uses_the_agreed_wording(client: AsyncClient) -> None:
+    r = await client.get("/alerts")
+    assert r.status_code == 200
+    page = unescape(r.text)
+    assert '<html lang="en-GB" dir="ltr">' in page
+    for wording in ("Add an alert", "Rises to", "Falls to", "Note to self", "Save alert"):
+        assert wording in page
+    assert "Yahoo symbol, like VOW3.DE or BTC-USD" in page
+
+
+async def test_keep_alerting_is_not_offered(client: AsyncClient) -> None:
+    page = (await client.get("/alerts")).text
+    assert "after_fire" not in page
+
+
+async def test_create_alert_then_see_it(
+    client: AsyncClient, vow: FakeProvider, db: sessionmaker[Session]
+) -> None:
+    r = await client.post(
+        "/alerts",
+        data={"symbol": " vow3.de ", "direction": "rises_to", "price": "€76", "note": "Sell half"},
+    )
+    assert r.status_code == 303
+    assert r.headers["location"] == "/alerts"
+    page = (await client.get("/alerts")).text
+    assert "Volkswagen AG" in page and "€76.00" in page and "Sell half" in page
+    assert "<b>Watch</b>" in page and "<b>Buy</b>" not in page
+
+    (alert,) = stored_alerts(db)
+    assert alert.threshold == alert.original_threshold == Decimal("76")
+    assert (alert.direction, alert.status, alert.user_id) == ("rises_to", "active", 1)
+    with db() as session:
+        instrument = session.get_one(Instrument, alert.instrument_id)
+        symbol = session.get_one(InstrumentSymbol, (instrument.id, "fake"))
+    assert (instrument.name, instrument.kind, instrument.quote_currency) == (
+        "Volkswagen AG",
+        "share",
+        "EUR",
+    )
+    assert symbol.symbol == "VOW3.DE"
+
+
+async def test_a_falls_to_alert_is_labelled_buy(client: AsyncClient, vow: FakeProvider) -> None:
+    await client.post("/alerts", data={"symbol": "VOW3.DE", "direction": "falls_to", "price": "62"})
+    page = (await client.get("/alerts")).text
+    assert "<b>Buy</b>" in page and "€62.00" in page and "<b>Watch</b>" not in page
+
+
+async def test_keep_is_stored_as_spend_whatever_is_sent(
+    client: AsyncClient, vow: FakeProvider, db: sessionmaker[Session]
+) -> None:
+    r = await client.post(
+        "/alerts",
+        data={"symbol": "VOW3.DE", "direction": "rises_to", "price": "76", "after_fire": "keep"},
+    )
+    assert r.status_code == 303
+    assert [a.after_fire for a in stored_alerts(db)] == ["spend"]
+
+
+async def test_second_alert_reuses_the_instrument(
+    client: AsyncClient, vow: FakeProvider, db: sessionmaker[Session]
+) -> None:
+    for price in ("76", "80"):
+        await client.post(
+            "/alerts", data={"symbol": "VOW3.DE", "direction": "rises_to", "price": price}
+        )
+    assert len(stored_alerts(db)) == 2
+    with db() as session:
+        assert len(session.scalars(select(Instrument)).all()) == 1
+
+
+async def test_htmx_create_returns_only_the_panel(client: AsyncClient, vow: FakeProvider) -> None:
+    r = await client.post(
+        "/alerts",
+        data={"symbol": "VOW3.DE", "direction": "rises_to", "price": "76"},
+        headers=HTMX,
+    )
+    assert r.status_code == 200
+    assert "<html" not in r.text
+    assert "Volkswagen AG" in r.text and "Add an alert" in r.text
+
+
+@pytest.mark.parametrize("price", ["", "abc", "76,50", "0", "-5"])
+async def test_bad_price_saves_nothing(
+    client: AsyncClient, vow: FakeProvider, db: sessionmaker[Session], price: str
+) -> None:
+    r = await client.post(
+        "/alerts", data={"symbol": "VOW3.DE", "direction": "rises_to", "price": price}
+    )
+    assert r.status_code == 422
+    assert "Enter a price above zero" in r.text
+    assert "<details" in r.text and "open" in r.text
+    assert stored_alerts(db) == []
+    with db() as session:
+        assert session.scalars(select(Instrument)).all() == []
+
+
+async def test_bad_price_over_htmx_returns_only_the_panel(
+    client: AsyncClient, vow: FakeProvider
+) -> None:
+    r = await client.post(
+        "/alerts",
+        data={"symbol": "VOW3.DE", "direction": "rises_to", "price": "abc", "note": "Sell half"},
+        headers=HTMX,
+    )
+    assert r.status_code == 422
+    assert "<html" not in r.text
+    assert "Enter a price above zero" in r.text
+    # What was typed is still there to correct.
+    assert 'value="VOW3.DE"' in r.text and 'value="abc"' in r.text and 'value="Sell half"' in r.text
+
+
+async def test_unknown_symbol_saves_nothing(
+    client: AsyncClient, fake_provider: FakeProvider, db: sessionmaker[Session]
+) -> None:
+    r = await client.post(
+        "/alerts", data={"symbol": "nope", "direction": "rises_to", "price": "76"}
+    )
+    assert r.status_code == 422
+    assert "Yahoo doesn't know the symbol NOPE." in unescape(r.text)
+    assert stored_alerts(db) == []
+
+
+@pytest.mark.parametrize("symbol", ["", "   ", "X" * 40, "VOW3 DE", "<b>"])
+async def test_empty_or_malformed_symbol_saves_nothing(
+    client: AsyncClient, fake_provider: FakeProvider, db: sessionmaker[Session], symbol: str
+) -> None:
+    r = await client.post(
+        "/alerts", data={"symbol": symbol, "direction": "rises_to", "price": "76"}
+    )
+    assert r.status_code == 422
+    assert "<b>" not in r.text
+    assert stored_alerts(db) == []
+
+
+async def test_unknown_direction_saves_nothing(
+    client: AsyncClient, vow: FakeProvider, db: sessionmaker[Session]
+) -> None:
+    r = await client.post(
+        "/alerts", data={"symbol": "VOW3.DE", "direction": "sideways", "price": "76"}
+    )
+    assert r.status_code == 422
+    assert stored_alerts(db) == []
+
+
+async def test_provider_outage_saves_nothing(
+    client: AsyncClient, fake_provider: FakeProvider, db: sessionmaker[Session]
+) -> None:
+    fake_provider.fail_all(ProviderUnavailable("connection refused by 10.0.0.1"))
+    r = await client.post(
+        "/alerts", data={"symbol": "VOW3.DE", "direction": "rises_to", "price": "76"}
+    )
+    assert r.status_code == 422
+    page = unescape(r.text)
+    assert "Couldn't reach Yahoo just now. Try again in a minute." in page
+    assert "connection refused" not in page
+    assert stored_alerts(db) == []
+
+
+async def test_already_met_target_asks_first(
+    client: AsyncClient, vow: FakeProvider, db: sessionmaker[Session]
+) -> None:
+    form = {"symbol": "VOW3.DE", "direction": "rises_to", "price": "60"}
+    r = await client.post("/alerts", data=form)
+    assert r.status_code == 200
+    page = unescape(r.text)
+    assert (
+        "VOW3.DE is already at €69.36, so this alert would fire straight away. Save it anyway?"
+        in page
+    )
+    assert "Save anyway" in page and 'name="confirm_met"' in page
+    assert stored_alerts(db) == []
+    with db() as session:
+        assert session.scalars(select(Instrument)).all() == []
+
+    r = await client.post("/alerts", data={**form, "confirm_met": "1"})
+    assert r.status_code == 303
+    assert [a.threshold for a in stored_alerts(db)] == [Decimal("60")]
+
+
+async def test_target_not_yet_met_is_saved_without_asking(
+    client: AsyncClient, vow: FakeProvider, db: sessionmaker[Session]
+) -> None:
+    r = await client.post(
+        "/alerts", data={"symbol": "VOW3.DE", "direction": "falls_to", "price": "60"}
+    )
+    assert r.status_code == 303
+    assert len(stored_alerts(db)) == 1
+
+
+async def test_alert_is_saved_unchecked_when_the_symbol_has_no_quote(
+    client: AsyncClient, vow: FakeProvider, db: sessionmaker[Session]
+) -> None:
+    vow._quotes.clear()
+    r = await client.post(
+        "/alerts", data={"symbol": "VOW3.DE", "direction": "rises_to", "price": "60"}
+    )
+    assert r.status_code == 303
+    assert len(stored_alerts(db)) == 1
+
+
+async def test_alert_on_a_known_stock_is_saved_unchecked_during_an_outage(
+    client: AsyncClient,
+    fake_provider: FakeProvider,
+    add_alert: Callable[..., int],
+    db: sessionmaker[Session],
+) -> None:
+    add_alert()
+    fake_provider.fail_all(ProviderUnavailable("down"))
+    r = await client.post(
+        "/alerts", data={"symbol": "VOW3.DE", "direction": "rises_to", "price": "60"}
+    )
+    assert r.status_code == 303
+    assert len(stored_alerts(db)) == 2
+
+
+async def test_delete_sticks(
+    client: AsyncClient, add_alert: Callable[..., int], db: sessionmaker[Session]
+) -> None:
+    alert_id = add_alert(note="Sell half")
+    assert "Sell half" in (await client.get("/alerts")).text
+
+    r = await client.delete(f"/alerts/{alert_id}")
+    assert r.status_code == 200
+    assert r.text == ""
+    assert "Sell half" not in (await client.get("/alerts")).text
+    assert stored_alerts(db) == []
+
+
+async def test_deleting_an_alert_that_is_gone_is_a_404(client: AsyncClient) -> None:
+    assert (await client.delete("/alerts/999")).status_code == 404
+    assert (await client.post("/alerts/999/pause")).status_code == 404
+
+
+async def test_pause_and_resume(
+    client: AsyncClient, add_alert: Callable[..., int], db: sessionmaker[Session]
+) -> None:
+    alert_id = add_alert()
+
+    r = await client.post(f"/alerts/{alert_id}/pause")
+    assert r.status_code == 303
+    assert [a.status for a in stored_alerts(db)] == ["paused"]
+    page = (await client.get("/alerts")).text
+    assert "Paused" in page and f"/alerts/{alert_id}/resume" in page
+
+    r = await client.post(f"/alerts/{alert_id}/resume", headers=HTMX)
+    assert r.status_code == 200
+    assert "<html" not in r.text
+    assert f"/alerts/{alert_id}/pause" in r.text
+    assert [a.status for a in stored_alerts(db)] == ["active"]
+
+
+async def test_rearm_a_fired_alert(
+    client: AsyncClient, add_alert: Callable[..., int], db: sessionmaker[Session]
+) -> None:
+    alert_id = add_alert(status="fired")
+    page = (await client.get("/alerts")).text
+    assert "Fired" in page and f"/alerts/{alert_id}/rearm" in page
+
+    r = await client.post(f"/alerts/{alert_id}/rearm")
+    assert r.status_code == 303
+    assert [a.status for a in stored_alerts(db)] == ["active"]
+
+
+@pytest.mark.parametrize(
+    ("status", "action"),
+    [("fired", "pause"), ("fired", "resume"), ("paused", "rearm"), ("active", "rearm")],
+)
+async def test_an_action_that_does_not_fit_the_status_changes_nothing(
+    client: AsyncClient,
+    add_alert: Callable[..., int],
+    db: sessionmaker[Session],
+    status: str,
+    action: str,
+) -> None:
+    alert_id = add_alert(status=status)
+    r = await client.post(f"/alerts/{alert_id}/{action}")
+    assert r.status_code == 303
+    assert [a.status for a in stored_alerts(db)] == [status]
+
+
+async def test_note_is_escaped(client: AsyncClient, vow: FakeProvider) -> None:
+    await client.post(
+        "/alerts",
+        data={
+            "symbol": "VOW3.DE",
+            "direction": "rises_to",
+            "price": "76",
+            "note": "<script>x</script>",
+        },
+    )
+    page = (await client.get("/alerts")).text
+    assert "<script>x</script>" not in page
+    assert "&lt;script&gt;x&lt;/script&gt;" in page
+
+
+async def test_too_long_a_note_saves_nothing(
+    client: AsyncClient, vow: FakeProvider, db: sessionmaker[Session]
+) -> None:
+    r = await client.post(
+        "/alerts",
+        data={"symbol": "VOW3.DE", "direction": "rises_to", "price": "76", "note": "x" * 201},
+    )
+    assert r.status_code == 422
+    assert stored_alerts(db) == []
+
+
+async def test_pages_work_without_the_built_stylesheet(client: AsyncClient) -> None:
+    """The stylesheet is a build output; the vendored scripts and fonts are always there."""
+    for path in (
+        "/static/vendor/htmx.min.js",
+        "/static/vendor/alpine.min.js",
+        "/static/fonts/IBMPlexSans-Regular-Latin1.woff2",
+    ):
+        assert (await client.get(path)).status_code == 200

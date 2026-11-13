@@ -1,0 +1,38 @@
+<li class="row alert-row">
+  <span class="who">{{ alert.name }} <span class="tick">{{ alert.ticker }}</span></span>
+  <span class="target">
+    {% if alert.direction == "rises_to" %}
+    {% trans price=alert.threshold|money(alert.currency) %}<b>Watch</b> when it rises to {{ price }}{% endtrans %}
+    {% else %}
+    {% trans price=alert.threshold|money(alert.currency) %}<b>Buy</b> when it falls to {{ price }}{% endtrans %}
+    {% endif %}
+  </span>
+  <span class="status status-{{ alert.status }}">
+    {% if alert.status == "active" %}
+    {{ _("Active") }}
+    {% elif alert.status == "paused" %}
+    {{ _("Paused") }}
+    {% elif alert.last_fired_at %}
+    {% trans time=alert.last_fired_at|when %}Fired {{ time }}{% endtrans %}
+    {% else %}
+    {{ _("Fired") }}
+    {% endif %}
+  </span>
+  <span class="note">{{ alert.note }}</span>
+  <span class="acts">
+    {% if alert.status == "active" %}
+    <form method="post" action="/alerts/{{ alert.id }}/pause" hx-post="/alerts/{{ alert.id }}/pause" hx-target="closest li" hx-swap="outerHTML">
+      <button class="act">{{ _("Pause") }}</button>
+    </form>
+    {% elif alert.status == "paused" %}
+    <form method="post" action="/alerts/{{ alert.id }}/resume" hx-post="/alerts/{{ alert.id }}/resume" hx-target="closest li" hx-swap="outerHTML">
+      <button class="act">{{ _("Resume") }}</button>
+    </form>
+    {% else %}
+    <form method="post" action="/alerts/{{ alert.id }}/rearm" hx-post="/alerts/{{ alert.id }}/rearm" hx-target="closest li" hx-swap="outerHTML">
+      <button class="act">{{ _("Switch back on") }}</button>
+    </form>
+    {% endif %}
+    <button type="button" class="act" hx-delete="/alerts/{{ alert.id }}" hx-target="closest li" hx-swap="outerHTML" hx-confirm="{{ _('Delete this alert?') }}">{{ _("Delete") }}</button>
+  </span>
+</li>

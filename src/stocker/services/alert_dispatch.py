@@ -112,7 +112,7 @@ def record_fire(
     return entry
 
 
-def _redact(error_text: str, address: str | None) -> str:
+def redact(error_text: str, address: str | None) -> str:
     """Remove a notifier's address, with or without its scheme, from ``error_text``."""
     if not address:
         return error_text
@@ -137,7 +137,7 @@ async def deliver(session: Session, entry: NotificationLog, notifiers: list[Noti
         try:
             await notifier.send(title, body)
         except Exception as exc:
-            error = _redact(f"{type(exc).__name__}: {exc}", notifier.address)
+            error = redact(f"{type(exc).__name__}: {exc}", notifier.address)
             logger.warning("Notification through %s was not delivered: %s", notifier.channel, error)
         try:
             session.add(

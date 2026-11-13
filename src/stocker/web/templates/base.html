@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="{{ lang }}" dir="{{ dir }}">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+{# A form sent back with its mistakes marked arrives as 422; HTMX must show it, not drop it. #}
+<meta name="htmx-config" content='{"allowEval": false, "allowScriptTags": false, "includeIndicatorStyles": false, "responseHandling": [{"code": "204", "swap": false}, {"code": "[23]..", "swap": true}, {"code": "422", "swap": true}, {"code": "[45]..", "swap": false, "error": true}]}'>
+<title>{% block title %}{% endblock %} · stocker</title>
+<link rel="stylesheet" href="/static/css/app.css">
+<script src="/static/vendor/htmx.min.js" defer></script>
+<script src="/static/vendor/alpine.min.js" defer></script>
+</head>
+<body>
+<header>
+  <div class="bar">
+    <a class="brand" href="/">stocker</a>
+    <nav class="nav" aria-label="{{ _('Main') }}">
+      <span>{{ _("Dashboard") }}</span>
+      <span>{{ _("Watchlist") }}</span>
+      <span>{{ _("Holdings") }}</span>
+      <a href="/alerts"{% if section == "alerts" %} class="here" aria-current="page"{% endif %}>{{ _("Alerts") }}</a>
+      <a href="/settings/notifications"{% if section == "settings" %} class="here" aria-current="page"{% endif %}>{{ _("Settings") }}</a>
+    </nav>
+    <div class="bell" x-data="{ open: false }" @click.outside="open = false" @keydown.escape.window="open = false">
+      <div id="bell" hx-get="/notifications/bell" hx-trigger="load, every 60s"></div>
+    </div>
+  </div>
+  {# The markets row: empty until the plan that adds market hours. #}
+  <div class="markets"></div>
+</header>
+<main class="page">
+{% block content %}{% endblock %}
+</main>
+</body>
+</html>

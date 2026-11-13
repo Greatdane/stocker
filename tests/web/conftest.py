@@ -1,0 +1,129 @@
+from collections.abc import AsyncIterator, Callable
+from datetime import UTC, datetime
+from decimal import Decimal
+from typing import Literal
+
+import pytest
+from fastapi import FastAPI
+from httpx import ASGITransport, AsyncClient
+from sqlalchemy.orm import Session, sessionmaker
+
+from stocker.db.models import Alert, Instrument, InstrumentSymbol, NotificationLog
+from stocker.domain.types import SymbolInfo
+from stocker.providers.fake import FakeProvider
+
+NOW = datetime(2026, 1, 2, 15, 0, tzinfo=UTC)
+
+AddAlert = Callable[..., int]
+AddEntry = Callable[..., int]
+
+
+@pytest.fixture
+async def client(app: FastAPI) -> AsyncIterator[AsyncClient]:
+    """A client that behaves like a browser on the same site: every request carries its Origin."""
+    async with AsyncClient(
+        transport=ASGITransport(app=app),
+        base_url="http://localhost",
+        headers={"Origin": "http://localhost"},
+    ) as c:
+        yield c
+
+
+@pytest.fixture
+def db(app: FastAPI) -> sessionmaker[Session]:
+    """The running application's own session factory."""
+    factory: sessionmaker[Session] = app.state.session_factory
+    return factory
+
+
+@pytest.fixture
+def vow(fake_provider: FakeProvider) -> FakeProvider:
+    """The provider, knowing one share: VOW3.DE at 69.36 euros."""
+    fake_provider.set_info(
+        "VOW3.DE",
+        SymbolInfo(
+            symbol="VOW3.DE",
+            name="Volkswagen AG",
+            kind="share",
+            currency="EUR",
+            unit_scale=1,
+            exchange_code="GER",
+            base_asset=None,
+        ),
+    )
+    fake_provider.set_quote("VOW3.DE", Decimal("69.36"), "EUR")
+    return fake_provider
+
+
+@pytest.fixture
+def add_alert(db: sessionmaker[Session]) -> AddAlert:
+    """Store an alert on VOW3.DE directly, creating the instrument on first use."""
+
+    def add(
+        threshold: str = "76",
+        direction: Literal["rises_to", "falls_to"] = "rises_to",
+        status: Literal["active", "paused", "fired"] = "active",
+        note: str = "",
+    ) -> int:
+        with db.begin() as session:
+            symbol = session.get(InstrumentSymbol, (1, "fake"))
+            if symbol is None:
+                instrument = Instrument(
+                    id=1,
+                    kind="share",
+                    ticker="VOW3.DE",
+                    name="Volkswagen AG",
+                    quote_currency="EUR",
+                    quote_unit_scale=1,
+                    created_at=NOW,
+                )
+                session.add(instrument)
+                session.flush()
+                session.add(InstrumentSymbol(instrument_id=1, provider="fake", symbol="VOW3.DE"))
+            alert = Alert(
+                user_id=1,
+                instrument_id=1,
+                direction=direction,
+                threshold=Decimal(threshold),
+                original_threshold=Decimal(threshold),
+                status=status,
+                note=note,
+                created_at=NOW,
+                last_fired_at=NOW if status == "fired" else None,
+            )
+            session.add(alert)
+            session.flush()
+            return alert.id
+
+    return add
+
+
+@pytest.fixture
+def add_entry(db: sessionmaker[Session]) -> AddEntry:
+    """Store one notification log row directly."""
+
+    def add(
+        alert_id: int | None = None,
+        *,
+        sent_at: datetime = NOW,
+        channel: str = "in_app",
+        title: str = "Volkswagen AG reached €76.40",
+        body: str = "VOW3.DE rose to €76.40.",
+        price: str = "76.40",
+    ) -> int:
+        with db.begin() as session:
+            entry = NotificationLog(
+                alert_id=alert_id,
+                sent_at=sent_at,
+                cause="target_reached",
+                price=Decimal(price),
+                channel=channel,
+                title=title,
+                body=body,
+                delivered=True,
+            )
+            session.add(entry)
+            session.flush()
+            return entry.id
+
+    return add

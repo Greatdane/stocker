@@ -39,6 +39,8 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/stocker"]
+# The built stylesheet is git-ignored, so the wheel has to be told to carry it.
+artifacts = ["src/stocker/web/static/css/app.css"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
