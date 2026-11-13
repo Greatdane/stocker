@@ -1,8 +1,9 @@
-"""The declarative base and the exact decimal column type."""
+"""The declarative base and the column types that keep stored values exact."""
 
+from datetime import UTC, datetime
 from decimal import Decimal
 
-from sqlalchemy import MetaData, String
+from sqlalchemy import DateTime, MetaData, String
 from sqlalchemy.engine import Dialect
 from sqlalchemy.orm import DeclarativeBase
 from sqlalchemy.types import TypeDecorator
@@ -45,3 +46,25 @@ class DecimalText(TypeDecorator[Decimal]):
         if value is None:
             return None
         return Decimal(value)
+
+
+class UtcDateTime(TypeDecorator[datetime]):
+    """A moment in time, stored in UTC and always returned timezone-aware in UTC.
+
+    SQLite keeps no offset, so a naive value would be ambiguous: it is refused.
+    """
+
+    impl = DateTime
+    cache_ok = True
+
+    def process_bind_param(self, value: datetime | None, dialect: Dialect) -> datetime | None:
+        if value is None:
+            return None
+        if value.tzinfo is None or value.utcoffset() is None:
+            raise ValueError("UtcDateTime accepts timezone-aware datetimes only")
+        return value.astimezone(UTC).replace(tzinfo=None)
+
+    def process_result_value(self, value: datetime | None, dialect: Dialect) -> datetime | None:
+        if value is None:
+            return None
+        return value.replace(tzinfo=UTC)
