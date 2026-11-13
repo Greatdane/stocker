@@ -10,6 +10,10 @@ Two separate things are kept for each provider:
 Time is read from the injected clock and waiting is done by the injected ``sleep``, so
 a test decides both. Every number comes from the caller: the limits from ``configure``
 and the back-off times from the constructor.
+
+The clock is the wall clock, which can be set back (a time sync, a resume from sleep).
+Each block therefore remembers how long it was meant to last, and one that seems to have
+more than that left is counted again from now. A clock set forward ends a block early.
 """
 
 import asyncio
@@ -68,6 +72,14 @@ class _Bucket:
     refilled_at: datetime
 
 
+@dataclass
+class _Block:
+    until: datetime
+    # How long the block was meant to last when it was set. More than this can only be
+    # left of it if the clock was set back.
+    length: timedelta
+
+
 class RateLimiter:
     def __init__(
         self,
@@ -75,15 +87,17 @@ class RateLimiter:
         *,
         backoff_initial: timedelta,
         backoff_max: timedelta,
+        backoff_ceiling: timedelta,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
         self._clock = clock
         self._backoff_initial = backoff_initial
         self._backoff_max = backoff_max
+        self._backoff_ceiling = backoff_ceiling
         self._sleep = sleep
         self._buckets: dict[str, _Bucket] = {}
-        self._blocked_until: dict[str, datetime] = {}
-        # The back-off used for the latest refusal, kept until a success.
+        self._blocks: dict[str, _Block] = {}
+        # The back-off used for the latest block, kept until a success.
         self._backoff: dict[str, timedelta] = {}
 
     def configure(self, provider_id: str, limits: Limits) -> None:
@@ -130,24 +144,27 @@ class RateLimiter:
     def refused(self, provider_id: str, retry_after: timedelta | None = None) -> datetime:
         """Record that the provider refused a request; return when it may be asked again.
 
-        The block grows with each refusal in a row, up to the maximum. A longer
-        ``retry_after`` from the provider wins, and a block already set is never
-        shortened.
+        The first refusal after the provider could be asked starts a block, which grows
+        with each such refusal in a row, up to the maximum. A refusal while the provider
+        is already blocked belongs to the same incident (several requests were in
+        flight): it does not grow the back-off. A ``retry_after`` from the provider
+        longer than the block wins in either case, up to the ceiling, and a block is
+        never shortened.
         """
-        previous = self._backoff.get(provider_id)
-        backoff = self._backoff_initial if previous is None else previous * BACKOFF_FACTOR
-        backoff = min(backoff, self._backoff_max)
-        self._backoff[provider_id] = backoff
-
         now = self._clock.now()
-        until = now + backoff
-        if retry_after is not None:
-            until = max(until, now + retry_after)
-        current = self._blocked_until.get(provider_id)
-        if current is not None:
-            until = max(until, current)
-        self._blocked_until[provider_id] = until
-        return until
+        asked_for = None if retry_after is None else min(retry_after, self._backoff_ceiling)
+        block = self._block(provider_id, now)
+        if block is None:
+            previous = self._backoff.get(provider_id)
+            backoff = self._backoff_initial if previous is None else previous * BACKOFF_FACTOR
+            backoff = min(backoff, self._backoff_max)
+            self._backoff[provider_id] = backoff
+            length = backoff if asked_for is None else max(backoff, asked_for)
+            block = self._blocks[provider_id] = _Block(now + length, length)
+        elif asked_for is not None and now + asked_for > block.until:
+            block.until = now + asked_for
+            block.length = asked_for
+        return block.until
 
     def succeeded(self, provider_id: str) -> None:
         """Record an answered request: the next refusal starts from the first back-off."""
@@ -155,23 +172,28 @@ class RateLimiter:
 
     def blocked_until(self, provider_id: str) -> datetime | None:
         """When the provider may be asked again, or ``None`` if it may be asked now."""
-        return self._block(provider_id, self._clock.now())
+        block = self._block(provider_id, self._clock.now())
+        return None if block is None else block.until
 
-    def _block(self, provider_id: str, now: datetime) -> datetime | None:
-        until = self._blocked_until.get(provider_id)
-        if until is None:
+    def _block(self, provider_id: str, now: datetime) -> _Block | None:
+        """The provider's block if it is still running. Every reader goes through here."""
+        block = self._blocks.get(provider_id)
+        if block is None:
             return None
-        if until <= now:
-            del self._blocked_until[provider_id]
+        if block.until <= now:
+            del self._blocks[provider_id]
             return None
-        return until
+        if block.until - now > block.length:
+            # The clock was set back. Without this the block would last that much longer.
+            block.until = now + block.length
+        return block
 
     def _raise_if_blocked(self, provider_id: str, now: datetime) -> None:
-        until = self._block(provider_id, now)
-        if until is not None:
+        block = self._block(provider_id, now)
+        if block is not None:
             raise LocallyThrottled(
-                f"{provider_id} is not asked again until {until.isoformat()}",
-                retry_after=until - now,
+                f"{provider_id} is not asked again until {block.until.isoformat()}",
+                retry_after=block.until - now,
             )
 
     @staticmethod

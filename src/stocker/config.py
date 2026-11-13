@@ -34,6 +34,9 @@ class Settings(BaseSettings):
     # each refusal in a row, up to the maximum, and starts again after an answer.
     backoff_initial_seconds: int = Field(default=60, ge=1)
     backoff_max_seconds: int = Field(default=3600, ge=1)
+    # A provider that says how long to stay away is believed, beyond the maximum above, but
+    # never for longer than this.
+    backoff_ceiling_hours: int = Field(default=24, ge=1)
     # A stored daily price series older than this is fetched whole again.
     history_refetch_days: int = Field(default=7, ge=1)
 

@@ -128,6 +128,7 @@ stocker is set up with environment variables. All of them are optional.
 | `STOCKER_FX_LIVE_CACHE_SECONDS` | `900` | The same for a current exchange rate. |
 | `STOCKER_BACKOFF_INITIAL_SECONDS` | `60` | How long, in seconds, stocker leaves a source alone after it refuses a request for asking too often. The time doubles with each refusal in a row and starts again once the source answers. |
 | `STOCKER_BACKOFF_MAX_SECONDS` | `3600` | The longest stocker leaves a source alone after refusals in a row, unless the source itself asks for longer. |
+| `STOCKER_BACKOFF_CEILING_HOURS` | `24` | When a source says how long to stay away, stocker believes it, but never for longer than this many hours. The least it can be is `1`. |
 | `STOCKER_HISTORY_REFETCH_DAYS` | `7` | Stored daily prices that were last fetched more than this many days ago are fetched whole again instead of being added to. |
 
 With Docker Compose, put `STOCKER_ALLOWED_HOSTS` and `STOCKER_SECRET_KEY` in a

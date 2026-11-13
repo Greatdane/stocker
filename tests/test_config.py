@@ -31,6 +31,7 @@ def test_settings_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
         "FX_LIVE_CACHE_SECONDS",
         "BACKOFF_INITIAL_SECONDS",
         "BACKOFF_MAX_SECONDS",
+        "BACKOFF_CEILING_HOURS",
         "HISTORY_REFETCH_DAYS",
     ):
         monkeypatch.delenv(f"STOCKER_{name}", raising=False)
@@ -49,6 +50,7 @@ def test_settings_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
     assert s.fx_live_cache_seconds == 900
     assert s.backoff_initial_seconds == 60
     assert s.backoff_max_seconds == 3600
+    assert s.backoff_ceiling_hours == 24
     assert s.history_refetch_days == 7
 
 
@@ -128,6 +130,7 @@ def test_settings_bounds(monkeypatch: pytest.MonkeyPatch) -> None:
         ("fx_live_cache_seconds", -1),
         ("backoff_initial_seconds", 0),
         ("backoff_max_seconds", 0),
+        ("backoff_ceiling_hours", 0),
         ("history_refetch_days", 0),
     ],
 )
@@ -145,6 +148,7 @@ def test_data_layer_setting_outside_its_bounds_is_refused(field: str, value: int
         ("fx_live_cache_seconds", 0),
         ("backoff_initial_seconds", 1),
         ("backoff_max_seconds", 1),
+        ("backoff_ceiling_hours", 1),
         ("history_refetch_days", 1),
     ],
 )
@@ -168,3 +172,8 @@ def test_data_layer_settings_from_the_environment(monkeypatch: pytest.MonkeyPatc
         s.backoff_max_seconds,
         s.history_refetch_days,
     ) == (20, 30, 600, 90, 7200, 3)
+
+
+def test_backoff_ceiling_from_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("STOCKER_BACKOFF_CEILING_HOURS", "6")
+    assert Settings().backoff_ceiling_hours == 6
