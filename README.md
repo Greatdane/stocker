@@ -123,6 +123,12 @@ stocker is set up with environment variables. All of them are optional.
 | `STOCKER_SCHEDULER_ENABLED` | `true` | Set to `false` to stop checking alerts. The pages still work. |
 | `STOCKER_HOST` | `127.0.0.1` (`0.0.0.0` in the image) | The address stocker listens on. Outside Docker the default lets only the computer it runs on reach it; `0.0.0.0` lets other devices in. In Docker leave it alone, and choose who can reach stocker where you publish the port. |
 | `STOCKER_PORT` | `8080` | The port stocker listens on. In Docker leave it alone and change the first number of the published port instead, for example `-p 9000:8080`. |
+| `STOCKER_QUOTE_BATCH_SIZE` | `50` | The most symbols stocker asks a price source about in one request, from `1` to `200`. |
+| `STOCKER_QUOTE_CACHE_SECONDS` | `60` | A price younger than this many seconds is used again instead of being fetched. `0` fetches every time. |
+| `STOCKER_FX_LIVE_CACHE_SECONDS` | `900` | The same for a current exchange rate. |
+| `STOCKER_BACKOFF_INITIAL_SECONDS` | `60` | How long, in seconds, stocker leaves a source alone after it refuses a request for asking too often. The time doubles with each refusal in a row and starts again once the source answers. |
+| `STOCKER_BACKOFF_MAX_SECONDS` | `3600` | The longest stocker leaves a source alone after refusals in a row, unless the source itself asks for longer. |
+| `STOCKER_HISTORY_REFETCH_DAYS` | `7` | Stored daily prices that were last fetched more than this many days ago are fetched whole again instead of being added to. |
 
 With Docker Compose, put `STOCKER_ALLOWED_HOSTS` and `STOCKER_SECRET_KEY` in a
 file named `.env` beside `docker-compose.yml`:

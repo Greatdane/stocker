@@ -24,6 +24,18 @@ class Settings(BaseSettings):
     # otherwise: there is no login. The container image sets the host to 0.0.0.0.
     host: str = "127.0.0.1"
     port: int = Field(default=8080, ge=1, le=65535)
+    # How many symbols go into one request to a provider.
+    quote_batch_size: int = Field(default=50, ge=1, le=200)
+    # A quote younger than this is not fetched again.
+    quote_cache_seconds: int = Field(default=60, ge=0)
+    # A live exchange rate younger than this is not fetched again.
+    fx_live_cache_seconds: int = Field(default=900, ge=0)
+    # How long a provider is left alone after it refuses a request. The time doubles with
+    # each refusal in a row, up to the maximum, and starts again after an answer.
+    backoff_initial_seconds: int = Field(default=60, ge=1)
+    backoff_max_seconds: int = Field(default=3600, ge=1)
+    # A stored daily price series older than this is fetched whole again.
+    history_refetch_days: int = Field(default=7, ge=1)
 
     @field_validator("allowed_hosts", mode="before")
     @classmethod

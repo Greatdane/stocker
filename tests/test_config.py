@@ -26,6 +26,12 @@ def test_settings_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
         "SCHEDULER_ENABLED",
         "HOST",
         "PORT",
+        "QUOTE_BATCH_SIZE",
+        "QUOTE_CACHE_SECONDS",
+        "FX_LIVE_CACHE_SECONDS",
+        "BACKOFF_INITIAL_SECONDS",
+        "BACKOFF_MAX_SECONDS",
+        "HISTORY_REFETCH_DAYS",
     ):
         monkeypatch.delenv(f"STOCKER_{name}", raising=False)
     s = Settings()
@@ -38,6 +44,12 @@ def test_settings_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
     assert s.scheduler_enabled is True
     assert s.host == "127.0.0.1"
     assert s.port == 8080
+    assert s.quote_batch_size == 50
+    assert s.quote_cache_seconds == 60
+    assert s.fx_live_cache_seconds == 900
+    assert s.backoff_initial_seconds == 60
+    assert s.backoff_max_seconds == 3600
+    assert s.history_refetch_days == 7
 
 
 @pytest.mark.parametrize("raw", ["", "   ", " , "])
@@ -99,3 +111,60 @@ def test_alert_interval_below_thirty_seconds_is_refused_from_the_environment(
 
 def test_alert_interval_of_thirty_seconds_is_accepted() -> None:
     assert Settings(alert_interval_seconds=30).alert_interval_seconds == 30
+
+
+def test_settings_bounds(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("STOCKER_QUOTE_BATCH_SIZE", "0")
+    with pytest.raises(ValidationError):
+        Settings()
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("quote_batch_size", 0),
+        ("quote_batch_size", 201),
+        ("quote_cache_seconds", -1),
+        ("fx_live_cache_seconds", -1),
+        ("backoff_initial_seconds", 0),
+        ("backoff_max_seconds", 0),
+        ("history_refetch_days", 0),
+    ],
+)
+def test_data_layer_setting_outside_its_bounds_is_refused(field: str, value: int) -> None:
+    with pytest.raises(ValidationError):
+        Settings(**{field: value})
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("quote_batch_size", 1),
+        ("quote_batch_size", 200),
+        ("quote_cache_seconds", 0),
+        ("fx_live_cache_seconds", 0),
+        ("backoff_initial_seconds", 1),
+        ("backoff_max_seconds", 1),
+        ("history_refetch_days", 1),
+    ],
+)
+def test_data_layer_setting_at_its_bound_is_accepted(field: str, value: int) -> None:
+    assert getattr(Settings(**{field: value}), field) == value
+
+
+def test_data_layer_settings_from_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("STOCKER_QUOTE_BATCH_SIZE", "20")
+    monkeypatch.setenv("STOCKER_QUOTE_CACHE_SECONDS", "30")
+    monkeypatch.setenv("STOCKER_FX_LIVE_CACHE_SECONDS", "600")
+    monkeypatch.setenv("STOCKER_BACKOFF_INITIAL_SECONDS", "90")
+    monkeypatch.setenv("STOCKER_BACKOFF_MAX_SECONDS", "7200")
+    monkeypatch.setenv("STOCKER_HISTORY_REFETCH_DAYS", "3")
+    s = Settings()
+    assert (
+        s.quote_batch_size,
+        s.quote_cache_seconds,
+        s.fx_live_cache_seconds,
+        s.backoff_initial_seconds,
+        s.backoff_max_seconds,
+        s.history_refetch_days,
+    ) == (20, 30, 600, 90, 7200, 3)
