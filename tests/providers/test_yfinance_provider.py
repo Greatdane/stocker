@@ -536,6 +536,48 @@ def test_make_provider_follows_settings() -> None:
     assert fake._quotes["AAA"].as_of == NOON
 
 
+DEMO_SYMBOLS = ["DEMO.A", "DEMO.B", "DEMO-USD"]
+
+
+async def test_fake_provider_from_settings_knows_the_demo_stocks() -> None:
+    fake = make_provider(Settings(provider="fake"), FixedClock())
+    batch = await fake.get_quotes(
+        [QuoteRequest(instrument_id=n, symbol=symbol) for n, symbol in enumerate(DEMO_SYMBOLS)]
+    )
+    assert batch.failures == {}
+    described = [await fake.describe(symbol) for symbol in DEMO_SYMBOLS]
+    for n, info in enumerate(described):
+        quote = batch.quotes[n]
+        assert quote.price > 0 and isinstance(quote.price, Decimal)
+        assert quote.currency == info.currency
+        assert quote.as_of == NOON
+        assert info.symbol == DEMO_SYMBOLS[n]
+        # Nobody should take these for real companies or real prices.
+        assert "made-up" in info.name.lower()
+    assert [info.kind for info in described] == ["share", "share", "crypto"]
+    assert len({info.currency for info in described}) == 3
+
+
+async def test_demo_prices_are_always_fresh() -> None:
+    class MovingClock:
+        moment = NOON
+
+        def now(self) -> datetime:
+            return self.moment
+
+    clock = MovingClock()
+    fake = make_provider(Settings(provider="fake"), clock)
+    clock.moment = datetime(2026, 3, 9, 8, 30, tzinfo=UTC)
+    batch = await fake.get_quotes([QuoteRequest(instrument_id=1, symbol="DEMO.A")])
+    # A price as old as the start of the process would soon be too old to act on.
+    assert batch.quotes[1].as_of == clock.moment
+
+
+def test_a_fake_provider_made_directly_starts_empty() -> None:
+    fake = FakeProvider(FixedClock())
+    assert fake._quotes == {} and fake._infos == {}
+
+
 def test_yfinance_is_not_imported_until_it_is_used() -> None:
     code = (
         "import sys\n"

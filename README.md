@@ -29,7 +29,7 @@ put it behind a public address.
 ```bash
 git clone https://github.com/Greatdane/stocker.git
 cd stocker
-mkdir -p data
+mkdir -p data && chmod 700 data
 sudo chown 1000:1000 data    # Linux only, see "The data folder" below
 docker compose up -d --build
 ```
@@ -48,7 +48,7 @@ from another device.
 
 ```bash
 docker build -t stocker:dev .
-mkdir -p data
+mkdir -p data && chmod 700 data
 sudo chown 1000:1000 data    # Linux only
 docker run -d --name stocker --restart unless-stopped \
   -p 8080:8080 -v "$PWD/data":/data stocker:dev
@@ -62,6 +62,13 @@ The image builds and runs on both amd64 and arm64 machines.
 
 Everything stocker stores is in the folder mounted at `/data`: back up that
 folder and you have backed up stocker.
+
+The folder holds your alerts and the notification addresses you save, so keep
+it closed to the other users of the machine: that is what `chmod 700 data`
+above does. stocker creates its files in it readable by their owner alone, and
+when it has to create the folder itself it closes that too. A folder that is
+already there is left as you made it; if others can open it, stocker says so
+once in its log each time it starts.
 
 Inside the container stocker runs as an ordinary user, number 1000, not as
 root. On Linux the folder you mount must be writable by that user, which is
@@ -91,6 +98,16 @@ If you reach stocker by any other name, for example through a VPN's own
 domain or a reverse proxy, add that name to `STOCKER_ALLOWED_HOSTS` and
 restart stocker.
 
+### When an alert does not fire
+
+stocker writes what it is doing to its log: `docker compose logs stocker`, or
+`docker logs stocker`. Each check leaves one line saying how many alerts were
+checked, how many fired and how many could not be checked. A stock whose price
+cannot be had (a symbol Yahoo no longer knows, or Yahoo refusing to answer) is
+named in a warning when the trouble starts, and again when it is over.
+
+Times in notifications and on the pages are in UTC, and say so.
+
 ## Settings
 
 stocker is set up with environment variables. All of them are optional.
@@ -100,10 +117,12 @@ stocker is set up with environment variables. All of them are optional.
 | `STOCKER_DATA_DIR` | `data` (`/data` in the image) | The folder that holds the database. |
 | `STOCKER_ALLOWED_HOSTS` | none | Further host names or addresses to accept requests for, separated by commas. An entry that starts with a dot, such as `.example.net`, accepts every name ending in it. |
 | `STOCKER_SECRET_KEY` | none | A passphrase used to encrypt the notification addresses you save. See below. |
-| `STOCKER_ALERT_INTERVAL_SECONDS` | `120` | How often, in seconds, prices are checked against your alerts. |
+| `STOCKER_ALERT_INTERVAL_SECONDS` | `120` | How often, in seconds, prices are checked against your alerts. The least it can be is `30`. |
 | `STOCKER_LOCALE` | `en_GB` | How numbers, money and dates are written, for example `en_US` or `de_DE`. |
-| `STOCKER_PROVIDER` | `yfinance` | Where prices come from. `fake` gives made-up prices, for trying stocker out without Yahoo Finance. |
+| `STOCKER_PROVIDER` | `yfinance` | Where prices come from. `fake` is for trying stocker out without Yahoo Finance: it knows three made-up stocks and nothing else, `DEMO.A` (always 100 euros), `DEMO.B` (always 2.50 pounds) and `DEMO-USD` (always 25,000 dollars). |
 | `STOCKER_SCHEDULER_ENABLED` | `true` | Set to `false` to stop checking alerts. The pages still work. |
+| `STOCKER_HOST` | `127.0.0.1` (`0.0.0.0` in the image) | The address stocker listens on. Outside Docker the default lets only the computer it runs on reach it; `0.0.0.0` lets other devices in. In Docker leave it alone, and choose who can reach stocker where you publish the port. |
+| `STOCKER_PORT` | `8080` | The port stocker listens on. In Docker leave it alone and change the first number of the published port instead, for example `-p 9000:8080`. |
 
 With Docker Compose, put `STOCKER_ALLOWED_HOSTS` and `STOCKER_SECRET_KEY` in a
 file named `.env` beside `docker-compose.yml`:

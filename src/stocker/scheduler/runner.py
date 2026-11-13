@@ -13,6 +13,7 @@ from starlette.datastructures import State
 
 from stocker.clock import Clock
 from stocker.config import Settings
+from stocker.data_dir import create_private_file, ensure_data_dir
 from stocker.providers.base import MarketDataProvider
 from stocker.scheduler.jobs import FailureLog, check_alerts_once
 
@@ -37,7 +38,8 @@ class SchedulerLock:
 
     def acquire(self) -> None:
         """Take the lock, or raise ``AlreadyRunning`` if anyone, in any process, holds it."""
-        self._path.parent.mkdir(parents=True, exist_ok=True)
+        ensure_data_dir(self._path.parent)
+        create_private_file(self._path)
         file = self._path.open("a")
         try:
             fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)

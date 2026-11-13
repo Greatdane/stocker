@@ -47,7 +47,7 @@ FROM ${PYTHON_IMAGE}
 
 RUN groupadd --gid 1000 stocker \
     && useradd --uid 1000 --gid 1000 --create-home --shell /usr/sbin/nologin stocker \
-    && mkdir /data \
+    && mkdir --mode=0700 /data \
     && chown stocker:stocker /data
 
 # The virtualenv holds every dependency and stocker itself, with its pages,
@@ -55,9 +55,12 @@ RUN groupadd --gid 1000 stocker \
 COPY --from=build /app/.venv /app/.venv
 COPY LICENSE THIRD_PARTY_LICENSES /app/
 
+# Inside a container stocker has to listen on every interface for the published
+# port to reach it; who can reach that port is decided where it is published.
 ENV PATH="/app/.venv/bin:${PATH}" \
     PYTHONUNBUFFERED=1 \
-    STOCKER_DATA_DIR=/data
+    STOCKER_DATA_DIR=/data \
+    STOCKER_HOST=0.0.0.0
 
 WORKDIR /app
 # By number, so that a runtime can check the user is not root.
@@ -66,6 +69,6 @@ VOLUME /data
 EXPOSE 8080
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
-    CMD ["python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=3)"]
+    CMD ["python", "-c", "import os, urllib.request; urllib.request.urlopen('http://127.0.0.1:%s/healthz' % os.environ.get('STOCKER_PORT', '8080'), timeout=3)"]
 
 CMD ["stocker", "serve"]

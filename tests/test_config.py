@@ -24,6 +24,8 @@ def test_settings_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
         "SECRET_KEY",
         "LOCALE",
         "SCHEDULER_ENABLED",
+        "HOST",
+        "PORT",
     ):
         monkeypatch.delenv(f"STOCKER_{name}", raising=False)
     s = Settings()
@@ -34,6 +36,8 @@ def test_settings_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
     assert s.secret_key is None
     assert s.locale == "en_GB"
     assert s.scheduler_enabled is True
+    assert s.host == "127.0.0.1"
+    assert s.port == 8080
 
 
 @pytest.mark.parametrize("raw", ["", "   ", " , "])
@@ -64,3 +68,34 @@ def test_locale_without_a_territory_is_accepted() -> None:
 def test_unknown_locale_is_refused(raw: str) -> None:
     with pytest.raises(ValidationError, match="is not a locale Stocker knows"):
         Settings(locale=raw)
+
+
+def test_host_and_port_from_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("STOCKER_HOST", "0.0.0.0")
+    monkeypatch.setenv("STOCKER_PORT", "9000")
+    s = Settings()
+    assert (s.host, s.port) == ("0.0.0.0", 9000)
+
+
+@pytest.mark.parametrize("port", [0, -1, 65536])
+def test_port_outside_the_valid_range_is_refused(port: int) -> None:
+    with pytest.raises(ValidationError):
+        Settings(port=port)
+
+
+@pytest.mark.parametrize("seconds", [29, 1, 0, -120])
+def test_alert_interval_below_thirty_seconds_is_refused(seconds: int) -> None:
+    with pytest.raises(ValidationError):
+        Settings(alert_interval_seconds=seconds)
+
+
+def test_alert_interval_below_thirty_seconds_is_refused_from_the_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("STOCKER_ALERT_INTERVAL_SECONDS", "5")
+    with pytest.raises(ValidationError):
+        Settings()
+
+
+def test_alert_interval_of_thirty_seconds_is_accepted() -> None:
+    assert Settings(alert_interval_seconds=30).alert_interval_seconds == 30

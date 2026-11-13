@@ -1,21 +1,32 @@
-"""Host and origin checks.
+"""Host and origin checks, and the security headers every response carries.
 
 Stocker has no login and trusts its network, so any page open in the owner's
 browser could otherwise reach it: by DNS rebinding (a public name that resolves
 to this machine) to read data, or by a cross-site form or fetch to change it.
-The Host check stops the first, the Origin check the second.
+The Host check stops the first, the Origin check the second. The headers keep
+other sites from showing Stocker's pages in a frame, and browsers from
+guessing content types or telling other sites where a link was followed from.
 """
 
 import re
 from ipaddress import IPv4Address, IPv4Network, IPv6Address, IPv6Network, ip_address
 from typing import NamedTuple
 
+from starlette.datastructures import MutableHeaders
 from starlette.responses import PlainTextResponse
-from starlette.types import ASGIApp, Receive, Scope, Send
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from stocker.i18n import _
 
 HEALTH_PATH = "/healthz"
+
+# Set on every HTTP response, the refusals included.
+SECURITY_HEADERS = {
+    "X-Frame-Options": "DENY",
+    "Content-Security-Policy": "frame-ancestors 'none'",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "same-origin",
+}
 
 _STATE_CHANGING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 _SAME_SITE_FETCHES = frozenset({"same-origin", "none"})
@@ -141,8 +152,24 @@ def _header(scope: Scope, name: bytes) -> str | None:
     return ", ".join(values) if values else None
 
 
+def _with_security_headers(send: Send) -> Send:
+    """A ``send`` that puts the security headers on the response passing through it."""
+
+    async def send_with_headers(message: Message) -> None:
+        if message["type"] == "http.response.start":
+            headers = MutableHeaders(scope=message)
+            for name, value in SECURITY_HEADERS.items():
+                headers[name] = value
+        await send(message)
+
+    return send_with_headers
+
+
 class HostOriginMiddleware:
-    """Refuse requests for a host this app does not answer to, and cross-site changes."""
+    """Refuse requests for a host this app does not answer to, and cross-site changes.
+
+    Every HTTP response, whoever wrote it, leaves with the security headers.
+    """
 
     def __init__(self, app: ASGIApp, allowed_hosts: list[str]) -> None:
         self.app = app
@@ -161,6 +188,7 @@ class HostOriginMiddleware:
                 await send({"type": "websocket.close", "code": 1008})
             return
 
+        send = _with_security_headers(send)
         if scope["path"] != HEALTH_PATH and not host_allowed(host, self.allowed_hosts):
             refusal = PlainTextResponse(
                 _(

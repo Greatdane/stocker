@@ -9,6 +9,7 @@ from sqlalchemy import Engine, create_engine, event
 from sqlalchemy.orm import Session, sessionmaker
 
 from stocker.config import Settings
+from stocker.data_dir import create_private_file, ensure_data_dir
 from stocker.db.models import User
 
 DATABASE_FILE = "stocker.db"
@@ -20,9 +21,15 @@ MIGRATIONS_DIR = Path(__file__).parent / "migrations"
 
 
 def make_engine(settings: Settings) -> Engine:
-    """An engine on ``data_dir/stocker.db``. Creates the data directory if it is missing."""
-    settings.data_dir.mkdir(parents=True, exist_ok=True)
-    engine = create_engine(f"sqlite:///{settings.data_dir / DATABASE_FILE}")
+    """An engine on ``data_dir/stocker.db``. Creates the data directory if it is missing.
+
+    A new directory and a new database are readable by their owner alone.
+    """
+    ensure_data_dir(settings.data_dir)
+    database = settings.data_dir / DATABASE_FILE
+    # SQLite gives its journal, -wal and -shm files the permissions of the database file.
+    create_private_file(database)
+    engine = create_engine(f"sqlite:///{database}")
 
     @event.listens_for(engine, "connect")
     def _configure_sqlite(dbapi_connection: Any, _record: Any) -> None:

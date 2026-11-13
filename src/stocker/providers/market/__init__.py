@@ -8,7 +8,12 @@ from stocker.providers.market.yfinance_provider import YFinanceProvider
 
 
 def make_provider(settings: Settings, clock: Clock) -> MarketDataProvider:
-    """Build the provider named by ``settings.provider``."""
+    """Build the provider named by ``settings.provider``.
+
+    The fake one comes knowing a few made-up stocks, so there is something to try.
+    """
     if settings.provider == "fake":
-        return FakeProvider(clock)
+        fake = FakeProvider(clock)
+        fake.add_demo_stocks()
+        return fake
     return YFinanceProvider(clock)

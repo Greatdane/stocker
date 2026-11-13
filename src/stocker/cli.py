@@ -7,11 +7,9 @@ from pathlib import Path
 
 import uvicorn
 
+from stocker.config import Settings
 from stocker.i18n import _
 from stocker.web.pages import STATIC_DIR
-
-HOST = "0.0.0.0"
-PORT = 8080
 
 # Where scripts/fetch_tailwind.sh puts the Tailwind CLI, relative to the checkout.
 TAILWIND = Path("bin") / "tailwindcss"
@@ -45,12 +43,13 @@ def main(argv: Sequence[str] | None = None) -> None:
     if args.command == "dev":
         build_stylesheet()
 
+    settings = Settings()
     # Exactly one worker: the scheduler lives in the web process and must not be duplicated.
     uvicorn.run(
         "stocker.main:create_app",
         factory=True,
-        host=HOST,
-        port=PORT,
+        host=settings.host,
+        port=settings.port,
         workers=1,
         reload=args.command == "dev",
     )

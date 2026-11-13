@@ -76,7 +76,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             finally:
                 engine.dispose()
 
-    app = FastAPI(title="Stocker", lifespan=lifespan)
+    # No generated API pages: FastAPI's load their scripts from a public CDN into this origin.
+    app = FastAPI(
+        title="Stocker", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None
+    )
     app.state.settings = settings
     app.state.jinja = make_jinja_env(settings)
     app.add_middleware(HostOriginMiddleware, allowed_hosts=settings.allowed_hosts)

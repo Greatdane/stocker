@@ -32,16 +32,43 @@ def uvicorn_calls(monkeypatch: pytest.MonkeyPatch) -> list[tuple[tuple[Any, ...]
     return calls
 
 
-def test_serve_runs_one_worker_on_all_interfaces(
+@pytest.fixture(autouse=True)
+def no_address_in_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("STOCKER_HOST", raising=False)
+    monkeypatch.delenv("STOCKER_PORT", raising=False)
+
+
+def test_serve_runs_one_worker_on_this_machine_only(
     uvicorn_calls: list[tuple[tuple[Any, ...], dict[str, Any]]],
 ) -> None:
     cli.main(["serve"])
     assert uvicorn_calls == [
         (
             ("stocker.main:create_app",),
-            {"factory": True, "host": "0.0.0.0", "port": 8080, "workers": 1, "reload": False},
+            {"factory": True, "host": "127.0.0.1", "port": 8080, "workers": 1, "reload": False},
         )
     ]
+
+
+@pytest.mark.parametrize("command", ["serve", "dev"])
+def test_host_and_port_come_from_the_settings(
+    uvicorn_calls: list[tuple[tuple[Any, ...], dict[str, Any]]],
+    monkeypatch: pytest.MonkeyPatch,
+    command: str,
+) -> None:
+    monkeypatch.setenv("STOCKER_HOST", "0.0.0.0")
+    monkeypatch.setenv("STOCKER_PORT", "9000")
+    cli.main([command])
+    ((_, kwargs),) = uvicorn_calls
+    assert (kwargs["host"], kwargs["port"]) == ("0.0.0.0", 9000)
+
+
+def test_dev_listens_on_this_machine_only_by_default(
+    uvicorn_calls: list[tuple[tuple[Any, ...], dict[str, Any]]],
+) -> None:
+    cli.main(["dev"])
+    ((_, kwargs),) = uvicorn_calls
+    assert (kwargs["host"], kwargs["port"]) == ("127.0.0.1", 8080)
 
 
 def test_dev_adds_reload(uvicorn_calls: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> None:

@@ -78,3 +78,41 @@ def test_address_validation_logs_no_address(
     assert "quiet-topic" not in caplog.text
     captured = capsys.readouterr()
     assert "quiet-topic" not in captured.out + captured.err
+
+
+LOCAL_SCHEMES = ["macosx", "windows", "dbus", "gnome", "kde", "qt", "glib", "gio", "syslog"]
+
+
+@pytest.mark.parametrize("scheme", LOCAL_SCHEMES)
+def test_desktop_and_local_schemes_are_refused(scheme: str) -> None:
+    for address in (
+        f"{scheme}://",
+        f"{scheme}://localhost",
+        f"{scheme.upper()}://",
+        f"{scheme.capitalize()}://",
+        f"  {scheme}://",
+    ):
+        assert not valid_apprise_address(address), address
+
+
+@pytest.mark.parametrize(
+    "address",
+    [
+        "ntfy://ntfy.example/topic",
+        "mailtos://user:password@mail.example?to=me@mail.example",
+        "tgram://123456789:abcdefghijklmnopqrstuvwxyzABCDEFGHI/12345678",
+        "json://hooks.example/path",
+    ],
+)
+def test_network_schemes_are_still_accepted(address: str) -> None:
+    assert valid_apprise_address(address)
+
+
+@pytest.mark.parametrize("scheme", LOCAL_SCHEMES)
+async def test_stored_local_address_is_not_delivered_to(
+    monkeypatch: pytest.MonkeyPatch, scheme: str
+) -> None:
+    calls = stub_async_notify(monkeypatch, True)
+    with pytest.raises(DeliveryError):
+        await AppriseNotifier("desk", f"{scheme}://").send("A title", "A body")
+    assert calls == []

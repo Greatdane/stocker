@@ -4,7 +4,7 @@ from pathlib import Path
 from typing import Annotated, Literal
 
 from babel import Locale, UnknownLocaleError
-from pydantic import field_validator
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 
@@ -15,10 +15,15 @@ class Settings(BaseSettings):
     # NoDecode: the environment value is a comma-separated string, not JSON.
     allowed_hosts: Annotated[list[str], NoDecode] = []
     provider: Literal["yfinance", "fake"] = "yfinance"
-    alert_interval_seconds: int = 120
+    # Never more often than every 30 seconds: each check asks the provider for every symbol.
+    alert_interval_seconds: int = Field(default=120, ge=30)
     secret_key: str | None = None
     locale: str = "en_GB"
     scheduler_enabled: bool = True
+    # The address and port ``stocker serve`` listens on. This machine only, unless told
+    # otherwise: there is no login. The container image sets the host to 0.0.0.0.
+    host: str = "127.0.0.1"
+    port: int = Field(default=8080, ge=1, le=65535)
 
     @field_validator("allowed_hosts", mode="before")
     @classmethod

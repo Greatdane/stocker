@@ -121,3 +121,16 @@ def test_ci_pins_every_action_to_a_full_commit() -> None:
     for action, rest in uses:
         assert re.fullmatch(r"[\w.-]+/[\w./-]+@[0-9a-f]{40}", action), action
         assert re.search(r"#\s*v\d+\.\d+\.\d+", rest), action
+
+
+def test_readme_names_the_made_up_stocks_of_the_fake_provider() -> None:
+    readme = (ROOT / "README.md").read_text()
+    for symbol in ("DEMO.A", "DEMO.B", "DEMO-USD"):
+        assert f"`{symbol}`" in readme
+
+
+def test_image_listens_on_every_interface_and_the_checkout_does_not() -> None:
+    from stocker.config import Settings
+
+    assert "STOCKER_HOST=0.0.0.0" in (ROOT / "Dockerfile").read_text()
+    assert Settings.model_fields["host"].default == "127.0.0.1"

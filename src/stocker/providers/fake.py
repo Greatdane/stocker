@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, ClassVar
 from stocker.clock import Clock
 from stocker.domain.errors import DeliveryError, ProviderError, SymbolNotSupported
 from stocker.domain.minor_units import to_major
-from stocker.domain.types import Quote, QuoteBatch, QuoteRequest, SymbolInfo
+from stocker.domain.types import InstrumentKind, Quote, QuoteBatch, QuoteRequest, SymbolInfo
 
 if TYPE_CHECKING:
     from stocker.providers.base import MarketDataProvider, Notifier
@@ -25,8 +25,18 @@ DEFAULT_AS_OF = datetime(2026, 1, 2, 15, 0, tzinfo=UTC)
 class _StoredQuote:
     price: Decimal
     currency: str
-    as_of: datetime
+    # None for a price that is always current: quoted at the time it is asked for.
+    as_of: datetime | None
     prev_close: Decimal | None
+
+
+# What ``STOCKER_PROVIDER=fake`` offers for trying Stocker out: (symbol, name, kind,
+# currency, price). Invented, and named so that nobody takes them for the real thing.
+DEMO_STOCKS: tuple[tuple[str, str, InstrumentKind, str, Decimal], ...] = (
+    ("DEMO.A", "Made-up Company A", "share", "EUR", Decimal("100.00")),
+    ("DEMO.B", "Made-up Company B", "share", "GBP", Decimal("2.50")),
+    ("DEMO-USD", "Made-up Coin", "crypto", "USD", Decimal("25000.00")),
+)
 
 
 class FakeProvider:
@@ -57,7 +67,7 @@ class FakeProvider:
         """
         major, major_price, scale = to_major(currency, price)
         if as_of is None:
-            as_of = self._clock.now() if self._clock else DEFAULT_AS_OF
+            as_of = self._now()
         self._quotes[symbol] = _StoredQuote(
             price=major_price,
             currency=major,
@@ -65,6 +75,25 @@ class FakeProvider:
             prev_close=None if prev_close is None else prev_close / scale,
         )
         self._errors.pop(symbol, None)
+
+    def add_demo_stocks(self) -> None:
+        """Make the provider know ``DEMO_STOCKS``, each at a fixed price that never goes stale."""
+        for symbol, name, kind, currency, price in DEMO_STOCKS:
+            self._infos[symbol] = SymbolInfo(
+                symbol=symbol,
+                name=name,
+                kind=kind,
+                currency=currency,
+                unit_scale=1,
+                exchange_code=None,
+                base_asset="DEMO" if kind == "crypto" else None,
+            )
+            self._quotes[symbol] = _StoredQuote(
+                price=price, currency=currency, as_of=None, prev_close=None
+            )
+
+    def _now(self) -> datetime:
+        return self._clock.now() if self._clock else DEFAULT_AS_OF
 
     def set_info(self, symbol: str, info: SymbolInfo) -> None:
         """Make ``describe(symbol)`` return ``info``."""
@@ -96,7 +125,7 @@ class FakeProvider:
                     price=stored.price,
                     currency=stored.currency,
                     prev_close=stored.prev_close,
-                    as_of=stored.as_of,
+                    as_of=self._now() if stored.as_of is None else stored.as_of,
                     market_state=None,
                     source=self.id,
                 )

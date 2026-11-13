@@ -37,9 +37,21 @@ def _new_apprise() -> "apprise.Apprise":
     return apprise.Apprise()
 
 
+# Apprise schemes that act on the machine Stocker runs on (desktop pop-ups, the system
+# log) instead of sending a message over the network. Stocker delivers to none of them.
+LOCAL_SCHEMES = frozenset(
+    {"macosx", "windows", "dbus", "gnome", "kde", "qt", "glib", "gio", "syslog"}
+)
+
+
+def _is_local(address: str) -> bool:
+    scheme, _separator, _rest = address.partition(":")
+    return scheme.strip().lower() in LOCAL_SCHEMES
+
+
 def valid_apprise_address(address: str) -> bool:
-    """Whether ``address`` is a URL Apprise knows how to deliver to. Sends nothing."""
-    return bool(_new_apprise().add(address))
+    """Whether ``address`` is a URL Stocker will deliver to through Apprise. Sends nothing."""
+    return not _is_local(address) and bool(_new_apprise().add(address))
 
 
 class AppriseNotifier:
@@ -51,7 +63,7 @@ class AppriseNotifier:
     async def send(self, title: str, body: str, *, url: str | None = None) -> None:
         # None of the errors raised here may carry the address or Apprise's own text.
         target = _new_apprise()
-        if self.address is None or not target.add(self.address):
+        if self.address is None or _is_local(self.address) or not target.add(self.address):
             raise DeliveryError(_("The address is not one Apprise can deliver to."))
         text = body if url is None else f"{body}\n{url}"
         try:

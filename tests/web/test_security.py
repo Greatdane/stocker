@@ -365,3 +365,47 @@ async def test_lifespan_passes_through() -> None:
     downstream, sent = await run(scope)
     assert downstream.scopes == [scope]
     assert sent == []
+
+
+SECURITY_HEADERS = {
+    "x-frame-options": "DENY",
+    "content-security-policy": "frame-ancestors 'none'",
+    "x-content-type-options": "nosniff",
+    "referrer-policy": "same-origin",
+}
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "headers", "status"),
+    [
+        ("GET", "/alerts", {}, 200),
+        ("GET", "/", {}, 307),
+        ("GET", "/healthz", {}, 200),
+        ("GET", "/static/vendor/htmx.min.js", {}, 200),
+        ("GET", "/nothing-here", {}, 404),
+        ("GET", "/alerts", {"Host": "example.com"}, 400),
+        ("POST", "/change", {"Origin": "http://elsewhere.example"}, 403),
+        ("POST", "/change", {"Origin": "http://localhost"}, 200),
+        ("DELETE", "/alerts/999", {}, 404),
+    ],
+)
+async def test_every_response_carries_the_security_headers(
+    client: AsyncClient, method: str, path: str, headers: dict[str, str], status: int
+) -> None:
+    r = await client.request(method, path, headers=headers)
+    assert r.status_code == status
+    for name, value in SECURITY_HEADERS.items():
+        assert r.headers.get_list(name) == [value], name
+
+
+async def test_security_headers_replace_any_the_app_set_itself(
+    client: AsyncClient, app: FastAPI
+) -> None:
+    from starlette.responses import PlainTextResponse
+
+    async def framed() -> PlainTextResponse:
+        return PlainTextResponse("hello", headers={"X-Frame-Options": "SAMEORIGIN"})
+
+    app.add_api_route("/framed", framed)
+    r = await client.get("/framed")
+    assert r.headers.get_list("x-frame-options") == ["DENY"]
