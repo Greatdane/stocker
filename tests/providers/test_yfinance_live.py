@@ -27,3 +27,6 @@ async def test_real_quotes_have_the_expected_shape() -> None:
         assert quote.price > 0
         assert len(quote.currency) == 3
         assert quote.currency.isupper()
+        # A float32 widened to a double would show sixteen or so digits here.
+        assert -int(quote.price.as_tuple().exponent) <= 10
+        assert quote.prev_close is None

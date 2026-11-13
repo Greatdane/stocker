@@ -5,9 +5,13 @@ nothing that merely imports this module should pay for it.
 """
 
 import asyncio
+import re
 from collections.abc import Mapping
-from decimal import Decimal, InvalidOperation
+from dataclasses import dataclass
+from decimal import Context, Decimal, InvalidOperation
 from typing import TYPE_CHECKING, Any, ClassVar
+
+from babel import numbers
 
 from stocker.clock import Clock
 from stocker.domain.errors import (
@@ -16,7 +20,7 @@ from stocker.domain.errors import (
     RateLimited,
     SymbolNotSupported,
 )
-from stocker.domain.minor_units import to_major
+from stocker.domain.minor_units import MINOR_UNITS, to_major
 from stocker.domain.types import InstrumentKind, Quote, QuoteBatch, QuoteRequest, SymbolInfo
 
 if TYPE_CHECKING:
@@ -53,12 +57,93 @@ def _text(value: object) -> str | None:
     return value if isinstance(value, str) and value else None
 
 
-def _fetch_quote_fields(symbol: str) -> tuple[object, object, object]:
-    """Read (last price, previous close, currency) from Yahoo. Blocking."""
+_ISO_CURRENCY = re.compile(r"[A-Z]{3}", re.ASCII)
+
+# What a float32 can hold. Yahoo's chart prices are float32 widened to double.
+_FLOAT32_DIGITS = Context(prec=7)
+# Room to round any price Yahoo could send to any number of places it could hint at.
+_ROUNDING = Context(prec=60)
+_MAX_PRICE_HINT = 18
+
+
+def _currency_code(value: object) -> str | None:
+    """``value`` if it is a currency code Stocker can price in, else None.
+
+    That is a minor unit Stocker knows how to convert, or three upper-case
+    letters. Anything else may be a minor unit it does not know ("GBx"), and
+    a price read in the wrong unit is a hundred times out.
+    """
+    code = _text(value)
+    if code is None or not (code in MINOR_UNITS or _ISO_CURRENCY.fullmatch(code)):
+        return None
+    return code
+
+
+def _plain(number: Decimal) -> Decimal:
+    """``number``, which is finite, without trailing zeros after the point or E notation."""
+    stripped = number.normalize(_ROUNDING)
+    if int(stripped.as_tuple().exponent) > 0:
+        return stripped.quantize(Decimal(1), context=_ROUNDING)
+    return stripped
+
+
+def _without_float_noise(price: Decimal, price_hint: object, major_currency: str) -> Decimal | None:
+    """Round a price that came as a float32 widened to double (74.19999694824219) to what it says.
+
+    ``price`` is in the quoted unit. It is rounded to the number of decimal
+    places Yahoo's ``priceHint`` gives, and never to fewer than the standard
+    places of ``major_currency``: for a price in pence that leaves two places
+    of pence, four of pounds. Without a usable hint, or with one so coarse it
+    would round the price to nothing, seven significant digits are kept,
+    which is all a float32 holds.
+    """
+    try:
+        if (
+            isinstance(price_hint, int)
+            and not isinstance(price_hint, bool)
+            and 0 <= price_hint <= _MAX_PRICE_HINT
+        ):
+            places = max(price_hint, numbers.get_currency_precision(major_currency))
+            rounded = price.quantize(Decimal(1).scaleb(-places), context=_ROUNDING)
+            if rounded > 0:
+                return _plain(rounded)
+        return _plain(_FLOAT32_DIGITS.plus(price))
+    except InvalidOperation:
+        return None
+
+
+@dataclass(frozen=True)
+class _QuoteFields:
+    """What Yahoo said about a symbol, as it came."""
+
+    # The last close of the price history: a float32 widened to double.
+    last_price: object
+    # ``regularMarketPrice`` from the chart metadata: the price as Yahoo states it.
+    market_price: object
+    # ``priceHint``: how many decimal places Yahoo shows the price with.
+    price_hint: object
+    currency: object
+
+
+def _fetch_quote_fields(symbol: str) -> _QuoteFields:
+    """Read the latest price of ``symbol`` and its currency from Yahoo. Blocking.
+
+    One download: reading ``last_price`` fetches the price history and raises
+    if Yahoo refuses or does not know the symbol, and the metadata then read
+    is what came with that same answer. The previous close is not read: it
+    costs a second download and nothing uses it yet.
+    """
     import yfinance
 
-    fast_info = yfinance.Ticker(symbol).fast_info
-    return fast_info.last_price, fast_info.previous_close, fast_info.currency
+    ticker = yfinance.Ticker(symbol)
+    last_price = ticker.fast_info.last_price
+    metadata: Mapping[str, Any] = ticker.get_history_metadata() or {}
+    return _QuoteFields(
+        last_price=last_price,
+        market_price=metadata.get("regularMarketPrice"),
+        price_hint=metadata.get("priceHint"),
+        currency=metadata.get("currency"),
+    )
 
 
 def _fetch_info(symbol: str) -> Mapping[str, Any]:
@@ -117,20 +202,25 @@ class YFinanceProvider:
         return QuoteBatch(quotes=quotes, failures=failures)
 
     async def _quote(self, request: QuoteRequest) -> Quote:
-        last_price, previous_close, quoted_currency = await asyncio.to_thread(
-            _fetch_quote_fields, request.symbol
-        )
-        price = _positive_decimal(last_price)
-        quoted_currency = _text(quoted_currency)
-        if price is None or quoted_currency is None:
+        fields = await asyncio.to_thread(_fetch_quote_fields, request.symbol)
+        quoted_currency = _currency_code(fields.currency)
+        if quoted_currency is None:
             raise SymbolNotSupported(request.symbol)
-        currency, major_price, scale = to_major(quoted_currency, price)
-        prev_close = _positive_decimal(previous_close)
+        currency, _one, scale = to_major(quoted_currency, Decimal(1))
+        # The price as Yahoo states it, when it does; else the chart's, with its noise removed.
+        price = _positive_decimal(fields.market_price)
+        if price is None:
+            chart_price = _positive_decimal(fields.last_price)
+            if chart_price is not None:
+                price = _without_float_noise(chart_price, fields.price_hint, currency)
+        if price is None:
+            raise SymbolNotSupported(request.symbol)
         return Quote(
             instrument_id=request.instrument_id,
-            price=major_price,
+            price=price / scale,
             currency=currency,
-            prev_close=None if prev_close is None else prev_close / scale,
+            # Not fetched yet: see ``_fetch_quote_fields``.
+            prev_close=None,
             # Yahoo's fast_info carries no timestamp of its own.
             as_of=self._clock.now(),
             market_state=None,
@@ -143,7 +233,7 @@ class YFinanceProvider:
         except Exception as error:
             raise _classify(symbol, error) from error
         kind = KINDS.get(info.get("quoteType") or "")
-        quoted_currency = _text(info.get("currency"))
+        quoted_currency = _currency_code(info.get("currency"))
         if kind is None or quoted_currency is None:
             raise SymbolNotSupported(symbol)
         currency, _, scale = to_major(quoted_currency, Decimal(1))
