@@ -1,0 +1,155 @@
+from datetime import UTC, datetime
+from decimal import Decimal
+from pathlib import Path
+
+import pytest
+from jinja2 import FileSystemLoader
+from markupsafe import Markup
+
+from stocker.config import Settings
+from stocker.i18n import (
+    PriceError,
+    _,
+    format_money,
+    format_number,
+    format_percent,
+    format_when,
+    make_jinja_env,
+    parse_price,
+)
+
+NBSP = "\N{NO-BREAK SPACE}"
+NARROW_NBSP = "\N{NARROW NO-BREAK SPACE}"
+
+
+def test_money_follows_locale() -> None:
+    assert format_money(Decimal("69.36"), "EUR", "en_GB") == "€69.36"
+    assert format_money(Decimal("69.36"), "EUR", "de_DE") == f"69,36{NBSP}€"
+    assert format_money(Decimal("2845"), "JPY", "en_GB") == "JP¥2,845"
+
+
+def test_money_shows_the_standard_decimals_of_the_currency() -> None:
+    assert format_money(Decimal("5"), "USD", "en_US") == "$5.00"
+    assert format_money(Decimal("0.5"), "USD", "en_US") == "$0.50"
+    assert format_money(Decimal("1234.5"), "GBP", "en_GB") == "£1,234.50"
+    assert format_money(Decimal("1.2345"), "USD", "en_US") == "$1.23"
+    assert format_money(Decimal("2845.4"), "JPY", "en_GB") == "JP¥2,845"
+
+
+def test_money_keeps_small_crypto_prices() -> None:
+    assert format_money(Decimal("0.00000433"), "USD", "en_US") == "$0.00000433"
+    assert format_money(Decimal("0.00000433"), "USD", "en_GB") == "US$0.00000433"
+    assert format_money(Decimal("-0.00000433"), "USD", "en_US") == "-$0.00000433"
+
+
+def test_number_drops_trailing_zeros_beyond_two_places() -> None:
+    assert format_number(Decimal("1234.5"), "en_GB") == "1,234.5"
+    assert format_number(Decimal("76.50"), "en_GB") == "76.50"
+    assert format_number(Decimal("76.5000"), "en_GB") == "76.50"
+    assert format_number(Decimal("10"), "en_GB") == "10"
+    assert format_number(Decimal("0.00000433"), "en_GB") == "0.00000433"
+    assert format_number(Decimal("1234.5"), "de_DE") == "1.234,5"
+
+
+def test_number_rounds_to_max_places() -> None:
+    assert format_number(Decimal("0.123456789"), "en_GB") == "0.12345679"
+    assert format_number(Decimal("1.23456"), "en_GB", max_places=2) == "1.23"
+    assert format_number(Decimal("1.50"), "en_GB", max_places=0) == "2"
+
+
+def test_percent() -> None:
+    assert format_percent(Decimal("9.6"), "en_GB") == "9.6%"
+    assert format_percent(Decimal("9.60"), "en_GB") == "9.6%"
+    assert format_percent(Decimal("10"), "en_GB") == "10%"
+    assert format_percent(Decimal("-3.456"), "en_GB") == "-3.46%"
+    assert format_percent(Decimal("9.6"), "de_DE") == f"9,6{NBSP}%"
+
+
+def test_when_follows_locale_and_timezone() -> None:
+    moment = datetime(2026, 11, 13, 14, 5, tzinfo=UTC)
+    assert format_when(moment, "en_GB", "UTC") == "13 Nov 2026, 14:05:00"
+    assert format_when(moment, "en_GB", "Europe/Berlin") == "13 Nov 2026, 15:05:00"
+    assert format_when(moment, "en_US", "UTC") == f"Nov 13, 2026, 2:05:00{NARROW_NBSP}PM"
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("76", "76"),
+        ("76.50", "76.50"),
+        ("€76", "76"),
+        (" 1,234.5 ", "1234.5"),
+        ("$0.00000433", "0.00000433"),
+    ],
+)
+def test_parse_price_accepts(text: str, expected: str) -> None:
+    assert parse_price(text, "en_GB") == Decimal(expected)
+
+
+@pytest.mark.parametrize("text", ["", "abc", "76,50", "0", "-5", "1e3", "NaN"])
+def test_parse_price_refuses(text: str) -> None:
+    with pytest.raises(PriceError):
+        parse_price(text, "en_GB")
+
+
+@pytest.mark.parametrize("text", ["Infinity", "0.00", "€", "1E3", "7 6"])
+def test_parse_price_refuses_other_non_prices(text: str) -> None:
+    with pytest.raises(PriceError):
+        parse_price(text, "en_GB")
+
+
+def test_parse_price_follows_locale() -> None:
+    assert parse_price("76,50 €", "de_DE") == Decimal("76.50")
+    assert parse_price("1.234,5", "de_DE") == Decimal("1234.5")
+
+
+def test_price_error_carries_a_message_for_the_user() -> None:
+    with pytest.raises(PriceError) as caught:
+        parse_price("abc", "en_GB")
+    assert caught.value.message == "Enter a price above zero, like 76.50."
+    assert str(caught.value) == caught.value.message
+
+
+def test_python_strings_are_translatable() -> None:
+    assert _("Save alert") == "Save alert"
+
+
+def test_template_strings_are_translatable() -> None:
+    env = make_jinja_env(Settings())
+    assert env.from_string("{{ _('Save alert') }}").render() == "Save alert"
+    assert env.from_string("{% trans %}Save alert{% endtrans %}").render() == "Save alert"
+
+
+def test_template_placeholders_are_named_and_escaped() -> None:
+    env = make_jinja_env(Settings())
+    template = env.from_string("{{ _('Alert for %(name)s', name=name) }}")
+    assert template.render(name="<b>") == "Alert for &lt;b&gt;"
+
+
+def test_templates_escape_by_default() -> None:
+    env = make_jinja_env(Settings())
+    assert env.from_string("{{ value }}").render(value="<b>") == "&lt;b&gt;"
+    assert env.from_string("{{ value }}").render(value=Markup("<b>")) == "<b>"
+
+
+def test_template_filters_use_the_configured_locale() -> None:
+    env = make_jinja_env(Settings(locale="de_DE"))
+    moment = datetime(2026, 11, 13, 14, 5, tzinfo=UTC)
+    assert (
+        env.from_string("{{ amount | money('EUR') }}").render(amount=Decimal("69.36"))
+        == f"69,36{NBSP}€"
+    )
+    assert env.from_string("{{ value | number }}").render(value=Decimal("1234.5")) == "1.234,5"
+    assert env.from_string("{{ value | percent }}").render(value=Decimal("9.6")) == f"9,6{NBSP}%"
+    assert (
+        env.from_string("{{ moment | when('Europe/Berlin') }}").render(moment=moment)
+        == "13.11.2026, 15:05:00"
+    )
+
+
+def test_templates_load_from_the_package() -> None:
+    env = make_jinja_env(Settings())
+    assert isinstance(env.loader, FileSystemLoader)
+    (searchpath,) = env.loader.searchpath
+    assert Path(searchpath).is_dir()
+    assert Path(searchpath).parts[-3:] == ("stocker", "web", "templates")
