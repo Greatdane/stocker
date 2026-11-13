@@ -1,7 +1,7 @@
 .superpowers/
 .playwright-mcp/
 .claude/
-data/
+/data/
 .env
 .env.*
 .venv/

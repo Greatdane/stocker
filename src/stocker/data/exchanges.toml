@@ -1,0 +1,885 @@
+# The stock exchanges stocker knows, one table per exchange, named by its ISO 10383
+# market identifier code (MIC).
+#
+#   name, country (ISO 3166), timezone (IANA), currency (ISO 4217, the major unit)
+#   calendar    the exchange_calendars name its opening hours follow; left out
+#               where they are not known
+#   [MIC.symbols.PROVIDER]   how that provider writes a symbol on this exchange:
+#     format            "{ticker}" followed by the provider's suffix, if it has one
+#     exchange_codes    the provider's own codes that mean this exchange
+#     suffixes          further suffixes recognised when reading a symbol
+#     class_separator   what the provider writes for the "." of a share class
+#
+# The currency is the exchange's main one. What a stock is priced in always
+# comes from the provider, never from this table.
+#
+# To add or change an exchange, put an entry of the same shape in a file named
+# exchanges.toml in the data directory. It replaces the whole entry here that
+# has the same MIC.
+
+[XNYS]
+name = "New York Stock Exchange"
+country = "US"
+timezone = "America/New_York"
+currency = "USD"
+calendar = "XNYS"
+[XNYS.symbols.yfinance]
+format = "{ticker}"
+exchange_codes = ["NYQ"]
+class_separator = "-"
+[XNYS.symbols.finnhub]
+format = "{ticker}"
+
+[XNAS]
+name = "Nasdaq"
+country = "US"
+timezone = "America/New_York"
+currency = "USD"
+calendar = "XNYS"
+[XNAS.symbols.yfinance]
+format = "{ticker}"
+exchange_codes = ["NMS", "NGM", "NCM"]
+class_separator = "-"
+[XNAS.symbols.finnhub]
+format = "{ticker}"
+
+[XASE]
+name = "NYSE American"
+country = "US"
+timezone = "America/New_York"
+currency = "USD"
+calendar = "XNYS"
+[XASE.symbols.yfinance]
+format = "{ticker}"
+exchange_codes = ["ASE"]
+class_separator = "-"
+[XASE.symbols.finnhub]
+format = "{ticker}"
+
+[ARCX]
+name = "NYSE Arca"
+country = "US"
+timezone = "America/New_York"
+currency = "USD"
+calendar = "XNYS"
+[ARCX.symbols.yfinance]
+format = "{ticker}"
+exchange_codes = ["PCX"]
+class_separator = "-"
+[ARCX.symbols.finnhub]
+format = "{ticker}"
+
+[BATS]
+name = "Cboe BZX"
+country = "US"
+timezone = "America/New_York"
+currency = "USD"
+calendar = "XNYS"
+[BATS.symbols.yfinance]
+format = "{ticker}"
+exchange_codes = ["BTS"]
+class_separator = "-"
+[BATS.symbols.finnhub]
+format = "{ticker}"
+
+[OTCM]
+name = "OTC Markets"
+country = "US"
+timezone = "America/New_York"
+currency = "USD"
+calendar = "XNYS"
+[OTCM.symbols.yfinance]
+format = "{ticker}"
+exchange_codes = ["PNK", "OQB", "OQX"]
+class_separator = "-"
+[OTCM.symbols.finnhub]
+format = "{ticker}"
+
+[XTSE]
+name = "Toronto Stock Exchange"
+country = "CA"
+timezone = "America/Toronto"
+currency = "CAD"
+calendar = "XTSE"
+[XTSE.symbols.yfinance]
+format = "{ticker}.TO"
+exchange_codes = ["TOR"]
+class_separator = "-"
+[XTSE.symbols.finnhub]
+format = "{ticker}.TO"
+
+[XTSX]
+name = "TSX Venture"
+country = "CA"
+timezone = "America/Toronto"
+currency = "CAD"
+calendar = "XTSE"
+[XTSX.symbols.yfinance]
+format = "{ticker}.V"
+exchange_codes = ["VAN"]
+class_separator = "-"
+[XTSX.symbols.finnhub]
+format = "{ticker}.V"
+
+[XCNQ]
+name = "Canadian Securities Exchange"
+country = "CA"
+timezone = "America/Toronto"
+currency = "CAD"
+calendar = "XTSE"
+[XCNQ.symbols.yfinance]
+format = "{ticker}.CN"
+exchange_codes = ["CNQ"]
+class_separator = "-"
+[XCNQ.symbols.finnhub]
+format = "{ticker}.CN"
+
+[NEOE]
+name = "Cboe Canada"
+country = "CA"
+timezone = "America/Toronto"
+currency = "CAD"
+calendar = "XTSE"
+[NEOE.symbols.yfinance]
+format = "{ticker}.NE"
+exchange_codes = ["NEO"]
+class_separator = "-"
+[NEOE.symbols.finnhub]
+format = "{ticker}.NE"
+
+[XMEX]
+name = "Mexican Stock Exchange"
+country = "MX"
+timezone = "America/Mexico_City"
+currency = "MXN"
+calendar = "XMEX"
+[XMEX.symbols.yfinance]
+format = "{ticker}.MX"
+exchange_codes = ["MEX"]
+[XMEX.symbols.finnhub]
+format = "{ticker}.MX"
+
+[BVMF]
+name = "B3"
+country = "BR"
+timezone = "America/Sao_Paulo"
+currency = "BRL"
+calendar = "BVMF"
+[BVMF.symbols.yfinance]
+format = "{ticker}.SA"
+exchange_codes = ["SAO"]
+[BVMF.symbols.finnhub]
+format = "{ticker}.SA"
+
+[XBUE]
+name = "Buenos Aires"
+country = "AR"
+timezone = "America/Argentina/Buenos_Aires"
+currency = "ARS"
+calendar = "XBUE"
+[XBUE.symbols.yfinance]
+format = "{ticker}.BA"
+exchange_codes = ["BUE"]
+[XBUE.symbols.finnhub]
+format = "{ticker}.BA"
+
+[XSGO]
+name = "Santiago"
+country = "CL"
+timezone = "America/Santiago"
+currency = "CLP"
+calendar = "XSGO"
+[XSGO.symbols.yfinance]
+format = "{ticker}.SN"
+exchange_codes = ["SGO"]
+[XSGO.symbols.finnhub]
+format = "{ticker}.SN"
+
+[XBOG]
+name = "Colombia"
+country = "CO"
+timezone = "America/Bogota"
+currency = "COP"
+calendar = "XBOG"
+[XBOG.symbols.yfinance]
+format = "{ticker}.CL"
+exchange_codes = ["BVC"]
+[XBOG.symbols.finnhub]
+format = "{ticker}.CL"
+
+[XLON]
+name = "London Stock Exchange"
+country = "GB"
+timezone = "Europe/London"
+currency = "GBP"
+calendar = "XLON"
+[XLON.symbols.yfinance]
+format = "{ticker}.L"
+exchange_codes = ["LSE", "IOB"]
+suffixes = [".IL"]
+[XLON.symbols.finnhub]
+format = "{ticker}.L"
+
+[XDUB]
+name = "Euronext Dublin"
+country = "IE"
+timezone = "Europe/Dublin"
+currency = "EUR"
+calendar = "XDUB"
+[XDUB.symbols.yfinance]
+format = "{ticker}.IR"
+exchange_codes = ["ISE"]
+[XDUB.symbols.finnhub]
+format = "{ticker}.IR"
+
+[XPAR]
+name = "Euronext Paris"
+country = "FR"
+timezone = "Europe/Paris"
+currency = "EUR"
+calendar = "XPAR"
+[XPAR.symbols.yfinance]
+format = "{ticker}.PA"
+exchange_codes = ["PAR"]
+[XPAR.symbols.finnhub]
+format = "{ticker}.PA"
+
+[XAMS]
+name = "Euronext Amsterdam"
+country = "NL"
+timezone = "Europe/Amsterdam"
+currency = "EUR"
+calendar = "XAMS"
+[XAMS.symbols.yfinance]
+format = "{ticker}.AS"
+exchange_codes = ["AMS"]
+[XAMS.symbols.finnhub]
+format = "{ticker}.AS"
+
+[XBRU]
+name = "Euronext Brussels"
+country = "BE"
+timezone = "Europe/Brussels"
+currency = "EUR"
+calendar = "XBRU"
+[XBRU.symbols.yfinance]
+format = "{ticker}.BR"
+exchange_codes = ["BRU"]
+[XBRU.symbols.finnhub]
+format = "{ticker}.BR"
+
+[XLIS]
+name = "Euronext Lisbon"
+country = "PT"
+timezone = "Europe/Lisbon"
+currency = "EUR"
+calendar = "XLIS"
+[XLIS.symbols.yfinance]
+format = "{ticker}.LS"
+exchange_codes = ["LIS"]
+[XLIS.symbols.finnhub]
+format = "{ticker}.LS"
+
+[XMIL]
+name = "Borsa Italiana"
+country = "IT"
+timezone = "Europe/Rome"
+currency = "EUR"
+calendar = "XMIL"
+[XMIL.symbols.yfinance]
+format = "{ticker}.MI"
+exchange_codes = ["MIL"]
+[XMIL.symbols.finnhub]
+format = "{ticker}.MI"
+
+[XMAD]
+name = "Madrid"
+country = "ES"
+timezone = "Europe/Madrid"
+currency = "EUR"
+calendar = "XMAD"
+[XMAD.symbols.yfinance]
+format = "{ticker}.MC"
+exchange_codes = ["MCE"]
+[XMAD.symbols.finnhub]
+format = "{ticker}.MC"
+
+[XETR]
+name = "Xetra"
+country = "DE"
+timezone = "Europe/Berlin"
+currency = "EUR"
+calendar = "XETR"
+[XETR.symbols.yfinance]
+format = "{ticker}.DE"
+exchange_codes = ["GER"]
+[XETR.symbols.finnhub]
+format = "{ticker}.DE"
+
+[XFRA]
+name = "Frankfurt"
+country = "DE"
+timezone = "Europe/Berlin"
+currency = "EUR"
+calendar = "XFRA"
+[XFRA.symbols.yfinance]
+format = "{ticker}.F"
+exchange_codes = ["FRA"]
+[XFRA.symbols.finnhub]
+format = "{ticker}.F"
+
+[XSTU]
+name = "Stuttgart"
+country = "DE"
+timezone = "Europe/Berlin"
+currency = "EUR"
+calendar = "XSTU"
+[XSTU.symbols.yfinance]
+format = "{ticker}.SG"
+exchange_codes = ["STU"]
+[XSTU.symbols.finnhub]
+format = "{ticker}.SG"
+
+[XHAM]
+name = "Hamburg"
+country = "DE"
+timezone = "Europe/Berlin"
+currency = "EUR"
+calendar = "XHAM"
+[XHAM.symbols.yfinance]
+format = "{ticker}.HM"
+exchange_codes = ["HAM"]
+[XHAM.symbols.finnhub]
+format = "{ticker}.HM"
+
+[XDUS]
+name = "Dusseldorf"
+country = "DE"
+timezone = "Europe/Berlin"
+currency = "EUR"
+calendar = "XDUS"
+[XDUS.symbols.yfinance]
+format = "{ticker}.DU"
+exchange_codes = ["DUS"]
+[XDUS.symbols.finnhub]
+format = "{ticker}.DU"
+
+[XBER]
+name = "Berlin"
+country = "DE"
+timezone = "Europe/Berlin"
+currency = "EUR"
+[XBER.symbols.yfinance]
+format = "{ticker}.BE"
+exchange_codes = ["BER"]
+[XBER.symbols.finnhub]
+format = "{ticker}.BE"
+
+[XMUN]
+name = "Munich"
+country = "DE"
+timezone = "Europe/Berlin"
+currency = "EUR"
+[XMUN.symbols.yfinance]
+format = "{ticker}.MU"
+exchange_codes = ["MUN"]
+[XMUN.symbols.finnhub]
+format = "{ticker}.MU"
+
+[XHAN]
+name = "Hanover"
+country = "DE"
+timezone = "Europe/Berlin"
+currency = "EUR"
+[XHAN.symbols.yfinance]
+format = "{ticker}.HA"
+exchange_codes = ["HAN"]
+[XHAN.symbols.finnhub]
+format = "{ticker}.HA"
+
+[XSWX]
+name = "SIX Swiss Exchange"
+country = "CH"
+timezone = "Europe/Zurich"
+currency = "CHF"
+calendar = "XSWX"
+[XSWX.symbols.yfinance]
+format = "{ticker}.SW"
+exchange_codes = ["EBS"]
+[XSWX.symbols.finnhub]
+format = "{ticker}.SW"
+
+[XWBO]
+name = "Vienna"
+country = "AT"
+timezone = "Europe/Vienna"
+currency = "EUR"
+calendar = "XWBO"
+[XWBO.symbols.yfinance]
+format = "{ticker}.VI"
+exchange_codes = ["VIE"]
+[XWBO.symbols.finnhub]
+format = "{ticker}.VI"
+
+[XSTO]
+name = "Nasdaq Stockholm"
+country = "SE"
+timezone = "Europe/Stockholm"
+currency = "SEK"
+calendar = "XSTO"
+[XSTO.symbols.yfinance]
+format = "{ticker}.ST"
+exchange_codes = ["STO"]
+[XSTO.symbols.finnhub]
+format = "{ticker}.ST"
+
+[XCSE]
+name = "Nasdaq Copenhagen"
+country = "DK"
+timezone = "Europe/Copenhagen"
+currency = "DKK"
+calendar = "XCSE"
+[XCSE.symbols.yfinance]
+format = "{ticker}.CO"
+exchange_codes = ["CPH"]
+[XCSE.symbols.finnhub]
+format = "{ticker}.CO"
+
+[XHEL]
+name = "Nasdaq Helsinki"
+country = "FI"
+timezone = "Europe/Helsinki"
+currency = "EUR"
+calendar = "XHEL"
+[XHEL.symbols.yfinance]
+format = "{ticker}.HE"
+exchange_codes = ["HEL"]
+[XHEL.symbols.finnhub]
+format = "{ticker}.HE"
+
+[XOSL]
+name = "Oslo"
+country = "NO"
+timezone = "Europe/Oslo"
+currency = "NOK"
+calendar = "XOSL"
+[XOSL.symbols.yfinance]
+format = "{ticker}.OL"
+exchange_codes = ["OSL"]
+[XOSL.symbols.finnhub]
+format = "{ticker}.OL"
+
+[XICE]
+name = "Nasdaq Iceland"
+country = "IS"
+timezone = "Atlantic/Reykjavik"
+currency = "ISK"
+calendar = "XICE"
+[XICE.symbols.yfinance]
+format = "{ticker}.IC"
+exchange_codes = ["ICE"]
+[XICE.symbols.finnhub]
+format = "{ticker}.IC"
+
+[XWAR]
+name = "Warsaw"
+country = "PL"
+timezone = "Europe/Warsaw"
+currency = "PLN"
+calendar = "XWAR"
+[XWAR.symbols.yfinance]
+format = "{ticker}.WA"
+exchange_codes = ["WSE"]
+[XWAR.symbols.finnhub]
+format = "{ticker}.WA"
+
+[XPRA]
+name = "Prague"
+country = "CZ"
+timezone = "Europe/Prague"
+currency = "CZK"
+calendar = "XPRA"
+[XPRA.symbols.yfinance]
+format = "{ticker}.PR"
+exchange_codes = ["PRA"]
+[XPRA.symbols.finnhub]
+format = "{ticker}.PR"
+
+[XBUD]
+name = "Budapest"
+country = "HU"
+timezone = "Europe/Budapest"
+currency = "HUF"
+calendar = "XBUD"
+[XBUD.symbols.yfinance]
+format = "{ticker}.BD"
+exchange_codes = ["BUD"]
+[XBUD.symbols.finnhub]
+format = "{ticker}.BD"
+
+[ASEX]
+name = "Athens"
+country = "GR"
+timezone = "Europe/Athens"
+currency = "EUR"
+calendar = "ASEX"
+[ASEX.symbols.yfinance]
+format = "{ticker}.AT"
+exchange_codes = ["ATH"]
+[ASEX.symbols.finnhub]
+format = "{ticker}.AT"
+
+[XIST]
+name = "Borsa Istanbul"
+country = "TR"
+timezone = "Europe/Istanbul"
+currency = "TRY"
+calendar = "XIST"
+[XIST.symbols.yfinance]
+format = "{ticker}.IS"
+exchange_codes = ["IST"]
+[XIST.symbols.finnhub]
+format = "{ticker}.IS"
+
+[XTAL]
+name = "Nasdaq Tallinn"
+country = "EE"
+timezone = "Europe/Tallinn"
+currency = "EUR"
+calendar = "XTAL"
+[XTAL.symbols.yfinance]
+format = "{ticker}.TL"
+exchange_codes = ["TAL"]
+[XTAL.symbols.finnhub]
+format = "{ticker}.TL"
+
+[XRIS]
+name = "Nasdaq Riga"
+country = "LV"
+timezone = "Europe/Riga"
+currency = "EUR"
+calendar = "XRIS"
+[XRIS.symbols.yfinance]
+format = "{ticker}.RG"
+exchange_codes = ["RIS"]
+[XRIS.symbols.finnhub]
+format = "{ticker}.RG"
+
+[XLIT]
+name = "Nasdaq Vilnius"
+country = "LT"
+timezone = "Europe/Vilnius"
+currency = "EUR"
+calendar = "XLIT"
+[XLIT.symbols.yfinance]
+format = "{ticker}.VS"
+exchange_codes = ["LIT"]
+[XLIT.symbols.finnhub]
+format = "{ticker}.VS"
+
+[XBSE]
+name = "Bucharest"
+country = "RO"
+timezone = "Europe/Bucharest"
+currency = "RON"
+calendar = "XBSE"
+[XBSE.symbols.yfinance]
+format = "{ticker}.RO"
+exchange_codes = ["BVB"]
+[XBSE.symbols.finnhub]
+format = "{ticker}.RO"
+
+[XTKS]
+name = "Tokyo Stock Exchange"
+country = "JP"
+timezone = "Asia/Tokyo"
+currency = "JPY"
+calendar = "XTKS"
+[XTKS.symbols.yfinance]
+format = "{ticker}.T"
+exchange_codes = ["JPX"]
+[XTKS.symbols.finnhub]
+format = "{ticker}.T"
+
+[XHKG]
+name = "Hong Kong"
+country = "HK"
+timezone = "Asia/Hong_Kong"
+currency = "HKD"
+calendar = "XHKG"
+[XHKG.symbols.yfinance]
+format = "{ticker}.HK"
+exchange_codes = ["HKG"]
+[XHKG.symbols.finnhub]
+format = "{ticker}.HK"
+
+[XSHG]
+name = "Shanghai"
+country = "CN"
+timezone = "Asia/Shanghai"
+currency = "CNY"
+calendar = "XSHG"
+[XSHG.symbols.yfinance]
+format = "{ticker}.SS"
+exchange_codes = ["SHH"]
+[XSHG.symbols.finnhub]
+format = "{ticker}.SS"
+
+[XSHE]
+name = "Shenzhen"
+country = "CN"
+timezone = "Asia/Shanghai"
+currency = "CNY"
+calendar = "XSHG"
+[XSHE.symbols.yfinance]
+format = "{ticker}.SZ"
+exchange_codes = ["SHZ"]
+[XSHE.symbols.finnhub]
+format = "{ticker}.SZ"
+
+[XKRX]
+name = "Korea Exchange"
+country = "KR"
+timezone = "Asia/Seoul"
+currency = "KRW"
+calendar = "XKRX"
+[XKRX.symbols.yfinance]
+format = "{ticker}.KS"
+exchange_codes = ["KSC"]
+[XKRX.symbols.finnhub]
+format = "{ticker}.KS"
+
+[XKOS]
+name = "KOSDAQ"
+country = "KR"
+timezone = "Asia/Seoul"
+currency = "KRW"
+calendar = "XKRX"
+[XKOS.symbols.yfinance]
+format = "{ticker}.KQ"
+exchange_codes = ["KOE"]
+[XKOS.symbols.finnhub]
+format = "{ticker}.KQ"
+
+[XTAI]
+name = "Taiwan Stock Exchange"
+country = "TW"
+timezone = "Asia/Taipei"
+currency = "TWD"
+calendar = "XTAI"
+[XTAI.symbols.yfinance]
+format = "{ticker}.TW"
+exchange_codes = ["TAI"]
+[XTAI.symbols.finnhub]
+format = "{ticker}.TW"
+
+[ROCO]
+name = "Taipei Exchange"
+country = "TW"
+timezone = "Asia/Taipei"
+currency = "TWD"
+calendar = "XTAI"
+[ROCO.symbols.yfinance]
+format = "{ticker}.TWO"
+exchange_codes = ["TWO"]
+[ROCO.symbols.finnhub]
+format = "{ticker}.TWO"
+
+[XSES]
+name = "Singapore"
+country = "SG"
+timezone = "Asia/Singapore"
+currency = "SGD"
+calendar = "XSES"
+[XSES.symbols.yfinance]
+format = "{ticker}.SI"
+exchange_codes = ["SES"]
+[XSES.symbols.finnhub]
+format = "{ticker}.SI"
+
+[XNSE]
+name = "National Stock Exchange of India"
+country = "IN"
+timezone = "Asia/Kolkata"
+currency = "INR"
+calendar = "XBOM"
+[XNSE.symbols.yfinance]
+format = "{ticker}.NS"
+exchange_codes = ["NSI"]
+[XNSE.symbols.finnhub]
+format = "{ticker}.NS"
+
+[XBOM]
+name = "BSE"
+country = "IN"
+timezone = "Asia/Kolkata"
+currency = "INR"
+calendar = "XBOM"
+[XBOM.symbols.yfinance]
+format = "{ticker}.BO"
+exchange_codes = ["BSE"]
+[XBOM.symbols.finnhub]
+format = "{ticker}.BO"
+
+[XIDX]
+name = "Indonesia"
+country = "ID"
+timezone = "Asia/Jakarta"
+currency = "IDR"
+calendar = "XIDX"
+[XIDX.symbols.yfinance]
+format = "{ticker}.JK"
+exchange_codes = ["JKT"]
+[XIDX.symbols.finnhub]
+format = "{ticker}.JK"
+
+[XKLS]
+name = "Bursa Malaysia"
+country = "MY"
+timezone = "Asia/Kuala_Lumpur"
+currency = "MYR"
+calendar = "XKLS"
+[XKLS.symbols.yfinance]
+format = "{ticker}.KL"
+exchange_codes = ["KLS"]
+[XKLS.symbols.finnhub]
+format = "{ticker}.KL"
+
+[XBKK]
+name = "Thailand"
+country = "TH"
+timezone = "Asia/Bangkok"
+currency = "THB"
+calendar = "XBKK"
+[XBKK.symbols.yfinance]
+format = "{ticker}.BK"
+exchange_codes = ["SET"]
+[XBKK.symbols.finnhub]
+format = "{ticker}.BK"
+
+[XPHS]
+name = "Philippines"
+country = "PH"
+timezone = "Asia/Manila"
+currency = "PHP"
+calendar = "XPHS"
+[XPHS.symbols.yfinance]
+format = "{ticker}.PS"
+exchange_codes = ["PHS"]
+[XPHS.symbols.finnhub]
+format = "{ticker}.PS"
+
+[XSTC]
+name = "Ho Chi Minh"
+country = "VN"
+timezone = "Asia/Ho_Chi_Minh"
+currency = "VND"
+[XSTC.symbols.yfinance]
+format = "{ticker}.VN"
+exchange_codes = ["VSE"]
+[XSTC.symbols.finnhub]
+format = "{ticker}.VN"
+
+[XASX]
+name = "Australian Securities Exchange"
+country = "AU"
+timezone = "Australia/Sydney"
+currency = "AUD"
+calendar = "XASX"
+[XASX.symbols.yfinance]
+format = "{ticker}.AX"
+exchange_codes = ["ASX"]
+[XASX.symbols.finnhub]
+format = "{ticker}.AX"
+
+[XNZE]
+name = "New Zealand"
+country = "NZ"
+timezone = "Pacific/Auckland"
+currency = "NZD"
+calendar = "XNZE"
+[XNZE.symbols.yfinance]
+format = "{ticker}.NZ"
+exchange_codes = ["NZE"]
+[XNZE.symbols.finnhub]
+format = "{ticker}.NZ"
+
+[XJSE]
+name = "Johannesburg"
+country = "ZA"
+timezone = "Africa/Johannesburg"
+currency = "ZAR"
+calendar = "XJSE"
+[XJSE.symbols.yfinance]
+format = "{ticker}.JO"
+exchange_codes = ["JNB"]
+[XJSE.symbols.finnhub]
+format = "{ticker}.JO"
+
+[XTAE]
+name = "Tel Aviv"
+country = "IL"
+timezone = "Asia/Jerusalem"
+currency = "ILS"
+calendar = "XTAE"
+[XTAE.symbols.yfinance]
+format = "{ticker}.TA"
+exchange_codes = ["TLV"]
+[XTAE.symbols.finnhub]
+format = "{ticker}.TA"
+
+[XSAU]
+name = "Saudi Exchange"
+country = "SA"
+timezone = "Asia/Riyadh"
+currency = "SAR"
+calendar = "XSAU"
+[XSAU.symbols.yfinance]
+format = "{ticker}.SR"
+exchange_codes = ["SAU"]
+[XSAU.symbols.finnhub]
+format = "{ticker}.SR"
+
+[XKUW]
+name = "Boursa Kuwait"
+country = "KW"
+timezone = "Asia/Kuwait"
+currency = "KWD"
+[XKUW.symbols.yfinance]
+format = "{ticker}.KW"
+exchange_codes = ["KUW"]
+[XKUW.symbols.finnhub]
+format = "{ticker}.KW"
+
+[DSMD]
+name = "Qatar"
+country = "QA"
+timezone = "Asia/Qatar"
+currency = "QAR"
+[DSMD.symbols.yfinance]
+format = "{ticker}.QA"
+exchange_codes = ["DOH"]
+[DSMD.symbols.finnhub]
+format = "{ticker}.QA"
+
+[XDFM]
+name = "Dubai Financial Market"
+country = "AE"
+timezone = "Asia/Dubai"
+currency = "AED"
+[XDFM.symbols.yfinance]
+format = "{ticker}.AE"
+exchange_codes = ["DFM"]
+[XDFM.symbols.finnhub]
+format = "{ticker}.AE"
+
+[XCAI]
+name = "Egyptian Exchange"
+country = "EG"
+timezone = "Africa/Cairo"
+currency = "EGP"
+[XCAI.symbols.yfinance]
+format = "{ticker}.CA"
+exchange_codes = ["CAI"]
+[XCAI.symbols.finnhub]
+format = "{ticker}.CA"

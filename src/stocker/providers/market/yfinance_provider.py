@@ -5,7 +5,6 @@ nothing that merely imports this module should pay for it.
 """
 
 import asyncio
-import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from decimal import Context, Decimal, InvalidOperation
@@ -20,7 +19,7 @@ from stocker.domain.errors import (
     RateLimited,
     SymbolNotSupported,
 )
-from stocker.domain.minor_units import MINOR_UNITS, to_major
+from stocker.domain.minor_units import is_currency, to_major
 from stocker.domain.types import InstrumentKind, Quote, QuoteBatch, QuoteRequest, SymbolInfo
 
 if TYPE_CHECKING:
@@ -57,8 +56,6 @@ def _text(value: object) -> str | None:
     return value if isinstance(value, str) and value else None
 
 
-_ISO_CURRENCY = re.compile(r"[A-Z]{3}", re.ASCII)
-
 # What a float32 can hold. Yahoo's chart prices are float32 widened to double.
 _FLOAT32_DIGITS = Context(prec=7)
 # Room to round any price Yahoo could send to any number of places it could hint at.
@@ -67,14 +64,9 @@ _MAX_PRICE_HINT = 18
 
 
 def _currency_code(value: object) -> str | None:
-    """``value`` if it is a currency code Stocker can price in, else None.
-
-    That is a minor unit Stocker knows how to convert, or three upper-case
-    letters. Anything else may be a minor unit it does not know ("GBx"), and
-    a price read in the wrong unit is a hundred times out.
-    """
+    """``value`` if it is a currency code Stocker can price in, else None."""
     code = _text(value)
-    if code is None or not (code in MINOR_UNITS or _ISO_CURRENCY.fullmatch(code)):
+    if code is None or not is_currency(code):
         return None
     return code
 

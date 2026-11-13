@@ -2,7 +2,12 @@ from decimal import Decimal
 
 import pytest
 
-from stocker.domain.minor_units import MINOR_UNITS, to_major
+from stocker.domain.minor_units import (
+    MAJORS_WITH_MINOR_UNITS,
+    MINOR_UNITS,
+    is_currency,
+    to_major,
+)
 
 
 def test_pence_become_pounds() -> None:
@@ -26,4 +31,26 @@ def test_every_minor_unit_maps_to_a_major_iso_code(code: str) -> None:
     assert major.isupper()
     assert len(major) == 3
     assert major not in MINOR_UNITS
-    assert scale == 100
+    assert scale in (100, 1000)
+
+
+def test_fils_become_dinars() -> None:
+    assert to_major("KWF", Decimal("1012")) == ("KWD", Decimal("1.012"), 1000)
+
+
+def test_unknown_three_letter_code_is_not_a_currency() -> None:
+    assert not is_currency("XQZ") and not is_currency("GBx") and not is_currency("")
+
+
+def test_known_codes_are_currencies() -> None:
+    assert all(is_currency(c) for c in ("GBP", "GBp", "JPY", "KWF", "KWD", "ILA", "ZAc"))
+
+
+@pytest.mark.parametrize("code", ["usd", "US", "EURO", " USD", "USD ", "\uff35\uff33\uff24"])
+def test_a_code_must_be_written_exactly(code: str) -> None:
+    assert not is_currency(code)
+
+
+def test_the_majors_that_have_a_minor_unit_follow_the_table() -> None:
+    assert frozenset({"GBP", "ZAR", "ILS", "KWD"}) == MAJORS_WITH_MINOR_UNITS
+    assert {major for major, _scale in MINOR_UNITS.values()} == MAJORS_WITH_MINOR_UNITS

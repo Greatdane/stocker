@@ -1,7 +1,10 @@
 """The files that ship beside the code: the licence list and the README."""
 
 import re
+import shutil
+import subprocess
 import tomllib
+import zipfile
 from pathlib import Path
 from typing import Any
 
@@ -134,3 +137,17 @@ def test_image_listens_on_every_interface_and_the_checkout_does_not() -> None:
 
     assert "STOCKER_HOST=0.0.0.0" in (ROOT / "Dockerfile").read_text()
     assert Settings.model_fields["host"].default == "127.0.0.1"
+
+
+def test_the_exchange_table_ships_in_the_wheel(tmp_path: Path) -> None:
+    uv = shutil.which("uv")
+    assert uv, "uv is needed to build the wheel"
+    subprocess.run(
+        [uv, "build", "--wheel", "--out-dir", str(tmp_path), str(ROOT)],
+        check=True,
+        capture_output=True,
+    )
+    (wheel,) = tmp_path.glob("*.whl")
+    names = zipfile.ZipFile(wheel).namelist()
+    assert "stocker/data/exchanges.toml" in names
+    assert "stocker/data/__init__.py" in names

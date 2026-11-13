@@ -29,6 +29,7 @@ import pytest
 from pydantic import BaseModel
 
 from stocker.domain.errors import ProviderUnavailable, RateLimited
+from stocker.domain.minor_units import is_currency
 from stocker.domain.types import (
     Bar,
     BarSeries,
@@ -76,7 +77,7 @@ _CURRENCY = re.compile(r"[A-Z]{3}")
 
 def is_currency_code(code: str) -> bool:
     """Whether ``code`` can be the major currency of a price."""
-    return _CURRENCY.fullmatch(code) is not None
+    return _CURRENCY.fullmatch(code) is not None and is_currency(code)
 
 
 def is_positive_decimal(value: object) -> bool:

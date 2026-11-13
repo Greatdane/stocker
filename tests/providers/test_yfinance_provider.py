@@ -327,6 +327,24 @@ async def test_known_minor_units_are_converted(
     assert batch.quotes[1].currency in ("GBP", "ZAR", "ILS")
 
 
+async def test_fils_are_converted_to_dinars(provider: YFinanceProvider, stub: Stub) -> None:
+    stub.add("ZZZK.KW", last_price=1012.0, market_price=1012, currency="KWF")
+    batch = await provider.get_quotes([QuoteRequest(instrument_id=1, symbol="ZZZK.KW")])
+    assert (batch.quotes[1].price, batch.quotes[1].currency) == (Decimal("1.012"), "KWD")
+
+
+async def test_three_letters_that_are_no_currency_are_a_failure(
+    provider: YFinanceProvider, stub: Stub
+) -> None:
+    stub.add("ODD", last_price=250.0, market_price=250.0, currency="XQZ")
+    batch = await provider.get_quotes([QuoteRequest(instrument_id=1, symbol="ODD")])
+    assert isinstance(batch.failures[1], SymbolNotSupported)
+    assert not batch.quotes
+    stub.add_info("ODD", shortName="Example", quoteType="EQUITY", currency="XQZ", exchange="X")
+    with pytest.raises(SymbolNotSupported):
+        await provider.describe("ODD")
+
+
 # A minor unit Stocker has no entry for, and other things that are not ISO currency codes.
 STRANGE_CURRENCIES = [
     "GBx",
