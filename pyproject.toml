@@ -48,7 +48,11 @@ addopts = "-m 'not live'"
 markers = [
     "live: talks to a real market data provider; opt in with `pytest -m live`",
 ]
-filterwarnings = ["error"]
+filterwarnings = [
+    "error",
+    # Apprise's email plugin imports the standard library's imghdr, deprecated in 3.12.
+    "ignore:'imghdr' is deprecated:DeprecationWarning",
+]
 
 [tool.ruff]
 target-version = "py312"

@@ -1,6 +1,7 @@
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
 from stocker.config import Settings
 
@@ -43,3 +44,23 @@ def test_empty_allowed_hosts_gives_empty_list(monkeypatch: pytest.MonkeyPatch, r
 
 def test_allowed_hosts_accepts_a_list() -> None:
     assert Settings(allowed_hosts=["nas.example"]).allowed_hosts == ["nas.example"]
+
+
+@pytest.mark.parametrize("raw", ["en_GB", "en-GB", "en_gb"])
+def test_locale_is_normalised_to_the_underscore_form(raw: str) -> None:
+    assert Settings(locale=raw).locale == "en_GB"
+
+
+def test_locale_from_environment_is_normalised(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("STOCKER_LOCALE", "de-DE")
+    assert Settings().locale == "de_DE"
+
+
+def test_locale_without_a_territory_is_accepted() -> None:
+    assert Settings(locale="fr").locale == "fr"
+
+
+@pytest.mark.parametrize("raw", ["xx_YY", "not a locale", "", "en_GB_extra_bits_here"])
+def test_unknown_locale_is_refused(raw: str) -> None:
+    with pytest.raises(ValidationError, match="is not a locale Stocker knows"):
+        Settings(locale=raw)
