@@ -5,17 +5,39 @@ answer only what they were told to.
 """
 
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from typing import TYPE_CHECKING, ClassVar
 
 from stocker.clock import Clock
 from stocker.domain.errors import DeliveryError, ProviderError, SymbolNotSupported
 from stocker.domain.minor_units import to_major
-from stocker.domain.types import InstrumentKind, Quote, QuoteBatch, QuoteRequest, SymbolInfo
+from stocker.domain.types import (
+    Bar,
+    BarSeries,
+    Dividend,
+    FxRate,
+    InstrumentKind,
+    Interval,
+    Quote,
+    QuoteBatch,
+    QuoteRequest,
+    SearchHit,
+    Split,
+    SymbolInfo,
+)
 
 if TYPE_CHECKING:
-    from stocker.providers.base import MarketDataProvider, Notifier
+    from stocker.providers.base import (
+        DividendsProvider,
+        FxHistoricalProvider,
+        FxLiveProvider,
+        HistoryProvider,
+        MarketDataProvider,
+        Notifier,
+        SearchProvider,
+        SplitsProvider,
+    )
 
 # The quote time when no clock is given: fixed, so results never depend on the wall clock.
 DEFAULT_AS_OF = datetime(2026, 1, 2, 15, 0, tzinfo=UTC)
@@ -38,6 +60,46 @@ DEMO_STOCKS: tuple[tuple[str, str, InstrumentKind, str, Decimal], ...] = (
     ("DEMO-USD", "Made-up Coin", "crypto", "USD", Decimal("25000.00")),
 )
 
+# The rest of the demo data, as invented as the prices. ``add_demo_stocks`` dates the
+# bars and rates from the clock; everything else is fixed here.
+DEMO_BAR_COUNT = 30
+# (symbol, ex-date, old shares, new shares): DEMO.A gave 2 shares for every 1.
+DEMO_SPLITS: tuple[tuple[str, date, int, int], ...] = (("DEMO.A", date(2025, 6, 2), 1, 2),)
+# (symbol, ex-date, amount per share), in the symbol's currency. The coin pays none.
+DEMO_DIVIDENDS: tuple[tuple[str, date, Decimal], ...] = (
+    ("DEMO.A", date(2025, 9, 15), Decimal("0.50")),
+    ("DEMO.B", date(2025, 10, 13), Decimal("0.04")),
+)
+# (base, quote, rate), served both live and for each of the last ``DEMO_RATE_DAYS`` days.
+DEMO_RATES: tuple[tuple[str, str, Decimal], ...] = (
+    ("EUR", "GBP", Decimal("0.85")),
+    ("USD", "GBP", Decimal("0.79")),
+)
+DEMO_RATE_DAYS = 30
+# What a search must be for to find the demo stocks.
+DEMO_SEARCH = "demo"
+
+
+def _demo_bars(price: Decimal, today: date) -> tuple[Bar, ...]:
+    """``DEMO_BAR_COUNT`` daily bars ending today, climbing 0.1% of ``price`` a day to reach it."""
+    places = Decimal("0.0001")
+    bars = []
+    for i in range(DEMO_BAR_COUNT):
+        days_ago = DEMO_BAR_COUNT - 1 - i
+        close = price * (1000 - days_ago) / 1000
+        day = today - timedelta(days=days_ago)
+        bars.append(
+            Bar(
+                ts=datetime(day.year, day.month, day.day, tzinfo=UTC),
+                open=(close * Decimal("0.995")).quantize(places),
+                high=(close * Decimal("1.010")).quantize(places),
+                low=(close * Decimal("0.990")).quantize(places),
+                close=close.quantize(places),
+                volume=1000 + 10 * i,
+            )
+        )
+    return tuple(bars)
+
 
 class FakeProvider:
     id: ClassVar[str] = "fake"
@@ -48,8 +110,17 @@ class FakeProvider:
         self._clock = clock
         self._quotes: dict[str, _StoredQuote] = {}
         self._infos: dict[str, SymbolInfo] = {}
+        self._history: dict[tuple[str, Interval], BarSeries] = {}
+        self._splits: dict[str, list[Split]] = {}
+        self._dividends: dict[str, list[Dividend]] = {}
+        self._searches: dict[str, list[SearchHit]] = {}
+        self._rates: dict[tuple[str, str], tuple[Decimal, date | None, bool]] = {}
+        self._historical_rates: dict[tuple[str, str, date], tuple[Decimal, date]] = {}
         self._errors: dict[str, ProviderError] = {}
         self._outage: ProviderError | None = None
+        # Every call made, in order, as (method name, arguments): ("get_quotes", ("AAA", "BBB")).
+        # A call that fails is recorded too.
+        self.calls: list[tuple[str, tuple[object, ...]]] = []
 
     def set_quote(
         self,
@@ -77,7 +148,13 @@ class FakeProvider:
         self._errors.pop(symbol, None)
 
     def add_demo_stocks(self) -> None:
-        """Make the provider know ``DEMO_STOCKS``, each at a fixed price that never goes stale."""
+        """Make the provider know ``DEMO_STOCKS`` and the demo data that goes with them.
+
+        Each stock quotes at a fixed price that never goes stale. The bars and
+        the rates are dated from the clock's time when this is called.
+        """
+        today = self._today()
+        hits = []
         for symbol, name, kind, currency, price in DEMO_STOCKS:
             self._infos[symbol] = SymbolInfo(
                 symbol=symbol,
@@ -87,17 +164,95 @@ class FakeProvider:
                 unit_scale=1,
                 exchange_code=None,
                 base_asset="DEMO" if kind == "crypto" else None,
+                source=self.id,
             )
             self._quotes[symbol] = _StoredQuote(
                 price=price, currency=currency, as_of=None, prev_close=None
             )
+            self.set_history(
+                symbol,
+                BarSeries(
+                    symbol=symbol,
+                    interval="1d",
+                    currency=currency,
+                    bars=_demo_bars(price, today),
+                    adjusted_through=today,
+                    source=self.id,
+                ),
+            )
+            hits.append(
+                SearchHit(
+                    symbol=symbol,
+                    name=name,
+                    kind=kind,
+                    exchange_code=None,
+                    exchange_name=None,
+                    source=self.id,
+                )
+            )
+        for symbol, ex_date, ratio_from, ratio_to in DEMO_SPLITS:
+            split = Split(ex_date=ex_date, ratio_from=ratio_from, ratio_to=ratio_to, source=self.id)
+            self.set_splits(symbol, [split])
+        for symbol, ex_date, amount in DEMO_DIVIDENDS:
+            dividend = Dividend(
+                ex_date=ex_date,
+                amount=amount,
+                currency=self._infos[symbol].currency,
+                source=self.id,
+            )
+            self.set_dividends(symbol, [dividend])
+        for base, quote, rate in DEMO_RATES:
+            self.set_rate(base, quote, rate, rate_date=today)
+            for days_ago in range(DEMO_RATE_DAYS + 1):
+                on = today - timedelta(days=days_ago)
+                self.set_historical_rate(base, quote, on, rate, rate_date=on - timedelta(days=1))
+        self.set_search(DEMO_SEARCH, hits)
 
     def _now(self) -> datetime:
-        return self._clock.now() if self._clock else DEFAULT_AS_OF
+        return DEFAULT_AS_OF if self._clock is None else self._clock.now()
+
+    def _today(self) -> date:
+        return self._now().astimezone(UTC).date()
 
     def set_info(self, symbol: str, info: SymbolInfo) -> None:
         """Make ``describe(symbol)`` return ``info``."""
         self._infos[symbol] = info
+
+    def set_history(self, symbol: str, series: BarSeries) -> None:
+        """Make ``get_history(symbol, series.interval, ...)`` serve the bars of ``series``."""
+        self._history[symbol, series.interval] = series
+
+    def set_splits(self, symbol: str, splits: list[Split]) -> None:
+        """Make ``get_splits(symbol)`` return ``splits``."""
+        self._splits[symbol] = list(splits)
+
+    def set_dividends(self, symbol: str, dividends: list[Dividend]) -> None:
+        """Make ``get_dividends(symbol)`` return ``dividends``."""
+        self._dividends[symbol] = list(dividends)
+
+    def set_search(self, query: str, hits: list[SearchHit]) -> None:
+        """Make a search for ``query``, in any letter case, find ``hits``."""
+        self._searches[_search_key(query)] = list(hits)
+
+    def set_rate(
+        self,
+        base: str,
+        quote: str,
+        rate: Decimal,
+        rate_date: date | None = None,
+        live: bool = True,
+    ) -> None:
+        """Make ``get_rates`` say one ``base`` buys ``rate`` of ``quote``.
+
+        ``rate_date`` defaults to the clock's date when the rate is asked for.
+        """
+        self._rates[base, quote] = (rate, rate_date, live)
+
+    def set_historical_rate(
+        self, base: str, quote: str, on: date, rate: Decimal, rate_date: date | None = None
+    ) -> None:
+        """Make ``get_historical(base, quote, on)`` answer ``rate``, dated ``on`` unless told."""
+        self._historical_rates[base, quote, on] = (rate, on if rate_date is None else rate_date)
 
     def fail(self, symbol: str, error: ProviderError) -> None:
         """Make ``symbol`` fail with ``error`` until a new quote is set for it."""
@@ -107,9 +262,28 @@ class FakeProvider:
         """Make the whole provider unusable: every call raises ``error`` from now on."""
         self._outage = error
 
-    async def get_quotes(self, requests: list[QuoteRequest]) -> QuoteBatch:
+    def _called(self, method: str, *args: object) -> None:
+        """Record the call, then fail it if the whole provider was told to fail."""
+        self.calls.append((method, args))
         if self._outage is not None:
             raise self._outage
+
+    def _check_symbol(self, symbol: str) -> None:
+        """Raise what ``symbol`` was told to fail with, or that nothing is known about it."""
+        if symbol in self._errors:
+            raise self._errors[symbol]
+        known = (
+            symbol in self._quotes
+            or symbol in self._infos
+            or symbol in self._splits
+            or symbol in self._dividends
+            or any(stored == symbol for stored, _ in self._history)
+        )
+        if not known:
+            raise SymbolNotSupported(symbol)
+
+    async def get_quotes(self, requests: list[QuoteRequest]) -> QuoteBatch:
+        self._called("get_quotes", *(request.symbol for request in requests))
         quotes: dict[int, Quote] = {}
         failures: dict[int, ProviderError] = {}
         for request in requests:
@@ -132,13 +306,76 @@ class FakeProvider:
         return QuoteBatch(quotes=quotes, failures=failures)
 
     async def describe(self, symbol: str) -> SymbolInfo:
-        if self._outage is not None:
-            raise self._outage
+        self._called("describe", symbol)
         if symbol in self._errors:
             raise self._errors[symbol]
         if symbol not in self._infos:
             raise SymbolNotSupported(symbol)
         return self._infos[symbol]
+
+    async def search(self, query: str, limit: int = 10) -> list[SearchHit]:
+        self._called("search", query, limit)
+        return self._searches.get(_search_key(query), [])[:limit]
+
+    async def get_history(
+        self, symbol: str, interval: Interval, start: datetime, end: datetime
+    ) -> BarSeries:
+        self._called("get_history", symbol, interval, start, end)
+        self._check_symbol(symbol)
+        series = self._history.get((symbol, interval))
+        if series is None:
+            raise SymbolNotSupported(symbol)
+        bars = tuple(bar for bar in series.bars if start <= bar.ts <= end)
+        return series.model_copy(update={"bars": bars})
+
+    async def get_splits(self, symbol: str, since: date | None = None) -> list[Split]:
+        self._called("get_splits", symbol, since)
+        self._check_symbol(symbol)
+        return [s for s in self._splits.get(symbol, []) if since is None or s.ex_date >= since]
+
+    async def get_dividends(self, symbol: str, since: date | None = None) -> list[Dividend]:
+        self._called("get_dividends", symbol, since)
+        self._check_symbol(symbol)
+        return [d for d in self._dividends.get(symbol, []) if since is None or d.ex_date >= since]
+
+    async def get_rates(self, base: str, quotes: list[str]) -> list[FxRate]:
+        self._called("get_rates", base, *quotes)
+        rates = []
+        for quote in quotes:
+            if (base, quote) not in self._rates:
+                continue
+            rate, rate_date, live = self._rates[base, quote]
+            rates.append(
+                FxRate(
+                    base=base,
+                    quote=quote,
+                    rate=rate,
+                    rate_date=self._today() if rate_date is None else rate_date,
+                    live=live,
+                    source=self.id,
+                    fetched_at=self._now(),
+                )
+            )
+        return rates
+
+    async def get_historical(self, base: str, quote: str, on: date) -> FxRate:
+        self._called("get_historical", base, quote, on)
+        if (base, quote, on) not in self._historical_rates:
+            raise SymbolNotSupported(f"{base}/{quote}")
+        rate, rate_date = self._historical_rates[base, quote, on]
+        return FxRate(
+            base=base,
+            quote=quote,
+            rate=rate,
+            rate_date=rate_date,
+            live=False,
+            source=self.id,
+            fetched_at=self._now(),
+        )
+
+
+def _search_key(query: str) -> str:
+    return query.strip().casefold()
 
 
 class FakeNotifier:
@@ -163,4 +400,10 @@ class FakeNotifier:
 if TYPE_CHECKING:
     # Type-checked proof that the fakes fulfil the contracts.
     _provider: MarketDataProvider = FakeProvider()
+    _search: SearchProvider = FakeProvider()
+    _history: HistoryProvider = FakeProvider()
+    _splits: SplitsProvider = FakeProvider()
+    _dividends: DividendsProvider = FakeProvider()
+    _fx_live: FxLiveProvider = FakeProvider()
+    _fx_historical: FxHistoricalProvider = FakeProvider()
     _notifier: Notifier = FakeNotifier()

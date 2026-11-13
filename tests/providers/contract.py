@@ -1,0 +1,230 @@
+"""The rules every market data provider keeps, written once.
+
+``tests/providers/test_contract.py`` runs each rule against every entry in
+``CASES``. A provider's task appends its own case: the provider built over
+synthetic answers, never the network.
+
+What a case's provider must be able to answer, for the capabilities it declares:
+
+- ``quote``: ``symbol`` at ``PRICE`` in a major currency; ``minor_symbol`` (when
+  given) quoted at ``MINOR_PRICE`` pence, which must come out as ``MAJOR_PRICE``
+  in ``GBP``; nothing for ``unknown_symbol``.
+- ``describe``: ``symbol``, and ``minor_symbol`` when given.
+- ``search``: at least one hit for the query ``symbol``.
+- ``history_daily`` / ``history_intraday``: at least one bar for ``symbol`` between
+  ``HISTORY_START`` and ``HISTORY_END``, at ``"1d"`` and ``INTRADAY`` respectively.
+- ``splits`` / ``dividends``: at least one of each for ``symbol``.
+- ``fx_live`` / ``fx_historical``: ``fx_pair``, the historical rate on ``FX_DAY``.
+"""
+
+import math
+import re
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import UTC, date, datetime
+from decimal import Decimal
+from typing import Any
+
+import pytest
+from pydantic import BaseModel
+
+from stocker.domain.errors import ProviderUnavailable, RateLimited
+from stocker.domain.types import (
+    Bar,
+    BarSeries,
+    Capability,
+    Dividend,
+    Interval,
+    QuoteRequest,
+    SearchHit,
+    Split,
+    SymbolInfo,
+)
+from stocker.providers.base import Provider
+from stocker.providers.fake import FakeProvider
+
+PRICE = Decimal("12.34")
+MINOR_PRICE = Decimal("74.2")
+MAJOR_PRICE = Decimal("0.742")
+HISTORY_START = datetime(2026, 1, 5, tzinfo=UTC)
+HISTORY_END = datetime(2026, 1, 10, tzinfo=UTC)
+INTRADAY: Interval = "5m"
+FX_DAY = date(2026, 1, 9)
+SEARCH_LIMIT = 5
+
+
+@dataclass
+class ContractCase:
+    name: str
+    # The provider, wired to synthetic answers.
+    build: Callable[[pytest.MonkeyPatch], Provider]
+    capabilities: frozenset[Capability]
+    # Priced 12.34 in a major currency.
+    symbol: str
+    # Quoted 74.2 in pence; None if the provider has no such market.
+    minor_symbol: str | None
+    unknown_symbol: str
+    fx_pair: tuple[str, str] | None
+    # Make the next call be refused for rate.
+    refuse: Callable[[Provider], None] | None
+    # Make the next call fail to connect.
+    break_: Callable[[Provider], None] | None
+
+
+_CURRENCY = re.compile(r"[A-Z]{3}")
+
+
+def is_currency_code(code: str) -> bool:
+    """Whether ``code`` can be the major currency of a price."""
+    return _CURRENCY.fullmatch(code) is not None
+
+
+def is_positive_decimal(value: object) -> bool:
+    """Whether ``value`` can be a price, an amount or a rate."""
+    return isinstance(value, Decimal) and value.is_finite() and value > 0
+
+
+def floats_in(value: object, path: str = "") -> list[str]:
+    """Where a ``float`` hides in ``value``: anything a provider returned, dumped or not."""
+    if isinstance(value, BaseModel):
+        return floats_in(value.model_dump(), path)
+    if isinstance(value, float):
+        return [f"{path} = {value!r}" + (" (not finite)" if not math.isfinite(value) else "")]
+    if isinstance(value, dict):
+        return [found for key, item in value.items() for found in floats_in(item, f"{path}.{key}")]
+    if isinstance(value, list | tuple | set | frozenset):
+        return [found for i, item in enumerate(value) for found in floats_in(item, f"{path}[{i}]")]
+    return []
+
+
+async def ask(provider: Any, capability: Capability, case: ContractCase) -> object:
+    """Make the one standard call that exercises ``capability`` for ``case``."""
+    if capability == "quote":
+        return await provider.get_quotes([QuoteRequest(instrument_id=1, symbol=case.symbol)])
+    if capability == "describe":
+        return await provider.describe(case.symbol)
+    if capability == "search":
+        return await provider.search(case.symbol, limit=SEARCH_LIMIT)
+    if capability == "history_daily":
+        return await provider.get_history(case.symbol, "1d", HISTORY_START, HISTORY_END)
+    if capability == "history_intraday":
+        return await provider.get_history(case.symbol, INTRADAY, HISTORY_START, HISTORY_END)
+    if capability == "splits":
+        return await provider.get_splits(case.symbol)
+    if capability == "dividends":
+        return await provider.get_dividends(case.symbol)
+    assert case.fx_pair is not None, f"{case.name} declares {capability} but names no fx_pair"
+    base, quote = case.fx_pair
+    if capability == "fx_live":
+        return await provider.get_rates(base, [quote])
+    return await provider.get_historical(base, quote, FX_DAY)
+
+
+def _bars(interval: Interval) -> BarSeries:
+    step = 1 if interval == "1d" else 0
+    bars = tuple(
+        Bar(
+            ts=datetime(2026, 1, 6 + i * step, 14, 30 + 5 * i * (1 - step), tzinfo=UTC),
+            open=Decimal("12.10") + i,
+            high=Decimal("12.50") + i,
+            low=Decimal("12.00") + i,
+            close=PRICE + i,
+            volume=1000 * (i + 1),
+        )
+        for i in range(3)
+    )
+    return BarSeries(
+        symbol="ZZZT",
+        interval=interval,
+        currency="USD",
+        bars=bars,
+        adjusted_through=date(2026, 1, 10),
+        source="fake",
+    )
+
+
+def _build_fake(monkeypatch: pytest.MonkeyPatch) -> Provider:
+    fake = FakeProvider()
+    fake.set_quote("ZZZT", PRICE, currency="USD", prev_close=Decimal("12.00"))
+    fake.set_quote("ZZZP.L", MINOR_PRICE, currency="GBp", prev_close=Decimal("73"))
+    for symbol, currency, scale in (("ZZZT", "USD", 1), ("ZZZP.L", "GBP", 100)):
+        fake.set_info(
+            symbol,
+            SymbolInfo(
+                symbol=symbol,
+                name="Made-up Company",
+                kind="share",
+                currency=currency,
+                unit_scale=scale,
+                exchange_code=None,
+                base_asset=None,
+                source="fake",
+            ),
+        )
+    fake.set_history("ZZZT", _bars("1d"))
+    fake.set_history("ZZZT", _bars(INTRADAY))
+    fake.set_splits(
+        "ZZZT", [Split(ex_date=date(2025, 6, 2), ratio_from=1, ratio_to=3, source="fake")]
+    )
+    fake.set_dividends(
+        "ZZZT",
+        [
+            Dividend(
+                ex_date=date(2025, 9, 15), amount=Decimal("0.24"), currency="USD", source="fake"
+            )
+        ],
+    )
+    fake.set_search(
+        "ZZZT",
+        [
+            SearchHit(
+                symbol="ZZZT",
+                name="Made-up Company",
+                kind="share",
+                exchange_code=None,
+                exchange_name=None,
+                source="fake",
+            )
+        ],
+    )
+    fake.set_rate("GBP", "JPY", Decimal("191.42"))
+    fake.set_historical_rate("GBP", "JPY", FX_DAY, Decimal("190.10"), rate_date=date(2026, 1, 8))
+    return fake
+
+
+def _refuse_fake(provider: Provider) -> None:
+    assert isinstance(provider, FakeProvider)
+    provider.fail_all(RateLimited("fake"))
+
+
+def _break_fake(provider: Provider) -> None:
+    assert isinstance(provider, FakeProvider)
+    provider.fail_all(ProviderUnavailable("fake"))
+
+
+# Each provider task appends its case.
+CASES: list[ContractCase] = [
+    ContractCase(
+        name="fake",
+        build=_build_fake,
+        capabilities=frozenset(
+            {
+                "quote",
+                "describe",
+                "search",
+                "history_daily",
+                "history_intraday",
+                "splits",
+                "dividends",
+                "fx_live",
+                "fx_historical",
+            }
+        ),
+        symbol="ZZZT",
+        minor_symbol="ZZZP.L",
+        unknown_symbol="NOPE",
+        fx_pair=("GBP", "JPY"),
+        refuse=_refuse_fake,
+        break_=_break_fake,
+    ),
+]

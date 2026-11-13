@@ -1,4 +1,4 @@
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from typing import get_args
 
@@ -6,7 +6,23 @@ import pytest
 from pydantic import ValidationError
 
 from stocker.db import models
-from stocker.domain.types import InstrumentKind, Quote, QuoteBatch, QuoteRequest, SymbolInfo
+from stocker.domain.errors import CapabilityNotSupported, ProviderError, RateLimited
+from stocker.domain.types import (
+    Bar,
+    BarSeries,
+    Capability,
+    Dividend,
+    ExtendedSession,
+    FxRate,
+    InstrumentKind,
+    Interval,
+    Quote,
+    QuoteBatch,
+    QuoteRequest,
+    SearchHit,
+    Split,
+    SymbolInfo,
+)
 from stocker.providers.base import SymbolNotSupported
 
 AS_OF = datetime(2026, 1, 2, 15, 0, tzinfo=UTC)
@@ -63,3 +79,125 @@ def test_symbol_info_refuses_an_unknown_kind() -> None:
 def test_instrument_kind_is_the_database_vocabulary() -> None:
     assert models.InstrumentKind is InstrumentKind
     assert get_args(InstrumentKind) == ("share", "etf", "fund", "crypto", "index", "fx")
+
+
+def test_quote_extended_fields_default_to_none() -> None:
+    q = Quote(
+        instrument_id=1,
+        price=Decimal("10"),
+        currency="USD",
+        prev_close=None,
+        as_of=datetime(2026, 1, 2, 15, 0, tzinfo=UTC),
+        market_state=None,
+        source="fake",
+    )
+    assert (q.extended_price, q.extended_as_of, q.extended_session) == (None, None, None)
+
+
+def test_quote_market_state_is_a_fixed_vocabulary() -> None:
+    for state in ("pre", "regular", "post", "closed", None):
+        assert _quote(market_state=state).market_state == state
+    with pytest.raises(ValidationError):
+        _quote(market_state="REGULAR")
+
+
+def test_quote_extended_session_is_pre_or_post() -> None:
+    quote = _quote(extended_price=Decimal("10.5"), extended_as_of=AS_OF, extended_session="post")
+    assert (quote.extended_price, quote.extended_session) == (Decimal("10.5"), "post")
+    with pytest.raises(ValidationError):
+        _quote(extended_session="regular")
+    with pytest.raises(ValidationError):
+        _quote(extended_as_of=datetime(2026, 1, 2, 15, 0))
+
+
+def test_symbol_info_source_defaults_to_none() -> None:
+    info = SymbolInfo(
+        symbol="AAA",
+        name="Example",
+        kind="share",
+        currency="USD",
+        unit_scale=1,
+        exchange_code=None,
+        base_asset=None,
+    )
+    assert info.source is None
+
+
+def test_split_reads_as_new_for_old() -> None:
+    s = Split(ex_date=date(2022, 8, 25), ratio_from=1, ratio_to=3, source="fake")
+    assert (s.ratio_from, s.ratio_to) == (1, 3)
+
+
+def test_rate_limited_carries_retry_after() -> None:
+    assert RateLimited("x", retry_after=timedelta(minutes=20)).retry_after == timedelta(minutes=20)
+    assert RateLimited("x").retry_after is None
+    assert str(RateLimited("x", retry_after=timedelta(minutes=20))) == "x"
+
+
+def test_capability_not_supported_is_a_provider_error() -> None:
+    assert issubclass(CapabilityNotSupported, ProviderError)
+
+
+def test_the_new_values_are_frozen_and_keep_their_decimals() -> None:
+    bar = Bar(
+        ts=AS_OF,
+        open=Decimal("1.0"),
+        high=Decimal("1.2"),
+        low=Decimal("0.9"),
+        close=Decimal("1.1"),
+        volume=None,
+    )
+    series = BarSeries(
+        symbol="AAA",
+        interval="1d",
+        currency="USD",
+        bars=(bar,),
+        adjusted_through=date(2026, 1, 2),
+        source="fake",
+    )
+    assert series.bars[0].close == Decimal("1.1")
+    with pytest.raises(ValidationError):
+        series.symbol = "BBB"  # type: ignore[misc]
+    with pytest.raises(ValidationError):
+        BarSeries.model_validate(series.model_dump() | {"interval": "1h"})
+    with pytest.raises(ValidationError):
+        Bar.model_validate(bar.model_dump() | {"ts": datetime(2026, 1, 2)})
+    dividend = Dividend(
+        ex_date=date(2026, 6, 5), amount=Decimal("0.24"), currency="USD", source="fake"
+    )
+    assert dividend.amount == Decimal("0.24")
+    rate = FxRate(
+        base="GBP",
+        quote="JPY",
+        rate=Decimal("191.42"),
+        rate_date=date(2026, 1, 2),
+        live=True,
+        source="fake",
+        fetched_at=AS_OF,
+    )
+    assert rate.rate == Decimal("191.42")
+    hit = SearchHit(
+        symbol="AAA",
+        name="Example",
+        kind="share",
+        exchange_code=None,
+        exchange_name=None,
+        source="fake",
+    )
+    assert hit.kind == "share"
+
+
+def test_the_vocabularies_are_as_the_plan_fixed_them() -> None:
+    assert get_args(Capability) == (
+        "quote",
+        "describe",
+        "search",
+        "history_daily",
+        "history_intraday",
+        "splits",
+        "dividends",
+        "fx_live",
+        "fx_historical",
+    )
+    assert get_args(Interval) == ("1d", "30m", "5m")
+    assert get_args(ExtendedSession) == ("pre", "post")

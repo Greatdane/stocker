@@ -1,10 +1,23 @@
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
+from typing import get_args
 
 import pytest
 
-from stocker.domain.types import QuoteRequest, SymbolInfo
+from stocker.domain.types import (
+    Bar,
+    BarSeries,
+    Capability,
+    Dividend,
+    FxRate,
+    Interval,
+    QuoteRequest,
+    SearchHit,
+    Split,
+    SymbolInfo,
+)
 from stocker.providers.base import (
+    METHOD_FOR,
     AuthError,
     DeliveryError,
     MarketDataProvider,
@@ -14,7 +27,7 @@ from stocker.providers.base import (
     RateLimited,
     SymbolNotSupported,
 )
-from stocker.providers.fake import FakeNotifier, FakeProvider
+from stocker.providers.fake import DEMO_STOCKS, FakeNotifier, FakeProvider
 
 NOON = datetime(2026, 3, 4, 12, 0, tzinfo=UTC)
 
@@ -202,3 +215,302 @@ async def test_fake_provider_fail_all_makes_the_whole_provider_fail() -> None:
         await p.get_quotes([QuoteRequest(instrument_id=1, symbol="AAA")])
     with pytest.raises(ProviderUnavailable):
         await p.describe("AAA")
+
+
+def _series(symbol: str = "AAA", interval: Interval = "1d", days: int = 3) -> BarSeries:
+    bars = tuple(
+        Bar(
+            ts=datetime(2026, 3, 1 + day, tzinfo=UTC),
+            open=Decimal("10.0"),
+            high=Decimal("10.6"),
+            low=Decimal("9.8"),
+            close=Decimal("10.4"),
+            volume=1000 + day,
+        )
+        for day in range(days)
+    )
+    return BarSeries(
+        symbol=symbol,
+        interval=interval,
+        currency="USD",
+        bars=bars,
+        adjusted_through=date(2026, 3, 4),
+        source="fake",
+    )
+
+
+async def test_fake_serves_history_splits_dividends_search_and_rates() -> None:
+    p = FakeProvider(FixedClock(NOON))
+    series = _series()
+    split = Split(ex_date=date(2022, 8, 25), ratio_from=1, ratio_to=3, source="fake")
+    dividend = Dividend(
+        ex_date=date(2026, 6, 5), amount=Decimal("0.24"), currency="USD", source="fake"
+    )
+    hit = SearchHit(
+        symbol="AAA",
+        name="Example Inc",
+        kind="share",
+        exchange_code=None,
+        exchange_name=None,
+        source="fake",
+    )
+    p.set_history("AAA", series)
+    p.set_splits("AAA", [split])
+    p.set_dividends("AAA", [dividend])
+    p.set_search("example", [hit])
+    p.set_rate("GBP", "JPY", Decimal("191.42"))
+    p.set_historical_rate(
+        "GBP", "JPY", date(2026, 11, 7), Decimal("190.10"), rate_date=date(2026, 11, 6)
+    )
+
+    start, end = datetime(2026, 2, 1, tzinfo=UTC), datetime(2026, 4, 1, tzinfo=UTC)
+    assert await p.get_history("AAA", "1d", start, end) == series
+    assert await p.get_splits("AAA") == [split]
+    assert await p.get_dividends("AAA") == [dividend]
+    assert await p.search("example") == [hit]
+
+    rates = await p.get_rates("GBP", ["JPY"])
+    assert rates == [
+        FxRate(
+            base="GBP",
+            quote="JPY",
+            rate=Decimal("191.42"),
+            rate_date=date(2026, 3, 4),
+            live=True,
+            source="fake",
+            fetched_at=NOON,
+        )
+    ]
+    historical = await p.get_historical("GBP", "JPY", date(2026, 11, 7))
+    assert (historical.rate, historical.rate_date, historical.live, historical.source) == (
+        Decimal("190.10"),
+        date(2026, 11, 6),
+        False,
+        "fake",
+    )
+
+
+async def test_fake_history_keeps_only_the_bars_asked_for() -> None:
+    p = FakeProvider()
+    p.set_history("AAA", _series(days=5))
+    series = await p.get_history(
+        "AAA", "1d", datetime(2026, 3, 2, tzinfo=UTC), datetime(2026, 3, 3, tzinfo=UTC)
+    )
+    assert [bar.ts.day for bar in series.bars] == [2, 3]
+    assert (series.symbol, series.currency, series.adjusted_through) == (
+        "AAA",
+        "USD",
+        date(2026, 3, 4),
+    )
+
+
+async def test_fake_history_is_kept_by_interval() -> None:
+    p = FakeProvider()
+    p.set_history("AAA", _series(interval="1d"))
+    start, end = datetime(2026, 2, 1, tzinfo=UTC), datetime(2026, 4, 1, tzinfo=UTC)
+    with pytest.raises(SymbolNotSupported):
+        await p.get_history("AAA", "5m", start, end)
+    with pytest.raises(SymbolNotSupported):
+        await p.get_history("NOPE", "1d", start, end)
+
+
+async def test_fake_splits_and_dividends_honour_since() -> None:
+    p = FakeProvider()
+    old = Split(ex_date=date(2020, 1, 6), ratio_from=1, ratio_to=2, source="fake")
+    new = Split(ex_date=date(2024, 1, 8), ratio_from=10, ratio_to=1, source="fake")
+    paid = Dividend(ex_date=date(2024, 1, 8), amount=Decimal("0.1"), currency="USD", source="fake")
+    p.set_splits("AAA", [old, new])
+    p.set_dividends("AAA", [paid])
+    assert await p.get_splits("AAA", since=date(2024, 1, 8)) == [new]
+    assert await p.get_dividends("AAA", since=date(2024, 1, 9)) == []
+
+
+async def test_fake_known_symbol_without_actions_has_none_and_an_unknown_one_raises() -> None:
+    p = FakeProvider()
+    p.set_quote("AAA", Decimal("10"))
+    assert await p.get_splits("AAA") == []
+    assert await p.get_dividends("AAA") == []
+    with pytest.raises(SymbolNotSupported):
+        await p.get_splits("NOPE")
+    with pytest.raises(SymbolNotSupported):
+        await p.get_dividends("NOPE")
+
+
+async def test_fake_symbol_failure_reaches_history_and_actions() -> None:
+    p = FakeProvider()
+    p.set_history("AAA", _series())
+    p.fail("AAA", ProviderUnavailable("down"))
+    start, end = datetime(2026, 2, 1, tzinfo=UTC), datetime(2026, 4, 1, tzinfo=UTC)
+    with pytest.raises(ProviderUnavailable):
+        await p.get_history("AAA", "1d", start, end)
+    with pytest.raises(ProviderUnavailable):
+        await p.get_splits("AAA")
+    with pytest.raises(ProviderUnavailable):
+        await p.get_dividends("AAA")
+
+
+async def test_fake_search_ignores_case_honours_the_limit_and_may_find_nothing() -> None:
+    p = FakeProvider()
+    hits = [
+        SearchHit(
+            symbol=symbol,
+            name="Example",
+            kind="share",
+            exchange_code=None,
+            exchange_name=None,
+            source="fake",
+        )
+        for symbol in ("AAA", "AAB", "AAC")
+    ]
+    p.set_search("Example", hits)
+    assert await p.search(" example ", limit=2) == hits[:2]
+    assert await p.search("nothing") == []
+
+
+async def test_fake_rates_leave_out_a_pair_it_was_not_given() -> None:
+    p = FakeProvider()
+    p.set_rate("GBP", "JPY", Decimal("191.42"), rate_date=date(2026, 11, 12), live=False)
+    rates = await p.get_rates("GBP", ["USD", "JPY"])
+    assert [(r.quote, r.rate_date, r.live) for r in rates] == [("JPY", date(2026, 11, 12), False)]
+    with pytest.raises(SymbolNotSupported):
+        await p.get_historical("GBP", "JPY", date(2026, 11, 7))
+
+
+async def test_fake_historical_rate_is_dated_the_day_asked_unless_told() -> None:
+    p = FakeProvider()
+    p.set_historical_rate("GBP", "JPY", date(2026, 11, 7), Decimal("191.42"))
+    assert (await p.get_historical("GBP", "JPY", date(2026, 11, 7))).rate_date == date(2026, 11, 7)
+
+
+async def test_fake_records_its_calls() -> None:
+    p = FakeProvider()
+    p.set_quote("AAA", Decimal("10"))
+    await p.get_quotes([QuoteRequest(instrument_id=1, symbol="AAA")])
+    assert p.calls == [("get_quotes", ("AAA",))]
+
+
+async def test_fake_records_every_kind_of_call_even_one_that_fails() -> None:
+    p = FakeProvider()
+    start, end = datetime(2026, 2, 1, tzinfo=UTC), datetime(2026, 4, 1, tzinfo=UTC)
+    p.fail_all(ProviderUnavailable("down"))
+    with pytest.raises(ProviderUnavailable):
+        await p.get_quotes(
+            [
+                QuoteRequest(instrument_id=1, symbol="AAA"),
+                QuoteRequest(instrument_id=2, symbol="BBB"),
+            ]
+        )
+    for call in (
+        p.describe("AAA"),
+        p.search("example", limit=5),
+        p.get_history("AAA", "1d", start, end),
+        p.get_splits("AAA"),
+        p.get_dividends("AAA", since=date(2024, 1, 8)),
+        p.get_rates("GBP", ["JPY", "USD"]),
+        p.get_historical("GBP", "JPY", date(2026, 11, 7)),
+    ):
+        with pytest.raises(ProviderUnavailable):
+            await call
+    assert p.calls == [
+        ("get_quotes", ("AAA", "BBB")),
+        ("describe", ("AAA",)),
+        ("search", ("example", 5)),
+        ("get_history", ("AAA", "1d", start, end)),
+        ("get_splits", ("AAA", None)),
+        ("get_dividends", ("AAA", date(2024, 1, 8))),
+        ("get_rates", ("GBP", "JPY", "USD")),
+        ("get_historical", ("GBP", "JPY", date(2026, 11, 7))),
+    ]
+
+
+class FalsyClock(FixedClock):
+    def __bool__(self) -> bool:
+        return False
+
+
+async def test_fake_with_a_falsy_clock_still_uses_it() -> None:
+    p = FakeProvider(FalsyClock(NOON))
+    p.set_quote("AAA", Decimal("10"))
+    quote = (await p.get_quotes([QuoteRequest(instrument_id=1, symbol="AAA")])).quotes[1]
+    assert quote.as_of == NOON
+
+
+def test_fake_fulfils_every_capability_contract() -> None:
+    p = FakeProvider()
+    assert set(METHOD_FOR) == set(get_args(Capability))
+    for method in METHOD_FOR.values():
+        assert callable(getattr(p, method))
+
+
+def test_method_for_names_the_method_behind_each_capability() -> None:
+    assert METHOD_FOR == {
+        "quote": "get_quotes",
+        "describe": "describe",
+        "search": "search",
+        "history_daily": "get_history",
+        "history_intraday": "get_history",
+        "splits": "get_splits",
+        "dividends": "get_dividends",
+        "fx_live": "get_rates",
+        "fx_historical": "get_historical",
+    }
+
+
+async def test_demo_stocks_come_with_everything_a_command_can_ask_for() -> None:
+    p = FakeProvider(FixedClock(NOON))
+    p.add_demo_stocks()
+    today = date(2026, 3, 4)
+    window = (datetime(2026, 2, 2, 12, 0, tzinfo=UTC), NOON)
+
+    for symbol, _name, _kind, currency, price in DEMO_STOCKS:
+        series = await p.get_history(symbol, "1d", *window)
+        assert len(series.bars) == 30
+        assert [bar.ts for bar in series.bars] == [
+            datetime(2026, 3, 4, tzinfo=UTC) - timedelta(days=29 - i) for i in range(30)
+        ]
+        assert series.bars[-1].close == price
+        assert (series.currency, series.adjusted_through, series.source) == (
+            currency,
+            today,
+            "fake",
+        )
+        for bar in series.bars:
+            assert bar.low <= min(bar.open, bar.close) <= max(bar.open, bar.close) <= bar.high
+        assert (await p.describe(symbol)).source == "fake"
+
+    assert await p.get_splits("DEMO.A") == [
+        Split(ex_date=date(2025, 6, 2), ratio_from=1, ratio_to=2, source="fake")
+    ]
+    assert await p.get_splits("DEMO.B") == []
+    assert await p.get_splits("DEMO-USD") == []
+    assert await p.get_dividends("DEMO.A") == [
+        Dividend(ex_date=date(2025, 9, 15), amount=Decimal("0.50"), currency="EUR", source="fake")
+    ]
+    assert await p.get_dividends("DEMO.B") == [
+        Dividend(ex_date=date(2025, 10, 13), amount=Decimal("0.04"), currency="GBP", source="fake")
+    ]
+    assert await p.get_dividends("DEMO-USD") == []
+
+    rates = await p.get_rates("EUR", ["GBP"]) + await p.get_rates("USD", ["GBP"])
+    assert [(r.base, r.quote, r.rate, r.rate_date, r.live) for r in rates] == [
+        ("EUR", "GBP", Decimal("0.85"), today, True),
+        ("USD", "GBP", Decimal("0.79"), today, True),
+    ]
+    for back in (0, 1, 30):
+        on = today - timedelta(days=back)
+        for base, rate in (("EUR", Decimal("0.85")), ("USD", Decimal("0.79"))):
+            historical = await p.get_historical(base, "GBP", on)
+            assert (historical.rate, historical.rate_date, historical.live) == (
+                rate,
+                on - timedelta(days=1),
+                False,
+            )
+    with pytest.raises(SymbolNotSupported):
+        await p.get_historical("EUR", "GBP", today - timedelta(days=31))
+
+    hits = await p.search("demo")
+    assert [(h.symbol, h.name, h.kind, h.source) for h in hits] == [
+        ("DEMO.A", "Made-up Company A", "share", "fake"),
+        ("DEMO.B", "Made-up Company B", "share", "fake"),
+        ("DEMO-USD", "Made-up Coin", "crypto", "fake"),
+    ]

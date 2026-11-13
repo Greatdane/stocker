@@ -1,5 +1,6 @@
 """The values that pass between providers and the rest of the application."""
 
+from datetime import date
 from decimal import Decimal
 from typing import Literal
 
@@ -9,6 +10,26 @@ from stocker.domain.errors import ProviderError
 
 # The one definition of this vocabulary: the database constrains its column to the same values.
 InstrumentKind = Literal["share", "etf", "fund", "crypto", "index", "fx"]
+
+# What a provider may be able to do. ``stocker.providers.base.METHOD_FOR`` names the method
+# behind each one.
+Capability = Literal[
+    "quote",
+    "describe",
+    "search",
+    "history_daily",
+    "history_intraday",
+    "splits",
+    "dividends",
+    "fx_live",
+    "fx_historical",
+]
+# How long one bar of price history covers.
+Interval = Literal["1d", "30m", "5m"]
+# Where the market is in its day.
+MarketState = Literal["pre", "regular", "post", "closed"]
+# The trading outside regular hours that an extended price comes from.
+ExtendedSession = Literal["pre", "post"]
 
 
 class _Frozen(BaseModel):
@@ -22,9 +43,14 @@ class Quote(_Frozen):
     currency: str
     prev_close: Decimal | None
     as_of: AwareDatetime
-    market_state: str | None
+    market_state: MarketState | None
     # The ``id`` of the provider the quote came from.
     source: str
+    # The latest price from trading before the open or after the close, when the provider
+    # has one. In the major unit of ``currency``, like ``price``.
+    extended_price: Decimal | None = None
+    extended_as_of: AwareDatetime | None = None
+    extended_session: ExtendedSession | None = None
 
 
 class QuoteRequest(_Frozen):
@@ -56,3 +82,70 @@ class SymbolInfo(_Frozen):
     exchange_code: str | None
     # Crypto and fx only.
     base_asset: str | None
+    # The ``id`` of the provider that described the symbol, when it says.
+    source: str | None = None
+
+
+class SearchHit(_Frozen):
+    # The provider's own name for the instrument.
+    symbol: str
+    name: str
+    kind: InstrumentKind
+    exchange_code: str | None
+    exchange_name: str | None
+    source: str
+
+
+class Bar(_Frozen):
+    # For a daily bar, midnight UTC of the bar's own calendar date; otherwise its start.
+    ts: AwareDatetime
+    # Prices are in the major unit of the series' currency.
+    open: Decimal
+    high: Decimal
+    low: Decimal
+    close: Decimal
+    volume: int | None
+
+
+class BarSeries(_Frozen):
+    """Price history for one symbol: split-adjusted, not dividend-adjusted."""
+
+    symbol: str
+    interval: Interval
+    currency: str
+    # Ascending by ``ts``, each moment once. A missing bar is a gap, never a zero.
+    bars: tuple[Bar, ...]
+    # Every split with an ex-date up to this day is already worked into the bars.
+    adjusted_through: date
+    source: str
+
+
+class Split(_Frozen):
+    """``ratio_to`` new shares for every ``ratio_from`` old ones: 1 and 3 is a 3-for-1 split."""
+
+    ex_date: date
+    ratio_from: int
+    ratio_to: int
+    source: str
+
+
+class Dividend(_Frozen):
+    ex_date: date
+    # Per share, in the major unit of ``currency``.
+    amount: Decimal
+    currency: str
+    source: str
+
+
+class FxRate(_Frozen):
+    """One ``base`` buys ``rate`` of ``quote``."""
+
+    base: str
+    quote: str
+    rate: Decimal
+    # The day the rate is for, which a daily source may set earlier than the day asked.
+    rate_date: date
+    # False for a daily or historical rate, True for one that moves through the day.
+    live: bool
+    source: str
+    fetched_at: AwareDatetime
