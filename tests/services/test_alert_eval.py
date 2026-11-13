@@ -74,6 +74,8 @@ def test_fire_carries_the_quote_price() -> None:
     as_of = NOW - timedelta(minutes=2)
     assert evaluate(alert(), quote("76.40", as_of=as_of), NOW) == Fire(
         alert_id=3,
+        direction="rises_to",
+        threshold=Decimal("76.00"),
         price=Decimal("76.40"),
         cause="target_reached",
         source="fake",

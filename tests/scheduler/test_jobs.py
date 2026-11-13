@@ -98,6 +98,7 @@ def add_alert(
     threshold: str,
     direction: Literal["rises_to", "falls_to"] = "rises_to",
     status: Literal["active", "paused", "fired"] = "active",
+    after_fire: Literal["spend", "keep"] = "spend",
 ) -> int:
     with session_factory.begin() as session:
         alert = Alert(
@@ -107,6 +108,7 @@ def add_alert(
             threshold=Decimal(threshold),
             original_threshold=Decimal(threshold),
             status=status,
+            after_fire=after_fire,
             created_at=NOW,
         )
         session.add(alert)
@@ -411,12 +413,71 @@ async def test_overlapping_runs_fire_an_alert_once(
     assert [row.channel for row in log_rows(session_factory)] == ["in_app", "phone"]
 
 
-def test_two_sessions_racing_on_one_alert_fire_it_once(
+async def test_alert_that_keeps_alerting_fires_once_and_not_on_the_next_run(
     session_factory: sessionmaker[Session],
+    fake_provider: RecordingProvider,
+    settings: Settings,
+    clock: FixedClock,
+    phone: FakeNotifier,
+) -> None:
+    alert_id = add_alert(
+        session_factory, add_instrument(session_factory, "GOOD"), "5", after_fire="keep"
+    )
+    fake_provider.set_quote("GOOD", Decimal("10"))
+
+    first = await check_alerts_once(session_factory, fake_provider, settings, clock, [phone])
+    second = await check_alerts_once(session_factory, fake_provider, settings, clock, [phone])
+
+    assert (first.fired, second.fired) == (1, 0)
+    assert len(phone.sent) == 1
+    assert status_of(session_factory, alert_id) == "fired"
+
+
+async def test_alert_edited_while_prices_were_fetched_is_left_for_the_next_run(
+    session_factory: sessionmaker[Session],
+    settings: Settings,
+    clock: FixedClock,
+    phone: FakeNotifier,
 ) -> None:
     alert_id = add_alert(session_factory, add_instrument(session_factory, "GOOD"), "5")
+
+    class EditedMeanwhile(FakeProvider):
+        async def get_quotes(self, requests: list[QuoteRequest]) -> QuoteBatch:
+            with session_factory.begin() as session:
+                session.get_one(Alert, alert_id).threshold = Decimal("20")
+            return await super().get_quotes(requests)
+
+    provider = EditedMeanwhile(clock)
+    provider.set_quote("GOOD", Decimal("10"))
+
+    result = await check_alerts_once(session_factory, provider, settings, clock, [phone])
+
+    assert result == CheckResult(checked=1, fired=0, failures=0)
+    assert status_of(session_factory, alert_id) == "active"
+    assert phone.sent == []
+    assert log_rows(session_factory) == []
+
+    provider.set_quote("GOOD", Decimal("25"))
+    result = await check_alerts_once(session_factory, provider, settings, clock, [phone])
+    assert result.fired == 1
+    assert "your target of €20.00" in phone.sent[0][1]
+
+
+@pytest.mark.parametrize("after_fire", ["spend", "keep"])
+def test_two_sessions_racing_on_one_alert_fire_it_once(
+    session_factory: sessionmaker[Session], after_fire: Literal["spend", "keep"]
+) -> None:
+    alert_id = add_alert(
+        session_factory, add_instrument(session_factory, "GOOD"), "5", after_fire=after_fire
+    )
     fire = Fire(
-        alert_id=alert_id, price=Decimal("10"), cause="target_reached", source="fake", as_of=NOW
+        alert_id=alert_id,
+        direction="rises_to",
+        threshold=Decimal("5"),
+        price=Decimal("10"),
+        cause="target_reached",
+        source="fake",
+        as_of=NOW,
     )
     racers = 4
     start = threading.Barrier(racers)
@@ -427,7 +488,7 @@ def test_two_sessions_racing_on_one_alert_fire_it_once(
             assert session.get_one(Alert, alert_id).status == "active"
             start.wait(timeout=10)
             try:
-                record_fire(session, fire, NOW, "en_GB")
+                record_fire(session, fire, NOW, "en_GB", source_name="Fake")
             except AlreadyFired:
                 outcomes.append("already fired")
             else:

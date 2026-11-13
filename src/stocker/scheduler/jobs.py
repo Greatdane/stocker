@@ -12,7 +12,13 @@ from stocker.db.models import Alert, InstrumentSymbol
 from stocker.domain.errors import ProviderError
 from stocker.domain.types import QuoteRequest
 from stocker.providers.base import MarketDataProvider, Notifier
-from stocker.services.alert_dispatch import AlreadyFired, deliver, load_notifiers, record_fire
+from stocker.services.alert_dispatch import (
+    AlreadyFired,
+    StaleEvaluation,
+    deliver,
+    load_notifiers,
+    record_fire,
+)
 from stocker.services.alert_eval import AlertView, evaluate
 
 logger = logging.getLogger(__name__)
@@ -116,6 +122,9 @@ async def check_alerts_once(
                 )
             except AlreadyFired:
                 # Another run got there first, or the alert was paused or deleted meanwhile.
+                continue
+            except StaleEvaluation:
+                # The alert was edited meanwhile; the next run evaluates it as it now is.
                 continue
             fired += 1
             if notifiers is None:

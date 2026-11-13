@@ -5,6 +5,7 @@ that makes an alert fire exactly once: whoever calls it second gets
 ``AlreadyFired``. Delivery happens afterwards and can never undo or repeat it.
 """
 
+import contextlib
 import logging
 from datetime import datetime
 
@@ -27,6 +28,10 @@ IN_APP_CHANNEL = "in_app"
 
 class AlreadyFired(Exception):
     """The alert was no longer active when it came to be fired. Nothing was changed."""
+
+
+class StaleEvaluation(Exception):
+    """The alert's direction or target was edited after it was evaluated. Nothing was changed."""
 
 
 def _message(
@@ -64,14 +69,15 @@ def record_fire(
     locale: str,
     tz: str = "UTC",
     *,
-    source_name: str | None = None,
+    source_name: str,
 ) -> NotificationLog:
     """Mark the alert as fired and write its in-app entry, in one committed transaction.
 
-    Raises ``AlreadyFired``, changing nothing, if the alert is not active any
-    more. ``session`` must hold no uncommitted changes: SQLite refuses to start
-    the transaction otherwise. ``source_name`` is the provider's display name
-    for the message; without it the provider id is shown.
+    Raises ``AlreadyFired`` if the alert is not active any more, and
+    ``StaleEvaluation`` if its direction or threshold is no longer what ``fire``
+    was evaluated against; either way nothing is changed. ``session`` must hold
+    no uncommitted changes: SQLite refuses to start the transaction otherwise.
+    ``source_name`` is the provider's display name, shown in the message.
     """
     # Take SQLite's write lock before reading the alert: of two callers, the second
     # waits here and then sees what the first one did.
@@ -80,10 +86,13 @@ def record_fire(
         alert = session.get(Alert, fire.alert_id, populate_existing=True)
         if alert is None or alert.status != "active":
             raise AlreadyFired(f"alert {fire.alert_id} is no longer active")
+        if (alert.direction, alert.threshold) != (fire.direction, fire.threshold):
+            raise StaleEvaluation(f"alert {fire.alert_id} was edited after it was evaluated")
         instrument = session.get_one(Instrument, alert.instrument_id, populate_existing=True)
-        title, body = _message(alert, instrument, fire, locale, tz, source_name or fire.source)
-        if alert.after_fire == "spend":
-            alert.status = "fired"
+        title, body = _message(alert, instrument, fire, locale, tz, source_name)
+        # Every alert is spent, whatever its ``after_fire``: the re-arm rules for
+        # "keep alerting" (margin and cooldown) arrive with the full alerts plan.
+        alert.status = "fired"
         alert.last_fired_at = now
         entry = NotificationLog(
             alert_id=alert.id,
@@ -117,8 +126,9 @@ def _redact(error_text: str, address: str | None) -> str:
 async def deliver(session: Session, entry: NotificationLog, notifiers: list[Notifier]) -> None:
     """Send ``entry`` through every notifier, logging one row per notifier.
 
-    A notifier that fails is recorded with its error and the rest still send;
-    a notifier's failure never raises from here.
+    A notifier that fails is recorded with its error and the rest still send.
+    A row that cannot be written is given up on, and the rest still send.
+    Neither failure raises from here.
     """
     alert_id, sent_at, cause, price = entry.alert_id, entry.sent_at, entry.cause, entry.price
     title, body = entry.title, entry.body
@@ -129,20 +139,30 @@ async def deliver(session: Session, entry: NotificationLog, notifiers: list[Noti
         except Exception as exc:
             error = _redact(f"{type(exc).__name__}: {exc}", notifier.address)
             logger.warning("Notification through %s was not delivered: %s", notifier.channel, error)
-        session.add(
-            NotificationLog(
-                alert_id=alert_id,
-                sent_at=sent_at,
-                cause=cause,
-                price=price,
-                channel=notifier.channel,
-                title=title,
-                body=body,
-                delivered=error is None,
-                error=error,
+        try:
+            session.add(
+                NotificationLog(
+                    alert_id=alert_id,
+                    sent_at=sent_at,
+                    cause=cause,
+                    price=price,
+                    channel=notifier.channel,
+                    title=title,
+                    body=body,
+                    delivered=error is None,
+                    error=error,
+                )
             )
-        )
-        session.commit()
+            session.commit()
+        except Exception as exc:
+            # Only the class name: a database error's text repeats the row it could not write.
+            logger.warning(
+                "The log entry for the notification through %s could not be saved (%s)",
+                notifier.channel,
+                type(exc).__name__,
+            )
+            with contextlib.suppress(Exception):
+                session.rollback()
 
 
 def load_notifiers(session: Session, settings: Settings) -> list[Notifier]:

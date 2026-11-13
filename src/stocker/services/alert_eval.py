@@ -31,6 +31,9 @@ class Fire:
     """An alert that has just been triggered, and the quote that triggered it."""
 
     alert_id: int
+    # The direction and threshold the quote was judged against.
+    direction: Literal["rises_to", "falls_to"]
+    threshold: Decimal
     price: Decimal
     cause: Literal["target_reached"]
     # The ``id`` of the provider the quote came from.
@@ -57,6 +60,8 @@ def evaluate(alert: AlertView, quote: Quote, now: datetime) -> Fire | None:
         return None
     return Fire(
         alert_id=alert.id,
+        direction=alert.direction,
+        threshold=alert.threshold,
         price=quote.price,
         cause="target_reached",
         source=quote.source,

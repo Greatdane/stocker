@@ -15,7 +15,13 @@ from stocker.db.session import ensure_local_user
 from stocker.domain.errors import DeliveryError
 from stocker.providers.fake import FakeNotifier
 from stocker.secrets import seal
-from stocker.services.alert_dispatch import AlreadyFired, deliver, load_notifiers, record_fire
+from stocker.services.alert_dispatch import (
+    AlreadyFired,
+    StaleEvaluation,
+    deliver,
+    load_notifiers,
+    record_fire,
+)
 from stocker.services.alert_eval import Fire
 
 CREATED = datetime(2026, 3, 1, 9, 0, tzinfo=UTC)
@@ -79,6 +85,8 @@ def alert(session: Session, instrument: Instrument) -> Alert:
 def fire_for(alert: Alert, price: str = "76.40") -> Fire:
     return Fire(
         alert_id=alert.id,
+        direction=alert.direction,
+        threshold=alert.threshold,
         price=Decimal(price),
         cause="target_reached",
         source="fake",
@@ -118,7 +126,7 @@ def test_record_fire_marks_alert_and_writes_in_app_entry(session: Session, alert
 def test_record_fire_commits_its_own_transaction(
     session: Session, session_factory: sessionmaker[Session], alert: Alert
 ) -> None:
-    record_fire(session, fire_for(alert), NOW, LOCALE)
+    record_fire(session, fire_for(alert), NOW, LOCALE, source_name="Yahoo")
     with session_factory() as other:
         assert other.get_one(Alert, alert.id).status == "fired"
         assert len(other.scalars(select(NotificationLog)).all()) == 1
@@ -143,33 +151,79 @@ def test_note_is_appended_as_a_second_line(session: Session, instrument: Instrum
 
 
 def test_times_are_shown_in_the_given_time_zone(session: Session, alert: Alert) -> None:
-    entry = record_fire(session, fire_for(alert), NOW, LOCALE, "Europe/Berlin")
+    entry = record_fire(session, fire_for(alert), NOW, LOCALE, "Europe/Berlin", source_name="Yahoo")
     assert "at 4 Mar 2026, 12:58:00." in entry.body
 
 
 def test_message_follows_the_locale(session: Session, alert: Alert) -> None:
-    entry = record_fire(session, fire_for(alert), NOW, "de_DE")
+    entry = record_fire(session, fire_for(alert), NOW, "de_DE", source_name="Yahoo")
     assert entry.title == "Volkswagen AG reached 76,40\xa0€"
 
 
-def test_source_falls_back_to_the_provider_id(session: Session, alert: Alert) -> None:
-    entry = record_fire(session, fire_for(alert), NOW, LOCALE)
-    assert "Price from fake at" in entry.body
-
-
-def test_alert_that_keeps_alerting_stays_active(session: Session, instrument: Instrument) -> None:
+def test_alert_that_keeps_alerting_is_spent_too(session: Session, instrument: Instrument) -> None:
     alert = add_alert(session, instrument, after_fire="keep")
-    record_fire(session, fire_for(alert), NOW, LOCALE)
+    record_fire(session, fire_for(alert), NOW, LOCALE, source_name="Yahoo")
     session.expire_all()
-    assert alert.status == "active"
+    assert alert.status == "fired"
     assert alert.last_fired_at == NOW
+    assert alert.after_fire == "keep"  # the choice is kept for when re-arming exists
+    with pytest.raises(AlreadyFired):
+        record_fire(session, fire_for(alert), NOW, LOCALE, source_name="Yahoo")
     assert len(session.scalars(select(NotificationLog)).all()) == 1
 
 
+def test_source_name_is_required(session: Session, alert: Alert) -> None:
+    with pytest.raises(TypeError):
+        record_fire(session, fire_for(alert), NOW, LOCALE)  # type: ignore[call-arg]
+
+
+@pytest.mark.parametrize(
+    "direction,threshold", [("rises_to", "70.00"), ("falls_to", "76.00"), ("falls_to", "80.00")]
+)
+def test_alert_edited_after_it_was_evaluated_is_not_fired(
+    session: Session,
+    session_factory: sessionmaker[Session],
+    alert: Alert,
+    direction: Literal["rises_to", "falls_to"],
+    threshold: str,
+) -> None:
+    fire = fire_for(alert)
+    with session_factory() as other:
+        edited = other.get_one(Alert, alert.id)
+        edited.direction = direction
+        edited.threshold = Decimal(threshold)
+        other.commit()
+
+    with pytest.raises(StaleEvaluation):
+        record_fire(session, fire, NOW, LOCALE, source_name="Yahoo")
+
+    session.expire_all()
+    assert alert.status == "active"
+    assert alert.last_fired_at is None
+    assert session.scalars(select(NotificationLog)).all() == []
+
+
+def test_same_target_written_with_other_digits_is_not_an_edit(
+    session: Session, alert: Alert
+) -> None:
+    fire = Fire(
+        alert_id=alert.id,
+        direction="rises_to",
+        threshold=Decimal("76"),
+        price=Decimal("76.40"),
+        cause="target_reached",
+        source="fake",
+        as_of=QUOTED,
+    )
+    record_fire(session, fire, NOW, LOCALE, source_name="Yahoo")
+    session.expire_all()
+    assert alert.status == "fired"
+
+
 def test_record_fire_twice_raises_already_fired(session: Session, alert: Alert) -> None:
-    record_fire(session, fire_for(alert), NOW, LOCALE)
+    record_fire(session, fire_for(alert), NOW, LOCALE, source_name="Yahoo")
     with pytest.raises(AlreadyFired):
-        record_fire(session, fire_for(alert, "77.00"), NOW, LOCALE)
+        record_fire(session, fire_for(alert, "77.00"), NOW, LOCALE, source_name="Yahoo")
     assert len(session.scalars(select(NotificationLog)).all()) == 1
     session.expire_all()
     assert alert.status == "fired"
@@ -182,7 +236,7 @@ def test_record_fire_on_an_alert_that_is_not_active_changes_nothing(
     alert.status = status
     session.commit()
     with pytest.raises(AlreadyFired):
-        record_fire(session, fire_for(alert), NOW, LOCALE)
+        record_fire(session, fire_for(alert), NOW, LOCALE, source_name="Yahoo")
     session.expire_all()
     assert alert.status == status
     assert alert.last_fired_at is None
@@ -197,7 +251,7 @@ def test_record_fire_sees_a_change_made_by_another_session(
         other.get_one(Alert, alert.id).status = "paused"
         other.commit()
     with pytest.raises(AlreadyFired):
-        record_fire(session, fire_for(alert), NOW, LOCALE)
+        record_fire(session, fire_for(alert), NOW, LOCALE, source_name="Yahoo")
 
 
 def test_record_fire_on_a_deleted_alert_raises_already_fired(
@@ -207,14 +261,14 @@ def test_record_fire_on_a_deleted_alert_raises_already_fired(
     session.delete(alert)
     session.commit()
     with pytest.raises(AlreadyFired):
-        record_fire(session, fire, NOW, LOCALE)
+        record_fire(session, fire, NOW, LOCALE, source_name="Yahoo")
 
 
 def test_record_fire_refuses_a_session_with_unsaved_changes(session: Session, alert: Alert) -> None:
     fire = fire_for(alert)
     alert.note = "edited but not committed"
     with pytest.raises(OperationalError, match="within a transaction"):
-        record_fire(session, fire, NOW, LOCALE)
+        record_fire(session, fire, NOW, LOCALE, source_name="Yahoo")
     assert session.scalars(select(NotificationLog)).all() == []
 
 
@@ -298,6 +352,36 @@ async def test_deliver_never_raises_whatever_the_notifier_does(
     assert "secret-topic" not in rows["phone"].error
     assert "secret-topic" not in caplog.text
     assert len(good.sent) == 1
+
+
+async def test_log_row_that_cannot_be_saved_does_not_stop_the_other_notifiers(
+    session: Session,
+    entry: NotificationLog,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    phone = FakeNotifier(channel="phone", address=SECRET_ADDRESS)
+    email = FakeNotifier(channel="email")
+    real_commit = session.commit
+    commits = 0
+
+    def commit_failing_once() -> None:
+        nonlocal commits
+        commits += 1
+        if commits == 1:
+            raise OperationalError("INSERT", {"address": SECRET_ADDRESS}, Exception("locked"))
+        real_commit()
+
+    monkeypatch.setattr(session, "commit", commit_failing_once)
+
+    await deliver(session, entry, [phone, email])  # does not raise
+
+    assert len(phone.sent) == 1 and len(email.sent) == 1
+    channels = session.scalars(select(NotificationLog.channel).order_by(NotificationLog.id)).all()
+    assert channels == ["in_app", "email"]
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1 and "phone" in warnings[0].getMessage()
+    assert "secret-topic" not in caplog.text
 
 
 def add_notifier_row(
