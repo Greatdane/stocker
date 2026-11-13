@@ -6,6 +6,10 @@
 # lines starting with '#' are ignored. Each term is matched as a fixed
 # string, case-insensitively, against the added lines of the staged diff.
 #
+# A missing terms file, or one with no terms in it, refuses the commit: the
+# check must not pass because it had nothing to look for. Under CI, where the
+# private terms are not available, both are a warning instead.
+#
 # Only the file name and the term are printed, never the matching line.
 
 set -euo pipefail
@@ -36,7 +40,17 @@ while IFS= read -r line || [[ -n "$line" ]]; do
 done < "$terms_file"
 
 if [[ ${#terms[@]} -eq 0 ]]; then
-    exit 0
+    # A terms file with nothing to look for would let every commit through unchecked.
+    if [[ -n "${CI:-}" ]]; then
+        echo "private-terms: the terms file holds no terms, skipping the scan (CI)." >&2
+        exit 0
+    fi
+    {
+        echo "private-terms: the terms file holds no terms, so nothing would be checked."
+        echo "Put one private term per line in it (blank lines and lines starting"
+        echo "with # do not count), or point STOCKER_PRIVATE_TERMS at a file that has some."
+    } >&2
+    exit 1
 fi
 
 found=0
