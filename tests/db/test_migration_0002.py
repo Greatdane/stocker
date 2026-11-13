@@ -2,6 +2,9 @@
 
 The rows are written with plain SQL, as revision 0001 stored them, so the test
 keeps meaning the same thing as the models move on. Every value is made up.
+
+Every upgrade here stops at this revision, so the tests keep saying what this
+revision does as later ones are added.
 """
 
 from typing import Any
@@ -22,6 +25,7 @@ from stocker.db.session import (
     schema_change,
 )
 
+REVISION = "0002"
 MOMENT = "2026-01-02 15:00:00.000000"
 
 INSTRUMENT = (7, "share", None, "VOW3.DE", "Made-up AG", "EUR", 1, None, MOMENT)
@@ -106,7 +110,7 @@ def plan_1(engine: Engine) -> Engine:
 def test_upgrade_from_0001_keeps_rows_and_their_alerts(plan_1: Engine) -> None:
     assert version(plan_1) == "0001"
 
-    run_migrations(plan_1)
+    run_migrations(plan_1, REVISION)
 
     assert version(plan_1) == "0002"
     # The new columns come last and are empty: the identity is not known yet.
@@ -118,7 +122,7 @@ def test_upgrade_from_0001_keeps_rows_and_their_alerts(plan_1: Engine) -> None:
 
 
 def test_upgrade_from_0001_keeps_the_foreign_keys_whole(plan_1: Engine) -> None:
-    run_migrations(plan_1)
+    run_migrations(plan_1, REVISION)
 
     assert foreign_keys(plan_1, "alerts") == [
         ("fk_alerts_instrument_id_instruments", ["instrument_id"], "instruments", "RESTRICT"),
@@ -152,17 +156,17 @@ def test_upgrade_from_0001_keeps_the_foreign_keys_whole(plan_1: Engine) -> None:
 def test_an_upgraded_database_is_built_like_a_new_one(
     plan_1: Engine, tmp_path_factory: pytest.TempPathFactory
 ) -> None:
-    run_migrations(plan_1)
+    run_migrations(plan_1, REVISION)
     fresh = other_engine(tmp_path_factory)
     try:
-        run_migrations(fresh)
+        run_migrations(fresh, REVISION)
         assert schema(plan_1) == schema(fresh)
     finally:
         fresh.dispose()
 
 
 def test_upgrade_gives_the_new_rules(plan_1: Engine) -> None:
-    run_migrations(plan_1)
+    run_migrations(plan_1, REVISION)
 
     write(plan_1, "UPDATE instruments SET quote_unit_scale = 1000, canonical_id = 'XETR:VOW3'")
     with pytest.raises(IntegrityError):
@@ -176,7 +180,7 @@ def test_upgrade_gives_the_new_rules(plan_1: Engine) -> None:
 
 
 def test_migrating_leaves_foreign_keys_enforced_on_every_connection(plan_1: Engine) -> None:
-    run_migrations(plan_1)
+    run_migrations(plan_1, REVISION)
     with plan_1.connect() as first, plan_1.connect() as second:
         assert first.execute(text("PRAGMA foreign_keys")).scalar_one() == 1
         assert second.execute(text("PRAGMA foreign_keys")).scalar_one() == 1
@@ -193,7 +197,7 @@ def test_a_failed_upgrade_changes_nothing(plan_1: Engine, monkeypatch: pytest.Mo
         "alembic.runtime.migration.HeadMaintainer.update_to_step", fail, raising=True
     )
     with pytest.raises(RuntimeError, match="stopped half-way"):
-        run_migrations(plan_1)
+        run_migrations(plan_1, REVISION)
     monkeypatch.undo()
 
     assert version(plan_1) == "0001"
@@ -203,7 +207,7 @@ def test_a_failed_upgrade_changes_nothing(plan_1: Engine, monkeypatch: pytest.Mo
     with plan_1.connect() as connection:
         assert connection.execute(text("PRAGMA foreign_keys")).scalar_one() == 1
 
-    run_migrations(plan_1)
+    run_migrations(plan_1, REVISION)
     assert version(plan_1) == "0002"
     assert rows(plan_1, "instruments") == [(*INSTRUMENT, None)]
 
@@ -218,7 +222,7 @@ def test_a_reference_to_a_missing_row_stops_the_migration(plan_1: Engine) -> Non
     before = table_sql(plan_1)
 
     with pytest.raises(MigrationError, match="instrument_symbols"):
-        run_migrations(plan_1)
+        run_migrations(plan_1, REVISION)
 
     assert version(plan_1) == "0001"
     assert table_sql(plan_1) == before
@@ -228,7 +232,7 @@ def test_a_reference_to_a_missing_row_stops_the_migration(plan_1: Engine) -> Non
 def test_downgrade_to_0001_keeps_rows_and_their_alerts(
     plan_1: Engine, tmp_path_factory: pytest.TempPathFactory
 ) -> None:
-    run_migrations(plan_1)
+    run_migrations(plan_1, REVISION)
     write(plan_1, "UPDATE instruments SET canonical_id = 'XETR:VOW3'")
     write(plan_1, "UPDATE instrument_symbols SET exchange_code = 'GER'")
 
@@ -253,13 +257,13 @@ def test_downgrade_to_0001_keeps_rows_and_their_alerts(
         at_0001.dispose()
 
     # And up again.
-    run_migrations(plan_1)
+    run_migrations(plan_1, REVISION)
     assert rows(plan_1, "instruments") == [(*INSTRUMENT, None)]
     assert rows(plan_1, "alerts") == [ALERT + ALERT_TIMES]
 
 
 def test_downgrade_refuses_a_scale_revision_0001_cannot_hold(plan_1: Engine) -> None:
-    run_migrations(plan_1)
+    run_migrations(plan_1, REVISION)
     write(plan_1, "UPDATE instruments SET quote_unit_scale = 1000")
     before = table_sql(plan_1)
 

@@ -1,10 +1,10 @@
-"""The tables behind instruments, alerts and notifications.
+"""The tables behind instruments, alerts, notifications and the data layer.
 
 Timestamps have no default on purpose: the caller passes the moment (from the
 ``Clock``), so tests decide what "now" is.
 """
 
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 from typing import Any, Literal, get_args
 
@@ -12,6 +12,7 @@ from sqlalchemy import (
     JSON,
     Boolean,
     CheckConstraint,
+    Date,
     ForeignKey,
     Integer,
     String,
@@ -22,13 +23,19 @@ from sqlalchemy import (
 from sqlalchemy.orm import Mapped, mapped_column
 
 from stocker.db.base import Base, DecimalText, UtcDateTime
-from stocker.domain.types import InstrumentKind
+from stocker.domain.types import ExtendedSession, InstrumentKind, Interval, MarketState
 
 AlertKind = Literal["price"]
 AlertDirection = Literal["rises_to", "falls_to"]
 AfterFire = Literal["spend", "keep"]
 AlertStatus = Literal["active", "paused", "fired"]
 NotifierKind = Literal["apprise", "webhook"]
+CorporateActionType = Literal["split", "dividend"]
+# applied: worked into holdings and stored bars. ignored: the user said it does not
+# apply. manual: the user entered or corrected it.
+CorporateActionStatus = Literal["applied", "ignored", "manual"]
+# live: moves through the day. daily: one rate for a calendar day.
+FxRateKind = Literal["live", "daily"]
 
 
 def _one_of(column: str, vocabulary: Any) -> CheckConstraint:
@@ -152,3 +159,169 @@ class Setting(Base):
     key: Mapped[str] = mapped_column(String, primary_key=True)
     # none_as_null: a Python None is SQL NULL, which the column refuses, not JSON 'null'.
     value: Mapped[Any] = mapped_column(JSON(none_as_null=True), nullable=False)
+
+
+class PriceSeries(Base):
+    """What is known about one instrument's stored bars at one interval.
+
+    A series is always replaced whole, so one row says for all its bars where they
+    came from and which splits are already worked into them.
+    """
+
+    __tablename__ = "price_series"
+    __table_args__ = (_one_of("interval", Interval),)
+
+    instrument_id: Mapped[int] = mapped_column(
+        ForeignKey("instruments.id", ondelete="CASCADE"), primary_key=True
+    )
+    interval: Mapped[Interval] = mapped_column(String, primary_key=True)
+    # Every split with an ex-date up to this day is already worked into the bars.
+    adjusted_through: Mapped[date] = mapped_column(Date)
+    provider: Mapped[str] = mapped_column(String)
+    fetched_at: Mapped[datetime] = mapped_column(UtcDateTime)
+
+
+class PriceBar(Base):
+    """One bar of price history: split-adjusted, not dividend-adjusted.
+
+    Prices are in the major unit of the instrument's quote currency. A missing bar is
+    a missing row, never a zero.
+    """
+
+    __tablename__ = "price_bars"
+    __table_args__ = (_one_of("interval", Interval),)
+
+    instrument_id: Mapped[int] = mapped_column(
+        ForeignKey("instruments.id", ondelete="CASCADE"), primary_key=True
+    )
+    interval: Mapped[Interval] = mapped_column(String, primary_key=True)
+    # For a daily bar, midnight UTC of the bar's own calendar date; otherwise its start.
+    ts: Mapped[datetime] = mapped_column(UtcDateTime, primary_key=True)
+    open: Mapped[Decimal] = mapped_column(DecimalText)
+    high: Mapped[Decimal] = mapped_column(DecimalText)
+    low: Mapped[Decimal] = mapped_column(DecimalText)
+    close: Mapped[Decimal] = mapped_column(DecimalText)
+    volume: Mapped[int | None] = mapped_column(Integer)
+
+
+class CorporateAction(Base):
+    """A split or a dividend as a provider reports it, per share."""
+
+    __tablename__ = "corporate_actions"
+    __table_args__ = (
+        UniqueConstraint(
+            "instrument_id",
+            "type",
+            "ex_date",
+            name="uq_corporate_actions_instrument_type_ex_date",
+        ),
+        _one_of("type", CorporateActionType),
+        _one_of("status", CorporateActionStatus),
+        # A split is its two ratios and nothing else; a dividend is its amount and
+        # currency and nothing else. Each "IS NOT NULL" is needed: a comparison with
+        # NULL is neither true nor false, and a CHECK lets that through.
+        CheckConstraint(
+            "(type = 'split'"
+            " AND ratio_from IS NOT NULL AND ratio_from > 0"
+            " AND ratio_to IS NOT NULL AND ratio_to > 0"
+            " AND amount IS NULL AND currency IS NULL)"
+            " OR (type = 'dividend'"
+            " AND amount IS NOT NULL AND currency IS NOT NULL"
+            " AND ratio_from IS NULL AND ratio_to IS NULL)",
+            name="shape",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    instrument_id: Mapped[int] = mapped_column(ForeignKey("instruments.id", ondelete="CASCADE"))
+    type: Mapped[CorporateActionType] = mapped_column(String)
+    ex_date: Mapped[date] = mapped_column(Date)
+    # Splits only: ``ratio_to`` new shares for every ``ratio_from`` old ones.
+    ratio_from: Mapped[int | None] = mapped_column(Integer)
+    ratio_to: Mapped[int | None] = mapped_column(Integer)
+    # Dividends only: per share, in the major unit of ``currency``.
+    amount: Mapped[Decimal | None] = mapped_column(DecimalText)
+    currency: Mapped[str | None] = mapped_column(String)
+    # The ``id`` of the provider that reported it.
+    source: Mapped[str] = mapped_column(String)
+    status: Mapped[CorporateActionStatus] = mapped_column(
+        String, default="applied", server_default="applied"
+    )
+    detected_at: Mapped[datetime] = mapped_column(UtcDateTime)
+
+
+class FxRateRow(Base):
+    """One ``base`` buys ``rate`` of ``quote``."""
+
+    __tablename__ = "fx_rates"
+    __table_args__ = (
+        UniqueConstraint("base", "quote", "kind", "on_date", name="uq_fx_rates_pair_kind_on_date"),
+        _one_of("kind", FxRateKind),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    base: Mapped[str] = mapped_column(String)
+    quote: Mapped[str] = mapped_column(String)
+    kind: Mapped[FxRateKind] = mapped_column(String)
+    # The date that was asked for.
+    on_date: Mapped[date] = mapped_column(Date)
+    # The date the source says the rate is from: Friday's for a Saturday. For a live
+    # rate, the same as ``on_date``.
+    rate_date: Mapped[date] = mapped_column(Date)
+    rate: Mapped[Decimal] = mapped_column(DecimalText)
+    provider: Mapped[str] = mapped_column(String)
+    fetched_at: Mapped[datetime] = mapped_column(UtcDateTime)
+
+
+class QuoteCache(Base):
+    """The latest quote of an instrument, kept so a restart need not ask again."""
+
+    __tablename__ = "quotes_cache"
+
+    instrument_id: Mapped[int] = mapped_column(
+        ForeignKey("instruments.id", ondelete="CASCADE"), primary_key=True
+    )
+    # In the major unit of ``currency``, like every stored price.
+    price: Mapped[Decimal] = mapped_column(DecimalText)
+    currency: Mapped[str] = mapped_column(String)
+    prev_close: Mapped[Decimal | None] = mapped_column(DecimalText)
+    as_of: Mapped[datetime] = mapped_column(UtcDateTime)
+    market_state: Mapped[MarketState | None] = mapped_column(String)
+    extended_price: Mapped[Decimal | None] = mapped_column(DecimalText)
+    extended_as_of: Mapped[datetime | None] = mapped_column(UtcDateTime)
+    extended_session: Mapped[ExtendedSession | None] = mapped_column(String)
+    provider: Mapped[str] = mapped_column(String)
+    fetched_at: Mapped[datetime] = mapped_column(UtcDateTime)
+
+
+class ProviderSetting(Base):
+    """What the user has chosen for one data provider."""
+
+    __tablename__ = "provider_settings"
+
+    provider: Mapped[str] = mapped_column(String, primary_key=True)
+    # NULL = the provider's own default.
+    enabled: Mapped[bool | None] = mapped_column(Boolean)
+    # The key is a secret: only its encrypted form is stored, and it is never logged.
+    api_key_sealed: Mapped[str | None] = mapped_column(String)
+    options: Mapped[dict[str, Any]] = mapped_column(
+        JSON(none_as_null=True), default=dict, server_default=text("'{}'"), nullable=False
+    )
+    # What the provider was found able to do with this key. NULL = not probed.
+    capabilities: Mapped[list[str] | None] = mapped_column(JSON(none_as_null=True))
+    updated_at: Mapped[datetime] = mapped_column(UtcDateTime)
+
+
+class ProviderHealth(Base):
+    """How one data provider has been answering, kept across restarts."""
+
+    __tablename__ = "provider_health"
+
+    provider: Mapped[str] = mapped_column(String, primary_key=True)
+    state: Mapped[str] = mapped_column(String)
+    consecutive_failures: Mapped[int] = mapped_column(Integer)
+    last_success_at: Mapped[datetime | None] = mapped_column(UtcDateTime)
+    last_failure_at: Mapped[datetime | None] = mapped_column(UtcDateTime)
+    last_error: Mapped[str | None] = mapped_column(String)
+    # A provider that refused requests is left alone until this moment.
+    blocked_until: Mapped[datetime | None] = mapped_column(UtcDateTime)
