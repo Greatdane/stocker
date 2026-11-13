@@ -22,8 +22,8 @@ from sqlalchemy import (
 from sqlalchemy.orm import Mapped, mapped_column
 
 from stocker.db.base import Base, DecimalText, UtcDateTime
+from stocker.domain.types import InstrumentKind
 
-InstrumentKind = Literal["share", "etf", "fund", "crypto", "index", "fx"]
 AlertKind = Literal["price"]
 AlertDirection = Literal["rises_to", "falls_to"]
 AfterFire = Literal["spend", "keep"]
