@@ -12,7 +12,7 @@ from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session, sessionmaker
 
-from stocker.db.models import Alert, AlertDirection, AlertStatus, Instrument
+from stocker.db.models import Alert, AlertDirection, AlertStatus, Instrument, InstrumentSymbol
 from stocker.db.session import LOCAL_USER_ID
 from stocker.domain.errors import ProviderError, SymbolNotSupported
 from stocker.domain.exchanges import ExchangeTable
@@ -21,10 +21,10 @@ from stocker.i18n import PriceError, _, format_money, format_number, parse_price
 from stocker.providers.base import MarketDataProvider
 from stocker.services.alert_eval import target_met
 from stocker.services.instruments import (
-    CanonicalTaken,
-    create_instrument,
     display_symbol,
+    ensure_instrument,
     instrument_for_symbol,
+    instrument_to_join,
 )
 from stocker.web.pages import is_htmx, render, see_other
 
@@ -78,8 +78,10 @@ class _Stock:
 
     ticker: str
     currency: str
-    # Set when the instrument is not stored yet and has to be created with the alert.
+    # Set when the symbol is not stored yet: the alert's instrument is settled when it is saved.
     info: SymbolInfo | None
+    # The provider's symbol the stock's current price is asked under.
+    quote_symbol: str
 
 
 def _row(alert: Alert, instrument: Instrument) -> AlertRow:
@@ -114,7 +116,36 @@ def _stored_stock(
         if instrument is None:
             return None
         return _Stock(
-            ticker=display_symbol(instrument), currency=instrument.quote_currency, info=None
+            ticker=display_symbol(instrument),
+            currency=instrument.quote_currency,
+            info=None,
+            quote_symbol=symbol,
+        )
+
+
+def _described_stock(
+    session_factory: sessionmaker[Session],
+    provider_id: str,
+    info: SymbolInfo,
+    exchanges: ExchangeTable,
+) -> _Stock:
+    """The stock a symbol that is not stored was described as.
+
+    When its alert will go on an instrument stored under another symbol, the
+    stock is that instrument, and its price is the price of that symbol.
+    """
+    with session_factory() as session:
+        joined = instrument_to_join(session, info, provider_id, exchanges)
+        if joined is None:
+            return _Stock(
+                ticker=info.symbol, currency=info.currency, info=info, quote_symbol=info.symbol
+            )
+        own = session.get(InstrumentSymbol, (joined.id, provider_id))
+        return _Stock(
+            ticker=display_symbol(joined),
+            currency=joined.quote_currency,
+            info=info,
+            quote_symbol=info.symbol if own is None else own.symbol,
         )
 
 
@@ -137,11 +168,8 @@ def _save_alert(
         if instrument is None:
             if info is None:
                 raise LookupError(f"the instrument for {symbol} is gone")
-            try:
-                instrument = create_instrument(session, info, provider_id, exchanges, now)
-            except CanonicalTaken as taken:
-                # Stored already, under another of the provider's symbols.
-                instrument = session.get_one(Instrument, taken.instrument_id)
+            # The one stored under another of the provider's symbols, or a new one.
+            instrument = ensure_instrument(session, info, provider_id, exchanges, now)
         session.add(
             Alert(
                 user_id=LOCAL_USER_ID,
@@ -159,7 +187,10 @@ def _save_alert(
 
 
 async def _find_stock(
-    session_factory: sessionmaker[Session], provider: MarketDataProvider, symbol: str
+    session_factory: sessionmaker[Session],
+    provider: MarketDataProvider,
+    exchanges: ExchangeTable,
+    symbol: str,
 ) -> tuple[_Stock | None, str | None]:
     """The stock ``symbol`` names, or the message saying why there is none."""
     unknown = _("Yahoo doesn't know the symbol {symbol}.")
@@ -176,7 +207,10 @@ async def _find_stock(
         return None, unknown.format(symbol=symbol)
     except ProviderError:
         return None, _("Couldn't reach Yahoo just now. Try again in a minute.")
-    return _Stock(ticker=info.symbol, currency=info.currency, info=info), None
+    described = await run_in_threadpool(
+        _described_stock, session_factory, provider.id, info, exchanges
+    )
+    return described, None
 
 
 async def _current_quote(provider: MarketDataProvider, symbol: str) -> Quote | None:
@@ -233,7 +267,9 @@ async def create_alert(
         errors["note"] = _("Keep the note to {limit} characters or fewer.").format(
             limit=format_number(Decimal(MAX_NOTE_LENGTH), locale)
         )
-    stock, symbol_error = await _find_stock(state.session_factory, provider, symbol)
+    stock, symbol_error = await _find_stock(
+        state.session_factory, provider, state.exchanges, symbol
+    )
     if symbol_error is not None:
         errors["symbol"] = symbol_error
 
@@ -248,7 +284,7 @@ async def create_alert(
         return await run_in_threadpool(_form_response, request, typed, 422)
 
     if not confirm_met:
-        current = await _current_quote(provider, symbol)
+        current = await _current_quote(provider, stock.quote_symbol)
         if current is not None and current.currency != stock.currency:
             # The target is in the stock's currency: a price in another cannot be held against it.
             mismatch = _(

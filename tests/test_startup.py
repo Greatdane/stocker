@@ -123,3 +123,27 @@ async def test_starting_on_a_plan_1_database_keeps_its_instruments_and_alerts(
             assert (symbol.symbol, symbol.exchange_code) == ("ZZZT.DE", None)
             assert session.execute(text("PRAGMA foreign_keys")).scalar_one() == 1
             assert session.execute(text("PRAGMA foreign_key_check")).all() == []
+
+
+async def test_a_reference_to_a_missing_row_does_not_stop_an_up_to_date_database_starting(
+    settings: Settings,
+) -> None:
+    engine = make_engine(settings)
+    try:
+        run_migrations(engine)
+        with engine.connect() as connection:
+            # Only a tool that does not enforce foreign keys can leave such a row behind.
+            connection.exec_driver_sql("PRAGMA foreign_keys=OFF")
+            connection.exec_driver_sql(
+                "INSERT INTO instrument_symbols (instrument_id, provider, symbol)"
+                " VALUES (99, 'yfinance', 'ZZZT')"
+            )
+            connection.commit()
+    finally:
+        engine.dispose()
+
+    app = create_app(settings)
+    async with app.router.lifespan_context(app):
+        with app.state.session_factory() as session:
+            assert [user.id for user in session.scalars(select(User))] == [1]
+            assert len(session.execute(text("PRAGMA foreign_key_check")).all()) == 1

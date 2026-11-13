@@ -7,6 +7,8 @@ from typing import Any
 
 from alembic import command
 from alembic.config import Config
+from alembic.migration import MigrationContext
+from alembic.script import ScriptDirectory
 from sqlalchemy import Connection, Engine, create_engine, event
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -97,11 +99,20 @@ def schema_change(engine: Engine) -> Iterator[Connection]:
 def run_migrations(engine: Engine, revision: str = "head") -> None:
     """Bring the database up to ``revision``, the newest by default. Safe on every start.
 
-    All or nothing: see ``schema_change``. Raises ``MigrationError`` if the result
-    would hold a reference to a row that does not exist.
+    A database that is already there is only read: nothing is written, no write
+    lock is taken and nothing is checked, so a start is never held up or refused
+    over a database that needs no change. Otherwise all or nothing: see
+    ``schema_change``. Raises ``MigrationError`` if the result would hold a
+    reference to a row that does not exist.
     """
     config = Config()
     config.set_main_option("script_location", MIGRATIONS_DIR.as_posix())
+    wanted = ScriptDirectory.from_config(config).get_revision(revision)
+    with engine.connect() as connection:
+        current = MigrationContext.configure(connection).get_current_revision()
+    if wanted is not None and current == wanted.revision:
+        return
+    # Another process may have got there first; the upgrade then finds nothing to do.
     with schema_change(engine) as connection:
         config.attributes["connection"] = connection
         command.upgrade(config, revision)

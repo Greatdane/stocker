@@ -17,7 +17,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from stocker.db.models import Alert, Instrument, InstrumentSymbol
 from stocker.db.session import ensure_local_user
 from stocker.domain.errors import ProviderUnavailable, SymbolNotSupported
-from stocker.domain.exchanges import load_exchange_table
+from stocker.domain.exchanges import ExchangeTable, load_exchange_table
 from stocker.domain.types import InstrumentKind, SymbolInfo
 from stocker.services.instruments import (
     PSEUDO_VENUES,
@@ -26,8 +26,10 @@ from stocker.services.instruments import (
     RepairResult,
     create_instrument,
     display_symbol,
+    ensure_instrument,
     find_instrument,
     instrument_for_symbol,
+    instrument_to_join,
     link_symbol,
     parse_canonical,
     repair_identities,
@@ -36,6 +38,7 @@ from stocker.services.instruments import (
 
 NOW = datetime(2026, 3, 2, 9, 30, tzinfo=UTC)
 EXCHANGES = load_exchange_table()
+EXCHANGES_WITHOUT_LONDON = ExchangeTable(e for e in EXCHANGES.all() if e.mic != "XLON")
 
 Describe = Callable[[str, str], Awaitable[SymbolInfo]]
 
@@ -222,6 +225,119 @@ def test_two_coins_with_one_ticker_are_never_joined_by_coincidence(session: Sess
         )
     assert raised.value.instrument_id == first.id
     assert instrument_for_symbol(session, "another", "ZZZ-USD") is None
+
+
+def test_a_typed_symbol_the_table_cannot_place_is_stored_under_the_providers_own(
+    session: Session,
+) -> None:
+    created = ensure_instrument(session, info("ABC.QQ", code="???"), "yfinance", EXCHANGES, NOW)
+    session.commit()
+
+    assert (created.mic, created.ticker, created.canonical_id) == (
+        None,
+        "ABC.QQ",
+        "YFINANCE:ABC.QQ",
+    )
+
+
+# One share on one exchange, in two currencies: London's order book in pence and in dollars.
+POUNDS = VOD
+DOLLARS = info("VOD.IL", currency="USD", code="IOB")
+
+
+def identities(session: Session) -> list[tuple[Any, ...]]:
+    return [
+        (i.canonical_id, i.mic, i.ticker, i.quote_currency, i.quote_unit_scale, s.symbol)
+        for i, s in session.execute(
+            select(Instrument, InstrumentSymbol)
+            .join(InstrumentSymbol, InstrumentSymbol.instrument_id == Instrument.id)
+            .order_by(Instrument.id)
+        )
+    ]
+
+
+def test_a_listing_in_another_currency_is_an_instrument_of_its_own(session: Session) -> None:
+    pounds = ensure_instrument(session, POUNDS, "yfinance", EXCHANGES, NOW)
+    session.commit()
+    assert instrument_to_join(session, DOLLARS, "yfinance", EXCHANGES) is None
+
+    dollars = ensure_instrument(session, DOLLARS, "yfinance", EXCHANGES, NOW)
+    session.commit()
+
+    assert dollars.id != pounds.id
+    assert identities(session) == [
+        ("XLON:VOD", "XLON", "VOD", "GBP", 100, "VOD.L"),
+        ("YFINANCE:VOD.IL", None, "VOD.IL", "USD", 1, "VOD.IL"),
+    ]
+    assert session.get_one(InstrumentSymbol, (dollars.id, "yfinance")).exchange_code == "IOB"
+
+
+def test_a_listing_in_another_currency_the_other_way_round(session: Session) -> None:
+    dollars = ensure_instrument(session, DOLLARS, "yfinance", EXCHANGES, NOW)
+    session.commit()
+
+    pounds = ensure_instrument(session, POUNDS, "yfinance", EXCHANGES, NOW)
+    session.commit()
+
+    assert pounds.id != dollars.id
+    assert identities(session) == [
+        ("XLON:VOD", "XLON", "VOD", "USD", 1, "VOD.IL"),
+        ("YFINANCE:VOD.L", None, "VOD.L", "GBP", 100, "VOD.L"),
+    ]
+
+
+@pytest.mark.parametrize("first", [POUNDS, DOLLARS])
+def test_typing_either_listing_again_stores_nothing_new(
+    session: Session, first: SymbolInfo
+) -> None:
+    second = DOLLARS if first is POUNDS else POUNDS
+    stored_first = ensure_instrument(session, first, "yfinance", EXCHANGES, NOW)
+    stored_second = ensure_instrument(session, second, "yfinance", EXCHANGES, NOW)
+    session.commit()
+    before = identities(session)
+
+    for described, expected in (
+        (first, stored_first),
+        (second, stored_second),
+        (first, stored_first),
+    ):
+        assert instrument_to_join(session, described, "yfinance", EXCHANGES) is expected
+        assert ensure_instrument(session, described, "yfinance", EXCHANGES, NOW) is expected
+    session.commit()
+
+    assert identities(session) == before
+    assert count(session, Instrument) == 2
+
+
+def test_another_symbol_in_the_same_currency_joins_the_stored_instrument(session: Session) -> None:
+    pounds = ensure_instrument(session, POUNDS, "yfinance", EXCHANGES, NOW)
+    session.commit()
+    # Made up: the order book quoting the same share in pence under its second suffix.
+    same_money = info("VOD.IL", currency="GBP", code="IOB", scale=100)
+
+    assert instrument_to_join(session, same_money, "yfinance", EXCHANGES) is pounds
+    assert ensure_instrument(session, same_money, "yfinance", EXCHANGES, NOW) is pounds
+    session.commit()
+
+    # Joined, not linked: the second symbol is attached only on purpose.
+    assert identities(session) == [("XLON:VOD", "XLON", "VOD", "GBP", 100, "VOD.L")]
+
+
+def test_nothing_is_stored_when_the_providers_own_symbol_is_taken_as_well(
+    session: Session,
+) -> None:
+    ensure_instrument(session, POUNDS, "yfinance", EXCHANGES, NOW)
+    squatter = ensure_instrument(session, info("VOD.IL"), "yfinance", EXCHANGES_WITHOUT_LONDON, NOW)
+    link_symbol(session, squatter, "yfinance", "ELSEWHERE")
+    session.commit()
+    assert squatter.canonical_id == "YFINANCE:VOD.IL"
+
+    with pytest.raises(CanonicalTaken) as raised:
+        ensure_instrument(session, DOLLARS, "yfinance", EXCHANGES, NOW)
+
+    assert raised.value.instrument_id == squatter.id
+    session.commit()
+    assert count(session, Instrument) == 2
 
 
 def test_scale_of_a_thousand_is_storable(session: Session) -> None:
@@ -465,15 +581,59 @@ async def test_repair_uses_the_symbol_of_whichever_provider_stored_the_row(
     session_factory: sessionmaker[Session],
 ) -> None:
     with session_factory.begin() as session:
-        plan_1_row(session, 1, "DEMO.A", name="Made-up Company A", provider="fake")
-    described = info("DEMO.A", currency="EUR", name="Made-up Company A")
+        plan_1_row(session, 1, "DEMO-USD", name="Made-up Coin", provider="fake")
+        session.get_one(Instrument, 1).kind = "crypto"
+    described = info("DEMO-USD", kind="crypto", base="DEMO", name="Made-up Coin")
     describe = Describer(described)
 
     assert await repair_identities(session_factory, describe, EXCHANGES) == RepairResult(
         repaired=1, failed=0
     )
-    assert describe.calls == [("fake", "DEMO.A")]
-    assert stored(session_factory)[0][1:4] == (None, "DEMO.A", "FAKE:DEMO.A")
+    assert describe.calls == [("fake", "DEMO-USD")]
+    assert stored(session_factory)[0][1:4] == (None, "DEMO-USD", "CRYPTO:DEMO-USD")
+
+
+@pytest.mark.parametrize("kind", ["share", "etf"])
+async def test_repair_leaves_what_the_table_cannot_place_for_a_later_start(
+    session_factory: sessionmaker[Session], kind: InstrumentKind
+) -> None:
+    with session_factory.begin() as session:
+        plan_1_row(session, 1, "AAPL", name="MADE-UP INC")
+        session.get_one(Instrument, 1).kind = kind
+    before = stored(session_factory)
+    # No exchange code and no suffix: the table cannot say which exchange.
+    unplaced = Describer(info("AAPL", kind=kind))
+
+    for _ in range(2):
+        assert await repair_identities(session_factory, unplaced, EXCHANGES) == RepairResult(
+            repaired=0, failed=1
+        )
+        assert stored(session_factory) == before
+    # It was looked at again the second time, not written off.
+    assert unplaced.calls == [("yfinance", "AAPL")] * 2
+
+    placed = Describer(info("AAPL", kind=kind, code="NMS"))
+    assert await repair_identities(session_factory, placed, EXCHANGES) == RepairResult(
+        repaired=1, failed=0
+    )
+    assert stored(session_factory)[0][1:4] == ("XNAS", "AAPL", "XNAS:AAPL")
+
+
+async def test_repairing_everything_keeps_the_id_a_typed_symbol_was_stored_under(
+    session_factory: sessionmaker[Session],
+) -> None:
+    unplaced = info("ABC.QQ", code="???")
+    with session_factory.begin() as session:
+        ensure_instrument(session, unplaced, "yfinance", EXCHANGES, NOW)
+    before = stored(session_factory)
+    assert before[0][3] == "YFINANCE:ABC.QQ"
+
+    result = await repair_identities(
+        session_factory, Describer(unplaced), EXCHANGES, everything=True
+    )
+
+    assert result == RepairResult(repaired=0, failed=1)
+    assert stored(session_factory) == before
 
 
 async def test_repair_counts_an_instrument_without_any_symbol_as_failed(

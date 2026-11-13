@@ -127,12 +127,67 @@ def create_instrument(
     written nothing, when the canonical id belongs to an instrument stored under
     another symbol. The two are never joined here: equal tickers can be a
     coincidence (two coins can share one), so a second symbol is attached to an
-    instrument only on purpose, with ``link_symbol``.
+    instrument only on purpose, with ``link_symbol``. ``ensure_instrument`` is
+    the one to call for a symbol somebody typed.
     """
     stored = instrument_for_symbol(session, provider_id, info.symbol)
     if stored is not None:
         return stored
-    identity = resolve_identity(info, provider_id, exchanges)
+    return _insert(session, info, provider_id, resolve_identity(info, provider_id, exchanges), now)
+
+
+def instrument_to_join(
+    session: Session, info: SymbolInfo, provider_id: str, exchanges: ExchangeTable
+) -> Instrument | None:
+    """The stored instrument that what ``provider_id`` described as ``info`` belongs to.
+
+    That is the instrument stored under the symbol; or one stored under another
+    symbol that has the same canonical id and is quoted in the same currency.
+    None when the description needs an instrument of its own.
+
+    The currency decides, because a target price means nothing in another one:
+    one share can trade on one exchange in two currencies, under two symbols.
+    """
+    stored = instrument_for_symbol(session, provider_id, info.symbol)
+    if stored is not None:
+        return stored
+    canonical_id = resolve_identity(info, provider_id, exchanges).canonical_id
+    holder = find_instrument(session, canonical_id)
+    if holder is not None and holder.quote_currency == info.currency:
+        return holder
+    return None
+
+
+def ensure_instrument(
+    session: Session,
+    info: SymbolInfo,
+    provider_id: str,
+    exchanges: ExchangeTable,
+    now: datetime,
+) -> Instrument:
+    """The instrument for what ``provider_id`` described as ``info``, stored now if need be.
+
+    The caller holds the write lock and commits. Returns the instrument
+    ``instrument_to_join`` names when there is one. Otherwise stores a new one:
+    under its canonical id or, when an instrument quoted in another currency
+    has that id, as a listing of its own under the provider's own symbol, the
+    way a symbol the exchange table cannot place is stored.
+
+    Raises ``CanonicalTaken``, having written nothing, only if that last id is
+    taken as well.
+    """
+    joined = instrument_to_join(session, info, provider_id, exchanges)
+    if joined is not None:
+        return joined
+    try:
+        return create_instrument(session, info, provider_id, exchanges, now)
+    except CanonicalTaken:
+        return _insert(session, info, provider_id, _own_symbol(info, provider_id), now)
+
+
+def _insert(
+    session: Session, info: SymbolInfo, provider_id: str, identity: Identity, now: datetime
+) -> Instrument:
     holder = find_instrument(session, identity.canonical_id)
     if holder is not None:
         raise CanonicalTaken(identity.canonical_id, holder.id)
@@ -212,10 +267,16 @@ async def repair_identities(
     instrument is its own transaction, and only what identifies it is written:
     its alerts, currency and symbols stay as they are.
 
-    Left exactly as it was, and counted as failed: an instrument whose
-    description is not to be had (any ``ProviderError``), so a later call can
-    finish the job; and one whose canonical id another instrument already has,
-    which is logged. When nothing lacks an identity this costs one query.
+    Left exactly as it was, and counted as failed, so that a later call can
+    finish the job:
+
+    - an instrument whose description is not to be had (any ``ProviderError``);
+    - a share or an ETF the exchange table cannot place. The provider's own
+      symbol is good enough for a symbol somebody types today, but stored here
+      it would never be looked at again, and the table gets better;
+    - one whose canonical id another instrument already has, which is logged.
+
+    When nothing lacks an identity this costs one query.
     """
     pending = await asyncio.to_thread(_unresolved, session_factory, everything)
     repaired = 0
@@ -283,6 +344,9 @@ def _store_identity(
         row = session.get(InstrumentSymbol, (instrument_id, provider_id))
         if instrument is None or row is None or row.symbol != symbol:
             # Deleted or linked anew while its description was being fetched.
+            return False
+        if identity.mic is None and instrument.kind not in PSEUDO_VENUES:
+            # It has an exchange, and the table cannot say which: wait for a table that can.
             return False
         holder = find_instrument(session, identity.canonical_id)
         if holder is not None and holder.id != instrument.id:

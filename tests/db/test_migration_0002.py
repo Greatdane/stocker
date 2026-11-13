@@ -13,10 +13,11 @@ import pytest
 from alembic import command
 from alembic.config import Config
 from sqlalchemy import Engine, inspect, text
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 from test_models import _schema as schema
 
 from stocker.config import Settings
+from stocker.db import session as session_module
 from stocker.db.session import (
     MIGRATIONS_DIR,
     MigrationError,
@@ -227,6 +228,85 @@ def test_a_reference_to_a_missing_row_stops_the_migration(plan_1: Engine) -> Non
     assert version(plan_1) == "0001"
     assert table_sql(plan_1) == before
     assert rows(plan_1, "instruments") == [INSTRUMENT]
+
+
+def dangle(engine: Engine) -> None:
+    """Leave a symbol that refers to no instrument, as only an outside tool can."""
+    with engine.connect() as connection:
+        connection.exec_driver_sql("PRAGMA foreign_keys=OFF")
+        connection.exec_driver_sql(
+            "INSERT INTO instrument_symbols (instrument_id, provider, symbol)"
+            " VALUES (99, 'yfinance', 'ZZZT')"
+        )
+        connection.commit()
+        connection.exec_driver_sql("PRAGMA foreign_keys=ON")
+
+
+def test_an_upgrade_from_0002_also_refuses_a_reference_to_a_missing_row(plan_1: Engine) -> None:
+    run_migrations(plan_1, REVISION)
+    dangle(plan_1)
+    before = table_sql(plan_1)
+
+    # The revisions after 0002 rebuild nothing, and the check runs all the same.
+    with pytest.raises(MigrationError, match="instrument_symbols"):
+        run_migrations(plan_1)
+
+    assert version(plan_1) == "0002"
+    assert table_sql(plan_1) == before
+
+
+def test_a_database_that_needs_no_change_is_not_checked_or_written(
+    plan_1: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run_migrations(plan_1)
+    head = version(plan_1)
+    dangle(plan_1)
+
+    def no_schema_change(_engine: Engine) -> None:
+        raise AssertionError("nothing is pending, so nothing may be opened for change")
+
+    monkeypatch.setattr("stocker.db.session.schema_change", no_schema_change)
+    run_migrations(plan_1)
+    run_migrations(plan_1, head)
+
+    assert version(plan_1) == head
+    assert len(broken_references(plan_1)) == 1
+
+
+def test_a_database_that_needs_no_change_is_opened_while_another_process_writes(
+    plan_1: Engine,
+) -> None:
+    run_migrations(plan_1)
+    with plan_1.connect() as writer:
+        # Another Stocker in the middle of a write: it holds the one write lock.
+        writer.exec_driver_sql("BEGIN IMMEDIATE")
+        writer.exec_driver_sql("UPDATE alerts SET note = 'being written'")
+        run_migrations(plan_1)
+        # What taking the write lock would have met.
+        with plan_1.connect() as second, pytest.raises(OperationalError, match="locked"):
+            second.exec_driver_sql("PRAGMA busy_timeout = 0")
+            second.exec_driver_sql("BEGIN IMMEDIATE")
+        writer.rollback()
+
+
+def test_a_pending_upgrade_is_all_that_opens_the_database_for_change(
+    plan_1: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    opened: list[str] = []
+    real = session_module.schema_change
+
+    def counting(engine: Engine) -> Any:
+        opened.append(version(engine))
+        return real(engine)
+
+    monkeypatch.setattr("stocker.db.session.schema_change", counting)
+    run_migrations(plan_1, "0001")
+    run_migrations(plan_1, REVISION)
+    run_migrations(plan_1, REVISION)
+    run_migrations(plan_1)
+    run_migrations(plan_1)
+
+    assert opened == ["0001", "0002"]
 
 
 def test_downgrade_to_0001_keeps_rows_and_their_alerts(

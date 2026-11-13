@@ -12,7 +12,7 @@ from stocker.clock import SystemClock
 from stocker.config import Settings
 from stocker.db.models import Alert, Instrument, InstrumentSymbol, NotificationLog
 from stocker.domain.errors import ProviderUnavailable
-from stocker.domain.types import SymbolInfo
+from stocker.domain.types import InstrumentKind, SymbolInfo
 from stocker.main import create_app
 from stocker.providers.fake import FakeProvider
 from stocker.scheduler.runner import (
@@ -241,12 +241,12 @@ async def test_scheduled_job_logs_a_summary_and_each_lasting_failure_once(
     assert "GONE.L" in warnings[0] and "SymbolNotSupported" in warnings[0]
 
 
-def _plan_1_instrument(app: FastAPI, symbol: str) -> None:
+def _plan_1_instrument(app: FastAPI, symbol: str, kind: InstrumentKind = "share") -> None:
     """An instrument as Plan 1 stored it, with an alert that the price 10 fires."""
     now = datetime.now(UTC)
     with app.state.session_factory.begin() as session:
         instrument = Instrument(
-            kind="share",
+            kind=kind,
             ticker=symbol,
             name="MADE-UP CO",
             quote_currency="EUR",
@@ -268,11 +268,11 @@ def _plan_1_instrument(app: FastAPI, symbol: str) -> None:
         )
 
 
-def _described(symbol: str) -> SymbolInfo:
+def _described(symbol: str, kind: InstrumentKind = "share") -> SymbolInfo:
     return SymbolInfo(
         symbol=symbol,
         name="Made-up Company",
-        kind="share",
+        kind=kind,
         currency="EUR",
         unit_scale=1,
         exchange_code="GER",
@@ -284,10 +284,11 @@ def _described(symbol: str) -> SymbolInfo:
 async def test_repair_job_gives_plan_1_instruments_their_identity(
     app: FastAPI, enabled: Settings, caplog: pytest.LogCaptureFixture
 ) -> None:
-    _plan_1_instrument(app, "ZZZT.DE")
+    # A coin: the exchange table knows no exchange for the fake provider's shares.
+    _plan_1_instrument(app, "ZZZ-EUR", "crypto")
     clock = SystemClock()
     provider = FakeProvider(clock)
-    provider.set_info("ZZZT.DE", _described("ZZZT.DE"))
+    provider.set_info("ZZZ-EUR", _described("ZZZ-EUR", "crypto"))
     scheduler = start_scheduler(app.state, enabled, provider, clock)
     try:
         with caplog.at_level(logging.INFO, logger="stocker.scheduler.runner"):
@@ -299,11 +300,11 @@ async def test_repair_job_gives_plan_1_instruments_their_identity(
     with app.state.session_factory() as session:
         instrument = session.scalars(select(Instrument)).one()
         symbol = session.scalars(select(InstrumentSymbol)).one()
-    assert (instrument.canonical_id, instrument.name) == ("FAKE:ZZZT.DE", "Made-up Company")
-    assert (symbol.symbol, symbol.exchange_code) == ("ZZZT.DE", "GER")
+    assert (instrument.canonical_id, instrument.name) == ("CRYPTO:ZZZ-EUR", "Made-up Company")
+    assert (symbol.symbol, symbol.exchange_code) == ("ZZZ-EUR", "GER")
     # The second run had nothing to do: it asked nothing and said nothing.
     assert [call for call in provider.calls if call[0] == "describe"] == [
-        ("describe", ("ZZZT.DE",))
+        ("describe", ("ZZZ-EUR",))
     ]
     assert [r.getMessage() for r in caplog.records] == [
         "Instrument identities: 1 resolved, 0 left for the next start"

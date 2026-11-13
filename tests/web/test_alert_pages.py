@@ -143,6 +143,50 @@ async def test_a_symbol_with_the_identity_of_a_stored_instrument_joins_it(
         assert session.scalars(select(InstrumentSymbol.symbol)).all() == ["VOW3.XX"]
 
 
+async def test_a_joined_instrument_is_checked_at_its_own_price(
+    client: AsyncClient, vow: FakeProvider, db: sessionmaker[Session]
+) -> None:
+    await client.post("/alerts", data={"symbol": "VOW3.DE", "direction": "rises_to", "price": "90"})
+    with db.begin() as session:
+        # As if the instrument had been stored under another of the provider's symbols.
+        session.get_one(InstrumentSymbol, (1, "fake")).symbol = "VOW3.XX"
+    # The stored symbol is what the alert will be checked by, and it trades higher.
+    vow.set_quote("VOW3.XX", Decimal("80"), "EUR")
+    form = {"symbol": "VOW3.DE", "direction": "rises_to", "price": "75"}
+
+    r = await client.post("/alerts", data=form)
+
+    # 69.36, the typed symbol's price, would not have asked.
+    assert r.status_code == 200
+    assert "VOW3.DE is already at €80.00, so this alert would fire straight away." in unescape(
+        r.text
+    )
+    assert len(stored_alerts(db)) == 1
+
+    r = await client.post("/alerts", data=form | {"confirm_met": "1"})
+    assert r.status_code == 303
+    assert [a.instrument_id for a in stored_alerts(db)] == [1, 1]
+    with db() as session:
+        assert len(session.scalars(select(Instrument)).all()) == 1
+
+
+async def test_a_price_in_another_currency_than_the_joined_instrument_saves_nothing(
+    client: AsyncClient, vow: FakeProvider, db: sessionmaker[Session]
+) -> None:
+    await client.post("/alerts", data={"symbol": "VOW3.DE", "direction": "rises_to", "price": "90"})
+    with db.begin() as session:
+        session.get_one(InstrumentSymbol, (1, "fake")).symbol = "VOW3.XX"
+    vow.set_quote("VOW3.XX", Decimal("80"), "USD")
+
+    r = await client.post(
+        "/alerts", data={"symbol": "VOW3.DE", "direction": "rises_to", "price": "75"}
+    )
+
+    assert r.status_code == 422
+    assert "came in USD, not in EUR" in unescape(r.text)
+    assert len(stored_alerts(db)) == 1
+
+
 async def test_htmx_create_returns_only_the_panel(client: AsyncClient, vow: FakeProvider) -> None:
     r = await client.post(
         "/alerts",
