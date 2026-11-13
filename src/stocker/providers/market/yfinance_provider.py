@@ -21,6 +21,8 @@ from stocker.domain.errors import (
 )
 from stocker.domain.minor_units import is_currency, to_major
 from stocker.domain.types import InstrumentKind, Quote, QuoteBatch, QuoteRequest, SymbolInfo
+from stocker.providers.ratelimit import Limits
+from stocker.providers.registry import ProviderSpec
 
 if TYPE_CHECKING:
     from stocker.providers.base import MarketDataProvider
@@ -267,6 +269,23 @@ class YFinanceProvider:
             source=self.id,
         )
 
+
+SPEC = ProviderSpec(
+    id=YFinanceProvider.id,
+    display_name=YFinanceProvider.display_name,
+    requires_api_key=YFinanceProvider.requires_api_key,
+    capabilities=frozenset({"quote", "describe"}),
+    factory=lambda context: YFinanceProvider(context.clock),
+    # Yahoo publishes no limit. These are kept low on purpose: the access is unofficial.
+    limits=Limits(per_minute=30, burst=10),
+    terms_url="https://legal.yahoo.com/us/en/yahoo/terms/otos/index.html",
+    pseudo_formats={
+        "INDEX": "^{ticker}",
+        "FX": "{ticker}=X",
+        "CRYPTO": "{ticker}",
+        "FUND": "{ticker}",
+    },
+)
 
 if TYPE_CHECKING:
     from stocker.clock import SystemClock

@@ -18,6 +18,7 @@ dependencies = [
     "yfinance",
     "babel",
     "cryptography",
+    "httpx",
 ]
 
 [project.scripts]
@@ -27,7 +28,6 @@ stocker = "stocker.cli:main"
 dev = [
     "pytest",
     "pytest-asyncio",
-    "httpx",
     "time-machine",
     "ruff",
     "mypy",

@@ -141,6 +141,10 @@ STOCKER_SECRET_KEY=a long passphrase of your own
 With plain Docker, pass each one with `-e`, for example
 `-e STOCKER_ALLOWED_HOSTS=stocks.example.net`.
 
+A data source that needs an API key can be given it in a variable named
+`STOCKER_<SOURCE>_API_KEY`, with the source's name in capital letters; a key
+you save in stocker itself is used instead of the one in the variable.
+
 ### `STOCKER_SECRET_KEY`
 
 A notification address often contains a password or a private token. When

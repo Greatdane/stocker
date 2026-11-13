@@ -7,7 +7,7 @@ answer only what they were told to.
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
-from typing import TYPE_CHECKING, ClassVar
+from typing import TYPE_CHECKING, ClassVar, get_args
 
 from stocker.clock import Clock
 from stocker.domain.errors import DeliveryError, ProviderError, SymbolNotSupported
@@ -15,6 +15,7 @@ from stocker.domain.minor_units import to_major
 from stocker.domain.types import (
     Bar,
     BarSeries,
+    Capability,
     Dividend,
     FxRate,
     InstrumentKind,
@@ -26,6 +27,8 @@ from stocker.domain.types import (
     Split,
     SymbolInfo,
 )
+from stocker.providers.ratelimit import Limits
+from stocker.providers.registry import ProviderSpec
 
 if TYPE_CHECKING:
     from stocker.providers.base import (
@@ -376,6 +379,30 @@ class FakeProvider:
 
 def _search_key(query: str) -> str:
     return query.strip().casefold()
+
+
+# More than any test or demonstration asks for: the fake is never the one to hold back.
+FAKE_LIMITS = Limits(per_minute=60_000, burst=10_000)
+
+
+def fake_spec(fake: FakeProvider) -> ProviderSpec:
+    """The spec under which ``fake`` is registered: it can do everything, and is handed
+    out as it is, so what a test told it is what is served."""
+    return ProviderSpec(
+        id=fake.id,
+        display_name=fake.display_name,
+        requires_api_key=fake.requires_api_key,
+        capabilities=frozenset(get_args(Capability)),
+        factory=lambda _context: fake,
+        limits=FAKE_LIMITS,
+        # Every symbol is written just as the fake was told it.
+        pseudo_formats={
+            "CRYPTO": "{ticker}",
+            "FX": "{ticker}",
+            "INDEX": "{ticker}",
+            "FUND": "{ticker}",
+        },
+    )
 
 
 class FakeNotifier:
