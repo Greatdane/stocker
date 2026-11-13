@@ -1,0 +1,17 @@
+# Only what the image is built from goes to Docker; everything else stays out.
+# That keeps out .git, data/, .venv/, bin/, docs/, tests/, .superpowers/,
+# .playwright-mcp/, .claude/, .env files and anything added later.
+*
+
+!pyproject.toml
+!uv.lock
+!LICENSE
+!THIRD_PARTY_LICENSES
+!scripts/fetch_tailwind.sh
+!src/
+
+# The stylesheet is built inside the image, never taken from this machine.
+src/stocker/web/static/css/app.css
+**/__pycache__
+**/*.pyc
+**/*.mo

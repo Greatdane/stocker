@@ -1,0 +1,86 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    name: Lint, types and tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: "0.9.13"
+      - run: uv sync --frozen
+      - run: uv run ruff check
+      - run: uv run ruff format --check
+      - run: uv run mypy
+      - run: uv run pytest
+      - name: Check that every translatable string can be extracted
+        run: uv run pybabel extract -F babel.cfg -o "$RUNNER_TEMP/messages.pot" src
+
+  secrets:
+    name: Scan for secrets
+    runs-on: ubuntu-24.04
+    env:
+      # The same release as .pre-commit-config.yaml. The sha256 is the one for
+      # gitleaks_<version>_linux_x64.tar.gz in the release's checksums file.
+      GITLEAKS_VERSION: "8.30.1"
+      GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # The whole history, so that every commit is scanned.
+          fetch-depth: 0
+      - name: Download gitleaks and check it against its pinned sha256
+        run: |
+          archive="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl --fail --silent --show-error --location --output "$RUNNER_TEMP/$archive" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/$archive"
+          echo "${GITLEAKS_SHA256}  $RUNNER_TEMP/$archive" | sha256sum --check --strict
+          tar --extract --gzip --file "$RUNNER_TEMP/$archive" --directory "$RUNNER_TEMP" gitleaks
+      - run: '"$RUNNER_TEMP/gitleaks" git --no-banner --redact .'
+
+  image:
+    name: Build and start the image (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: amd64
+            runner: ubuntu-24.04
+          - platform: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: docker build -t stocker:ci .
+      - name: Start it and wait for it to report healthy
+        run: |
+          # Made-up prices: this run must not depend on a market data provider.
+          docker run --detach --name stocker-ci -e STOCKER_PROVIDER=fake \
+            -p 127.0.0.1:8080:8080 stocker:ci
+          for _ in $(seq 1 30); do
+            if curl --fail --silent http://127.0.0.1:8080/healthz; then
+              break
+            fi
+            sleep 2
+          done
+          test "$(curl --fail --silent http://127.0.0.1:8080/healthz)" = '{"status":"ok"}'
+          curl --fail --silent --output /dev/null http://127.0.0.1:8080/
+          curl --fail --silent --output /dev/null http://127.0.0.1:8080/static/css/app.css
+      - name: Check that it does not run as root
+        run: test "$(docker exec stocker-ci id -u)" = "1000"
+      - name: Show the log if anything failed
+        if: failure()
+        run: docker logs stocker-ci

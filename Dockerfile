@@ -1,0 +1,71 @@
+# Builds the stocker image: `docker build -t stocker:dev .`
+#
+# Works on amd64 and arm64. The base is Debian because the pinned Tailwind
+# program is built for glibc. The base image and uv are pinned by digest; the
+# digests are those of the multi-platform indexes, looked up on 2026-11-13.
+
+ARG PYTHON_IMAGE=python:3.12-slim@sha256:5e2bdb1b0d542d5039cffb8181c65930093949194a65c365dfb1b0fe13a4fa5b
+ARG UV_IMAGE=ghcr.io/astral-sh/uv:0.9.13@sha256:f07d1bf7b1fb4b983eed2b31320e25a2a76625bdf83d5ff0208fe105d4d8d2f5
+
+FROM ${UV_IMAGE} AS uv
+
+FROM ${PYTHON_IMAGE} AS build
+
+# curl is needed by scripts/fetch_tailwind.sh, and only in this stage.
+RUN apt-get update \
+    && apt-get install --yes --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=uv /uv /usr/local/bin/uv
+
+# Use the image's own Python, and copy packages in so the virtualenv stands alone.
+ENV UV_PYTHON_DOWNLOADS=never \
+    UV_LINK_MODE=copy \
+    UV_COMPILE_BYTECODE=1 \
+    UV_NO_CACHE=1
+
+WORKDIR /app
+
+# The dependencies first, so that a change to the source does not reinstall them.
+COPY pyproject.toml uv.lock ./
+RUN uv sync --frozen --no-dev --no-install-project
+
+# The Tailwind program for this machine's processor, checked against its pinned sha256.
+COPY scripts/fetch_tailwind.sh scripts/fetch_tailwind.sh
+RUN scripts/fetch_tailwind.sh
+
+# The stylesheet is not in the repository: build it, then install stocker with it inside.
+COPY LICENSE ./
+COPY src/ src/
+RUN bin/tailwindcss -i src/stocker/web/static/css/input.css \
+        -o src/stocker/web/static/css/app.css --minify \
+    && test -s src/stocker/web/static/css/app.css
+RUN uv sync --frozen --no-dev --no-editable
+
+
+FROM ${PYTHON_IMAGE}
+
+RUN groupadd --gid 1000 stocker \
+    && useradd --uid 1000 --gid 1000 --create-home --shell /usr/sbin/nologin stocker \
+    && mkdir /data \
+    && chown stocker:stocker /data
+
+# The virtualenv holds every dependency and stocker itself, with its pages,
+# stylesheet and database migrations.
+COPY --from=build /app/.venv /app/.venv
+COPY LICENSE THIRD_PARTY_LICENSES /app/
+
+ENV PATH="/app/.venv/bin:${PATH}" \
+    PYTHONUNBUFFERED=1 \
+    STOCKER_DATA_DIR=/data
+
+WORKDIR /app
+# By number, so that a runtime can check the user is not root.
+USER 1000:1000
+VOLUME /data
+EXPOSE 8080
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
+    CMD ["python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=3)"]
+
+CMD ["stocker", "serve"]

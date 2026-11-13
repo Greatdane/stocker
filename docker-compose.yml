@@ -1,0 +1,27 @@
+# Runs stocker from an image built on this machine:
+#
+#   docker compose up -d --build
+#
+# stocker has no login. Run it only on a home network or behind a VPN, and
+# never make this port reachable from the internet.
+
+services:
+  stocker:
+    build: .
+    image: stocker:dev
+    restart: unless-stopped
+    ports:
+      # Home server: other devices on your network can open it.
+      - "8080:8080"
+      # Single machine: only this computer can open it. To use this one,
+      # remove the line above and uncomment the line below.
+      # - "127.0.0.1:8080:8080"
+    volumes:
+      # The database lives here. On Linux the directory must belong to user
+      # 1000, which stocker runs as: mkdir -p data && sudo chown 1000:1000 data
+      - ./data:/data
+    environment:
+      # Set these in a file named .env beside this one, or in your shell.
+      # Both may be left unset. The README explains each setting.
+      STOCKER_ALLOWED_HOSTS: ${STOCKER_ALLOWED_HOSTS:-}
+      STOCKER_SECRET_KEY: ${STOCKER_SECRET_KEY:-}
