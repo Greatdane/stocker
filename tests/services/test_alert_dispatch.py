@@ -119,7 +119,7 @@ def test_record_fire_marks_alert_and_writes_in_app_entry(session: Session, alert
     assert "at or above your target of €76.00" in entry.body
     assert entry.body == (
         "VOW3 rose to €76.40, at or above your target of €76.00. "
-        "Price from Yahoo at 4 Mar 2026, 11:58:00."
+        "Price from Yahoo at 4 Mar 2026, 11:58 UTC."
     )
 
 
@@ -138,7 +138,7 @@ def test_falls_to_body(session: Session, instrument: Instrument) -> None:
     assert entry.title == "Volkswagen AG reached €61.50"
     assert entry.body == (
         "VOW3 fell to €61.50, at or below your target of €62.00. "
-        "Price from Yahoo at 4 Mar 2026, 11:58:00."
+        "Price from Yahoo at 4 Mar 2026, 11:58 UTC."
     )
 
 
@@ -146,13 +146,13 @@ def test_note_is_appended_as_a_second_line(session: Session, instrument: Instrum
     alert = add_alert(session, instrument, note="Sell half")
     entry = record_fire(session, fire_for(alert), NOW, LOCALE, source_name="Yahoo")
     first, second = entry.body.split("\n")
-    assert first.endswith("Price from Yahoo at 4 Mar 2026, 11:58:00.")
+    assert first.endswith("Price from Yahoo at 4 Mar 2026, 11:58 UTC.")
     assert second == "Sell half"
 
 
 def test_times_are_shown_in_the_given_time_zone(session: Session, alert: Alert) -> None:
     entry = record_fire(session, fire_for(alert), NOW, LOCALE, "Europe/Berlin", source_name="Yahoo")
-    assert "at 4 Mar 2026, 12:58:00." in entry.body
+    assert "at 4 Mar 2026, 12:58 CET." in entry.body
 
 
 def test_message_follows_the_locale(session: Session, alert: Alert) -> None:

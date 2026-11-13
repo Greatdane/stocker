@@ -46,6 +46,9 @@ async def test_bell_counts_unread_and_read_clears_it(
     assert "<html" not in bell
     assert 'data-unread="1"' in bell
     assert "Volkswagen AG reached €76.40" in bell
+    # Both the time the price was quoted at and the time of the entry name their zone.
+    assert "Price from Fake at 2 Jan 2026, 15:00 UTC." in bell
+    assert '<div class="bell-when">2 Jan 2026, 15:00 UTC</div>' in bell
 
     r = await client.post("/notifications/read", headers=HTMX)
     assert r.status_code == 200

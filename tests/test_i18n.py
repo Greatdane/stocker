@@ -67,9 +67,21 @@ def test_percent() -> None:
 
 def test_when_follows_locale_and_timezone() -> None:
     moment = datetime(2026, 11, 13, 14, 5, tzinfo=UTC)
-    assert format_when(moment, "en_GB", "UTC") == "13 Nov 2026, 14:05:00"
-    assert format_when(moment, "en_GB", "Europe/Berlin") == "13 Nov 2026, 15:05:00"
-    assert format_when(moment, "en_US", "UTC") == f"Nov 13, 2026, 2:05:00{NARROW_NBSP}PM"
+    assert format_when(moment, "en_GB", "UTC") == "13 Nov 2026, 14:05 UTC"
+    assert format_when(moment, "en_GB", "Europe/Berlin") == "13 Nov 2026, 15:05 CET"
+    assert format_when(moment, "en_US", "UTC") == f"Nov 13, 2026, 2:05{NARROW_NBSP}PM UTC"
+    assert format_when(moment, "de_DE", "UTC") == "13.11.2026, 14:05 UTC"
+
+
+def test_when_always_names_the_zone_and_never_shows_seconds() -> None:
+    moment = datetime(2026, 11, 13, 14, 5, 59, tzinfo=UTC)
+    assert format_when(moment, "en_GB", "America/New_York") == (
+        "13 Nov 2026, 09:05 Eastern Standard Time"
+    )
+    assert format_when(moment, "de_DE", "America/New_York") == "13.11.2026, 09:05 -0500"
+    # The date is the one in the zone asked for, not the one in UTC.
+    late = datetime(2026, 11, 13, 23, 30, tzinfo=UTC)
+    assert format_when(late, "en_GB", "Europe/Berlin") == "14 Nov 2026, 00:30 CET"
 
 
 @pytest.mark.parametrize(
@@ -96,6 +108,66 @@ def test_parse_price_refuses(text: str) -> None:
 def test_parse_price_refuses_other_non_prices(text: str) -> None:
     with pytest.raises(PriceError):
         parse_price(text, "en_GB")
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "1" + "0" * 12,  # 13 integer digits
+        "9" * 35,
+        "0." + "0" * 18 + "1",  # 19 decimal places
+        "76." + "5" * 19,
+        "1," + "000," * 4 + "000",
+    ],
+)
+def test_parse_price_refuses_a_number_too_long_to_be_a_price(text: str) -> None:
+    with pytest.raises(PriceError) as caught:
+        parse_price(text, "en_GB")
+    assert caught.value.message == "Enter a price above zero, like 76.50."
+
+
+def test_parse_price_accepts_the_longest_prices() -> None:
+    assert parse_price("9" * 12, "en_GB") == Decimal("9" * 12)
+    assert parse_price("0." + "0" * 17 + "1", "en_GB") == Decimal("1E-18")
+    assert parse_price("9" * 12 + "." + "9" * 18, "en_GB") == Decimal("9" * 12 + "." + "9" * 18)
+
+
+HUGE = [
+    Decimal("9" * 35),
+    Decimal("-" + "9" * 60 + ".5"),
+    Decimal("1E+40"),
+    Decimal("1." + "3" * 40),
+    Decimal("1E-40"),
+    Decimal("0E-50"),
+]
+
+
+@pytest.mark.parametrize("value", HUGE)
+def test_formatting_never_fails_on_a_finite_number(value: Decimal) -> None:
+    for locale in ("en_GB", "de_DE"):
+        assert format_money(value, "EUR", locale)
+        assert format_number(value, locale)
+        assert format_percent(value, locale)
+
+
+def test_formatting_a_huge_number_keeps_its_digits() -> None:
+    assert (
+        format_money(Decimal("9" * 35), "EUR", "en_GB")
+        == "€" + ",".join(["99"] + ["999"] * 11) + ".00"
+    )
+    assert format_number(Decimal("1E+30"), "en_GB") == "1" + ",000" * 10
+    assert format_percent(Decimal("1E+30"), "en_GB") == "1" + ",000" * 10 + "%"
+
+
+@pytest.mark.parametrize("value", [Decimal("NaN"), Decimal("Infinity"), Decimal("-Infinity")])
+def test_formatting_refuses_a_number_that_is_not_finite(value: Decimal) -> None:
+    for format_it in (
+        lambda: format_money(value, "EUR", "en_GB"),
+        lambda: format_number(value, "en_GB"),
+        lambda: format_percent(value, "en_GB"),
+    ):
+        with pytest.raises(ValueError, match="finite"):
+            format_it()
 
 
 def test_parse_price_follows_locale() -> None:
@@ -143,7 +215,7 @@ def test_template_filters_use_the_configured_locale() -> None:
     assert env.from_string("{{ value | percent }}").render(value=Decimal("9.6")) == f"9,6{NBSP}%"
     assert (
         env.from_string("{{ moment | when('Europe/Berlin') }}").render(moment=moment)
-        == "13.11.2026, 15:05:00"
+        == "13.11.2026, 15:05 MEZ"
     )
 
 

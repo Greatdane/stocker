@@ -14,7 +14,7 @@ from starlette.datastructures import State
 from stocker.clock import Clock
 from stocker.config import Settings
 from stocker.providers.base import MarketDataProvider
-from stocker.scheduler.jobs import check_alerts_once
+from stocker.scheduler.jobs import FailureLog, check_alerts_once
 
 logger = logging.getLogger(__name__)
 
@@ -67,9 +67,19 @@ def start_scheduler(
     lock = SchedulerLock(settings.data_dir)
     lock.acquire()
 
+    # Lives as long as the scheduled job, so a failure that lasts is logged once, not every run.
+    failure_log = FailureLog()
+
     async def check_alerts() -> None:
-        result = await check_alerts_once(app_state.session_factory, provider, settings, clock)
-        logger.debug("Alert check: %s", result)
+        result = await check_alerts_once(
+            app_state.session_factory, provider, settings, clock, failure_log=failure_log
+        )
+        logger.info(
+            "Alert check: %d checked, %d fired, %d could not be checked",
+            result.checked,
+            result.fired,
+            result.failures,
+        )
 
     try:
         scheduler = AsyncIOScheduler(timezone=UTC)

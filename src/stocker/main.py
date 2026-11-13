@@ -1,8 +1,8 @@
 """The FastAPI application factory."""
 
 import logging
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Iterator
+from contextlib import asynccontextmanager, contextmanager
 
 from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
@@ -19,39 +19,62 @@ from stocker.web.security import HostOriginMiddleware
 
 logger = logging.getLogger(__name__)
 
+LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s: %(message)s"
+
+
+@contextmanager
+def stocker_logging() -> Iterator[None]:
+    """Write what ``stocker.*`` logs at INFO and above to stderr, with the time, while inside.
+
+    Only the ``stocker`` logger is touched. Its records still travel on to the
+    root logger, so whatever else listens there keeps hearing them.
+    """
+    log = logging.getLogger("stocker")
+    handler = logging.StreamHandler()
+    handler.setFormatter(logging.Formatter(LOG_FORMAT))
+    level_before = log.level
+    log.addHandler(handler)
+    log.setLevel(logging.INFO)
+    try:
+        yield
+    finally:
+        log.removeHandler(handler)
+        log.setLevel(level_before)
+
 
 def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or Settings()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-        engine = make_engine(settings)
-        try:
-            run_migrations(engine)
-            session_factory = make_session_factory(engine)
-            with session_factory.begin() as session:
-                ensure_local_user(session)
-            app.state.engine = engine
-            app.state.session_factory = session_factory
-            app.state.scheduler = None
-            # One clock and one provider, shared by the pages and the alert check.
-            clock = SystemClock()
-            app.state.clock = clock
-            app.state.provider = make_provider(settings, clock)
-            if settings.scheduler_enabled:
-                try:
-                    start_scheduler(app.state, settings, app.state.provider, clock)
-                except AlreadyRunning:
-                    logger.error(
-                        "Another Stocker is already checking alerts for this data directory. "
-                        "This one serves pages but checks no alerts."
-                    )
+        with stocker_logging():
+            engine = make_engine(settings)
             try:
-                yield
+                run_migrations(engine)
+                session_factory = make_session_factory(engine)
+                with session_factory.begin() as session:
+                    ensure_local_user(session)
+                app.state.engine = engine
+                app.state.session_factory = session_factory
+                app.state.scheduler = None
+                # One clock and one provider, shared by the pages and the alert check.
+                clock = SystemClock()
+                app.state.clock = clock
+                app.state.provider = make_provider(settings, clock)
+                if settings.scheduler_enabled:
+                    try:
+                        start_scheduler(app.state, settings, app.state.provider, clock)
+                    except AlreadyRunning:
+                        logger.error(
+                            "Another Stocker is already checking alerts for this data "
+                            "directory. This one serves pages but checks no alerts."
+                        )
+                try:
+                    yield
+                finally:
+                    await stop_scheduler(app.state)
             finally:
-                await stop_scheduler(app.state)
-        finally:
-            engine.dispose()
+                engine.dispose()
 
     app = FastAPI(title="Stocker", lifespan=lifespan)
     app.state.settings = settings

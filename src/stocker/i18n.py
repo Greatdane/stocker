@@ -6,8 +6,10 @@ template), and every number, money amount, percentage and date through the
 """
 
 import unicodedata
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime
-from decimal import Decimal
+from decimal import Decimal, localcontext
 from pathlib import Path
 
 from babel import Locale, dates, numbers
@@ -18,6 +20,10 @@ from stocker.config import Settings
 TEMPLATES_DIR = Path(__file__).parent / "web" / "templates"
 
 _PERCENT_PLACES = Decimal("0.01")
+
+# The longest price a user may type: digits before and after the decimal point.
+MAX_PRICE_INTEGER_DIGITS = 12
+MAX_PRICE_DECIMAL_PLACES = 18
 
 
 def _(message: str) -> str:
@@ -37,53 +43,86 @@ class PriceError(ValueError):
         self.message = message
 
 
+@contextmanager
+def _room_for(value: Decimal) -> Iterator[None]:
+    """Decimal arithmetic precise enough to format ``value``, however long it is.
+
+    Raises ``ValueError`` for NaN and the infinities, which have no written form here.
+    """
+    if not value.is_finite():
+        raise ValueError(f"only a finite number can be formatted, not {value}")
+    _sign, digits, exponent = value.as_tuple()
+    with localcontext() as context:
+        # Every digit of the value, its zeros on either side, and room to spare for rounding.
+        context.prec = max(context.prec, len(digits) + abs(int(exponent)) + 10)
+        yield
+
+
 def format_money(amount: Decimal, currency: str, locale: str) -> str:
     """Format ``amount`` with the currency's standard number of decimals.
 
     An amount smaller than one unit with more decimals than that (a sub-cent
     crypto price) keeps all of its digits instead of rounding to zero.
+    Raises ``ValueError`` if ``amount`` is not finite.
     """
-    places = -int(amount.as_tuple().exponent) if amount.is_finite() else 0
-    is_small_and_precise = abs(amount) < 1 and places > numbers.get_currency_precision(currency)
-    return numbers.format_currency(
-        amount,
-        currency,
-        locale=locale,
-        currency_digits=True,
-        decimal_quantization=not is_small_and_precise,
-    )
+    with _room_for(amount):
+        places = -int(amount.as_tuple().exponent)
+        is_small_and_precise = abs(amount) < 1 and places > numbers.get_currency_precision(currency)
+        return numbers.format_currency(
+            amount,
+            currency,
+            locale=locale,
+            currency_digits=True,
+            decimal_quantization=not is_small_and_precise,
+        )
 
 
 def format_number(value: Decimal, locale: str, max_places: int = 8) -> str:
     """Format ``value`` with at most ``max_places`` decimals.
 
     Trailing zeros the value carries are kept up to two places (``76.50``) and
-    dropped beyond that.
+    dropped beyond that. Raises ``ValueError`` if ``value`` is not finite.
     """
-    places = max(-int(value.as_tuple().exponent), 0)
-    pattern = numbers.parse_pattern(Locale.parse(locale).decimal_formats[None].pattern)
-    pattern.frac_prec = (min(places, 2, max_places), max_places)
-    return str(pattern.apply(value, locale))
+    with _room_for(value):
+        places = max(-int(value.as_tuple().exponent), 0)
+        pattern = numbers.parse_pattern(Locale.parse(locale).decimal_formats[None].pattern)
+        pattern.frac_prec = (min(places, 2, max_places), max_places)
+        return str(pattern.apply(value, locale))
 
 
 def format_percent(value: Decimal, locale: str) -> str:
-    """Format a percentage with up to two decimals. ``Decimal("9.6")`` means 9.6%."""
-    fraction = value.quantize(_PERCENT_PLACES) / 100
-    return numbers.format_percent(fraction, locale=locale, decimal_quantization=False)
+    """Format a percentage with up to two decimals. ``Decimal("9.6")`` means 9.6%.
+
+    Raises ``ValueError`` if ``value`` is not finite.
+    """
+    with _room_for(value):
+        fraction = value.quantize(_PERCENT_PLACES) / 100
+        return numbers.format_percent(fraction, locale=locale, decimal_quantization=False)
 
 
 def format_when(moment: datetime, locale: str, tz: str) -> str:
-    """Format a timezone-aware ``moment`` as a date and time in the ``tz`` timezone."""
-    return dates.format_datetime(
-        moment, format="medium", tzinfo=dates.get_timezone(tz), locale=locale
+    """Format a timezone-aware ``moment`` in the ``tz`` timezone, to the minute.
+
+    The result names the zone ("13 Nov 2026, 14:05 UTC"), so that a time kept
+    in a message is never mistaken for the reader's own.
+    """
+    zone = dates.get_timezone(tz)
+    parsed = Locale.parse(locale)
+    time = dates.format_time(
+        moment, format=f"{parsed.time_formats['short'].pattern} z", tzinfo=zone, locale=locale
     )
+    date = dates.format_date(moment.astimezone(zone), format="medium", locale=locale)
+    # The locale's own way of joining a date and a time: "{1}, {0}" in English.
+    joined = str(dates.get_datetime_format("medium", locale=locale)).replace("'", "")
+    return joined.replace("{0}", time).replace("{1}", date)
 
 
 def parse_price(text: str, locale: str) -> Decimal:
     """Read a price a user typed, written the way ``locale`` writes numbers.
 
     Currency symbols and surrounding whitespace are ignored. Anything that is
-    not a plain number above zero raises ``PriceError``.
+    not a plain number above zero raises ``PriceError``, and so does a number
+    with more than 12 digits before the decimal point or more than 18 after it.
     """
     error = PriceError(_("Enter a price above zero, like 76.50."))
     cleaned = "".join(ch for ch in text if unicodedata.category(ch) != "Sc").strip()
@@ -95,6 +134,10 @@ def parse_price(text: str, locale: str) -> Decimal:
     except numbers.NumberFormatError:
         raise error from None
     if not value.is_finite() or value <= 0:
+        raise error
+    integer_digits = value.adjusted() + 1
+    decimal_places = -int(value.as_tuple().exponent)
+    if integer_digits > MAX_PRICE_INTEGER_DIGITS or decimal_places > MAX_PRICE_DECIMAL_PLACES:
         raise error
     return value
 

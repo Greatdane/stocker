@@ -340,3 +340,76 @@ async def test_pages_work_without_the_built_stylesheet(client: AsyncClient) -> N
         "/static/fonts/IBMPlexSans-Regular-Latin1.woff2",
     ):
         assert (await client.get(path)).status_code == 200
+
+
+@pytest.mark.parametrize("price", ["9" * 35, "1" + "0" * 12, "0." + "0" * 18 + "1"])
+async def test_price_too_long_to_be_a_price_saves_nothing(
+    client: AsyncClient, vow: FakeProvider, db: sessionmaker[Session], price: str
+) -> None:
+    r = await client.post(
+        "/alerts", data={"symbol": "VOW3.DE", "direction": "falls_to", "price": price}
+    )
+    assert r.status_code == 422
+    assert "Enter a price above zero" in r.text
+    assert stored_alerts(db) == []
+    assert (await client.get("/alerts")).status_code == 200
+
+
+async def test_stored_target_too_long_to_be_a_price_still_shows_and_can_be_deleted(
+    client: AsyncClient, add_alert: Callable[..., int], db: sessionmaker[Session]
+) -> None:
+    alert_id = add_alert(threshold="9" * 35, direction="falls_to")
+    r = await client.get("/alerts")
+    assert r.status_code == 200
+    assert "€" + ",".join(["99"] + ["999"] * 11) + ".00" in r.text
+    assert f'hx-delete="/alerts/{alert_id}"' in r.text
+
+    assert (await client.delete(f"/alerts/{alert_id}")).status_code == 200
+    assert stored_alerts(db) == []
+
+
+async def test_fired_time_names_its_zone(
+    client: AsyncClient, add_alert: Callable[..., int]
+) -> None:
+    add_alert(status="fired")
+    page = unescape((await client.get("/alerts")).text)
+    assert "Fired 2 Jan 2026, 15:00 UTC" in page
+
+
+async def test_quote_in_another_currency_saves_nothing_and_says_so(
+    client: AsyncClient, vow: FakeProvider, db: sessionmaker[Session]
+) -> None:
+    # The stock is described in euros, and its price then arrives in dollars.
+    vow.set_quote("VOW3.DE", Decimal("69.36"), "USD")
+    for direction in ("rises_to", "falls_to"):
+        r = await client.post(
+            "/alerts", data={"symbol": "VOW3.DE", "direction": direction, "price": "60"}
+        )
+        assert r.status_code == 422
+        page = unescape(r.text)
+        assert (
+            "The price of VOW3.DE came in USD, not in EUR, so the alert was not saved. "
+            "Try again in a minute."
+        ) in page
+        assert "already at" not in page
+    assert stored_alerts(db) == []
+    with db() as session:
+        assert session.scalars(select(Instrument)).all() == []
+
+
+async def test_quote_in_another_currency_than_a_stored_stock_saves_nothing(
+    client: AsyncClient,
+    vow: FakeProvider,
+    add_alert: Callable[..., int],
+    db: sessionmaker[Session],
+) -> None:
+    add_alert()
+    vow.set_quote("VOW3.DE", Decimal("6936"), "EUX")
+    r = await client.post(
+        "/alerts",
+        data={"symbol": "VOW3.DE", "direction": "rises_to", "price": "7000"},
+        headers=HTMX,
+    )
+    assert r.status_code == 422
+    assert "came in EUX, not in EUR" in unescape(r.text)
+    assert len(stored_alerts(db)) == 1

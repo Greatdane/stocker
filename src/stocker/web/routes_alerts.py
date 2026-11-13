@@ -15,7 +15,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from stocker.db.models import Alert, AlertDirection, AlertStatus, Instrument, InstrumentSymbol
 from stocker.db.session import LOCAL_USER_ID
 from stocker.domain.errors import ProviderError, SymbolNotSupported
-from stocker.domain.types import QuoteRequest, SymbolInfo
+from stocker.domain.types import Quote, QuoteRequest, SymbolInfo
 from stocker.i18n import PriceError, _, format_money, format_number, parse_price
 from stocker.providers.base import MarketDataProvider
 from stocker.services.alert_eval import target_met
@@ -188,14 +188,13 @@ async def _find_stock(
     return _Stock(ticker=info.symbol, currency=info.currency, info=info), None
 
 
-async def _current_price(provider: MarketDataProvider, symbol: str) -> Decimal | None:
-    """The price ``symbol`` trades at now, or None when no quote is to be had."""
+async def _current_quote(provider: MarketDataProvider, symbol: str) -> Quote | None:
+    """The quote for ``symbol`` as it trades now, or None when none is to be had."""
     try:
         batch = await provider.get_quotes([QuoteRequest(instrument_id=_UNSAVED, symbol=symbol)])
     except ProviderError:
         return None
-    quote = batch.quotes.get(_UNSAVED)
-    return None if quote is None else quote.price
+    return batch.quotes.get(_UNSAVED)
 
 
 def _form_response(request: Request, form: AlertForm, status_code: int) -> HTMLResponse:
@@ -258,12 +257,20 @@ async def create_alert(
         return await run_in_threadpool(_form_response, request, typed, 422)
 
     if not confirm_met:
-        current = await _current_price(provider, symbol)
-        if current is not None and target_met(direction, threshold, current):
+        current = await _current_quote(provider, symbol)
+        if current is not None and current.currency != stock.currency:
+            # The target is in the stock's currency: a price in another cannot be held against it.
+            mismatch = _(
+                "The price of {ticker} came in {quoted}, not in {expected}, so the alert "
+                "was not saved. Try again in a minute."
+            ).format(ticker=stock.ticker, quoted=current.currency, expected=stock.currency)
+            refused = replace(typed, errors={"symbol": mismatch})
+            return await run_in_threadpool(_form_response, request, refused, 422)
+        if current is not None and target_met(direction, threshold, current.price):
             question = _(
                 "{ticker} is already at {price}, so this alert would fire straight away. "
                 "Save it anyway?"
-            ).format(ticker=stock.ticker, price=format_money(current, stock.currency, locale))
+            ).format(ticker=stock.ticker, price=format_money(current.price, stock.currency, locale))
             asking = replace(typed, confirm=question)
             return await run_in_threadpool(_form_response, request, asking, 200)
 

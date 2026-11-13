@@ -185,3 +185,49 @@ async def test_app_still_serves_when_another_instance_runs_the_scheduler(
     assert len(errors) == 1 and "already" in errors[0].getMessage()
     assert not lock_is_free(enabled.data_dir)  # stopping the app did not take the holder's lock
     holder.release()
+
+
+async def test_scheduled_job_logs_a_summary_and_each_lasting_failure_once(
+    app: FastAPI, enabled: Settings, caplog: pytest.LogCaptureFixture
+) -> None:
+    now = datetime.now(UTC)
+    with app.state.session_factory.begin() as session:
+        instrument = Instrument(
+            kind="share",
+            ticker="GONE",
+            name="Gone plc",
+            quote_currency="EUR",
+            quote_unit_scale=1,
+            created_at=now,
+        )
+        session.add(instrument)
+        session.flush()
+        session.add(InstrumentSymbol(instrument_id=instrument.id, provider="fake", symbol="GONE.L"))
+        session.add(
+            Alert(
+                user_id=1,
+                instrument_id=instrument.id,
+                direction="rises_to",
+                threshold=Decimal("5"),
+                original_threshold=Decimal("5"),
+                created_at=now,
+            )
+        )
+    clock = SystemClock()
+    scheduler = start_scheduler(app.state, enabled, FakeProvider(clock), clock)
+    try:
+        with caplog.at_level(logging.INFO):
+            for _ in range(3):
+                await scheduler.get_job(ALERT_JOB_ID).func()
+    finally:
+        await stop_scheduler(app.state)
+
+    summaries = [
+        r.getMessage()
+        for r in caplog.records
+        if r.levelno == logging.INFO and r.name == "stocker.scheduler.runner"
+    ]
+    assert summaries == ["Alert check: 0 checked, 0 fired, 1 could not be checked"] * 3
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert "GONE.L" in warnings[0] and "SymbolNotSupported" in warnings[0]
