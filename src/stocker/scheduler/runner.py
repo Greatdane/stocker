@@ -1,0 +1,106 @@
+"""Running the alert check on a timer, in at most one process per data directory."""
+
+import asyncio
+import fcntl
+import logging
+from datetime import UTC, timedelta
+from pathlib import Path
+from typing import IO
+
+from apscheduler.schedulers.asyncio import AsyncIOScheduler
+from apscheduler.triggers.interval import IntervalTrigger
+from starlette.datastructures import State
+
+from stocker.clock import Clock
+from stocker.config import Settings
+from stocker.providers.base import MarketDataProvider
+from stocker.scheduler.jobs import check_alerts_once
+
+logger = logging.getLogger(__name__)
+
+LOCK_FILE = "scheduler.lock"
+ALERT_JOB_ID = "check_alerts"
+# How long after start the first check runs.
+FIRST_RUN_DELAY = timedelta(seconds=5)
+
+
+class AlreadyRunning(Exception):
+    """Another scheduler holds the lock on this data directory."""
+
+
+class SchedulerLock:
+    """An exclusive lock on ``data_dir/scheduler.lock``, held until released or the process ends."""
+
+    def __init__(self, data_dir: Path) -> None:
+        self._path = data_dir / LOCK_FILE
+        self._file: IO[str] | None = None
+
+    def acquire(self) -> None:
+        """Take the lock, or raise ``AlreadyRunning`` if anyone, in any process, holds it."""
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        file = self._path.open("a")
+        try:
+            fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            file.close()
+            raise AlreadyRunning("the scheduler lock is already held") from None
+        self._file = file
+
+    def release(self) -> None:
+        """Give the lock up. Does nothing if this object does not hold it."""
+        if self._file is None:
+            return
+        fcntl.flock(self._file, fcntl.LOCK_UN)
+        self._file.close()
+        self._file = None
+
+
+def start_scheduler(
+    app_state: State, settings: Settings, provider: MarketDataProvider, clock: Clock
+) -> AsyncIOScheduler:
+    """Take the scheduler lock and start checking alerts on a timer.
+
+    Must be called with the event loop running. Raises ``AlreadyRunning``,
+    starting nothing, if another instance holds the lock. The scheduler and
+    its lock are kept on ``app_state`` for ``stop_scheduler``.
+    """
+    lock = SchedulerLock(settings.data_dir)
+    lock.acquire()
+
+    async def check_alerts() -> None:
+        result = await check_alerts_once(app_state.session_factory, provider, settings, clock)
+        logger.debug("Alert check: %s", result)
+
+    try:
+        scheduler = AsyncIOScheduler(timezone=UTC)
+        scheduler.add_job(
+            check_alerts,
+            IntervalTrigger(seconds=settings.alert_interval_seconds, timezone=UTC),
+            id=ALERT_JOB_ID,
+            max_instances=1,
+            coalesce=True,
+            next_run_time=clock.now() + FIRST_RUN_DELAY,
+        )
+        scheduler.start()
+    except BaseException:
+        lock.release()
+        raise
+    app_state.scheduler = scheduler
+    app_state.scheduler_lock = lock
+    return scheduler
+
+
+async def stop_scheduler(app_state: State) -> None:
+    """Stop the scheduler started by ``start_scheduler`` and release its lock.
+
+    Does nothing if none is running. A check that is in progress is cancelled.
+    """
+    scheduler = app_state.scheduler
+    if scheduler is None:
+        return
+    scheduler.shutdown(wait=False)
+    # AsyncIOScheduler only asks the loop to stop it; give the loop that turn.
+    await asyncio.sleep(0)
+    app_state.scheduler_lock.release()
+    app_state.scheduler = None
+    app_state.scheduler_lock = None

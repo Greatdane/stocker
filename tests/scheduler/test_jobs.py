@@ -1,0 +1,444 @@
+import asyncio
+import logging
+import threading
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+from typing import Literal
+
+import pytest
+from sqlalchemy import select
+from sqlalchemy.orm import Session, sessionmaker
+
+from stocker.config import Settings
+from stocker.db.models import Alert, Instrument, InstrumentSymbol, NotificationLog
+from stocker.db.models import Notifier as NotifierRow
+from stocker.db.session import ensure_local_user
+from stocker.domain.errors import DeliveryError, ProviderUnavailable, SymbolNotSupported
+from stocker.domain.types import QuoteBatch, QuoteRequest
+from stocker.providers.fake import FakeNotifier, FakeProvider
+from stocker.providers.notify.apprise_notifier import AppriseNotifier
+from stocker.scheduler.jobs import CheckResult, check_alerts_once
+from stocker.secrets import seal
+from stocker.services.alert_dispatch import AlreadyFired, record_fire
+from stocker.services.alert_eval import Fire
+
+NOW = datetime(2026, 3, 4, 12, 0, tzinfo=UTC)
+SECRET_ADDRESS = "ntfy://ntfy.example/quiet-topic"
+
+
+class FixedClock:
+    def __init__(self, moment: datetime) -> None:
+        self.moment = moment
+
+    def now(self) -> datetime:
+        return self.moment
+
+
+class RecordingProvider(FakeProvider):
+    """A fake provider that remembers each batch asked of it, and lets other tasks run."""
+
+    def __init__(self, clock: FixedClock) -> None:
+        super().__init__(clock)
+        self.batches: list[list[QuoteRequest]] = []
+
+    async def get_quotes(self, requests: list[QuoteRequest]) -> QuoteBatch:
+        self.batches.append(requests)
+        await asyncio.sleep(0)
+        return await super().get_quotes(requests)
+
+
+@pytest.fixture
+def clock() -> FixedClock:
+    return FixedClock(NOW)
+
+
+@pytest.fixture
+def fake_provider(clock: FixedClock) -> RecordingProvider:
+    return RecordingProvider(clock)
+
+
+@pytest.fixture
+def phone() -> FakeNotifier:
+    return FakeNotifier(channel="phone")
+
+
+@pytest.fixture(autouse=True)
+def local_user(session_factory: sessionmaker[Session]) -> None:
+    with session_factory.begin() as session:
+        ensure_local_user(session)
+
+
+def add_instrument(
+    session_factory: sessionmaker[Session],
+    symbol: str | None,
+    currency: str = "EUR",
+    provider: str = "fake",
+) -> int:
+    with session_factory.begin() as session:
+        instrument = Instrument(
+            kind="share",
+            ticker=(symbol or "NONE").split(".")[0],
+            name=f"{symbol} plc",
+            quote_currency=currency,
+            quote_unit_scale=1,
+            created_at=NOW,
+        )
+        session.add(instrument)
+        session.flush()
+        if symbol is not None:
+            session.add(
+                InstrumentSymbol(instrument_id=instrument.id, provider=provider, symbol=symbol)
+            )
+        return instrument.id
+
+
+def add_alert(
+    session_factory: sessionmaker[Session],
+    instrument_id: int,
+    threshold: str,
+    direction: Literal["rises_to", "falls_to"] = "rises_to",
+    status: Literal["active", "paused", "fired"] = "active",
+) -> int:
+    with session_factory.begin() as session:
+        alert = Alert(
+            user_id=1,
+            instrument_id=instrument_id,
+            direction=direction,
+            threshold=Decimal(threshold),
+            original_threshold=Decimal(threshold),
+            status=status,
+            created_at=NOW,
+        )
+        session.add(alert)
+        session.flush()
+        return alert.id
+
+
+def status_of(session_factory: sessionmaker[Session], alert_id: int) -> str:
+    with session_factory() as session:
+        return session.get_one(Alert, alert_id).status
+
+
+def log_rows(session_factory: sessionmaker[Session]) -> list[NotificationLog]:
+    with session_factory() as session:
+        return list(session.scalars(select(NotificationLog).order_by(NotificationLog.id)))
+
+
+async def test_alert_fires_once_when_target_is_reached(
+    session_factory: sessionmaker[Session],
+    fake_provider: RecordingProvider,
+    settings: Settings,
+    clock: FixedClock,
+    phone: FakeNotifier,
+) -> None:
+    alert_id = add_alert(session_factory, add_instrument(session_factory, "VOW3.DE"), "76.00")
+
+    async def check() -> CheckResult:
+        return await check_alerts_once(session_factory, fake_provider, settings, clock, [phone])
+
+    fake_provider.set_quote("VOW3.DE", Decimal("75.00"), "EUR")
+    assert await check() == CheckResult(checked=1, fired=0, failures=0)
+    assert status_of(session_factory, alert_id) == "active"
+
+    fake_provider.set_quote("VOW3.DE", Decimal("76.50"), "EUR")
+    assert await check() == CheckResult(checked=1, fired=1, failures=0)
+    assert status_of(session_factory, alert_id) == "fired"
+
+    assert await check() == CheckResult(checked=0, fired=0, failures=0)  # spent
+    assert len(phone.sent) == 1
+    title, body, _url = phone.sent[0]
+    assert title == "VOW3.DE plc reached €76.50"
+    assert body == (
+        "VOW3 rose to €76.50, at or above your target of €76.00. "
+        "Price from Fake at 4 Mar 2026, 12:00:00."
+    )
+    assert [(row.channel, row.delivered) for row in log_rows(session_factory)] == [
+        ("in_app", True),
+        ("phone", True),
+    ]
+
+
+@pytest.mark.parametrize("threshold,fired", [("0.75", 0), ("0.74", 1)])
+async def test_pence_quote_against_pound_target(
+    session_factory: sessionmaker[Session],
+    fake_provider: RecordingProvider,
+    settings: Settings,
+    clock: FixedClock,
+    phone: FakeNotifier,
+    threshold: str,
+    fired: int,
+) -> None:
+    add_alert(session_factory, add_instrument(session_factory, "VOD.L", "GBP"), threshold)
+    fake_provider.set_quote("VOD.L", Decimal("74.2"), "GBp")  # served as 0.742 GBP
+
+    result = await check_alerts_once(session_factory, fake_provider, settings, clock, [phone])
+
+    assert result.fired == fired
+    assert len(phone.sent) == fired
+    if fired:
+        assert phone.sent[0][0] == "VOD.L plc reached £0.742"
+
+
+async def test_falls_to_alert_fires_at_or_below_its_target(
+    session_factory: sessionmaker[Session],
+    fake_provider: RecordingProvider,
+    settings: Settings,
+    clock: FixedClock,
+    phone: FakeNotifier,
+) -> None:
+    instrument_id = add_instrument(session_factory, "GOOD")
+    add_alert(session_factory, instrument_id, "62.00", direction="falls_to")
+    fake_provider.set_quote("GOOD", Decimal("62.00"), "EUR")
+    result = await check_alerts_once(session_factory, fake_provider, settings, clock, [phone])
+    assert result.fired == 1
+    assert "fell to €62.00, at or below your target of €62.00" in phone.sent[0][1]
+
+
+async def test_one_bad_symbol_does_not_block_the_rest(
+    session_factory: sessionmaker[Session],
+    fake_provider: RecordingProvider,
+    settings: Settings,
+    clock: FixedClock,
+    phone: FakeNotifier,
+) -> None:
+    bad = add_alert(session_factory, add_instrument(session_factory, "BAD"), "5")
+    good = add_alert(session_factory, add_instrument(session_factory, "GOOD"), "5")
+    fake_provider.fail("BAD", SymbolNotSupported("BAD"))
+    fake_provider.set_quote("GOOD", Decimal("10"))
+
+    result = await check_alerts_once(session_factory, fake_provider, settings, clock, [phone])
+
+    assert (result.fired, result.failures) == (1, 1)
+    assert result.checked == 1
+    assert status_of(session_factory, good) == "fired"
+    assert status_of(session_factory, bad) == "active"
+
+
+async def test_alert_without_a_symbol_for_this_provider_is_a_failure(
+    session_factory: sessionmaker[Session],
+    fake_provider: RecordingProvider,
+    settings: Settings,
+    clock: FixedClock,
+    phone: FakeNotifier,
+) -> None:
+    no_symbol = add_alert(session_factory, add_instrument(session_factory, None), "5")
+    elsewhere = add_alert(
+        session_factory, add_instrument(session_factory, "OTHER", provider="yfinance"), "5"
+    )
+    fake_provider.set_quote("OTHER", Decimal("10"))
+
+    result = await check_alerts_once(session_factory, fake_provider, settings, clock, [phone])
+
+    assert result == CheckResult(checked=0, fired=0, failures=2)
+    assert fake_provider.batches == []  # nothing to ask for
+    assert status_of(session_factory, no_symbol) == "active"
+    assert status_of(session_factory, elsewhere) == "active"
+
+
+async def test_provider_outage_fires_nothing(
+    session_factory: sessionmaker[Session],
+    fake_provider: RecordingProvider,
+    settings: Settings,
+    clock: FixedClock,
+    phone: FakeNotifier,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    first = add_alert(session_factory, add_instrument(session_factory, "AAA"), "5")
+    second = add_alert(session_factory, add_instrument(session_factory, "BBB"), "5")
+    fake_provider.set_quote("AAA", Decimal("10"))
+    fake_provider.set_quote("BBB", Decimal("10"))
+    fake_provider.fail_all(ProviderUnavailable("no answer"))
+
+    result = await check_alerts_once(session_factory, fake_provider, settings, clock, [phone])
+
+    assert result == CheckResult(checked=0, fired=0, failures=2)
+    assert status_of(session_factory, first) == "active"
+    assert status_of(session_factory, second) == "active"
+    assert phone.sent == []
+    assert log_rows(session_factory) == []
+    warnings = [r for r in caplog.records if r.levelno >= logging.WARNING]
+    assert len(warnings) == 1
+    assert "Fake" in warnings[0].getMessage()
+
+
+async def test_failed_delivery_does_not_refire(
+    session_factory: sessionmaker[Session],
+    fake_provider: RecordingProvider,
+    settings: Settings,
+    clock: FixedClock,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    alert_id = add_alert(session_factory, add_instrument(session_factory, "GOOD"), "5")
+    fake_provider.set_quote("GOOD", Decimal("10"), "EUR")
+    broken = FakeNotifier(
+        channel="phone",
+        address=SECRET_ADDRESS,
+        fail_with=DeliveryError(f"refused by {SECRET_ADDRESS}"),
+    )
+
+    with caplog.at_level(logging.DEBUG):
+        first = await check_alerts_once(session_factory, fake_provider, settings, clock, [broken])
+        second = await check_alerts_once(session_factory, fake_provider, settings, clock, [broken])
+
+    assert (first.fired, second.fired) == (1, 0)
+    assert status_of(session_factory, alert_id) == "fired"
+    rows = log_rows(session_factory)
+    assert [(row.channel, row.delivered) for row in rows] == [("in_app", True), ("phone", False)]
+    assert rows[1].error is not None and "quiet-topic" not in rows[1].error
+    assert "quiet-topic" not in caplog.text
+
+
+async def test_same_symbol_requested_once(
+    session_factory: sessionmaker[Session],
+    fake_provider: RecordingProvider,
+    settings: Settings,
+    clock: FixedClock,
+    phone: FakeNotifier,
+) -> None:
+    shared = add_instrument(session_factory, "GOOD")
+    other = add_instrument(session_factory, "ELSE")
+    add_alert(session_factory, shared, "5")
+    add_alert(session_factory, shared, "20")
+    add_alert(session_factory, other, "20")
+    fake_provider.set_quote("GOOD", Decimal("10"))
+    fake_provider.set_quote("ELSE", Decimal("10"))
+
+    result = await check_alerts_once(session_factory, fake_provider, settings, clock, [phone])
+
+    assert result == CheckResult(checked=3, fired=1, failures=0)
+    assert fake_provider.batches == [
+        [
+            QuoteRequest(instrument_id=shared, symbol="GOOD"),
+            QuoteRequest(instrument_id=other, symbol="ELSE"),
+        ]
+    ]
+
+
+async def test_paused_and_fired_alerts_are_not_checked(
+    session_factory: sessionmaker[Session],
+    fake_provider: RecordingProvider,
+    settings: Settings,
+    clock: FixedClock,
+    phone: FakeNotifier,
+) -> None:
+    instrument_id = add_instrument(session_factory, "GOOD")
+    paused = add_alert(session_factory, instrument_id, "5", status="paused")
+    add_alert(session_factory, instrument_id, "5", status="fired")
+    fake_provider.set_quote("GOOD", Decimal("10"))
+
+    result = await check_alerts_once(session_factory, fake_provider, settings, clock, [phone])
+
+    assert result == CheckResult(checked=0, fired=0, failures=0)
+    assert fake_provider.batches == []
+    assert status_of(session_factory, paused) == "paused"
+    assert phone.sent == []
+
+
+async def test_quote_too_old_to_act_on_does_not_fire(
+    session_factory: sessionmaker[Session],
+    fake_provider: RecordingProvider,
+    settings: Settings,
+    clock: FixedClock,
+    phone: FakeNotifier,
+) -> None:
+    alert_id = add_alert(session_factory, add_instrument(session_factory, "GOOD"), "5")
+    fake_provider.set_quote("GOOD", Decimal("10"), as_of=NOW - timedelta(hours=3))
+
+    result = await check_alerts_once(session_factory, fake_provider, settings, clock, [phone])
+
+    assert result == CheckResult(checked=1, fired=0, failures=0)
+    assert status_of(session_factory, alert_id) == "active"
+
+
+async def test_notifiers_are_loaded_from_the_database_when_none_are_given(
+    session_factory: sessionmaker[Session],
+    fake_provider: RecordingProvider,
+    settings: Settings,
+    clock: FixedClock,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    sent: list[tuple[str, str | None, str]] = []
+
+    async def record_send(
+        self: AppriseNotifier, title: str, body: str, *, url: str | None = None
+    ) -> None:
+        sent.append((self.channel, self.address, title))
+
+    monkeypatch.setattr(AppriseNotifier, "send", record_send)
+    with session_factory.begin() as session:
+        session.add(
+            NotifierRow(
+                user_id=1,
+                kind="apprise",
+                name="phone",
+                address_sealed=seal(SECRET_ADDRESS, settings),
+            )
+        )
+    add_alert(session_factory, add_instrument(session_factory, "GOOD"), "5")
+    fake_provider.set_quote("GOOD", Decimal("10"), "EUR")
+
+    with caplog.at_level(logging.DEBUG):
+        result = await check_alerts_once(session_factory, fake_provider, settings, clock)
+
+    assert result.fired == 1
+    assert sent == [("phone", SECRET_ADDRESS, "GOOD plc reached €10.00")]
+    assert [row.channel for row in log_rows(session_factory)] == ["in_app", "phone"]
+    assert "quiet-topic" not in caplog.text
+
+
+async def test_overlapping_runs_fire_an_alert_once(
+    session_factory: sessionmaker[Session],
+    fake_provider: RecordingProvider,
+    settings: Settings,
+    clock: FixedClock,
+    phone: FakeNotifier,
+) -> None:
+    alert_id = add_alert(session_factory, add_instrument(session_factory, "GOOD"), "5")
+    fake_provider.set_quote("GOOD", Decimal("10"))
+
+    # Both runs read the alert as active before either has its quotes.
+    results = await asyncio.gather(
+        check_alerts_once(session_factory, fake_provider, settings, clock, [phone]),
+        check_alerts_once(session_factory, fake_provider, settings, clock, [phone]),
+    )
+
+    assert len(fake_provider.batches) == 2
+    assert sorted(result.fired for result in results) == [0, 1]
+    assert [result.checked for result in results] == [1, 1]
+    assert len(phone.sent) == 1
+    assert status_of(session_factory, alert_id) == "fired"
+    assert [row.channel for row in log_rows(session_factory)] == ["in_app", "phone"]
+
+
+def test_two_sessions_racing_on_one_alert_fire_it_once(
+    session_factory: sessionmaker[Session],
+) -> None:
+    alert_id = add_alert(session_factory, add_instrument(session_factory, "GOOD"), "5")
+    fire = Fire(
+        alert_id=alert_id, price=Decimal("10"), cause="target_reached", source="fake", as_of=NOW
+    )
+    racers = 4
+    start = threading.Barrier(racers)
+    outcomes: list[str] = []
+
+    def race() -> None:
+        with session_factory() as session:
+            assert session.get_one(Alert, alert_id).status == "active"
+            start.wait(timeout=10)
+            try:
+                record_fire(session, fire, NOW, "en_GB")
+            except AlreadyFired:
+                outcomes.append("already fired")
+            else:
+                outcomes.append("fired")
+
+    threads = [threading.Thread(target=race) for _ in range(racers)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=30)
+
+    assert sorted(outcomes) == ["already fired"] * (racers - 1) + ["fired"]
+    assert status_of(session_factory, alert_id) == "fired"
+    assert len(log_rows(session_factory)) == 1

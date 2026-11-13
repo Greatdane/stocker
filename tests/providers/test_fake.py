@@ -192,3 +192,13 @@ def test_errors_form_one_family_and_delivery_stands_apart() -> None:
     for error in (ProviderUnavailable, SymbolNotSupported, RateLimited, AuthError):
         assert issubclass(error, ProviderError)
     assert not issubclass(DeliveryError, ProviderError)
+
+
+async def test_fake_provider_fail_all_makes_the_whole_provider_fail() -> None:
+    p = FakeProvider()
+    p.set_quote("AAA", Decimal("10"))
+    p.fail_all(ProviderUnavailable("down for the count"))
+    with pytest.raises(ProviderUnavailable, match="down for the count"):
+        await p.get_quotes([QuoteRequest(instrument_id=1, symbol="AAA")])
+    with pytest.raises(ProviderUnavailable):
+        await p.describe("AAA")

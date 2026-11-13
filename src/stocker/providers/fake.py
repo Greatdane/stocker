@@ -39,6 +39,7 @@ class FakeProvider:
         self._quotes: dict[str, _StoredQuote] = {}
         self._infos: dict[str, SymbolInfo] = {}
         self._errors: dict[str, ProviderError] = {}
+        self._outage: ProviderError | None = None
 
     def set_quote(
         self,
@@ -73,7 +74,13 @@ class FakeProvider:
         """Make ``symbol`` fail with ``error`` until a new quote is set for it."""
         self._errors[symbol] = error
 
+    def fail_all(self, error: ProviderError) -> None:
+        """Make the whole provider unusable: every call raises ``error`` from now on."""
+        self._outage = error
+
     async def get_quotes(self, requests: list[QuoteRequest]) -> QuoteBatch:
+        if self._outage is not None:
+            raise self._outage
         quotes: dict[int, Quote] = {}
         failures: dict[int, ProviderError] = {}
         for request in requests:
@@ -96,6 +103,8 @@ class FakeProvider:
         return QuoteBatch(quotes=quotes, failures=failures)
 
     async def describe(self, symbol: str) -> SymbolInfo:
+        if self._outage is not None:
+            raise self._outage
         if symbol in self._errors:
             raise self._errors[symbol]
         if symbol not in self._infos:
