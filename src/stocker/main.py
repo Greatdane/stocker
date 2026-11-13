@@ -10,6 +10,7 @@ from fastapi.staticfiles import StaticFiles
 from stocker.clock import SystemClock
 from stocker.config import Settings
 from stocker.db.session import ensure_local_user, make_engine, make_session_factory, run_migrations
+from stocker.domain.exchanges import load_exchange_table
 from stocker.i18n import make_jinja_env
 from stocker.providers.market import make_provider
 from stocker.scheduler.runner import AlreadyRunning, start_scheduler, stop_scheduler
@@ -57,6 +58,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 app.state.engine = engine
                 app.state.session_factory = session_factory
                 app.state.scheduler = None
+                app.state.exchanges = load_exchange_table(settings.data_dir)
                 # One clock and one provider, shared by the pages and the alert check.
                 clock = SystemClock()
                 app.state.clock = clock

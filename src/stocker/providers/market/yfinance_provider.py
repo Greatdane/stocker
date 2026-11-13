@@ -146,6 +146,32 @@ def _fetch_info(symbol: str) -> Mapping[str, Any]:
     return info
 
 
+# How Yahoo marks a currency pair: GBPJPY=X, or JPY=X for a pair that starts with the dollar.
+_FX_MARK = "=X"
+_FX_UNNAMED_BASE = "USD"
+_CURRENCY_LENGTH = 3
+
+
+def _fx_base(symbol: str) -> str | None:
+    """The currency a Yahoo currency-pair symbol prices, or None if it is not written as one."""
+    if not symbol.endswith(_FX_MARK):
+        return None
+    pair = symbol.removesuffix(_FX_MARK)
+    if len(pair) == _CURRENCY_LENGTH:
+        return _FX_UNNAMED_BASE
+    if len(pair) != 2 * _CURRENCY_LENGTH:
+        return None
+    return _currency_code(pair[:_CURRENCY_LENGTH])
+
+
+def _base_asset(kind: InstrumentKind, symbol: str, info: Mapping[str, Any]) -> str | None:
+    if kind == "crypto":
+        return _text(info.get("fromCurrency"))
+    if kind == "fx":
+        return _fx_base(symbol)
+    return None
+
+
 def _classify(symbol: str, error: Exception) -> ProviderError:
     """Turn whatever yfinance raised for ``symbol`` into one of our errors."""
     from yfinance.exceptions import YFRateLimitError
@@ -231,12 +257,14 @@ class YFinanceProvider:
         currency, _, scale = to_major(quoted_currency, Decimal(1))
         return SymbolInfo(
             symbol=symbol,
-            name=_text(info.get("shortName")) or _text(info.get("longName")) or symbol,
+            # The long name is the company's; the short one is cut off and often in capitals.
+            name=_text(info.get("longName")) or _text(info.get("shortName")) or symbol,
             kind=kind,
             currency=currency,
             unit_scale=scale,
             exchange_code=_text(info.get("exchange")),
-            base_asset=_text(info.get("fromCurrency")) if kind == "crypto" else None,
+            base_asset=_base_asset(kind, symbol, info),
+            source=self.id,
         )
 
 

@@ -8,14 +8,18 @@ from pathlib import Path
 from typing import IO
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
+from apscheduler.triggers.date import DateTrigger
 from apscheduler.triggers.interval import IntervalTrigger
 from starlette.datastructures import State
 
 from stocker.clock import Clock
 from stocker.config import Settings
 from stocker.data_dir import create_private_file, ensure_data_dir
+from stocker.domain.errors import SymbolNotSupported
+from stocker.domain.types import SymbolInfo
 from stocker.providers.base import MarketDataProvider
 from stocker.scheduler.jobs import FailureLog, check_alerts_once
+from stocker.services.instruments import repair_identities
 
 logger = logging.getLogger(__name__)
 
@@ -23,6 +27,9 @@ LOCK_FILE = "scheduler.lock"
 ALERT_JOB_ID = "check_alerts"
 # How long after start the first check runs.
 FIRST_RUN_DELAY = timedelta(seconds=5)
+REPAIR_JOB_ID = "repair_identities"
+# How long after start the instruments stored without an identity are given one.
+REPAIR_DELAY = timedelta(seconds=30)
 
 
 class AlreadyRunning(Exception):
@@ -62,6 +69,11 @@ def start_scheduler(
 ) -> AsyncIOScheduler:
     """Take the scheduler lock and start checking alerts on a timer.
 
+    Also gives the instruments stored without an identity theirs, once, shortly
+    after the start: in the background, so a provider that cannot be reached
+    delays nothing, and the next start tries again. It reads
+    ``app_state.exchanges``.
+
     Must be called with the event loop running. Raises ``AlreadyRunning``,
     starting nothing, if another instance holds the lock. The scheduler and
     its lock are kept on ``app_state`` for ``stop_scheduler``.
@@ -83,6 +95,21 @@ def start_scheduler(
             result.failures,
         )
 
+    async def describe(provider_id: str, symbol: str) -> SymbolInfo:
+        if provider_id != provider.id:
+            # Stored by another provider than the one running: not this one's to describe.
+            raise SymbolNotSupported(symbol)
+        return await provider.describe(symbol)
+
+    async def repair() -> None:
+        result = await repair_identities(app_state.session_factory, describe, app_state.exchanges)
+        if result.repaired or result.failed:
+            logger.info(
+                "Instrument identities: %d resolved, %d left for the next start",
+                result.repaired,
+                result.failed,
+            )
+
     try:
         scheduler = AsyncIOScheduler(timezone=UTC)
         scheduler.add_job(
@@ -92,6 +119,13 @@ def start_scheduler(
             max_instances=1,
             coalesce=True,
             next_run_time=clock.now() + FIRST_RUN_DELAY,
+        )
+        scheduler.add_job(
+            repair,
+            DateTrigger(run_date=clock.now() + REPAIR_DELAY, timezone=UTC),
+            id=REPAIR_JOB_ID,
+            # It runs once: late is better than not at all.
+            misfire_grace_time=None,
         )
         scheduler.start()
     except BaseException:

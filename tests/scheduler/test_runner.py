@@ -11,10 +11,13 @@ from sqlalchemy import select
 from stocker.clock import SystemClock
 from stocker.config import Settings
 from stocker.db.models import Alert, Instrument, InstrumentSymbol, NotificationLog
+from stocker.domain.errors import ProviderUnavailable
+from stocker.domain.types import SymbolInfo
 from stocker.main import create_app
 from stocker.providers.fake import FakeProvider
 from stocker.scheduler.runner import (
     ALERT_JOB_ID,
+    REPAIR_JOB_ID,
     AlreadyRunning,
     SchedulerLock,
     start_scheduler,
@@ -91,8 +94,13 @@ async def test_start_scheduler_schedules_the_alert_check(app: FastAPI, enabled: 
         assert scheduler.running
         assert app.state.scheduler is scheduler
         assert not lock_is_free(enabled.data_dir)
-        (job,) = scheduler.get_jobs()
+        job, repair = scheduler.get_jobs()
         assert job.id == ALERT_JOB_ID
+        assert repair.id == REPAIR_JOB_ID
+        # Once, half a minute after the start, however busy the loop is at that moment.
+        assert timedelta(seconds=30) <= repair.next_run_time - before <= timedelta(seconds=31)
+        assert repair.trigger.get_next_fire_time(repair.next_run_time, repair.next_run_time) is None
+        assert repair.misfire_grace_time is None
         assert job.trigger.interval == timedelta(seconds=3600)
         assert job.max_instances == 1
         assert job.coalesce is True
@@ -163,7 +171,7 @@ async def test_app_runs_the_scheduler_while_it_is_up_and_releases_the_lock_after
     async with app.router.lifespan_context(app):
         scheduler = app.state.scheduler
         assert scheduler.running
-        assert [job.id for job in scheduler.get_jobs()] == [ALERT_JOB_ID]
+        assert [job.id for job in scheduler.get_jobs()] == [ALERT_JOB_ID, REPAIR_JOB_ID]
         assert not lock_is_free(enabled.data_dir)
     assert not scheduler.running
     assert lock_is_free(enabled.data_dir)
@@ -231,3 +239,121 @@ async def test_scheduled_job_logs_a_summary_and_each_lasting_failure_once(
     warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
     assert len(warnings) == 1
     assert "GONE.L" in warnings[0] and "SymbolNotSupported" in warnings[0]
+
+
+def _plan_1_instrument(app: FastAPI, symbol: str) -> None:
+    """An instrument as Plan 1 stored it, with an alert that the price 10 fires."""
+    now = datetime.now(UTC)
+    with app.state.session_factory.begin() as session:
+        instrument = Instrument(
+            kind="share",
+            ticker=symbol,
+            name="MADE-UP CO",
+            quote_currency="EUR",
+            quote_unit_scale=1,
+            created_at=now,
+        )
+        session.add(instrument)
+        session.flush()
+        session.add(InstrumentSymbol(instrument_id=instrument.id, provider="fake", symbol=symbol))
+        session.add(
+            Alert(
+                user_id=1,
+                instrument_id=instrument.id,
+                direction="rises_to",
+                threshold=Decimal("5"),
+                original_threshold=Decimal("5"),
+                created_at=now,
+            )
+        )
+
+
+def _described(symbol: str) -> SymbolInfo:
+    return SymbolInfo(
+        symbol=symbol,
+        name="Made-up Company",
+        kind="share",
+        currency="EUR",
+        unit_scale=1,
+        exchange_code="GER",
+        base_asset=None,
+        source="fake",
+    )
+
+
+async def test_repair_job_gives_plan_1_instruments_their_identity(
+    app: FastAPI, enabled: Settings, caplog: pytest.LogCaptureFixture
+) -> None:
+    _plan_1_instrument(app, "ZZZT.DE")
+    clock = SystemClock()
+    provider = FakeProvider(clock)
+    provider.set_info("ZZZT.DE", _described("ZZZT.DE"))
+    scheduler = start_scheduler(app.state, enabled, provider, clock)
+    try:
+        with caplog.at_level(logging.INFO, logger="stocker.scheduler.runner"):
+            await scheduler.get_job(REPAIR_JOB_ID).func()
+            await scheduler.get_job(REPAIR_JOB_ID).func()
+    finally:
+        await stop_scheduler(app.state)
+
+    with app.state.session_factory() as session:
+        instrument = session.scalars(select(Instrument)).one()
+        symbol = session.scalars(select(InstrumentSymbol)).one()
+    assert (instrument.canonical_id, instrument.name) == ("FAKE:ZZZT.DE", "Made-up Company")
+    assert (symbol.symbol, symbol.exchange_code) == ("ZZZT.DE", "GER")
+    # The second run had nothing to do: it asked nothing and said nothing.
+    assert [call for call in provider.calls if call[0] == "describe"] == [
+        ("describe", ("ZZZT.DE",))
+    ]
+    assert [r.getMessage() for r in caplog.records] == [
+        "Instrument identities: 1 resolved, 0 left for the next start"
+    ]
+
+
+async def test_alerts_are_checked_and_the_repair_waits_while_descriptions_are_not_to_be_had(
+    app: FastAPI, enabled: Settings, caplog: pytest.LogCaptureFixture
+) -> None:
+    _plan_1_instrument(app, "ZZZT.DE")
+
+    class NoDescriptions(FakeProvider):
+        async def describe(self, symbol: str) -> SymbolInfo:
+            raise ProviderUnavailable(symbol)
+
+    clock = SystemClock()
+    provider = NoDescriptions(clock)
+    provider.set_quote("ZZZT.DE", Decimal("10"), "EUR")
+    scheduler = start_scheduler(app.state, enabled, provider, clock)
+    try:
+        with caplog.at_level(logging.INFO, logger="stocker.scheduler.runner"):
+            await scheduler.get_job(REPAIR_JOB_ID).func()
+        await scheduler.get_job(ALERT_JOB_ID).func()
+    finally:
+        await stop_scheduler(app.state)
+
+    with app.state.session_factory() as session:
+        instrument = session.scalars(select(Instrument)).one()
+        assert (instrument.canonical_id, instrument.ticker) == (None, "ZZZT.DE")
+        assert session.scalars(select(Alert.status)).all() == ["fired"]
+    assert [r.getMessage() for r in caplog.records if "identities" in r.getMessage()] == [
+        "Instrument identities: 0 resolved, 1 left for the next start"
+    ]
+
+
+async def test_repair_job_asks_the_provider_only_about_its_own_symbols(
+    app: FastAPI, enabled: Settings
+) -> None:
+    _plan_1_instrument(app, "ZZZT.DE")
+    with app.state.session_factory.begin() as session:
+        session.scalars(select(InstrumentSymbol)).one().provider = "another"
+    clock = SystemClock()
+    provider = FakeProvider(clock)
+    provider.set_info("ZZZT.DE", _described("ZZZT.DE"))
+    scheduler = start_scheduler(app.state, enabled, provider, clock)
+    try:
+        await scheduler.get_job(REPAIR_JOB_ID).func()
+    finally:
+        await stop_scheduler(app.state)
+
+    assert provider.calls == []
+    with app.state.session_factory() as session:
+        assert session.scalars(select(Instrument.canonical_id)).all() == [None]

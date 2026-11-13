@@ -1,0 +1,520 @@
+"""Instrument identity: resolving it, storing it, and repairing rows stored without it.
+
+Every company name and price here is made up. Ticker symbols and the exchange
+a listing trades on are public facts.
+"""
+
+import logging
+from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime
+from decimal import Decimal
+from typing import Any
+
+import pytest
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session, sessionmaker
+
+from stocker.db.models import Alert, Instrument, InstrumentSymbol
+from stocker.db.session import ensure_local_user
+from stocker.domain.errors import ProviderUnavailable, SymbolNotSupported
+from stocker.domain.exchanges import load_exchange_table
+from stocker.domain.types import InstrumentKind, SymbolInfo
+from stocker.services.instruments import (
+    PSEUDO_VENUES,
+    CanonicalTaken,
+    Identity,
+    RepairResult,
+    create_instrument,
+    display_symbol,
+    find_instrument,
+    instrument_for_symbol,
+    link_symbol,
+    parse_canonical,
+    repair_identities,
+    resolve_identity,
+)
+
+NOW = datetime(2026, 3, 2, 9, 30, tzinfo=UTC)
+EXCHANGES = load_exchange_table()
+
+Describe = Callable[[str, str], Awaitable[SymbolInfo]]
+
+
+def info(
+    symbol: str,
+    kind: InstrumentKind = "share",
+    currency: str = "USD",
+    code: str | None = None,
+    base: str | None = None,
+    scale: int = 1,
+    name: str = "Made-up plc",
+) -> SymbolInfo:
+    return SymbolInfo(
+        symbol=symbol,
+        name=name,
+        kind=kind,
+        currency=currency,
+        unit_scale=scale,
+        exchange_code=code,
+        base_asset=base,
+        source="yfinance",
+    )
+
+
+VOD = info("VOD.L", currency="GBP", code="LSE", scale=100)
+AAPL = info("AAPL", code="NMS")
+
+
+# --- resolving ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("symbol_info", "expected"),
+    [
+        (VOD, Identity("XLON", "VOD", "XLON:VOD")),
+        (info("BRK-B", code="NYQ"), Identity("XNYS", "BRK.B", "XNYS:BRK.B")),
+        (info("7203.T", currency="JPY", code="JPX"), Identity("XTKS", "7203", "XTKS:7203")),
+        (info("0700.HK", currency="HKD", code="HKG"), Identity("XHKG", "0700", "XHKG:0700")),
+        (info("VOW3.DE", currency="EUR", code="GER"), Identity("XETR", "VOW3", "XETR:VOW3")),
+        (info("SPY", kind="etf", code="PCX"), Identity("ARCX", "SPY", "ARCX:SPY")),
+        (info("ABC.QQ", code="???"), Identity(None, "ABC.QQ", "YFINANCE:ABC.QQ")),
+        (info("VFIAX", kind="fund", code="NAS"), Identity(None, "VFIAX", "FUND:VFIAX")),
+        (
+            info("BTC-USD", kind="crypto", code="CCC", base="BTC"),
+            Identity(None, "BTC-USD", "CRYPTO:BTC-USD"),
+        ),
+        (
+            info("GBPJPY=X", kind="fx", currency="JPY", code="CCY", base="GBP"),
+            Identity(None, "GBPJPY", "FX:GBPJPY"),
+        ),
+        (
+            info("^FTSE", kind="index", currency="GBP", code="FGI"),
+            Identity(None, "FTSE", "INDEX:FTSE"),
+        ),
+    ],
+)
+def test_resolve_identity(symbol_info: SymbolInfo, expected: Identity) -> None:
+    assert resolve_identity(symbol_info, "yfinance", EXCHANGES) == expected
+
+
+def test_a_provider_the_exchange_table_does_not_know_keeps_its_own_symbol() -> None:
+    described = info("VOW3.DE", currency="EUR", code="GER")
+    assert resolve_identity(described, "fake", EXCHANGES) == Identity(
+        None, "VOW3.DE", "FAKE:VOW3.DE"
+    )
+
+
+def test_a_us_symbol_without_an_exchange_code_is_not_guessed() -> None:
+    # No suffix and no code: Nasdaq or New York, nobody can say.
+    assert resolve_identity(info("AAPL"), "yfinance", EXCHANGES) == Identity(
+        None, "AAPL", "YFINANCE:AAPL"
+    )
+
+
+def test_a_currency_pair_without_a_base_asset_is_not_guessed() -> None:
+    pair = info("GBPJPY=X", kind="fx", currency="JPY", code="CCY", base=None)
+    assert resolve_identity(pair, "yfinance", EXCHANGES) == Identity(
+        None, "GBPJPY=X", "YFINANCE:GBPJPY=X"
+    )
+
+
+def test_pseudo_venues_cover_every_kind_that_has_no_exchange() -> None:
+    assert PSEUDO_VENUES == {"crypto": "CRYPTO", "fx": "FX", "index": "INDEX", "fund": "FUND"}
+
+
+def test_parse_canonical() -> None:
+    assert parse_canonical("XTKS:7203") == ("XTKS", "7203")
+    assert parse_canonical("crypto:BTC-USD") == ("CRYPTO", "BTC-USD")
+    assert parse_canonical(" FAKE:DEMO.A ") == ("FAKE", "DEMO.A")
+    for bad in ("", "7203", ":7203", "XTKS:", "XTKS: ", " :7203"):
+        with pytest.raises(ValueError):
+            parse_canonical(bad)
+
+
+# --- storing -----------------------------------------------------------------------------
+
+
+def count(session: Session, model: Any) -> int:
+    return session.scalar(select(func.count()).select_from(model)) or 0
+
+
+def test_create_instrument_stores_identity_and_exchange_code(session: Session) -> None:
+    created = create_instrument(session, VOD, "yfinance", EXCHANGES, NOW)
+    session.commit()
+    session.expire_all()
+
+    instrument = session.get_one(Instrument, created.id)
+    assert (instrument.mic, instrument.ticker, instrument.canonical_id) == (
+        "XLON",
+        "VOD",
+        "XLON:VOD",
+    )
+    assert (instrument.kind, instrument.name) == ("share", "Made-up plc")
+    assert (instrument.quote_currency, instrument.quote_unit_scale) == ("GBP", 100)
+    assert (instrument.base_asset, instrument.created_at) == (None, NOW)
+    symbol = session.get_one(InstrumentSymbol, (instrument.id, "yfinance"))
+    assert (symbol.symbol, symbol.exchange_code) == ("VOD.L", "LSE")
+    assert display_symbol(instrument) == "VOD"
+    assert find_instrument(session, "XLON:VOD") is instrument
+    assert find_instrument(session, "XLON:NOPE") is None
+    assert instrument_for_symbol(session, "yfinance", "VOD.L") is instrument
+    assert instrument_for_symbol(session, "fake", "VOD.L") is None
+
+
+def test_create_instrument_twice_returns_the_same_row(session: Session) -> None:
+    first = create_instrument(session, VOD, "yfinance", EXCHANGES, NOW)
+    second = create_instrument(session, VOD, "yfinance", EXCHANGES, NOW)
+    session.commit()
+
+    assert second is first
+    assert count(session, Instrument) == 1
+    assert count(session, InstrumentSymbol) == 1
+
+
+def test_a_stored_symbol_without_an_identity_is_returned_not_duplicated(session: Session) -> None:
+    session.add(
+        Instrument(
+            id=4,
+            kind="share",
+            ticker="VOD.L",
+            name="MADE-UP GROUP",
+            quote_currency="GBP",
+            quote_unit_scale=100,
+            created_at=NOW,
+        )
+    )
+    session.flush()
+    session.add(InstrumentSymbol(instrument_id=4, provider="yfinance", symbol="VOD.L"))
+    session.flush()
+
+    again = create_instrument(session, VOD, "yfinance", EXCHANGES, NOW)
+
+    assert again.id == 4
+    assert again.canonical_id is None  # repairing it is not this function's business
+    assert count(session, Instrument) == 1
+
+
+def test_same_canonical_under_another_symbol_is_refused(session: Session) -> None:
+    first = create_instrument(session, VOD, "yfinance", EXCHANGES, NOW)
+    session.commit()
+    # London's international order book: another symbol for the same exchange and ticker.
+    other = info("VOD.IL", currency="USD", code="IOB")
+
+    with pytest.raises(CanonicalTaken) as raised:
+        create_instrument(session, other, "yfinance", EXCHANGES, NOW)
+
+    assert raised.value.instrument_id == first.id
+    # Nothing was half-written: the session is still usable and holds one instrument.
+    session.commit()
+    assert count(session, Instrument) == 1
+    assert count(session, InstrumentSymbol) == 1
+
+
+def test_two_coins_with_one_ticker_are_never_joined_by_coincidence(session: Session) -> None:
+    first = create_instrument(
+        session, info("ZZZ-USD", kind="crypto", base="ZZZ"), "yfinance", EXCHANGES, NOW
+    )
+    session.commit()
+
+    with pytest.raises(CanonicalTaken) as raised:
+        create_instrument(
+            session, info("ZZZ-USD", kind="crypto", base="ZZZ"), "another", EXCHANGES, NOW
+        )
+    assert raised.value.instrument_id == first.id
+    assert instrument_for_symbol(session, "another", "ZZZ-USD") is None
+
+
+def test_scale_of_a_thousand_is_storable(session: Session) -> None:
+    dinar = info("ZZZK.KW", currency="KWD", code="KUW", scale=1000)
+    created = create_instrument(session, dinar, "yfinance", EXCHANGES, NOW)
+    session.commit()
+    session.expire_all()
+
+    assert session.get_one(Instrument, created.id).quote_unit_scale == 1000
+
+
+def test_link_symbol_attaches_a_second_provider(session: Session) -> None:
+    instrument = create_instrument(session, VOD, "yfinance", EXCHANGES, NOW)
+    link_symbol(session, instrument, "another", "VOD", "L")
+    session.commit()
+
+    assert instrument_for_symbol(session, "another", "VOD") is instrument
+    linked = session.get_one(InstrumentSymbol, (instrument.id, "another"))
+    assert (linked.symbol, linked.exchange_code) == ("VOD", "L")
+
+
+def test_link_symbol_replaces_the_symbol_that_provider_had(session: Session) -> None:
+    instrument = create_instrument(session, VOD, "yfinance", EXCHANGES, NOW)
+    link_symbol(session, instrument, "yfinance", "VOD.IL")
+    session.commit()
+
+    row = session.get_one(InstrumentSymbol, (instrument.id, "yfinance"))
+    assert (row.symbol, row.exchange_code) == ("VOD.IL", None)
+    assert count(session, InstrumentSymbol) == 1
+
+
+def test_link_symbol_refuses_a_symbol_another_instrument_has(session: Session) -> None:
+    vod = create_instrument(session, VOD, "yfinance", EXCHANGES, NOW)
+    aapl = create_instrument(session, AAPL, "yfinance", EXCHANGES, NOW)
+    session.commit()
+
+    with pytest.raises(ValueError, match="AAPL"):
+        link_symbol(session, vod, "yfinance", "AAPL")
+
+    session.commit()
+    assert instrument_for_symbol(session, "yfinance", "AAPL") is aapl
+    assert instrument_for_symbol(session, "yfinance", "VOD.L") is vod
+
+
+# --- repairing rows stored before identities existed ------------------------------------
+
+
+def plan_1_row(
+    session: Session,
+    instrument_id: int,
+    symbol: str,
+    *,
+    name: str,
+    currency: str = "USD",
+    scale: int = 1,
+    provider: str = "yfinance",
+) -> None:
+    """An instrument as Plan 1 stored it, with one active alert on it."""
+    session.add(
+        Instrument(
+            id=instrument_id,
+            kind="share",
+            mic=None,
+            ticker=symbol,
+            name=name,
+            quote_currency=currency,
+            quote_unit_scale=scale,
+            created_at=NOW,
+        )
+    )
+    session.flush()
+    session.add(InstrumentSymbol(instrument_id=instrument_id, provider=provider, symbol=symbol))
+    session.add(
+        Alert(
+            user_id=ensure_local_user(session).id,
+            instrument_id=instrument_id,
+            direction="rises_to",
+            threshold=Decimal("76"),
+            original_threshold=Decimal("76"),
+            created_at=NOW,
+        )
+    )
+
+
+@pytest.fixture
+def plan_1(session_factory: sessionmaker[Session]) -> sessionmaker[Session]:
+    """A database holding two instruments as Plan 1 wrote them, each with an alert."""
+    with session_factory.begin() as session:
+        plan_1_row(
+            session, 1, "VOD.L", name="MADE-UP GROUP PLC ORD USD0.20", currency="GBP", scale=100
+        )
+        plan_1_row(session, 2, "AAPL", name="Made-up Inc.")
+    return session_factory
+
+
+class Describer:
+    """Stands in for a provider's ``describe``, and records what it was asked."""
+
+    def __init__(self, *known: SymbolInfo, error: Exception | None = None) -> None:
+        self._known = {described.symbol: described for described in known}
+        self.error = error
+        self.calls: list[tuple[str, str]] = []
+
+    async def __call__(self, provider_id: str, symbol: str) -> SymbolInfo:
+        self.calls.append((provider_id, symbol))
+        if self.error is not None:
+            raise self.error
+        if symbol not in self._known:
+            raise SymbolNotSupported(symbol)
+        return self._known[symbol]
+
+
+def stored(session_factory: sessionmaker[Session]) -> list[tuple[Any, ...]]:
+    """Every instrument with its symbol row, as plain values."""
+    with session_factory() as session:
+        return [
+            (i.id, i.mic, i.ticker, i.canonical_id, i.name, i.base_asset, s.symbol, s.exchange_code)
+            for i, s in session.execute(
+                select(Instrument, InstrumentSymbol)
+                .join(InstrumentSymbol, InstrumentSymbol.instrument_id == Instrument.id)
+                .order_by(Instrument.id, InstrumentSymbol.provider)
+            )
+        ]
+
+
+def alert_statuses(session_factory: sessionmaker[Session]) -> list[tuple[int, str]]:
+    with session_factory() as session:
+        return [
+            (instrument_id, status)
+            for instrument_id, status in session.execute(
+                select(Alert.instrument_id, Alert.status).order_by(Alert.id)
+            )
+        ]
+
+
+async def test_repair_resolves_plan_1_rows(plan_1: sessionmaker[Session]) -> None:
+    describe = Describer(VOD, AAPL)
+
+    result = await repair_identities(plan_1, describe, EXCHANGES)
+
+    assert result == RepairResult(repaired=2, failed=0)
+    assert describe.calls == [("yfinance", "VOD.L"), ("yfinance", "AAPL")]
+    assert stored(plan_1) == [
+        (1, "XLON", "VOD", "XLON:VOD", "Made-up plc", None, "VOD.L", "LSE"),
+        (2, "XNAS", "AAPL", "XNAS:AAPL", "Made-up plc", None, "AAPL", "NMS"),
+    ]
+    # The alerts still hang on the same instruments, and the symbols they are checked by.
+    assert alert_statuses(plan_1) == [(1, "active"), (2, "active")]
+    with plan_1() as session:
+        vod = session.get_one(Instrument, 1)
+        assert (vod.kind, vod.quote_currency, vod.quote_unit_scale) == ("share", "GBP", 100)
+        assert vod.created_at == NOW
+
+
+async def test_repair_survives_an_outage_and_finishes_later(plan_1: sessionmaker[Session]) -> None:
+    before = stored(plan_1)
+    describe = Describer(VOD, AAPL, error=ProviderUnavailable("made-up outage"))
+
+    assert await repair_identities(plan_1, describe, EXCHANGES) == RepairResult(
+        repaired=0, failed=2
+    )
+    assert stored(plan_1) == before
+    assert alert_statuses(plan_1) == [(1, "active"), (2, "active")]
+
+    describe.error = None
+    assert await repair_identities(plan_1, describe, EXCHANGES) == RepairResult(
+        repaired=2, failed=0
+    )
+    assert [row[3] for row in stored(plan_1)] == ["XLON:VOD", "XNAS:AAPL"]
+    assert alert_statuses(plan_1) == [(1, "active"), (2, "active")]
+
+
+async def test_repair_carries_on_past_a_symbol_the_provider_no_longer_knows(
+    plan_1: sessionmaker[Session],
+) -> None:
+    describe = Describer(AAPL)
+
+    assert await repair_identities(plan_1, describe, EXCHANGES) == RepairResult(
+        repaired=1, failed=1
+    )
+    assert [row[3] for row in stored(plan_1)] == [None, "XNAS:AAPL"]
+
+
+async def test_repair_leaves_resolved_rows_alone(plan_1: sessionmaker[Session]) -> None:
+    await repair_identities(plan_1, Describer(VOD, AAPL), EXCHANGES)
+    before = stored(plan_1)
+    describe = Describer(VOD, AAPL)
+
+    assert await repair_identities(plan_1, describe, EXCHANGES) == RepairResult(
+        repaired=0, failed=0
+    )
+    assert describe.calls == []
+    assert stored(plan_1) == before
+
+
+async def test_repairing_everything_describes_resolved_rows_again(
+    plan_1: sessionmaker[Session],
+) -> None:
+    await repair_identities(plan_1, Describer(VOD, AAPL), EXCHANGES)
+    renamed = VOD.model_copy(update={"name": "Made-up Group plc"})
+    describe = Describer(renamed, AAPL)
+
+    result = await repair_identities(plan_1, describe, EXCHANGES, everything=True)
+
+    assert result == RepairResult(repaired=2, failed=0)
+    assert len(describe.calls) == 2
+    assert stored(plan_1)[0] == (
+        1,
+        "XLON",
+        "VOD",
+        "XLON:VOD",
+        "Made-up Group plc",
+        None,
+        "VOD.L",
+        "LSE",
+    )
+
+
+async def test_repair_does_not_merge_two_rows_into_one_canonical(
+    plan_1: sessionmaker[Session], caplog: pytest.LogCaptureFixture
+) -> None:
+    with plan_1.begin() as session:
+        plan_1_row(session, 3, "VOD.IL", name="MADE-UP GROUP PLC")
+    before = stored(plan_1)
+    describe = Describer(VOD, AAPL, info("VOD.IL", currency="USD", code="IOB"))
+
+    with caplog.at_level(logging.WARNING, logger="stocker.services.instruments"):
+        result = await repair_identities(plan_1, describe, EXCHANGES)
+
+    assert result == RepairResult(repaired=2, failed=1)
+    after = stored(plan_1)
+    assert after[2] == before[2]  # the row that lost is exactly as it was
+    assert [row[3] for row in after] == ["XLON:VOD", "XNAS:AAPL", None]
+    assert alert_statuses(plan_1) == [(1, "active"), (2, "active"), (3, "active")]
+    (warning,) = [r for r in caplog.records if r.levelno == logging.WARNING]
+    message = warning.getMessage()
+    assert "XLON:VOD" in message and "Instrument 3" in message and "instrument 1" in message
+
+
+async def test_repair_uses_the_symbol_of_whichever_provider_stored_the_row(
+    session_factory: sessionmaker[Session],
+) -> None:
+    with session_factory.begin() as session:
+        plan_1_row(session, 1, "DEMO.A", name="Made-up Company A", provider="fake")
+    described = info("DEMO.A", currency="EUR", name="Made-up Company A")
+    describe = Describer(described)
+
+    assert await repair_identities(session_factory, describe, EXCHANGES) == RepairResult(
+        repaired=1, failed=0
+    )
+    assert describe.calls == [("fake", "DEMO.A")]
+    assert stored(session_factory)[0][1:4] == (None, "DEMO.A", "FAKE:DEMO.A")
+
+
+async def test_repair_counts_an_instrument_without_any_symbol_as_failed(
+    session_factory: sessionmaker[Session],
+) -> None:
+    with session_factory.begin() as session:
+        session.add(
+            Instrument(
+                id=1,
+                kind="share",
+                ticker="LOST",
+                name="Made-up",
+                quote_currency="USD",
+                quote_unit_scale=1,
+                created_at=NOW,
+            )
+        )
+    describe = Describer()
+
+    assert await repair_identities(session_factory, describe, EXCHANGES) == RepairResult(
+        repaired=0, failed=1
+    )
+    assert describe.calls == []
+
+
+async def test_repair_does_not_swallow_a_bug(plan_1: sessionmaker[Session]) -> None:
+    describe = Describer(error=RuntimeError("a bug, not an outage"))
+    with pytest.raises(RuntimeError):
+        await repair_identities(plan_1, describe, EXCHANGES)
+
+
+async def test_repair_stores_the_base_asset_of_a_currency_pair(
+    session_factory: sessionmaker[Session],
+) -> None:
+    with session_factory.begin() as session:
+        plan_1_row(session, 1, "GBPJPY=X", name="GBP/JPY", currency="JPY")
+        session.get_one(Instrument, 1).kind = "fx"
+    pair = info("GBPJPY=X", kind="fx", currency="JPY", code="CCY", base="GBP", name="GBP/JPY")
+
+    await repair_identities(session_factory, Describer(pair), EXCHANGES)
+
+    assert stored(session_factory) == [
+        (1, None, "GBPJPY", "FX:GBPJPY", "GBP/JPY", "GBP", "GBPJPY=X", "CCY")
+    ]

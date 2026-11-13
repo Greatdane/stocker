@@ -65,6 +65,13 @@ async def test_create_alert_then_see_it(
         "EUR",
     )
     assert symbol.symbol == "VOW3.DE"
+    # The exchange table has no entry for the fake provider, so its own symbol is the identity.
+    assert (instrument.mic, instrument.ticker, instrument.canonical_id) == (
+        None,
+        "VOW3.DE",
+        "FAKE:VOW3.DE",
+    )
+    assert symbol.exchange_code == "GER"
 
 
 async def test_a_falls_to_alert_is_labelled_buy(client: AsyncClient, vow: FakeProvider) -> None:
@@ -94,6 +101,46 @@ async def test_second_alert_reuses_the_instrument(
     assert len(stored_alerts(db)) == 2
     with db() as session:
         assert len(session.scalars(select(Instrument)).all()) == 1
+
+
+async def test_typing_a_stored_symbol_again_makes_no_second_instrument(
+    client: AsyncClient, vow: FakeProvider, db: sessionmaker[Session], add_alert: Callable[..., int]
+) -> None:
+    # The instrument as Plan 1 stored it: no canonical id yet, and nobody has repaired it.
+    add_alert()
+    described_before = [call for call in vow.calls if call[0] == "describe"]
+
+    r = await client.post(
+        "/alerts", data={"symbol": "vow3.de", "direction": "falls_to", "price": "62"}
+    )
+
+    assert r.status_code == 303
+    assert [a.instrument_id for a in stored_alerts(db)] == [1, 1]
+    with db() as session:
+        (instrument,) = session.scalars(select(Instrument)).all()
+        assert session.scalars(select(InstrumentSymbol.symbol)).all() == ["VOW3.DE"]
+    assert (instrument.id, instrument.canonical_id) == (1, None)
+    # A stored symbol is not described again, so it can be typed while the provider is away.
+    assert [call for call in vow.calls if call[0] == "describe"] == described_before
+
+
+async def test_a_symbol_with_the_identity_of_a_stored_instrument_joins_it(
+    client: AsyncClient, vow: FakeProvider, db: sessionmaker[Session]
+) -> None:
+    await client.post("/alerts", data={"symbol": "VOW3.DE", "direction": "rises_to", "price": "76"})
+    with db.begin() as session:
+        # As if the instrument had been stored under another of the provider's symbols.
+        session.get_one(InstrumentSymbol, (1, "fake")).symbol = "VOW3.XX"
+
+    r = await client.post(
+        "/alerts", data={"symbol": "VOW3.DE", "direction": "falls_to", "price": "62"}
+    )
+
+    assert r.status_code == 303
+    assert [a.instrument_id for a in stored_alerts(db)] == [1, 1]
+    with db() as session:
+        assert len(session.scalars(select(Instrument)).all()) == 1
+        assert session.scalars(select(InstrumentSymbol.symbol)).all() == ["VOW3.XX"]
 
 
 async def test_htmx_create_returns_only_the_panel(client: AsyncClient, vow: FakeProvider) -> None:

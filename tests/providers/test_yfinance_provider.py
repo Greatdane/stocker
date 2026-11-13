@@ -501,6 +501,65 @@ async def test_describe_share_quoted_in_pence(provider: YFinanceProvider, stub: 
     )
 
 
+async def test_describe_prefers_the_long_name(provider: YFinanceProvider, stub: Stub) -> None:
+    stub.add_info(
+        "ZZZP.L",
+        shortName="EXAMPLE GRP PLC ORD USD0.20",
+        longName="Example Group plc",
+        quoteType="EQUITY",
+        currency="GBp",
+        exchange="LSE",
+    )
+    info = await provider.describe("ZZZP.L")
+    assert info.name == "Example Group plc"
+    assert info.source == "yfinance"
+
+
+async def test_describe_without_any_name_uses_the_symbol(
+    provider: YFinanceProvider, stub: Stub
+) -> None:
+    stub.add_info("ZZZT", quoteType="EQUITY", currency="USD", exchange="NMS", longName="")
+    assert (await provider.describe("ZZZT")).name == "ZZZT"
+
+
+@pytest.mark.parametrize(
+    ("symbol", "currency", "base"),
+    [
+        ("GBPJPY=X", "JPY", "GBP"),
+        ("EURUSD=X", "USD", "EUR"),
+        # Yahoo leaves the dollar out of a pair that starts with it.
+        ("JPY=X", "JPY", "USD"),
+        # Not a pair written the way Yahoo writes them: nothing is guessed.
+        ("GBPJPY", "JPY", None),
+        ("GBPJP=X", "JPY", None),
+        ("QQQJPY=X", "JPY", None),
+        ("gbpJPY=X", "JPY", None),
+    ],
+)
+async def test_describe_reads_the_base_of_a_currency_pair_from_its_symbol(
+    provider: YFinanceProvider, stub: Stub, symbol: str, currency: str, base: str | None
+) -> None:
+    stub.add_info(
+        symbol, shortName="Example pair", quoteType="CURRENCY", currency=currency, exchange="CCY"
+    )
+    info = await provider.describe(symbol)
+    assert (info.kind, info.currency, info.base_asset) == ("fx", currency, base)
+
+
+async def test_describe_gives_only_crypto_and_currency_pairs_a_base_asset(
+    provider: YFinanceProvider, stub: Stub
+) -> None:
+    stub.add_info(
+        "ZZZT",
+        shortName="Example",
+        quoteType="EQUITY",
+        currency="USD",
+        exchange="NMS",
+        fromCurrency="USD",
+    )
+    assert (await provider.describe("ZZZT")).base_asset is None
+
+
 @pytest.mark.parametrize(
     "quote_type,kind",
     [

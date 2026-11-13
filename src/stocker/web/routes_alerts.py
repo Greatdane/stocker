@@ -12,13 +12,20 @@ from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session, sessionmaker
 
-from stocker.db.models import Alert, AlertDirection, AlertStatus, Instrument, InstrumentSymbol
+from stocker.db.models import Alert, AlertDirection, AlertStatus, Instrument
 from stocker.db.session import LOCAL_USER_ID
 from stocker.domain.errors import ProviderError, SymbolNotSupported
+from stocker.domain.exchanges import ExchangeTable
 from stocker.domain.types import Quote, QuoteRequest, SymbolInfo
 from stocker.i18n import PriceError, _, format_money, format_number, parse_price
 from stocker.providers.base import MarketDataProvider
 from stocker.services.alert_eval import target_met
+from stocker.services.instruments import (
+    CanonicalTaken,
+    create_instrument,
+    display_symbol,
+    instrument_for_symbol,
+)
 from stocker.web.pages import is_htmx, render, see_other
 
 router = APIRouter()
@@ -79,7 +86,7 @@ def _row(alert: Alert, instrument: Instrument) -> AlertRow:
     return AlertRow(
         id=alert.id,
         name=instrument.name,
-        ticker=instrument.ticker,
+        ticker=display_symbol(instrument),
         currency=instrument.quote_currency,
         direction=alert.direction,
         threshold=alert.threshold,
@@ -99,22 +106,16 @@ def _load_rows(session_factory: sessionmaker[Session]) -> list[AlertRow]:
         return [_row(alert, instrument) for alert, instrument in found]
 
 
-def _instrument_for(session: Session, provider_id: str, symbol: str) -> Instrument | None:
-    return session.scalar(
-        select(Instrument)
-        .join(InstrumentSymbol, InstrumentSymbol.instrument_id == Instrument.id)
-        .where(InstrumentSymbol.provider == provider_id, InstrumentSymbol.symbol == symbol)
-    )
-
-
 def _stored_stock(
     session_factory: sessionmaker[Session], provider_id: str, symbol: str
 ) -> _Stock | None:
     with session_factory() as session:
-        instrument = _instrument_for(session, provider_id, symbol)
+        instrument = instrument_for_symbol(session, provider_id, symbol)
         if instrument is None:
             return None
-        return _Stock(ticker=instrument.ticker, currency=instrument.quote_currency, info=None)
+        return _Stock(
+            ticker=display_symbol(instrument), currency=instrument.quote_currency, info=None
+        )
 
 
 def _save_alert(
@@ -122,6 +123,7 @@ def _save_alert(
     provider_id: str,
     symbol: str,
     info: SymbolInfo | None,
+    exchanges: ExchangeTable,
     direction: AlertDirection,
     threshold: Decimal,
     note: str,
@@ -131,26 +133,15 @@ def _save_alert(
     with session_factory() as session:
         # Take the write lock first, so two requests cannot both create the instrument.
         session.execute(text("BEGIN IMMEDIATE"))
-        instrument = _instrument_for(session, provider_id, symbol)
+        instrument = instrument_for_symbol(session, provider_id, symbol)
         if instrument is None:
             if info is None:
                 raise LookupError(f"the instrument for {symbol} is gone")
-            instrument = Instrument(
-                kind=info.kind,
-                # Yahoo's exchange code is not a MIC; the exchange mapping arrives later.
-                mic=None,
-                ticker=info.symbol,
-                name=info.name,
-                quote_currency=info.currency,
-                quote_unit_scale=info.unit_scale,
-                base_asset=info.base_asset,
-                created_at=now,
-            )
-            session.add(instrument)
-            session.flush()
-            session.add(
-                InstrumentSymbol(instrument_id=instrument.id, provider=provider_id, symbol=symbol)
-            )
+            try:
+                instrument = create_instrument(session, info, provider_id, exchanges, now)
+            except CanonicalTaken as taken:
+                # Stored already, under another of the provider's symbols.
+                instrument = session.get_one(Instrument, taken.instrument_id)
         session.add(
             Alert(
                 user_id=LOCAL_USER_ID,
@@ -280,6 +271,7 @@ async def create_alert(
         provider.id,
         symbol,
         stock.info,
+        state.exchanges,
         cast(AlertDirection, direction),
         threshold,
         note,

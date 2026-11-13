@@ -48,7 +48,7 @@ class Instrument(Base):
     __tablename__ = "instruments"
     __table_args__ = (
         _one_of("kind", InstrumentKind),
-        CheckConstraint("quote_unit_scale IN (1, 100)", name="quote_unit_scale"),
+        CheckConstraint("quote_unit_scale >= 1", name="quote_unit_scale"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
@@ -58,11 +58,15 @@ class Instrument(Base):
     name: Mapped[str] = mapped_column(String)
     # ISO code of the major unit (GBP, never GBX). Prices are stored in this unit.
     quote_currency: Mapped[str] = mapped_column(String)
-    # How many of the provider's quoted units make one major unit: 100 for pence, else 1.
+    # How many of the provider's quoted units make one major unit: 100 for pence,
+    # 1000 for Kuwaiti fils, else 1.
     quote_unit_scale: Mapped[int] = mapped_column(Integer)
     # Crypto and fx only.
     base_asset: Mapped[str | None] = mapped_column(String)
     created_at: Mapped[datetime] = mapped_column(UtcDateTime)
+    # VENUE:TICKER, the one name an instrument has whichever provider prices it.
+    # NULL = not resolved yet. Declared last, where revision 0002 added the column.
+    canonical_id: Mapped[str | None] = mapped_column(String, unique=True)
 
 
 class InstrumentSymbol(Base):
@@ -76,6 +80,9 @@ class InstrumentSymbol(Base):
     )
     provider: Mapped[str] = mapped_column(String, primary_key=True)
     symbol: Mapped[str] = mapped_column(String)
+    # The provider's code for the exchange, as it returned it. NULL = it gave none,
+    # or the row was stored before the code was kept.
+    exchange_code: Mapped[str | None] = mapped_column(String)
 
 
 class Alert(Base):

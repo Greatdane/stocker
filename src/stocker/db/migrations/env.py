@@ -13,7 +13,7 @@ from sqlalchemy import Connection
 import stocker.db.models  # noqa: F401  (registers every table on Base.metadata)
 from stocker.config import Settings
 from stocker.db.base import Base
-from stocker.db.session import make_engine
+from stocker.db.session import make_engine, schema_change
 
 config = context.config
 
@@ -46,7 +46,8 @@ def _run() -> None:
 
     engine = make_engine(Settings())
     try:
-        with engine.connect() as own_connection:
+        # As the application does it: a revision may rebuild a table that others refer to.
+        with schema_change(engine) as own_connection:
             _migrate(own_connection)
     finally:
         engine.dispose()

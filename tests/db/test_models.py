@@ -109,7 +109,7 @@ def test_running_migrations_twice_is_harmless(engine: Engine) -> None:
     run_migrations(engine)
     with engine.connect() as connection:
         assert connection.execute(text("SELECT version_num FROM alembic_version")).all() == [
-            ("0001",)
+            ("0002",)
         ]
 
 
@@ -339,12 +339,59 @@ def test_instrument_optional_columns(session: Session) -> None:
     assert crypto.base_asset == "BTC"
 
 
-@pytest.mark.parametrize(("column", "value"), [("kind", "bond"), ("quote_unit_scale", 10)])
+@pytest.mark.parametrize(
+    ("column", "value"), [("kind", "bond"), ("quote_unit_scale", 0), ("quote_unit_scale", -100)]
+)
 def test_instrument_refuses_values_outside_its_vocabulary(
     session: Session, column: str, value: object
 ) -> None:
     with pytest.raises(IntegrityError):
         _instrument(session, **{column: value})
+
+
+@pytest.mark.parametrize("scale", [1, 100, 1000])
+def test_instrument_accepts_any_whole_number_of_quoted_units(session: Session, scale: int) -> None:
+    instrument = _instrument(session, quote_unit_scale=scale)
+    session.commit()
+    session.refresh(instrument)
+
+    assert instrument.quote_unit_scale == scale
+
+
+def test_one_instrument_per_canonical_id(session: Session) -> None:
+    _instrument(session, canonical_id="XETR:VOW3")
+    session.commit()
+
+    with pytest.raises(IntegrityError):
+        _instrument(session, name="Volkswagen again", canonical_id="XETR:VOW3")
+
+
+def test_many_instruments_may_be_waiting_for_a_canonical_id(session: Session) -> None:
+    first = _instrument(session)
+    second = _instrument(session, ticker="VOW")
+    session.commit()
+
+    assert first.canonical_id is None and second.canonical_id is None
+
+
+def test_a_symbol_keeps_the_exchange_code_its_provider_gave(session: Session) -> None:
+    instrument = _instrument(session)
+    session.add_all(
+        [
+            InstrumentSymbol(
+                instrument_id=instrument.id,
+                provider="yfinance",
+                symbol="VOW3.DE",
+                exchange_code="GER",
+            ),
+            InstrumentSymbol(instrument_id=instrument.id, provider="fake", symbol="VOW3.DE"),
+        ]
+    )
+    session.commit()
+    session.expire_all()
+
+    assert session.get_one(InstrumentSymbol, (instrument.id, "yfinance")).exchange_code == "GER"
+    assert session.get_one(InstrumentSymbol, (instrument.id, "fake")).exchange_code is None
 
 
 # --- timestamps --------------------------------------------------------------------------

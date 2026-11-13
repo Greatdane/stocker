@@ -3,10 +3,11 @@ from typing import Any
 
 import pytest
 from fastapi import FastAPI
-from sqlalchemy import inspect, select
+from sqlalchemy import inspect, select, text
 
 from stocker.config import Settings
-from stocker.db.models import User
+from stocker.db.models import Alert, Instrument, InstrumentSymbol, User
+from stocker.db.session import make_engine, run_migrations
 from stocker.main import create_app
 
 
@@ -25,6 +26,11 @@ async def test_starting_twice_on_the_same_data_keeps_one_user(settings: Settings
         async with app.router.lifespan_context(app):
             with app.state.session_factory() as session:
                 assert [user.id for user in session.scalars(select(User))] == [1]
+
+
+async def test_startup_loads_the_exchange_table(app: FastAPI) -> None:
+    exchange = app.state.exchanges.get("XLON")
+    assert exchange is not None and exchange.currency == "GBP"
 
 
 def test_creating_the_app_touches_nothing_on_disk(settings: Settings) -> None:
@@ -84,3 +90,36 @@ async def test_starting_twice_does_not_log_everything_twice(
     async with app.router.lifespan_context(app):
         logging.getLogger("stocker.main").warning("said once")
     assert capsys.readouterr().err.count("said once") == 1
+
+
+async def test_starting_on_a_plan_1_database_keeps_its_instruments_and_alerts(
+    settings: Settings,
+) -> None:
+    engine = make_engine(settings)
+    try:
+        run_migrations(engine, "0001")
+        with engine.begin() as connection:
+            for statement in (
+                "INSERT INTO users VALUES (1, 'local')",
+                "INSERT INTO instruments VALUES (7, 'share', NULL, 'ZZZT.DE', 'MADE-UP AG',"
+                " 'EUR', 1, NULL, '2026-01-02 15:00:00.000000')",
+                "INSERT INTO instrument_symbols VALUES (7, 'yfinance', 'ZZZT.DE')",
+                "INSERT INTO alerts (id, user_id, instrument_id, direction, threshold,"
+                " original_threshold, created_at)"
+                " VALUES (3, 1, 7, 'rises_to', '76', '76', '2026-01-02 15:00:00.000000')",
+            ):
+                connection.execute(text(statement))
+    finally:
+        engine.dispose()
+
+    app = create_app(settings)
+    async with app.router.lifespan_context(app):
+        with app.state.session_factory() as session:
+            instrument = session.get_one(Instrument, 7)
+            alert = session.get_one(Alert, 3)
+            symbol = session.get_one(InstrumentSymbol, (7, "yfinance"))
+            assert (instrument.ticker, instrument.canonical_id) == ("ZZZT.DE", None)
+            assert (alert.instrument_id, alert.status) == (7, "active")
+            assert (symbol.symbol, symbol.exchange_code) == ("ZZZT.DE", None)
+            assert session.execute(text("PRAGMA foreign_keys")).scalar_one() == 1
+            assert session.execute(text("PRAGMA foreign_key_check")).all() == []
