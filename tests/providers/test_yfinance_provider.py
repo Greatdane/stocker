@@ -26,7 +26,6 @@ import pytest
 import yfinance
 from yfinance.exceptions import YFRateLimitError
 
-from stocker.config import Settings
 from stocker.domain.types import QuoteRequest
 from stocker.providers.base import (
     MarketDataProvider,
@@ -35,7 +34,6 @@ from stocker.providers.base import (
     SymbolNotSupported,
 )
 from stocker.providers.fake import FakeProvider
-from stocker.providers.market import make_provider
 from stocker.providers.market.yfinance_provider import YFinanceProvider
 
 NOON = datetime(2026, 3, 4, 12, 0, tzinfo=UTC)
@@ -602,52 +600,6 @@ async def test_describe_classifies_errors(provider: YFinanceProvider, stub: Stub
         await provider.describe("LIMITED")
     with pytest.raises(ProviderUnavailable):
         await provider.describe("DOWN")
-
-
-def test_make_provider_follows_settings() -> None:
-    clock = FixedClock()
-    assert isinstance(make_provider(Settings(provider="yfinance"), clock), YFinanceProvider)
-    fake = make_provider(Settings(provider="fake"), clock)
-    assert isinstance(fake, FakeProvider)
-    fake.set_quote("AAA", Decimal("10"))
-    assert fake._quotes["AAA"].as_of == NOON
-
-
-DEMO_SYMBOLS = ["DEMO.A", "DEMO.B", "DEMO-USD"]
-
-
-async def test_fake_provider_from_settings_knows_the_demo_stocks() -> None:
-    fake = make_provider(Settings(provider="fake"), FixedClock())
-    batch = await fake.get_quotes(
-        [QuoteRequest(instrument_id=n, symbol=symbol) for n, symbol in enumerate(DEMO_SYMBOLS)]
-    )
-    assert batch.failures == {}
-    described = [await fake.describe(symbol) for symbol in DEMO_SYMBOLS]
-    for n, info in enumerate(described):
-        quote = batch.quotes[n]
-        assert quote.price > 0 and isinstance(quote.price, Decimal)
-        assert quote.currency == info.currency
-        assert quote.as_of == NOON
-        assert info.symbol == DEMO_SYMBOLS[n]
-        # Nobody should take these for real companies or real prices.
-        assert "made-up" in info.name.lower()
-    assert [info.kind for info in described] == ["share", "share", "crypto"]
-    assert len({info.currency for info in described}) == 3
-
-
-async def test_demo_prices_are_always_fresh() -> None:
-    class MovingClock:
-        moment = NOON
-
-        def now(self) -> datetime:
-            return self.moment
-
-    clock = MovingClock()
-    fake = make_provider(Settings(provider="fake"), clock)
-    clock.moment = datetime(2026, 3, 9, 8, 30, tzinfo=UTC)
-    batch = await fake.get_quotes([QuoteRequest(instrument_id=1, symbol="DEMO.A")])
-    # A price as old as the start of the process would soon be too old to act on.
-    assert batch.quotes[1].as_of == clock.moment
 
 
 def test_a_fake_provider_made_directly_starts_empty() -> None:

@@ -6,7 +6,7 @@ from fastapi import FastAPI
 from httpx import AsyncClient
 from sqlalchemy.orm import Session, sessionmaker
 
-from stocker.db.models import Alert, NotificationLog
+from stocker.db.models import Alert, InstrumentSymbol, NotificationLog
 from stocker.services.alert_dispatch import record_fire
 from stocker.services.alert_eval import Fire
 
@@ -146,6 +146,22 @@ async def test_api_entry_of_a_deleted_alert_has_no_currency_or_symbol(
     (entry,) = (await client.get("/api/v1/notifications")).json()
     assert entry["currency"] is None and entry["symbol"] is None
     assert entry["price"] == "76.40"
+
+
+async def test_api_names_a_stock_by_its_ticker_whoever_prices_it(
+    client: AsyncClient,
+    add_alert: Callable[..., int],
+    add_entry: Callable[..., int],
+    db: sessionmaker[Session],
+) -> None:
+    add_entry(add_alert())
+    with db.begin() as session:
+        # Known to another provider than the one running, under another symbol.
+        session.delete(session.get_one(InstrumentSymbol, (1, "fake")))
+        session.add(InstrumentSymbol(instrument_id=1, provider="another", symbol="VOW3.XX"))
+
+    (entry,) = (await client.get("/api/v1/notifications")).json()
+    assert (entry["symbol"], entry["currency"]) == ("VOW3.DE", "EUR")
 
 
 async def test_api_returns_at_most_a_hundred(

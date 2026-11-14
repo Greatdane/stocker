@@ -3,7 +3,7 @@ import logging
 import threading
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
-from typing import Literal
+from typing import Literal, get_args
 
 import pytest
 from sqlalchemy import select
@@ -19,14 +19,20 @@ from stocker.domain.errors import (
     RateLimited,
     SymbolNotSupported,
 )
-from stocker.domain.types import QuoteBatch, QuoteRequest
-from stocker.providers.fake import FakeNotifier, FakeProvider
+from stocker.domain.types import Capability, QuoteBatch, QuoteRequest
+from stocker.providers.fake import FAKE_LIMITS, FakeNotifier, FakeProvider, fake_spec
+from stocker.providers.health import HealthBoard
 from stocker.providers.notify.apprise_notifier import AppriseNotifier
+from stocker.providers.ratelimit import RateLimiter
+from stocker.providers.registry import Registry
+from stocker.providers.router import ProviderRouter
 from stocker.scheduler import jobs
 from stocker.scheduler.jobs import CheckResult, FailureLog, check_alerts_once
 from stocker.secrets import seal
 from stocker.services.alert_dispatch import AlreadyFired, record_fire
 from stocker.services.alert_eval import Fire
+from stocker.services.provider_config import Chains
+from stocker.services.quotes import QuoteService
 
 NOW = datetime(2026, 3, 4, 12, 0, tzinfo=UTC)
 SECRET_ADDRESS = "ntfy://ntfy.example/quiet-topic"
@@ -61,6 +67,50 @@ def clock() -> FixedClock:
 @pytest.fixture
 def fake_provider(clock: FixedClock) -> RecordingProvider:
     return RecordingProvider(clock)
+
+
+def service_over(
+    session_factory: sessionmaker[Session],
+    settings: Settings,
+    clock: FixedClock,
+    *providers: FakeProvider,
+) -> QuoteService:
+    """A quote service whose router asks ``providers``, in that order, and nobody else.
+
+    It remembers no quote from one call to the next, so each check sees the price as the
+    test last set it. What is remembered, and for how long, is tested with the service.
+    """
+    settings = settings.model_copy(update={"quote_cache_seconds": 0})
+    registry = Registry([fake_spec(provider) for provider in providers])
+    ids = tuple(provider.id for provider in providers)
+    limiter = RateLimiter(
+        clock,
+        backoff_initial=timedelta(seconds=settings.backoff_initial_seconds),
+        backoff_max=timedelta(seconds=settings.backoff_max_seconds),
+        backoff_ceiling=timedelta(hours=settings.backoff_ceiling_hours),
+    )
+    for provider in providers:
+        limiter.configure(provider.id, FAKE_LIMITS)
+    router = ProviderRouter(
+        {provider.id: provider for provider in providers},
+        registry,
+        Chains(default=dict.fromkeys(get_args(Capability), ids), per_exchange={}, per_kind={}),
+        limiter,
+        HealthBoard(clock),
+        batch_size=settings.quote_batch_size,
+    )
+    return QuoteService(router, session_factory, registry, settings, clock)
+
+
+@pytest.fixture
+def quotes(
+    session_factory: sessionmaker[Session],
+    settings: Settings,
+    clock: FixedClock,
+    fake_provider: RecordingProvider,
+) -> QuoteService:
+    """The quote service the checks go through, over the test's one provider."""
+    return service_over(session_factory, settings, clock, fake_provider)
 
 
 @pytest.fixture
@@ -135,6 +185,7 @@ def log_rows(session_factory: sessionmaker[Session]) -> list[NotificationLog]:
 async def test_alert_fires_once_when_target_is_reached(
     session_factory: sessionmaker[Session],
     fake_provider: RecordingProvider,
+    quotes: QuoteService,
     settings: Settings,
     clock: FixedClock,
     phone: FakeNotifier,
@@ -142,7 +193,7 @@ async def test_alert_fires_once_when_target_is_reached(
     alert_id = add_alert(session_factory, add_instrument(session_factory, "VOW3.DE"), "76.00")
 
     async def check() -> CheckResult:
-        return await check_alerts_once(session_factory, fake_provider, settings, clock, [phone])
+        return await check_alerts_once(session_factory, quotes, settings, clock, [phone])
 
     fake_provider.set_quote("VOW3.DE", Decimal("75.00"), "EUR")
     assert await check() == CheckResult(checked=1, fired=0, failures=0)
@@ -170,6 +221,7 @@ async def test_alert_fires_once_when_target_is_reached(
 async def test_pence_quote_against_pound_target(
     session_factory: sessionmaker[Session],
     fake_provider: RecordingProvider,
+    quotes: QuoteService,
     settings: Settings,
     clock: FixedClock,
     phone: FakeNotifier,
@@ -179,7 +231,7 @@ async def test_pence_quote_against_pound_target(
     add_alert(session_factory, add_instrument(session_factory, "VOD.L", "GBP"), threshold)
     fake_provider.set_quote("VOD.L", Decimal("74.2"), "GBp")  # served as 0.742 GBP
 
-    result = await check_alerts_once(session_factory, fake_provider, settings, clock, [phone])
+    result = await check_alerts_once(session_factory, quotes, settings, clock, [phone])
 
     assert result.fired == fired
     assert len(phone.sent) == fired
@@ -190,6 +242,7 @@ async def test_pence_quote_against_pound_target(
 async def test_falls_to_alert_fires_at_or_below_its_target(
     session_factory: sessionmaker[Session],
     fake_provider: RecordingProvider,
+    quotes: QuoteService,
     settings: Settings,
     clock: FixedClock,
     phone: FakeNotifier,
@@ -197,7 +250,7 @@ async def test_falls_to_alert_fires_at_or_below_its_target(
     instrument_id = add_instrument(session_factory, "GOOD")
     add_alert(session_factory, instrument_id, "62.00", direction="falls_to")
     fake_provider.set_quote("GOOD", Decimal("62.00"), "EUR")
-    result = await check_alerts_once(session_factory, fake_provider, settings, clock, [phone])
+    result = await check_alerts_once(session_factory, quotes, settings, clock, [phone])
     assert result.fired == 1
     assert "fell to €62.00, at or below your target of €62.00" in phone.sent[0][1]
 
@@ -205,6 +258,7 @@ async def test_falls_to_alert_fires_at_or_below_its_target(
 async def test_one_bad_symbol_does_not_block_the_rest(
     session_factory: sessionmaker[Session],
     fake_provider: RecordingProvider,
+    quotes: QuoteService,
     settings: Settings,
     clock: FixedClock,
     phone: FakeNotifier,
@@ -214,7 +268,7 @@ async def test_one_bad_symbol_does_not_block_the_rest(
     fake_provider.fail("BAD", SymbolNotSupported("BAD"))
     fake_provider.set_quote("GOOD", Decimal("10"), "EUR")
 
-    result = await check_alerts_once(session_factory, fake_provider, settings, clock, [phone])
+    result = await check_alerts_once(session_factory, quotes, settings, clock, [phone])
 
     assert (result.fired, result.failures) == (1, 1)
     assert result.checked == 1
@@ -225,6 +279,7 @@ async def test_one_bad_symbol_does_not_block_the_rest(
 async def test_alert_without_a_symbol_for_this_provider_is_a_failure(
     session_factory: sessionmaker[Session],
     fake_provider: RecordingProvider,
+    quotes: QuoteService,
     settings: Settings,
     clock: FixedClock,
     phone: FakeNotifier,
@@ -235,7 +290,7 @@ async def test_alert_without_a_symbol_for_this_provider_is_a_failure(
     )
     fake_provider.set_quote("OTHER", Decimal("10"), "EUR")
 
-    result = await check_alerts_once(session_factory, fake_provider, settings, clock, [phone])
+    result = await check_alerts_once(session_factory, quotes, settings, clock, [phone])
 
     assert result == CheckResult(checked=0, fired=0, failures=2)
     assert fake_provider.batches == []  # nothing to ask for
@@ -246,6 +301,7 @@ async def test_alert_without_a_symbol_for_this_provider_is_a_failure(
 async def test_provider_outage_fires_nothing(
     session_factory: sessionmaker[Session],
     fake_provider: RecordingProvider,
+    quotes: QuoteService,
     settings: Settings,
     clock: FixedClock,
     phone: FakeNotifier,
@@ -257,7 +313,7 @@ async def test_provider_outage_fires_nothing(
     fake_provider.set_quote("BBB", Decimal("10"), "EUR")
     fake_provider.fail_all(ProviderUnavailable("no answer"))
 
-    result = await check_alerts_once(session_factory, fake_provider, settings, clock, [phone])
+    result = await check_alerts_once(session_factory, quotes, settings, clock, [phone])
 
     assert result == CheckResult(checked=0, fired=0, failures=2)
     assert status_of(session_factory, first) == "active"
@@ -272,6 +328,7 @@ async def test_provider_outage_fires_nothing(
 async def test_failed_delivery_does_not_refire(
     session_factory: sessionmaker[Session],
     fake_provider: RecordingProvider,
+    quotes: QuoteService,
     settings: Settings,
     clock: FixedClock,
     caplog: pytest.LogCaptureFixture,
@@ -285,8 +342,8 @@ async def test_failed_delivery_does_not_refire(
     )
 
     with caplog.at_level(logging.DEBUG):
-        first = await check_alerts_once(session_factory, fake_provider, settings, clock, [broken])
-        second = await check_alerts_once(session_factory, fake_provider, settings, clock, [broken])
+        first = await check_alerts_once(session_factory, quotes, settings, clock, [broken])
+        second = await check_alerts_once(session_factory, quotes, settings, clock, [broken])
 
     assert (first.fired, second.fired) == (1, 0)
     assert status_of(session_factory, alert_id) == "fired"
@@ -299,6 +356,7 @@ async def test_failed_delivery_does_not_refire(
 async def test_same_symbol_requested_once(
     session_factory: sessionmaker[Session],
     fake_provider: RecordingProvider,
+    quotes: QuoteService,
     settings: Settings,
     clock: FixedClock,
     phone: FakeNotifier,
@@ -311,7 +369,7 @@ async def test_same_symbol_requested_once(
     fake_provider.set_quote("GOOD", Decimal("10"), "EUR")
     fake_provider.set_quote("ELSE", Decimal("10"), "EUR")
 
-    result = await check_alerts_once(session_factory, fake_provider, settings, clock, [phone])
+    result = await check_alerts_once(session_factory, quotes, settings, clock, [phone])
 
     assert result == CheckResult(checked=3, fired=1, failures=0)
     assert fake_provider.batches == [
@@ -325,6 +383,7 @@ async def test_same_symbol_requested_once(
 async def test_paused_and_fired_alerts_are_not_checked(
     session_factory: sessionmaker[Session],
     fake_provider: RecordingProvider,
+    quotes: QuoteService,
     settings: Settings,
     clock: FixedClock,
     phone: FakeNotifier,
@@ -334,7 +393,7 @@ async def test_paused_and_fired_alerts_are_not_checked(
     add_alert(session_factory, instrument_id, "5", status="fired")
     fake_provider.set_quote("GOOD", Decimal("10"), "EUR")
 
-    result = await check_alerts_once(session_factory, fake_provider, settings, clock, [phone])
+    result = await check_alerts_once(session_factory, quotes, settings, clock, [phone])
 
     assert result == CheckResult(checked=0, fired=0, failures=0)
     assert fake_provider.batches == []
@@ -345,6 +404,7 @@ async def test_paused_and_fired_alerts_are_not_checked(
 async def test_quote_too_old_to_act_on_does_not_fire(
     session_factory: sessionmaker[Session],
     fake_provider: RecordingProvider,
+    quotes: QuoteService,
     settings: Settings,
     clock: FixedClock,
     phone: FakeNotifier,
@@ -352,7 +412,7 @@ async def test_quote_too_old_to_act_on_does_not_fire(
     alert_id = add_alert(session_factory, add_instrument(session_factory, "GOOD"), "5")
     fake_provider.set_quote("GOOD", Decimal("10"), "EUR", as_of=NOW - timedelta(hours=3))
 
-    result = await check_alerts_once(session_factory, fake_provider, settings, clock, [phone])
+    result = await check_alerts_once(session_factory, quotes, settings, clock, [phone])
 
     assert result == CheckResult(checked=1, fired=0, failures=0)
     assert status_of(session_factory, alert_id) == "active"
@@ -361,6 +421,7 @@ async def test_quote_too_old_to_act_on_does_not_fire(
 async def test_notifiers_are_loaded_from_the_database_when_none_are_given(
     session_factory: sessionmaker[Session],
     fake_provider: RecordingProvider,
+    quotes: QuoteService,
     settings: Settings,
     clock: FixedClock,
     monkeypatch: pytest.MonkeyPatch,
@@ -387,7 +448,7 @@ async def test_notifiers_are_loaded_from_the_database_when_none_are_given(
     fake_provider.set_quote("GOOD", Decimal("10"), "EUR")
 
     with caplog.at_level(logging.DEBUG):
-        result = await check_alerts_once(session_factory, fake_provider, settings, clock)
+        result = await check_alerts_once(session_factory, quotes, settings, clock)
 
     assert result.fired == 1
     assert sent == [("phone", SECRET_ADDRESS, "GOOD plc reached €10.00")]
@@ -398,6 +459,7 @@ async def test_notifiers_are_loaded_from_the_database_when_none_are_given(
 async def test_overlapping_runs_fire_an_alert_once(
     session_factory: sessionmaker[Session],
     fake_provider: RecordingProvider,
+    quotes: QuoteService,
     settings: Settings,
     clock: FixedClock,
     phone: FakeNotifier,
@@ -407,8 +469,8 @@ async def test_overlapping_runs_fire_an_alert_once(
 
     # Both runs read the alert as active before either has its quotes.
     results = await asyncio.gather(
-        check_alerts_once(session_factory, fake_provider, settings, clock, [phone]),
-        check_alerts_once(session_factory, fake_provider, settings, clock, [phone]),
+        check_alerts_once(session_factory, quotes, settings, clock, [phone]),
+        check_alerts_once(session_factory, quotes, settings, clock, [phone]),
     )
 
     assert len(fake_provider.batches) == 2
@@ -422,6 +484,7 @@ async def test_overlapping_runs_fire_an_alert_once(
 async def test_alert_that_keeps_alerting_fires_once_and_not_on_the_next_run(
     session_factory: sessionmaker[Session],
     fake_provider: RecordingProvider,
+    quotes: QuoteService,
     settings: Settings,
     clock: FixedClock,
     phone: FakeNotifier,
@@ -431,8 +494,8 @@ async def test_alert_that_keeps_alerting_fires_once_and_not_on_the_next_run(
     )
     fake_provider.set_quote("GOOD", Decimal("10"), "EUR")
 
-    first = await check_alerts_once(session_factory, fake_provider, settings, clock, [phone])
-    second = await check_alerts_once(session_factory, fake_provider, settings, clock, [phone])
+    first = await check_alerts_once(session_factory, quotes, settings, clock, [phone])
+    second = await check_alerts_once(session_factory, quotes, settings, clock, [phone])
 
     assert (first.fired, second.fired) == (1, 0)
     assert len(phone.sent) == 1
@@ -455,8 +518,9 @@ async def test_alert_edited_while_prices_were_fetched_is_left_for_the_next_run(
 
     provider = EditedMeanwhile(clock)
     provider.set_quote("GOOD", Decimal("10"), "EUR")
+    quotes = service_over(session_factory, settings, clock, provider)
 
-    result = await check_alerts_once(session_factory, provider, settings, clock, [phone])
+    result = await check_alerts_once(session_factory, quotes, settings, clock, [phone])
 
     assert result == CheckResult(checked=1, fired=0, failures=0)
     assert status_of(session_factory, alert_id) == "active"
@@ -464,7 +528,7 @@ async def test_alert_edited_while_prices_were_fetched_is_left_for_the_next_run(
     assert log_rows(session_factory) == []
 
     provider.set_quote("GOOD", Decimal("25"), "EUR")
-    result = await check_alerts_once(session_factory, provider, settings, clock, [phone])
+    result = await check_alerts_once(session_factory, quotes, settings, clock, [phone])
     assert result.fired == 1
     assert "your target of €20.00" in phone.sent[0][1]
 
@@ -518,6 +582,7 @@ def messages(caplog: pytest.LogCaptureFixture, level: int) -> list[str]:
 async def test_alert_that_cannot_be_fired_does_not_stop_the_rest(
     session_factory: sessionmaker[Session],
     fake_provider: RecordingProvider,
+    quotes: QuoteService,
     settings: Settings,
     clock: FixedClock,
     phone: FakeNotifier,
@@ -538,7 +603,7 @@ async def test_alert_that_cannot_be_fired_does_not_stop_the_rest(
     monkeypatch.setattr(jobs, "record_fire", record_fire)
 
     with caplog.at_level(logging.INFO):
-        result = await check_alerts_once(session_factory, fake_provider, settings, clock, [phone])
+        result = await check_alerts_once(session_factory, quotes, settings, clock, [phone])
 
     assert result == CheckResult(checked=1, fired=1, failures=1)
     assert status_of(session_factory, broken) == "active"
@@ -553,6 +618,7 @@ async def test_alert_that_cannot_be_fired_does_not_stop_the_rest(
 async def test_alert_whose_delivery_raises_does_not_stop_the_rest(
     session_factory: sessionmaker[Session],
     fake_provider: RecordingProvider,
+    quotes: QuoteService,
     settings: Settings,
     clock: FixedClock,
     phone: FakeNotifier,
@@ -571,7 +637,7 @@ async def test_alert_whose_delivery_raises_does_not_stop_the_rest(
 
     monkeypatch.setattr(jobs, "deliver", deliver)
 
-    result = await check_alerts_once(session_factory, fake_provider, settings, clock, [phone])
+    result = await check_alerts_once(session_factory, quotes, settings, clock, [phone])
 
     assert (result.fired, result.failures) == (1, 1)
     assert status_of(session_factory, second) == "fired"
@@ -581,6 +647,7 @@ async def test_alert_whose_delivery_raises_does_not_stop_the_rest(
 async def test_stored_target_too_long_to_be_a_price_does_not_block_a_later_alert(
     session_factory: sessionmaker[Session],
     fake_provider: RecordingProvider,
+    quotes: QuoteService,
     settings: Settings,
     clock: FixedClock,
     phone: FakeNotifier,
@@ -590,7 +657,7 @@ async def test_stored_target_too_long_to_be_a_price_does_not_block_a_later_alert
     later = add_alert(session_factory, instrument_id, "5")
     fake_provider.set_quote("GOOD", Decimal("10"), "EUR")
 
-    result = await check_alerts_once(session_factory, fake_provider, settings, clock, [phone])
+    result = await check_alerts_once(session_factory, quotes, settings, clock, [phone])
 
     assert result.failures == 0
     assert status_of(session_factory, later) == "fired"
@@ -601,6 +668,7 @@ async def test_stored_target_too_long_to_be_a_price_does_not_block_a_later_alert
 async def test_failed_symbol_is_logged_once_until_something_changes(
     session_factory: sessionmaker[Session],
     fake_provider: RecordingProvider,
+    quotes: QuoteService,
     settings: Settings,
     clock: FixedClock,
     phone: FakeNotifier,
@@ -616,7 +684,7 @@ async def test_failed_symbol_is_logged_once_until_something_changes(
         caplog.clear()
         with caplog.at_level(logging.INFO):
             await check_alerts_once(
-                session_factory, fake_provider, settings, clock, [phone], failure_log=failure_log
+                session_factory, quotes, settings, clock, [phone], failure_log=failure_log
             )
         assert messages(caplog, logging.ERROR) == []
         return messages(caplog, logging.WARNING)
@@ -647,6 +715,7 @@ async def test_failed_symbol_is_logged_once_until_something_changes(
 async def test_without_a_failure_log_every_run_reports_its_failures(
     session_factory: sessionmaker[Session],
     fake_provider: RecordingProvider,
+    quotes: QuoteService,
     settings: Settings,
     clock: FixedClock,
     phone: FakeNotifier,
@@ -655,7 +724,7 @@ async def test_without_a_failure_log_every_run_reports_its_failures(
     add_alert(session_factory, add_instrument(session_factory, "GONE.L"), "5")
     fake_provider.fail("GONE.L", SymbolNotSupported("GONE.L"))
     for _ in range(2):
-        await check_alerts_once(session_factory, fake_provider, settings, clock, [phone])
+        await check_alerts_once(session_factory, quotes, settings, clock, [phone])
     assert len(messages(caplog, logging.WARNING)) == 2
 
 
@@ -673,10 +742,14 @@ async def test_provider_outage_is_logged_once_and_its_end_is_logged(
     up.set_quote("GOOD", Decimal("10"), "EUR")
     failure_log = FailureLog()
 
+    # A quote service for each provider, as the provider itself used to be handed over.
+    while_down = service_over(session_factory, settings, clock, down)
+    while_up = service_over(session_factory, settings, clock, up)
+
     with caplog.at_level(logging.INFO):
-        for provider in (down, down, up, up):
+        for quotes in (while_down, while_down, while_up, while_up):
             await check_alerts_once(
-                session_factory, provider, settings, clock, [phone], failure_log=failure_log
+                session_factory, quotes, settings, clock, [phone], failure_log=failure_log
             )
 
     (warning,) = messages(caplog, logging.WARNING)
@@ -688,6 +761,7 @@ async def test_provider_outage_is_logged_once_and_its_end_is_logged(
 async def test_alert_without_a_symbol_is_logged_once(
     session_factory: sessionmaker[Session],
     fake_provider: RecordingProvider,
+    quotes: QuoteService,
     settings: Settings,
     clock: FixedClock,
     phone: FakeNotifier,
@@ -697,7 +771,7 @@ async def test_alert_without_a_symbol_is_logged_once(
     failure_log = FailureLog()
     for _ in range(2):
         await check_alerts_once(
-            session_factory, fake_provider, settings, clock, [phone], failure_log=failure_log
+            session_factory, quotes, settings, clock, [phone], failure_log=failure_log
         )
     (warning,) = messages(caplog, logging.WARNING)
     assert f"Alert {alert_id}" in warning and "symbol" in warning
@@ -706,6 +780,7 @@ async def test_alert_without_a_symbol_is_logged_once(
 async def test_failure_of_a_deleted_alert_is_forgotten_quietly(
     session_factory: sessionmaker[Session],
     fake_provider: RecordingProvider,
+    quotes: QuoteService,
     settings: Settings,
     clock: FixedClock,
     phone: FakeNotifier,
@@ -717,7 +792,7 @@ async def test_failure_of_a_deleted_alert_is_forgotten_quietly(
 
     async def check() -> None:
         await check_alerts_once(
-            session_factory, fake_provider, settings, clock, [phone], failure_log=failure_log
+            session_factory, quotes, settings, clock, [phone], failure_log=failure_log
         )
 
     await check()
@@ -737,6 +812,7 @@ async def test_failure_of_a_deleted_alert_is_forgotten_quietly(
 async def test_quote_in_another_currency_is_a_failure_and_is_never_evaluated(
     session_factory: sessionmaker[Session],
     fake_provider: RecordingProvider,
+    quotes: QuoteService,
     settings: Settings,
     clock: FixedClock,
     phone: FakeNotifier,
@@ -753,7 +829,7 @@ async def test_quote_in_another_currency_is_a_failure_and_is_never_evaluated(
 
     async def check() -> CheckResult:
         return await check_alerts_once(
-            session_factory, fake_provider, settings, clock, [phone], failure_log=failure_log
+            session_factory, quotes, settings, clock, [phone], failure_log=failure_log
         )
 
     assert await check() == CheckResult(checked=1, fired=1, failures=1)
@@ -789,8 +865,296 @@ async def test_symbol_the_provider_says_nothing_about_is_logged(
         async def get_quotes(self, requests: list[QuoteRequest]) -> QuoteBatch:
             return QuoteBatch(quotes={}, failures={})
 
-    result = await check_alerts_once(session_factory, SaysNothing(clock), settings, clock, [phone])
+    quotes = service_over(session_factory, settings, clock, SaysNothing(clock))
+    result = await check_alerts_once(session_factory, quotes, settings, clock, [phone])
 
     assert result == CheckResult(checked=0, fired=0, failures=1)
     (warning,) = messages(caplog, logging.WARNING)
     assert "QUIET" in warning
+
+
+# --- the check through the router: back-off, the cache, more than one provider -----------
+
+
+async def test_refused_provider_is_left_alone_until_its_back_off_ends(
+    session_factory: sessionmaker[Session],
+    fake_provider: RecordingProvider,
+    quotes: QuoteService,
+    settings: Settings,
+    clock: FixedClock,
+    phone: FakeNotifier,
+) -> None:
+    alert_id = add_alert(session_factory, add_instrument(session_factory, "VOW3.DE"), "76.00")
+    fake_provider.set_quote("VOW3.DE", Decimal("76.50"), "EUR")
+    failure_log = FailureLog()
+
+    async def check() -> CheckResult:
+        return await check_alerts_once(
+            session_factory, quotes, settings, clock, [phone], failure_log=failure_log
+        )
+
+    fake_provider.fail_all(RateLimited("fake"))
+    assert await check() == CheckResult(checked=0, fired=0, failures=1)
+    assert len(fake_provider.calls) == 1
+
+    fake_provider.calls.clear()
+    clock.moment += timedelta(seconds=30)
+    assert (await check()).failures == 1
+    assert fake_provider.calls == []  # no request during the back-off
+    assert status_of(session_factory, alert_id) == "active"
+
+    clock.moment += timedelta(seconds=settings.backoff_initial_seconds - 30 + 1)
+    fake_provider.fail_all(None)
+    assert await check() == CheckResult(checked=1, fired=1, failures=0)
+    assert len(phone.sent) == 1
+
+
+async def test_a_stale_cached_price_never_fires(
+    session_factory: sessionmaker[Session],
+    fake_provider: RecordingProvider,
+    settings: Settings,
+    clock: FixedClock,
+    phone: FakeNotifier,
+) -> None:
+    instrument_id = add_instrument(session_factory, "GOOD")
+    # A service that would answer from memory for two hours, were that ever set.
+    quotes = service_over(session_factory, settings, clock, fake_provider)
+    quotes._settings = settings.model_copy(update={"quote_cache_seconds": 7200})
+    fake_provider.set_quote("GOOD", Decimal("10"), "EUR")
+    with session_factory() as session:
+        refs = jobs.instrument_refs(session, [instrument_id])
+    await quotes.get(list(refs.values()))
+
+    alert_id = add_alert(session_factory, instrument_id, "5")
+    clock.moment += timedelta(minutes=61)
+    fake_provider.fail_all(ProviderUnavailable("down"))
+    fake_provider.calls.clear()
+
+    result = await check_alerts_once(session_factory, quotes, settings, clock, [phone])
+
+    # The remembered price met the target, and is too old to act on.
+    remembered = quotes.remembered(instrument_id)
+    assert remembered is not None and remembered.price == Decimal("10")
+    assert fake_provider.calls == []
+    assert result == CheckResult(checked=1, fired=0, failures=0)
+    assert status_of(session_factory, alert_id) == "active"
+    assert phone.sent == []
+
+
+async def test_the_check_leaves_the_cache_age_to_each_provider(
+    session_factory: sessionmaker[Session],
+    fake_provider: RecordingProvider,
+    settings: Settings,
+    clock: FixedClock,
+    phone: FakeNotifier,
+) -> None:
+    add_alert(session_factory, add_instrument(session_factory, "GOOD"), "500")
+    fake_provider.set_quote("GOOD", Decimal("10"), "EUR")
+    quotes = service_over(session_factory, settings, clock, fake_provider)
+    # As a provider that asks to be asked less often than the checks run.
+    slow = quotes._registry.get("fake")
+    object.__setattr__(slow, "quote_cache_seconds", 300)
+
+    for _ in range(3):
+        result = await check_alerts_once(session_factory, quotes, settings, clock, [phone])
+        assert result == CheckResult(checked=1, fired=0, failures=0)
+        clock.moment += timedelta(seconds=settings.alert_interval_seconds)
+
+    # At 0, 120 and 240 seconds: asked once. The setting's own age (zero here) does not win.
+    assert len(fake_provider.batches) == 1
+
+
+async def test_notifiers_are_loaded_once_per_run(
+    session_factory: sessionmaker[Session],
+    fake_provider: RecordingProvider,
+    quotes: QuoteService,
+    settings: Settings,
+    clock: FixedClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    instrument_id = add_instrument(session_factory, "GOOD")
+    add_alert(session_factory, instrument_id, "5")
+    add_alert(session_factory, instrument_id, "6")
+    fake_provider.set_quote("GOOD", Decimal("10"), "EUR")
+    phone = FakeNotifier(channel="phone")
+    loads: list[int] = []
+
+    def load_notifiers(session: Session, _settings: Settings) -> list[FakeNotifier]:
+        loads.append(1)
+        return [phone]
+
+    monkeypatch.setattr(jobs, "load_notifiers", load_notifiers)
+
+    first = await check_alerts_once(session_factory, quotes, settings, clock)
+    assert first.fired == 2
+    assert len(phone.sent) == 2
+    assert len(loads) == 1
+
+    # A run that fires nothing has no use for them, and does not load them.
+    second = await check_alerts_once(session_factory, quotes, settings, clock)
+    assert second.fired == 0
+    assert len(loads) == 1
+
+
+class SecondProvider(FakeProvider):
+    id = "second"
+    display_name = "Second"
+
+
+async def test_second_provider_quotes_when_the_first_is_down(
+    session_factory: sessionmaker[Session],
+    fake_provider: RecordingProvider,
+    settings: Settings,
+    clock: FixedClock,
+    phone: FakeNotifier,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    instrument_id = add_instrument(session_factory, "GOOD")
+    with session_factory.begin() as session:
+        session.add(InstrumentSymbol(instrument_id=instrument_id, provider="second", symbol="GD"))
+    add_alert(session_factory, instrument_id, "5")
+    second = SecondProvider(clock)
+    second.set_quote("GD", Decimal("10"), "EUR")
+    fake_provider.set_quote("GOOD", Decimal("11"), "EUR")
+    fake_provider.fail_all(ProviderUnavailable("down"))
+    quotes = service_over(session_factory, settings, clock, fake_provider, second)
+
+    result = await check_alerts_once(session_factory, quotes, settings, clock, [phone])
+
+    assert result == CheckResult(checked=1, fired=1, failures=0)
+    title, body, _url = phone.sent[0]
+    assert title == "GOOD plc reached €10.00"
+    assert "Price from Second at" in body and "Fake" not in body
+    assert messages(caplog, logging.WARNING) == []
+
+
+async def test_an_outage_of_every_provider_names_them_all_once(
+    session_factory: sessionmaker[Session],
+    fake_provider: RecordingProvider,
+    settings: Settings,
+    clock: FixedClock,
+    phone: FakeNotifier,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    instrument_id = add_instrument(session_factory, "GOOD")
+    with session_factory.begin() as session:
+        session.add(InstrumentSymbol(instrument_id=instrument_id, provider="second", symbol="GD"))
+    add_alert(session_factory, instrument_id, "5")
+    add_alert(session_factory, add_instrument(session_factory, "ELSE"), "5")
+    second = SecondProvider(clock)
+    fake_provider.fail_all(ProviderUnavailable("down"))
+    second.fail_all(ProviderUnavailable("down"))
+    quotes = service_over(session_factory, settings, clock, fake_provider, second)
+    failure_log = FailureLog()
+
+    for _ in range(2):
+        result = await check_alerts_once(
+            session_factory, quotes, settings, clock, [phone], failure_log=failure_log
+        )
+        assert result == CheckResult(checked=0, fired=0, failures=2)
+
+    (warning,) = messages(caplog, logging.WARNING)
+    assert warning.startswith("Prices from Fake, Second: none to be had (ProviderUnavailable)")
+    # One line for the outage, and none for each symbol it took with it.
+    assert "Price of" not in caplog.text
+
+
+async def test_an_outage_does_not_forget_what_was_known_about_a_symbol(
+    session_factory: sessionmaker[Session],
+    fake_provider: RecordingProvider,
+    quotes: QuoteService,
+    settings: Settings,
+    clock: FixedClock,
+    phone: FakeNotifier,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    add_alert(session_factory, add_instrument(session_factory, "GONE.L"), "5")
+    add_alert(session_factory, add_instrument(session_factory, "GOOD"), "500")
+    fake_provider.set_quote("GOOD", Decimal("10"), "EUR")
+    fake_provider.fail("GONE.L", SymbolNotSupported("GONE.L"))
+    failure_log = FailureLog()
+
+    async def check() -> list[str]:
+        caplog.clear()
+        with caplog.at_level(logging.INFO):
+            await check_alerts_once(
+                session_factory, quotes, settings, clock, [phone], failure_log=failure_log
+            )
+        return [r.getMessage() for r in caplog.records if r.name == "stocker.scheduler.jobs"]
+
+    assert len(await check()) == 1  # the unknown symbol
+    fake_provider.fail_all(ProviderUnavailable("down"))
+    (outage,) = await check()
+    assert outage.startswith("Prices from Fake: none to be had")
+    fake_provider.fail_all(None)
+    # The provider is back, which is news; that the symbol is still unknown is not.
+    assert await check() == ["Prices from Fake: working again"]
+
+
+async def test_a_bug_while_prices_are_fetched_does_not_get_out_of_the_check(
+    session_factory: sessionmaker[Session],
+    settings: Settings,
+    clock: FixedClock,
+    phone: FakeNotifier,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    first = add_alert(session_factory, add_instrument(session_factory, "GOOD"), "5")
+    second = add_alert(session_factory, add_instrument(session_factory, "ELSE"), "5")
+    add_alert(session_factory, add_instrument(session_factory, None), "5")
+
+    class Broken(FakeProvider):
+        broken = True
+
+        async def get_quotes(self, requests: list[QuoteRequest]) -> QuoteBatch:
+            if self.broken:
+                # Not a ProviderError: a fault in the provider's own code.
+                raise KeyError(f"no field for {SECRET_ADDRESS}")
+            return await super().get_quotes(requests)
+
+    provider = Broken(clock)
+    provider.set_quote("GOOD", Decimal("10"), "EUR")
+    provider.set_quote("ELSE", Decimal("10"), "EUR")
+    quotes = service_over(session_factory, settings, clock, provider)
+    failure_log = FailureLog()
+
+    async def check() -> CheckResult:
+        return await check_alerts_once(
+            session_factory, quotes, settings, clock, [phone], failure_log=failure_log
+        )
+
+    with caplog.at_level(logging.INFO):
+        # Every active alert counts as not checked, the one without a symbol among them.
+        assert await check() == CheckResult(checked=0, fired=0, failures=3)
+        assert await check() == CheckResult(checked=0, fired=0, failures=3)
+    assert status_of(session_factory, first) == "active"
+    assert phone.sent == []
+    (warning,) = [m for m in messages(caplog, logging.WARNING) if "Alert " not in m]
+    assert "Fetching prices" in warning and "KeyError" in warning
+    # Only the class of the error: its text could hold anything.
+    assert "quiet-topic" not in caplog.text
+
+    provider.broken = False
+    caplog.clear()
+    with caplog.at_level(logging.INFO):
+        assert await check() == CheckResult(checked=2, fired=2, failures=1)
+    assert status_of(session_factory, second) == "fired"
+    assert "Fetching prices: working again" in messages(caplog, logging.INFO)
+
+
+async def test_no_provider_in_use_at_all_is_said_of_each_alert(
+    session_factory: sessionmaker[Session],
+    settings: Settings,
+    clock: FixedClock,
+    phone: FakeNotifier,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    alert_id = add_alert(session_factory, add_instrument(session_factory, "GOOD"), "5")
+    quotes = service_over(session_factory, settings, clock)
+
+    result = await check_alerts_once(session_factory, quotes, settings, clock, [phone])
+
+    assert result == CheckResult(checked=0, fired=0, failures=1)
+    (warning,) = messages(caplog, logging.WARNING)
+    assert warning == (
+        f"Alert {alert_id}: not checked, no provider in use has a symbol for its stock"
+    )

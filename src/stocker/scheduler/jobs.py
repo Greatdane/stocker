@@ -5,15 +5,16 @@ from collections.abc import Collection
 from dataclasses import dataclass
 from datetime import datetime
 
-from sqlalchemy import and_, select
+from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
 from stocker.clock import Clock
 from stocker.config import Settings
-from stocker.db.models import Alert, Instrument, InstrumentSymbol
-from stocker.domain.errors import ProviderError
-from stocker.domain.types import QuoteBatch, QuoteRequest
-from stocker.providers.base import MarketDataProvider, Notifier
+from stocker.db.models import Alert, Instrument
+from stocker.domain.errors import SymbolNotSupported
+from stocker.domain.types import QuoteBatch
+from stocker.providers.base import Notifier
+from stocker.providers.router import InstrumentRef
 from stocker.services.alert_dispatch import (
     AlreadyFired,
     StaleEvaluation,
@@ -22,6 +23,8 @@ from stocker.services.alert_dispatch import (
     record_fire,
 )
 from stocker.services.alert_eval import AlertView, Fire, evaluate
+from stocker.services.instruments import instrument_refs
+from stocker.services.quotes import QuoteService
 
 logger = logging.getLogger(__name__)
 
@@ -65,27 +68,22 @@ class FailureLog:
         self._reasons = {s: r for s, r in self._reasons.items() if s in subjects}
 
 
+# What the log calls the fetching of prices as a whole, when it goes wrong as a whole.
+_FETCH_SUBJECT = "Fetching prices"
+
+
 @dataclass(frozen=True)
 class _ActiveAlert:
     view: AlertView
     instrument_id: int
     # The currency the alert's target is in: the instrument's, in its major unit.
     currency: str
-    # The provider's name for the instrument, or None if it has none.
-    symbol: str | None
 
 
-def _load_active_alerts(session: Session, provider_id: str) -> list[_ActiveAlert]:
+def _load_active_alerts(session: Session) -> list[_ActiveAlert]:
     rows = session.execute(
-        select(Alert, Instrument.quote_currency, InstrumentSymbol.symbol)
+        select(Alert, Instrument.quote_currency)
         .join(Instrument, Instrument.id == Alert.instrument_id)
-        .outerjoin(
-            InstrumentSymbol,
-            and_(
-                InstrumentSymbol.instrument_id == Alert.instrument_id,
-                InstrumentSymbol.provider == provider_id,
-            ),
-        )
         .where(Alert.status == "active")
         .order_by(Alert.id)
     ).all()
@@ -99,10 +97,25 @@ def _load_active_alerts(session: Session, provider_id: str) -> list[_ActiveAlert
             ),
             instrument_id=alert.instrument_id,
             currency=currency,
-            symbol=symbol,
         )
-        for alert, currency, symbol in rows
+        for alert, currency in rows
     ]
+
+
+class _Notifiers:
+    """The notifiers of one run: those it was given, else the saved ones, loaded once.
+
+    Loaded when the first alert fires, so a run that fires nothing unseals no address.
+    """
+
+    def __init__(self, given: list[Notifier] | None, settings: Settings) -> None:
+        self._notifiers = given
+        self._settings = settings
+
+    def get(self, session: Session) -> list[Notifier]:
+        if self._notifiers is None:
+            self._notifiers = load_notifiers(session, self._settings)
+        return self._notifiers
 
 
 async def _fire(
@@ -111,7 +124,7 @@ async def _fire(
     now: datetime,
     settings: Settings,
     source_name: str,
-    notifiers: list[Notifier] | None,
+    notifiers: _Notifiers,
 ) -> bool:
     """Record ``fire`` and send its messages. False if the alert turned out not to be due."""
     with session_factory() as session:
@@ -123,15 +136,17 @@ async def _fire(
         except StaleEvaluation:
             # The alert was edited meanwhile; the next run evaluates it as it now is.
             return False
-        if notifiers is None:
-            notifiers = load_notifiers(session, settings)
-        await deliver(session, entry, notifiers)
+        await deliver(session, entry, notifiers.get(session))
     return True
+
+
+def _names(items: Collection[str]) -> str:
+    return ", ".join(items)
 
 
 async def check_alerts_once(
     session_factory: sessionmaker[Session],
-    provider: MarketDataProvider,
+    quotes: QuoteService,
     settings: Settings,
     clock: Clock,
     notifiers: list[Notifier] | None = None,
@@ -142,7 +157,9 @@ async def check_alerts_once(
 
     Whatever cannot be checked is logged through ``failure_log``. Pass the same
     one to every run and a lasting failure is logged once; without one, each
-    run logs its failures afresh. An alert that fails never stops the others.
+    run logs its failures afresh. An alert that fails never stops the others,
+    and nothing that goes wrong while prices are fetched gets out of here: the
+    alerts are counted as not checked, and the next run tries again.
 
     Safe to run while another run is in progress: ``record_fire`` lets only one
     of them fire any given alert.
@@ -150,32 +167,64 @@ async def check_alerts_once(
     if failure_log is None:
         failure_log = FailureLog()
     with session_factory() as session:
-        alerts = _load_active_alerts(session, provider.id)
+        alerts = _load_active_alerts(session)
+        refs = instrument_refs(session, {alert.instrument_id for alert in alerts})
 
-    prices_subject = f"Prices from {provider.display_name}"
-    # Everything this run looked at; a failure of anything else is out of date.
-    current = {prices_subject}
+    # One request per instrument, however many alerts watch it, in the order of the alerts.
+    asked: dict[int, InstrumentRef] = {}
+    # For each instrument asked about: the symbol the log names it by.
+    symbols: dict[int, str] = {}
+    # The providers that can be asked about any of them, each once.
+    sources: dict[str, None] = {}
+    for instrument_id in dict.fromkeys(alert.instrument_id for alert in alerts):
+        ref = refs[instrument_id]
+        providers = quotes.providers_for(ref)
+        if providers:
+            asked[instrument_id] = ref
+            symbols[instrument_id] = ref.symbols[providers[0]]
+            sources.update(dict.fromkeys(providers))
 
-    # One request per instrument, however many alerts watch it.
-    symbols = {a.instrument_id: a.symbol for a in alerts if a.symbol is not None}
-    requests = [
-        QuoteRequest(instrument_id=instrument_id, symbol=symbol)
-        for instrument_id, symbol in symbols.items()
-    ]
     batch = QuoteBatch(quotes={}, failures={})
-    if requests:
+    if asked:
         try:
-            batch = await provider.get_quotes(requests)
-        except ProviderError as exc:
+            # No ``max_age``: each provider's own cache age decides what is fetched.
+            batch = await quotes.get(list(asked.values()))
+        except Exception as exc:
+            # A fault in a provider or in the fetching itself, not an answer. Only the
+            # class: the text of an error can repeat what it was working on.
             failure_log.failing(
-                prices_subject, f"none to be had, alerts were not checked ({type(exc).__name__})"
+                _FETCH_SUBJECT, f"failed, alerts were not checked ({type(exc).__name__})"
             )
             return CheckResult(checked=0, fired=0, failures=len(alerts))
-        failure_log.working(prices_subject)
+    failure_log.working(_FETCH_SUBJECT)
+
+    prices_subject = "Prices from " + _names([quotes.source_name(source) for source in sources])
+    # Everything this run looked at; a failure of anything else is out of date.
+    current = {_FETCH_SUBJECT}
+    # Nobody answered for anything, and not because the symbols are unknown: that is one
+    # thing to say about the providers, not one thing to say about each symbol.
+    outage = (
+        bool(asked)
+        and not batch.quotes
+        and not any(isinstance(error, SymbolNotSupported) for error in batch.failures.values())
+    )
+    if asked:
+        current.add(prices_subject)
+        if outage:
+            classes = sorted({type(error).__name__ for error in batch.failures.values()})
+            failure_log.failing(
+                prices_subject,
+                f"none to be had ({_names(classes)}), asked for {_names(symbols.values())}",
+            )
+        else:
+            failure_log.working(prices_subject)
 
     for instrument_id, symbol in symbols.items():
         subject = f"Price of {symbol}"
         current.add(subject)
+        if outage:
+            # Said once, above. What was known about the symbol before stays known.
+            continue
         error = batch.failures.get(instrument_id)
         if error is not None:
             failure_log.failing(subject, f"not available ({type(error).__name__})")
@@ -185,14 +234,15 @@ async def check_alerts_once(
             failure_log.failing(subject, "not available (the provider did not answer for it)")
 
     now = clock.now()
+    run_notifiers = _Notifiers(notifiers, settings)
     checked = fired = failures = 0
     for alert in alerts:
         subject = f"Alert {alert.view.id}"
         current.add(subject)
-        if alert.symbol is None:
+        if alert.instrument_id not in asked:
             failures += 1
             failure_log.failing(
-                subject, f"not checked, its stock has no {provider.display_name} symbol"
+                subject, "not checked, no provider in use has a symbol for its stock"
             )
             continue
         quote = batch.quotes.get(alert.instrument_id)
@@ -205,14 +255,19 @@ async def check_alerts_once(
             failures += 1
             failure_log.failing(
                 subject,
-                f"not checked, the price of {alert.symbol} came in {quote.currency} "
-                f"and the alert is in {alert.currency}",
+                f"not checked, the price of {symbols[alert.instrument_id]} came in "
+                f"{quote.currency} and the alert is in {alert.currency}",
             )
             continue
         try:
             fire = evaluate(alert.view, quote, now)
             if fire is not None and await _fire(
-                session_factory, fire, now, settings, provider.display_name, notifiers
+                session_factory,
+                fire,
+                now,
+                settings,
+                quotes.source_name(quote.source),
+                run_notifiers,
             ):
                 fired += 1
         except Exception as exc:

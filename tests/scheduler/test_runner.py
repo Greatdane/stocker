@@ -17,6 +17,7 @@ from stocker.main import create_app
 from stocker.providers.fake import FakeProvider
 from stocker.scheduler.runner import (
     ALERT_JOB_ID,
+    PURGE_JOB_ID,
     REPAIR_JOB_ID,
     AlreadyRunning,
     SchedulerLock,
@@ -89,14 +90,17 @@ async def test_scheduler_does_not_start_when_disabled(app: FastAPI, settings: Se
 async def test_start_scheduler_schedules_the_alert_check(app: FastAPI, enabled: Settings) -> None:
     clock = SystemClock()
     before = clock.now()
-    scheduler = start_scheduler(app.state, enabled, FakeProvider(clock), clock)
+    scheduler = start_scheduler(app.state, enabled, app.state.data, clock)
     try:
         assert scheduler.running
         assert app.state.scheduler is scheduler
         assert not lock_is_free(enabled.data_dir)
-        job, repair = scheduler.get_jobs()
+        job, repair, purge = scheduler.get_jobs()
         assert job.id == ALERT_JOB_ID
         assert repair.id == REPAIR_JOB_ID
+        assert purge.id == PURGE_JOB_ID
+        assert purge.trigger.interval == timedelta(hours=1)
+        assert (purge.max_instances, purge.coalesce) == (1, True)
         # Once, half a minute after the start, however busy the loop is at that moment.
         assert timedelta(seconds=30) <= repair.next_run_time - before <= timedelta(seconds=31)
         assert repair.trigger.get_next_fire_time(repair.next_run_time, repair.next_run_time) is None
@@ -119,13 +123,13 @@ async def test_start_scheduler_refuses_when_another_instance_holds_the_lock(
     holder.acquire()
     clock = SystemClock()
     with pytest.raises(AlreadyRunning):
-        start_scheduler(app.state, enabled, FakeProvider(clock), clock)
+        start_scheduler(app.state, enabled, app.state.data, clock)
     assert app.state.scheduler is None
     holder.release()
 
 
 async def test_scheduled_job_checks_alerts_against_the_app_database(
-    app: FastAPI, enabled: Settings
+    app: FastAPI, enabled: Settings, fake_provider: FakeProvider
 ) -> None:
     now = datetime.now(UTC)
     with app.state.session_factory.begin() as session:
@@ -151,9 +155,8 @@ async def test_scheduled_job_checks_alerts_against_the_app_database(
             )
         )
     clock = SystemClock()
-    provider = FakeProvider(clock)
-    provider.set_quote("GOOD", Decimal("10"), "EUR")
-    scheduler = start_scheduler(app.state, enabled, provider, clock)
+    fake_provider.set_quote("GOOD", Decimal("10"), "EUR")
+    scheduler = start_scheduler(app.state, enabled, app.state.data, clock)
     try:
         await scheduler.get_job(ALERT_JOB_ID).func()
     finally:
@@ -171,7 +174,11 @@ async def test_app_runs_the_scheduler_while_it_is_up_and_releases_the_lock_after
     async with app.router.lifespan_context(app):
         scheduler = app.state.scheduler
         assert scheduler.running
-        assert [job.id for job in scheduler.get_jobs()] == [ALERT_JOB_ID, REPAIR_JOB_ID]
+        assert [job.id for job in scheduler.get_jobs()] == [
+            ALERT_JOB_ID,
+            REPAIR_JOB_ID,
+            PURGE_JOB_ID,
+        ]
         assert not lock_is_free(enabled.data_dir)
     assert not scheduler.running
     assert lock_is_free(enabled.data_dir)
@@ -222,7 +229,7 @@ async def test_scheduled_job_logs_a_summary_and_each_lasting_failure_once(
             )
         )
     clock = SystemClock()
-    scheduler = start_scheduler(app.state, enabled, FakeProvider(clock), clock)
+    scheduler = start_scheduler(app.state, enabled, app.state.data, clock)
     try:
         with caplog.at_level(logging.INFO):
             for _ in range(3):
@@ -282,14 +289,17 @@ def _described(symbol: str, kind: InstrumentKind = "share") -> SymbolInfo:
 
 
 async def test_repair_job_gives_plan_1_instruments_their_identity(
-    app: FastAPI, enabled: Settings, caplog: pytest.LogCaptureFixture
+    app: FastAPI,
+    enabled: Settings,
+    fake_provider: FakeProvider,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     # A coin: the exchange table knows no exchange for the fake provider's shares.
     _plan_1_instrument(app, "ZZZ-EUR", "crypto")
     clock = SystemClock()
-    provider = FakeProvider(clock)
+    provider = fake_provider
     provider.set_info("ZZZ-EUR", _described("ZZZ-EUR", "crypto"))
-    scheduler = start_scheduler(app.state, enabled, provider, clock)
+    scheduler = start_scheduler(app.state, enabled, app.state.data, clock)
     try:
         with caplog.at_level(logging.INFO, logger="stocker.scheduler.runner"):
             await scheduler.get_job(REPAIR_JOB_ID).func()
@@ -312,18 +322,22 @@ async def test_repair_job_gives_plan_1_instruments_their_identity(
 
 
 async def test_alerts_are_checked_and_the_repair_waits_while_descriptions_are_not_to_be_had(
-    app: FastAPI, enabled: Settings, caplog: pytest.LogCaptureFixture
+    app: FastAPI,
+    enabled: Settings,
+    fake_provider: FakeProvider,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     _plan_1_instrument(app, "ZZZT.DE")
 
-    class NoDescriptions(FakeProvider):
-        async def describe(self, symbol: str) -> SymbolInfo:
-            raise ProviderUnavailable(symbol)
+    async def no_descriptions(symbol: str) -> SymbolInfo:
+        raise ProviderUnavailable(symbol)
 
     clock = SystemClock()
-    provider = NoDescriptions(clock)
+    provider = fake_provider
+    monkeypatch.setattr(provider, "describe", no_descriptions)
     provider.set_quote("ZZZT.DE", Decimal("10"), "EUR")
-    scheduler = start_scheduler(app.state, enabled, provider, clock)
+    scheduler = start_scheduler(app.state, enabled, app.state.data, clock)
     try:
         with caplog.at_level(logging.INFO, logger="stocker.scheduler.runner"):
             await scheduler.get_job(REPAIR_JOB_ID).func()
@@ -341,15 +355,15 @@ async def test_alerts_are_checked_and_the_repair_waits_while_descriptions_are_no
 
 
 async def test_repair_job_asks_the_provider_only_about_its_own_symbols(
-    app: FastAPI, enabled: Settings
+    app: FastAPI, enabled: Settings, fake_provider: FakeProvider
 ) -> None:
     _plan_1_instrument(app, "ZZZT.DE")
     with app.state.session_factory.begin() as session:
         session.scalars(select(InstrumentSymbol)).one().provider = "another"
     clock = SystemClock()
-    provider = FakeProvider(clock)
+    provider = fake_provider
     provider.set_info("ZZZT.DE", _described("ZZZT.DE"))
-    scheduler = start_scheduler(app.state, enabled, provider, clock)
+    scheduler = start_scheduler(app.state, enabled, app.state.data, clock)
     try:
         await scheduler.get_job(REPAIR_JOB_ID).func()
     finally:
@@ -358,3 +372,62 @@ async def test_repair_job_asks_the_provider_only_about_its_own_symbols(
     assert provider.calls == []
     with app.state.session_factory() as session:
         assert session.scalars(select(Instrument.canonical_id)).all() == [None]
+
+
+async def test_scheduled_check_survives_a_fault_in_a_provider(
+    app: FastAPI,
+    enabled: Settings,
+    fake_provider: FakeProvider,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    _plan_1_instrument(app, "ZZZT.DE")
+    fake_provider.set_quote("ZZZT.DE", Decimal("10"), "EUR")
+    real_get_quotes = fake_provider.get_quotes
+
+    async def broken(requests: object) -> object:
+        raise TypeError("a fault in the provider's own code")
+
+    clock = SystemClock()
+    scheduler = start_scheduler(app.state, enabled, app.state.data, clock)
+    try:
+        check = scheduler.get_job(ALERT_JOB_ID).func
+        with caplog.at_level(logging.INFO):
+            monkeypatch.setattr(fake_provider, "get_quotes", broken)
+            await check()  # raises nothing
+            monkeypatch.setattr(fake_provider, "get_quotes", real_get_quotes)
+            await check()
+    finally:
+        await stop_scheduler(app.state)
+
+    summaries = [r.getMessage() for r in caplog.records if r.name == "stocker.scheduler.runner"]
+    assert summaries == [
+        "Alert check: 0 checked, 0 fired, 1 could not be checked",
+        "Alert check: 1 checked, 1 fired, 0 could not be checked",
+    ]
+    (warning,) = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert "TypeError" in warning and "fault" not in warning
+
+
+async def test_purge_job_deletes_what_may_not_be_kept_and_says_so_only_then(
+    app: FastAPI,
+    enabled: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    counts = iter([0, 3])
+
+    async def purge_expired() -> int:
+        return next(counts)
+
+    monkeypatch.setattr(app.state.data.quotes, "purge_expired", purge_expired)
+    scheduler = start_scheduler(app.state, enabled, app.state.data, SystemClock())
+    try:
+        with caplog.at_level(logging.INFO, logger="stocker.scheduler.runner"):
+            await scheduler.get_job(PURGE_JOB_ID).func()
+            assert caplog.records == []
+            await scheduler.get_job(PURGE_JOB_ID).func()
+    finally:
+        await stop_scheduler(app.state)
+    (line,) = [r.getMessage() for r in caplog.records]
+    assert line.startswith("Stored quotes: 3 deleted")

@@ -1,0 +1,398 @@
+"""The composition root: what ``build_data_layer`` puts together from the settings.
+
+The providers that stand in for real ones here are ``FakeProvider``s in made-up modules.
+"""
+
+import logging
+import sys
+import threading
+import types
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+from pathlib import Path
+
+import httpx
+import pytest
+from sqlalchemy import text
+from sqlalchemy.orm import Session, sessionmaker
+
+from stocker import datalayer
+from stocker.config import Settings
+from stocker.datalayer import build_data_layer
+from stocker.domain.errors import ProviderUnavailable, RateLimited, SymbolNotSupported
+from stocker.domain.types import QuoteRequest
+from stocker.providers.fake import FakeProvider, fake_spec
+from stocker.providers.ratelimit import Limits
+from stocker.providers.registry import ProviderContext, ProviderSpec, load_registry
+from stocker.providers.router import InstrumentRef
+from stocker.services.provider_config import (
+    api_key_variable,
+    read_health,
+    save_chain,
+    set_api_key,
+    set_enabled,
+    set_limits,
+)
+
+NOON = datetime(2026, 3, 4, 12, 0, tzinfo=UTC)
+DEMO_SYMBOLS = ["DEMO.A", "DEMO.B", "DEMO-USD"]
+OPEN = "made_up_open"
+KEYED = "made_up_keyed"
+MODULES = ("made_up_open_module", "made_up_keyed_module")
+
+
+class FixedClock:
+    def __init__(self) -> None:
+        self.moment = NOON
+
+    def now(self) -> datetime:
+        return self.moment
+
+
+@pytest.fixture
+def clock() -> FixedClock:
+    return FixedClock()
+
+
+@pytest.fixture
+def real(settings: Settings) -> Settings:
+    """Settings that ask for the real providers."""
+    return settings.model_copy(update={"provider": "yfinance"})
+
+
+@pytest.fixture
+def contexts(monkeypatch: pytest.MonkeyPatch) -> dict[str, list[ProviderContext]]:
+    """Two made-up provider modules, one of which needs a key.
+
+    Returns every context each was built from, by provider id.
+    """
+    built: dict[str, list[ProviderContext]] = {OPEN: [], KEYED: []}
+    monkeypatch.delenv(api_key_variable(KEYED), raising=False)
+
+    def module(name: str, provider_id: str, needs_key: bool) -> None:
+        class MadeUp(FakeProvider):
+            id = provider_id
+            display_name = provider_id.replace("_", " ").title()
+            requires_api_key = needs_key
+
+        def factory(context: ProviderContext) -> FakeProvider:
+            built[provider_id].append(context)
+            provider = MadeUp(context.clock)
+            provider.set_quote("ZZZT", Decimal("12.50"), "EUR")
+            return provider
+
+        made = types.ModuleType(name)
+        made.SPEC = ProviderSpec(  # type: ignore[attr-defined]
+            id=provider_id,
+            display_name=MadeUp.display_name,
+            requires_api_key=needs_key,
+            capabilities=fake_spec(MadeUp()).capabilities,
+            factory=factory,
+            limits=Limits(per_minute=30, burst=10),
+        )
+        monkeypatch.setitem(sys.modules, name, made)
+
+    module(MODULES[0], OPEN, False)
+    module(MODULES[1], KEYED, True)
+    return built
+
+
+def chain_both(session_factory: sessionmaker[Session], settings: Settings) -> None:
+    """Save the chain that asks the keyed provider first, then the open one, for quotes."""
+    with session_factory.begin() as session:
+        save_chain(session, load_registry(MODULES), "quote", [KEYED, OPEN])
+
+
+async def test_fake_setting_builds_a_fake_only_layer(
+    settings: Settings, session_factory: sessionmaker[Session], clock: FixedClock
+) -> None:
+    data = build_data_layer(settings, clock, session_factory)
+    try:
+        assert isinstance(data.fake, FakeProvider)
+        assert data.router.usable("quote") == ("fake",)
+        assert data.router.usable("fx_historical") == ("fake",)
+        assert [spec.id for spec in data.registry.all()] == ["fake"]
+        assert data.exchanges.get("XLON") is not None
+        info = await data.router.describe("DEMO.A")
+        assert (info.symbol, info.source) == ("DEMO.A", "fake")
+        # It is the layer's own clock the fake tells the time by.
+        data.fake.set_quote("AAA", Decimal("10"))
+        assert data.fake._quotes["AAA"].as_of == NOON
+    finally:
+        await data.aclose()
+
+
+async def test_fake_layer_knows_the_demo_stocks(
+    settings: Settings, session_factory: sessionmaker[Session], clock: FixedClock
+) -> None:
+    data = build_data_layer(settings, clock, session_factory)
+    fake = data.fake
+    assert fake is not None
+    batch = await fake.get_quotes(
+        [QuoteRequest(instrument_id=n, symbol=symbol) for n, symbol in enumerate(DEMO_SYMBOLS)]
+    )
+    assert batch.failures == {}
+    described = [await fake.describe(symbol) for symbol in DEMO_SYMBOLS]
+    for n, info in enumerate(described):
+        quote = batch.quotes[n]
+        assert quote.price > 0 and isinstance(quote.price, Decimal)
+        assert quote.currency == info.currency
+        assert quote.as_of == NOON
+        assert info.symbol == DEMO_SYMBOLS[n]
+        # Nobody should take these for real companies or real prices.
+        assert "made-up" in info.name.lower()
+    assert [info.kind for info in described] == ["share", "share", "crypto"]
+    assert len({info.currency for info in described}) == 3
+    await data.aclose()
+
+
+async def test_demo_prices_are_always_fresh(
+    settings: Settings, session_factory: sessionmaker[Session], clock: FixedClock
+) -> None:
+    data = build_data_layer(settings, clock, session_factory)
+    assert data.fake is not None
+    clock.moment = datetime(2026, 3, 9, 8, 30, tzinfo=UTC)
+    batch = await data.fake.get_quotes([QuoteRequest(instrument_id=1, symbol="DEMO.A")])
+    # A price as old as the start of the process would soon be too old to act on.
+    assert batch.quotes[1].as_of == clock.moment
+    await data.aclose()
+
+
+async def test_real_setting_builds_the_registered_providers(
+    real: Settings, session_factory: sessionmaker[Session], clock: FixedClock
+) -> None:
+    data = build_data_layer(real, clock, session_factory)
+    try:
+        assert data.fake is None
+        assert data.router.usable("quote") == ("yfinance",)
+        assert data.router.usable("describe") == ("yfinance",)
+        assert "yfinance" in [spec.id for spec in data.registry.all()]
+        # Building it asked nobody anything, and did not even load the library.
+        assert data.health.snapshot() == {}
+    finally:
+        await data.aclose()
+
+
+async def test_real_setting_builds_yahoo_and_skips_keyless_keyed_providers(
+    real: Settings,
+    session_factory: sessionmaker[Session],
+    clock: FixedClock,
+    contexts: dict[str, list[ProviderContext]],
+) -> None:
+    chain_both(session_factory, real)
+    async with httpx.AsyncClient() as http:
+        data = build_data_layer(real, clock, session_factory, http=http, modules=MODULES)
+
+        assert data.fake is None
+        assert [spec.id for spec in data.registry.all()] == [OPEN, KEYED]
+        assert data.router.usable("quote") == (OPEN,)
+        assert contexts[KEYED] == []
+        (context,) = contexts[OPEN]
+        assert context.http is http and context.api_key is None
+        assert context.clock is clock and context.exchanges is data.exchanges
+        assert context.settings is real
+
+        batch = await data.quotes.get([InstrumentRef(-1, "share", None, {OPEN: "ZZZT"})])
+        assert batch.quotes[-1].source == OPEN
+        await data.aclose()
+        # The client was the caller's, and is still open.
+        assert not http.is_closed
+
+
+async def test_a_key_in_the_environment_or_saved_builds_the_keyed_provider(
+    real: Settings,
+    session_factory: sessionmaker[Session],
+    clock: FixedClock,
+    contexts: dict[str, list[ProviderContext]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    chain_both(session_factory, real)
+    monkeypatch.setenv(api_key_variable(KEYED), "madeupmadeup1234")
+    data = build_data_layer(real, clock, session_factory, modules=MODULES)
+    assert data.router.usable("quote") == (KEYED, OPEN)
+    assert contexts[KEYED][0].api_key == "madeupmadeup1234"
+
+    # reload: what is saved now is what is in use from now on.
+    with session_factory.begin() as session:
+        set_api_key(session, real, KEYED, "madeupmadeup5678", NOON)
+        set_enabled(session, data.registry, OPEN, False, NOON)
+    await data.reload()
+    assert data.router.usable("quote") == (KEYED,)
+    assert contexts[KEYED][-1].api_key == "madeupmadeup5678"
+    await data.aclose()
+
+
+async def test_the_limiter_is_set_from_the_saved_limits_and_the_settings(
+    real: Settings,
+    session_factory: sessionmaker[Session],
+    clock: FixedClock,
+    contexts: dict[str, list[ProviderContext]],
+) -> None:
+    real = real.model_copy(update={"backoff_initial_seconds": 7})
+    data = build_data_layer(real, clock, session_factory, modules=MODULES)
+    with session_factory.begin() as session:
+        set_limits(session, data.registry, OPEN, per_minute=1, burst=1, now=NOON)
+    await data.reload()
+
+    throttle = contexts[OPEN][-1].throttle
+    await throttle()
+    # One a minute, one at a time: the second would wait longer than a request may.
+    with pytest.raises(RateLimited):
+        await throttle()
+    assert data.limiter.refused(OPEN) == NOON + timedelta(seconds=7)
+    await data.aclose()
+
+
+async def test_the_router_batches_by_the_setting(
+    real: Settings,
+    session_factory: sessionmaker[Session],
+    clock: FixedClock,
+    contexts: dict[str, list[ProviderContext]],
+) -> None:
+    real = real.model_copy(update={"quote_batch_size": 2})
+    chain_both(session_factory, real)
+    data = build_data_layer(real, clock, session_factory, modules=MODULES)
+    refs = [InstrumentRef(-n, "share", None, {OPEN: "ZZZT"}) for n in range(1, 6)]
+    await data.quotes.get(refs)
+    provider = data.router._config.providers[OPEN]
+    assert isinstance(provider, FakeProvider)
+    assert [len(args) for _method, args in provider.calls] == [2, 2, 1]
+    await data.aclose()
+
+
+async def test_health_changes_are_written_and_logged_once(
+    settings: Settings,
+    session_factory: sessionmaker[Session],
+    clock: FixedClock,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    data = build_data_layer(settings, clock, session_factory)
+    fake = data.fake
+    assert fake is not None
+    ref = InstrumentRef(-1, "share", None, {"fake": "DEMO.A"})
+
+    with caplog.at_level(logging.INFO, logger="stocker.datalayer"):
+        fake.fail_all(ProviderUnavailable("down, says madeupmadeup5678"))
+        for _ in range(5):
+            await data.quotes.get([ref])
+        (warning,) = [r for r in caplog.records if r.levelno == logging.WARNING]
+        assert "Fake is failing" in warning.getMessage()
+        assert "ProviderUnavailable" in warning.getMessage()
+        assert [r for r in caplog.records if r.levelno == logging.INFO] == []
+
+        await data.aclose()  # lets the write finish
+        with session_factory() as session:
+            stored = read_health(session)["fake"]
+        assert (stored.state, stored.last_error) == ("failing", "ProviderUnavailable")
+
+        caplog.clear()
+        fake.fail_all(None)
+        for _ in range(3):
+            await data.quotes.get([ref])
+        (recovered,) = caplog.records
+        assert recovered.levelno == logging.INFO
+        assert recovered.getMessage() == "Fake is answering again"
+
+        await data.aclose()
+        with session_factory() as session:
+            stored = read_health(session)["fake"]
+        assert (stored.state, stored.consecutive_failures) == ("ok", 0)
+        assert stored.last_success_at == NOON
+    # Only the class of an error is ever logged or stored.
+    assert "madeupmadeup5678" not in caplog.text
+
+
+async def test_a_refusal_is_logged_once_with_the_time_the_provider_is_left_alone_until(
+    settings: Settings,
+    session_factory: sessionmaker[Session],
+    clock: FixedClock,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    data = build_data_layer(settings, clock, session_factory)
+    assert data.fake is not None
+    ref = InstrumentRef(-1, "share", None, {"fake": "DEMO.A"})
+    data.fake.fail_all(RateLimited("fake"))
+
+    for _ in range(3):
+        await data.quotes.get([ref])
+
+    (warning,) = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    until = NOON + timedelta(seconds=settings.backoff_initial_seconds)
+    assert "Fake refused a request" in warning and str(until) in warning
+    assert len(data.fake.calls) == 1  # left alone after the first
+    await data.aclose()
+    with session_factory() as session:
+        stored = read_health(session)["fake"]
+    assert (stored.state, stored.blocked_until) == ("backing_off", until)
+
+
+async def test_a_health_write_that_fails_is_logged_and_stops_nothing(
+    settings: Settings,
+    session_factory: sessionmaker[Session],
+    clock: FixedClock,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    data = build_data_layer(settings, clock, session_factory)
+    assert data.fake is not None
+    with session_factory.begin() as session:
+        session.execute(text("DROP TABLE provider_health"))
+    data.fake.fail_all(RateLimited("fake"))
+
+    batch = await data.quotes.get([InstrumentRef(-1, "share", None, {"fake": "DEMO.A"})])
+    await data.aclose()
+
+    assert isinstance(batch.failures[-1], RateLimited)
+    assert data.health.get("fake").state == "backing_off"
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert "The health of fake could not be saved (OperationalError)" in warnings
+
+
+async def test_health_is_written_off_the_event_loop(
+    settings: Settings,
+    session_factory: sessionmaker[Session],
+    clock: FixedClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    loop_thread = threading.get_ident()
+    wrote_on: list[int] = []
+    real_write = datalayer.write_health
+
+    def write_health(session: Session, provider_id: str, health: object) -> None:
+        wrote_on.append(threading.get_ident())
+        real_write(session, provider_id, health)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(datalayer, "write_health", write_health)
+    data = build_data_layer(settings, clock, session_factory)
+    data.health.failure("fake", RateLimited("fake"), NOON + timedelta(seconds=60))
+    await data.aclose()
+    assert len(wrote_on) == 1 and wrote_on[0] != loop_thread
+
+
+def test_a_health_change_with_no_loop_running_is_written_on_the_spot(
+    settings: Settings, session_factory: sessionmaker[Session], clock: FixedClock
+) -> None:
+    data = build_data_layer(settings, clock, session_factory)
+    data.health.failure("fake", RateLimited("fake"), NOON + timedelta(seconds=60))
+    with session_factory() as session:
+        assert read_health(session)["fake"].state == "backing_off"
+
+
+async def test_an_unknown_symbol_changes_nobodys_health(
+    settings: Settings, session_factory: sessionmaker[Session], clock: FixedClock
+) -> None:
+    data = build_data_layer(settings, clock, session_factory)
+    batch = await data.quotes.get([InstrumentRef(-1, "share", None, {"fake": "ZZZN"})])
+    await data.aclose()
+    assert isinstance(batch.failures[-1], SymbolNotSupported)
+    with session_factory() as session:
+        assert read_health(session) == {}
+
+
+async def test_building_a_layer_writes_nothing(
+    settings: Settings, session_factory: sessionmaker[Session], clock: FixedClock, tmp_path: Path
+) -> None:
+    with session_factory() as session:
+        before = session.execute(text("PRAGMA data_version")).scalar_one()
+        data = build_data_layer(settings, clock, session_factory)
+        await data.aclose()
+        assert session.execute(text("PRAGMA data_version")).scalar_one() == before

@@ -217,6 +217,20 @@ async def test_fake_provider_fail_all_makes_the_whole_provider_fail() -> None:
         await p.describe("AAA")
 
 
+async def test_fake_provider_fail_all_with_nothing_ends_the_outage() -> None:
+    p = FakeProvider()
+    p.set_quote("AAA", Decimal("10"))
+    p.fail("BBB", SymbolNotSupported("BBB"))
+    p.fail_all(ProviderUnavailable("down for the count"))
+    p.fail_all(None)
+    batch = await p.get_quotes(
+        [QuoteRequest(instrument_id=1, symbol="AAA"), QuoteRequest(instrument_id=2, symbol="BBB")]
+    )
+    assert batch.quotes[1].price == Decimal("10")
+    # What was set for one symbol is as it was.
+    assert isinstance(batch.failures[2], SymbolNotSupported)
+
+
 def _series(symbol: str = "AAA", interval: Interval = "1d", days: int = 3) -> BarSeries:
     bars = tuple(
         Bar(

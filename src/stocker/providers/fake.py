@@ -261,8 +261,11 @@ class FakeProvider:
         """Make ``symbol`` fail with ``error`` until a new quote is set for it."""
         self._errors[symbol] = error
 
-    def fail_all(self, error: ProviderError) -> None:
-        """Make the whole provider unusable: every call raises ``error`` from now on."""
+    def fail_all(self, error: ProviderError | None) -> None:
+        """Make the whole provider unusable: every call raises ``error`` from now on.
+
+        ``None`` ends that: the provider answers again, as it would have before.
+        """
         self._outage = error
 
     def _called(self, method: str, *args: object) -> None:

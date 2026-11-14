@@ -14,6 +14,8 @@ class Settings(BaseSettings):
     data_dir: Path = Path("data")
     # NoDecode: the environment value is a comma-separated string, not JSON.
     allowed_hosts: Annotated[list[str], NoDecode] = []
+    # ``yfinance`` means the real providers, of which Yahoo is the first; ``fake`` means
+    # made-up stocks at made-up prices, with nothing asked of anyone.
     provider: Literal["yfinance", "fake"] = "yfinance"
     # Never more often than every 30 seconds: each check asks the provider for every symbol.
     alert_interval_seconds: int = Field(default=120, ge=30)

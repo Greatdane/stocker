@@ -19,6 +19,7 @@ from stocker.db.session import ensure_local_user
 from stocker.domain.errors import ProviderUnavailable, SymbolNotSupported
 from stocker.domain.exchanges import ExchangeTable, load_exchange_table
 from stocker.domain.types import InstrumentKind, SymbolInfo
+from stocker.providers.router import InstrumentRef
 from stocker.services.instruments import (
     PSEUDO_VENUES,
     CanonicalTaken,
@@ -29,6 +30,7 @@ from stocker.services.instruments import (
     ensure_instrument,
     find_instrument,
     instrument_for_symbol,
+    instrument_refs,
     instrument_to_join,
     link_symbol,
     parse_canonical,
@@ -678,3 +680,37 @@ async def test_repair_stores_the_base_asset_of_a_currency_pair(
     assert stored(session_factory) == [
         (1, None, "GBPJPY", "FX:GBPJPY", "GBP/JPY", "GBP", "GBPJPY=X", "CCY")
     ]
+
+
+def test_instrument_refs_carry_every_symbol_an_instrument_is_stored_under(
+    session: Session,
+) -> None:
+    share = create_instrument(
+        session, info("VOD.L", currency="GBP", code="LSE"), "yfinance", EXCHANGES, NOW
+    )
+    link_symbol(session, share, "finnhub", "VOD.L")
+    coin = create_instrument(
+        session, info("ZZZ-USD", kind="crypto", base="ZZZ"), "yfinance", EXCHANGES, NOW
+    )
+    bare = Instrument(
+        kind="share",
+        ticker="ZZZT",
+        name="Made-up plc",
+        quote_currency="EUR",
+        quote_unit_scale=1,
+        created_at=NOW,
+    )
+    session.add(bare)
+    session.flush()
+
+    refs = instrument_refs(session, {share.id, coin.id, bare.id, 999})
+
+    assert refs == {
+        share.id: InstrumentRef(
+            share.id, "share", "XLON", {"yfinance": "VOD.L", "finnhub": "VOD.L"}
+        ),
+        coin.id: InstrumentRef(coin.id, "crypto", None, {"yfinance": "ZZZ-USD"}),
+        # Stored under no symbol at all: a ref nobody can be asked about.
+        bare.id: InstrumentRef(bare.id, "share", None, {}),
+    }
+    assert instrument_refs(session, []) == {}

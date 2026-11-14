@@ -7,8 +7,9 @@ from httpx import AsyncClient
 from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
-from stocker.db.models import Alert, Instrument, InstrumentSymbol
+from stocker.db.models import Alert, Instrument, InstrumentSymbol, QuoteCache
 from stocker.domain.errors import ProviderUnavailable
+from stocker.domain.types import SymbolInfo
 from stocker.providers.fake import FakeProvider
 
 HTMX = {"HX-Request": "true"}
@@ -504,3 +505,52 @@ async def test_quote_in_another_currency_than_a_stored_stock_saves_nothing(
     assert r.status_code == 422
     assert "came in EUX, not in EUR" in unescape(r.text)
     assert len(stored_alerts(db)) == 1
+
+
+async def test_symbols_not_yet_stored_are_each_checked_at_their_own_price(
+    client: AsyncClient, vow: FakeProvider, db: sessionmaker[Session]
+) -> None:
+    vow.set_info(
+        "ZZZT.DE",
+        SymbolInfo(
+            symbol="ZZZT.DE",
+            name="Made-up AG",
+            kind="share",
+            currency="EUR",
+            unit_scale=1,
+            exchange_code="GER",
+            base_asset=None,
+        ),
+    )
+    vow.set_quote("ZZZT.DE", Decimal("5.00"), "EUR")
+
+    # One straight after the other: the second is not answered with the price of the first.
+    r = await client.post(
+        "/alerts", data={"symbol": "VOW3.DE", "direction": "rises_to", "price": "4"}
+    )
+    assert "VOW3.DE is already at €69.36" in unescape(r.text)
+    r = await client.post(
+        "/alerts", data={"symbol": "ZZZT.DE", "direction": "rises_to", "price": "4"}
+    )
+    assert "ZZZT.DE is already at €5.00" in unescape(r.text)
+
+    # And a stock that is not stored leaves no price behind.
+    with db() as session:
+        assert session.scalars(select(QuoteCache)).all() == []
+    assert stored_alerts(db) == []
+
+
+async def test_a_stored_stock_is_checked_at_a_price_that_is_then_kept(
+    client: AsyncClient,
+    vow: FakeProvider,
+    add_alert: Callable[..., int],
+    db: sessionmaker[Session],
+) -> None:
+    add_alert()
+    r = await client.post(
+        "/alerts", data={"symbol": "VOW3.DE", "direction": "rises_to", "price": "60"}
+    )
+    assert "VOW3.DE is already at €69.36" in unescape(r.text)
+    with db() as session:
+        (row,) = session.scalars(select(QuoteCache)).all()
+    assert (row.instrument_id, row.price, row.provider) == (1, Decimal("69.36"), "fake")

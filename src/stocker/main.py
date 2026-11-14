@@ -9,10 +9,9 @@ from fastapi.staticfiles import StaticFiles
 
 from stocker.clock import SystemClock
 from stocker.config import Settings
+from stocker.datalayer import build_data_layer
 from stocker.db.session import ensure_local_user, make_engine, make_session_factory, run_migrations
-from stocker.domain.exchanges import load_exchange_table
 from stocker.i18n import make_jinja_env
-from stocker.providers.market import make_provider
 from stocker.scheduler.runner import AlreadyRunning, start_scheduler, stop_scheduler
 from stocker.web import routes_alerts, routes_api, routes_notifications
 from stocker.web.pages import STATIC_DIR
@@ -58,23 +57,30 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 app.state.engine = engine
                 app.state.session_factory = session_factory
                 app.state.scheduler = None
-                app.state.exchanges = load_exchange_table(settings.data_dir)
-                # One clock and one provider, shared by the pages and the alert check.
+                # One clock and one data layer, shared by the pages and the alert check.
                 clock = SystemClock()
                 app.state.clock = clock
-                app.state.provider = make_provider(settings, clock)
-                if settings.scheduler_enabled:
-                    try:
-                        start_scheduler(app.state, settings, app.state.provider, clock)
-                    except AlreadyRunning:
-                        logger.error(
-                            "Another Stocker is already checking alerts for this data "
-                            "directory. This one serves pages but checks no alerts."
-                        )
+                data = build_data_layer(settings, clock, session_factory)
                 try:
-                    yield
+                    app.state.data = data
+                    app.state.exchanges = data.exchanges
+                    # The fake provider when that is what runs, for a test or a
+                    # demonstration to load with prices; otherwise the router.
+                    app.state.provider = data.router if data.fake is None else data.fake
+                    if settings.scheduler_enabled:
+                        try:
+                            start_scheduler(app.state, settings, data, clock)
+                        except AlreadyRunning:
+                            logger.error(
+                                "Another Stocker is already checking alerts for this data "
+                                "directory. This one serves pages but checks no alerts."
+                            )
+                    try:
+                        yield
+                    finally:
+                        await stop_scheduler(app.state)
                 finally:
-                    await stop_scheduler(app.state)
+                    await data.aclose()
             finally:
                 engine.dispose()
 

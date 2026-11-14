@@ -1,0 +1,280 @@
+"""The one place the data layer is put together.
+
+``build_data_layer`` reads what the user chose (which providers are switched on, their
+keys, limits and chains), builds each provider that can be used, and wires the rate
+limiter, the health board, the router and the quote service around them.
+"""
+
+import asyncio
+import logging
+import threading
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import timedelta
+from typing import get_args
+
+import httpx
+from sqlalchemy.orm import Session, sessionmaker
+
+from stocker.clock import Clock
+from stocker.config import Settings
+from stocker.domain.exchanges import ExchangeTable, load_exchange_table
+from stocker.domain.types import Capability
+from stocker.providers.base import Provider
+from stocker.providers.fake import FakeProvider
+from stocker.providers.health import Health, HealthBoard
+from stocker.providers.ratelimit import Limits, RateLimiter
+from stocker.providers.registry import (
+    PROVIDER_MODULES,
+    ProviderContext,
+    Registry,
+    fake_registry,
+    load_registry,
+)
+from stocker.providers.router import ProviderRouter
+from stocker.services.provider_config import (
+    Chains,
+    api_key,
+    is_enabled,
+    limits_for,
+    load_chains,
+    probed,
+    write_health,
+)
+from stocker.services.quotes import QuoteService
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class _Wiring:
+    """What the saved settings come to: who is in use, how often, and in which order."""
+
+    providers: Mapping[str, Provider]
+    chains: Chains
+    probed: Mapping[str, frozenset[Capability]]
+    limits: Mapping[str, Limits]
+
+
+class _HealthRecorder:
+    """Logs each change of a provider's health once, and stores it without holding up the loop.
+
+    ``changed`` is the health board's ``on_change``. The board calls it in the middle of
+    a request, on the event loop, so the write is handed to a worker thread. A write that
+    fails is logged and dropped: the board in memory is what decides anything.
+    """
+
+    def __init__(self, registry: Registry, session_factory: sessionmaker[Session]) -> None:
+        self._registry = registry
+        self._session_factory = session_factory
+        # The newest health of each provider that has a write under way or waiting.
+        self._latest: dict[str, Health] = {}
+        # One write at a time, each of the newest health: none can store an older one last.
+        self._lock = threading.Lock()
+        self._pending: set[asyncio.Future[None]] = set()
+
+    def changed(self, provider_id: str, health: Health) -> None:
+        name = self._registry.get(provider_id).display_name
+        if health.state == "ok":
+            logger.info("%s is answering again", name)
+        elif health.state == "backing_off":
+            until = "further notice" if health.blocked_until is None else health.blocked_until
+            logger.warning(
+                "%s refused a request for being asked too often, and is left alone until %s",
+                name,
+                until,
+            )
+        else:
+            logger.warning(
+                "%s is failing: %d requests in a row went wrong, the last with %s",
+                name,
+                health.consecutive_failures,
+                health.last_error,
+            )
+        self._latest[provider_id] = health
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            # Nobody's loop to hold up.
+            self._write(provider_id)
+            return
+        write = loop.run_in_executor(None, self._write, provider_id)
+        self._pending.add(write)
+        write.add_done_callback(self._pending.discard)
+
+    def _write(self, provider_id: str) -> None:
+        with self._lock:
+            health = self._latest[provider_id]
+            try:
+                with self._session_factory.begin() as session:
+                    write_health(session, provider_id, health)
+            except Exception as error:
+                # Only the class: a database error's text repeats what it could not write.
+                logger.warning(
+                    "The health of %s could not be saved (%s)", provider_id, type(error).__name__
+                )
+
+    async def settle(self) -> None:
+        """Wait for the writes under way to finish."""
+        while self._pending:
+            await asyncio.gather(*self._pending)
+
+
+@dataclass
+class DataLayer:
+    registry: Registry
+    exchanges: ExchangeTable
+    limiter: RateLimiter
+    health: HealthBoard
+    router: ProviderRouter
+    quotes: QuoteService
+    # Set only when ``Settings.provider`` is ``fake``.
+    fake: FakeProvider | None
+    _settings: Settings = field(repr=False)
+    _clock: Clock = field(repr=False)
+    _session_factory: sessionmaker[Session] = field(repr=False)
+    _http: httpx.AsyncClient = field(repr=False)
+    # False when the caller gave the client, and so closes it.
+    _owns_http: bool = field(repr=False)
+    _recorder: _HealthRecorder = field(repr=False)
+
+    async def reload(self) -> None:
+        """Rebuild the providers and the chains from what is saved now.
+
+        For after a change of settings: a key, a switch, a limit or a chain. Requests
+        under way finish with the providers they started with.
+        """
+        wiring = await asyncio.to_thread(
+            _wire,
+            self._settings,
+            self._clock,
+            self._session_factory,
+            self.registry,
+            self.exchanges,
+            self.limiter,
+            self._http,
+            self.fake,
+        )
+        _apply_limits(self.limiter, wiring)
+        self.router.reconfigure(wiring.providers, wiring.chains, wiring.probed)
+
+    async def aclose(self) -> None:
+        """Let the health writes under way finish, and close what the layer opened."""
+        await self._recorder.settle()
+        if self._owns_http:
+            await self._http.aclose()
+
+
+def build_data_layer(
+    settings: Settings,
+    clock: Clock,
+    session_factory: sessionmaker[Session],
+    *,
+    http: httpx.AsyncClient | None = None,
+    modules: Sequence[str] = PROVIDER_MODULES,
+) -> DataLayer:
+    """Put the data layer together from ``settings`` and what the database holds.
+
+    With ``Settings.provider`` set to ``fake`` the only provider is a ``FakeProvider``
+    that knows the demo stocks, asked for everything. Otherwise the providers are the
+    registered ones (the ``SPEC`` of each of ``modules``) that are switched on and have
+    the key they need. The database must be migrated; nothing is written to it here.
+
+    Close the layer with ``aclose``. An ``http`` client given here is the caller's to close.
+    """
+    exchanges = load_exchange_table(settings.data_dir)
+    fake: FakeProvider | None = None
+    if settings.provider == "fake":
+        fake = FakeProvider(clock)
+        fake.add_demo_stocks()
+        registry = fake_registry(fake)
+    else:
+        registry = load_registry(modules)
+
+    limiter = RateLimiter(
+        clock,
+        backoff_initial=timedelta(seconds=settings.backoff_initial_seconds),
+        backoff_max=timedelta(seconds=settings.backoff_max_seconds),
+        backoff_ceiling=timedelta(hours=settings.backoff_ceiling_hours),
+    )
+    recorder = _HealthRecorder(registry, session_factory)
+    health = HealthBoard(clock, on_change=recorder.changed)
+    owns_http = http is None
+    if http is None:
+        http = httpx.AsyncClient()
+
+    wiring = _wire(settings, clock, session_factory, registry, exchanges, limiter, http, fake)
+    _apply_limits(limiter, wiring)
+    router = ProviderRouter(
+        wiring.providers,
+        registry,
+        wiring.chains,
+        limiter,
+        health,
+        batch_size=settings.quote_batch_size,
+        probed=wiring.probed,
+    )
+    return DataLayer(
+        registry=registry,
+        exchanges=exchanges,
+        limiter=limiter,
+        health=health,
+        router=router,
+        quotes=QuoteService(router, session_factory, registry, settings, clock),
+        fake=fake,
+        _settings=settings,
+        _clock=clock,
+        _session_factory=session_factory,
+        _http=http,
+        _owns_http=owns_http,
+        _recorder=recorder,
+    )
+
+
+def _wire(
+    settings: Settings,
+    clock: Clock,
+    session_factory: sessionmaker[Session],
+    registry: Registry,
+    exchanges: ExchangeTable,
+    limiter: RateLimiter,
+    http: httpx.AsyncClient,
+    fake: FakeProvider | None,
+) -> _Wiring:
+    """Read the saved settings and build each provider that is switched on and has its key."""
+    providers: dict[str, Provider] = {}
+    found: dict[str, frozenset[Capability]] = {}
+    limits: dict[str, Limits] = {}
+    with session_factory() as session:
+        if fake is None:
+            chains = load_chains(session, registry)
+        else:
+            # The fake is asked for everything, whatever chains were saved for real providers.
+            everything = dict.fromkeys(get_args(Capability), (fake.id,))
+            chains = Chains(default=everything, per_exchange={}, per_kind={})
+        for spec in registry.all():
+            if not is_enabled(session, registry, spec.id):
+                continue
+            key = api_key(session, settings, spec.id) if spec.requires_api_key else None
+            if spec.requires_api_key and key is None:
+                continue
+            limits[spec.id] = limits_for(session, registry, spec.id)
+            able = probed(session, spec.id)
+            if able is not None:
+                found[spec.id] = able
+            providers[spec.id] = spec.factory(
+                ProviderContext(
+                    settings=settings,
+                    clock=clock,
+                    throttle=limiter.throttle(spec.id),
+                    http=http,
+                    api_key=key,
+                    exchanges=exchanges,
+                )
+            )
+    return _Wiring(providers=providers, chains=chains, probed=found, limits=limits)
+
+
+def _apply_limits(limiter: RateLimiter, wiring: _Wiring) -> None:
+    for provider_id, limits in wiring.limits.items():
+        limiter.configure(provider_id, limits)

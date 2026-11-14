@@ -3,6 +3,7 @@ from typing import Any
 
 import pytest
 from fastapi import FastAPI
+from httpx import ASGITransport, AsyncClient
 from sqlalchemy import inspect, select, text
 
 from stocker.config import Settings
@@ -38,19 +39,22 @@ def test_creating_the_app_touches_nothing_on_disk(settings: Settings) -> None:
     assert not settings.data_dir.exists()
 
 
-async def test_pages_and_the_alert_check_share_one_provider(
+async def test_pages_and_the_alert_check_share_one_data_layer(
     settings: Settings, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     started: list[tuple[Any, Any]] = []
 
-    def start_scheduler(app_state: Any, _settings: Settings, provider: Any, clock: Any) -> None:
-        started.append((provider, clock))
+    def start_scheduler(app_state: Any, _settings: Settings, data: Any, clock: Any) -> None:
+        started.append((data, clock))
 
     monkeypatch.setattr("stocker.main.start_scheduler", start_scheduler)
     app = create_app(settings.model_copy(update={"scheduler_enabled": True}))
     async with app.router.lifespan_context(app):
-        assert started == [(app.state.provider, app.state.clock)]
-        assert started[0][0] is app.state.provider
+        assert started == [(app.state.data, app.state.clock)]
+        assert started[0][0] is app.state.data
+        # What the pages reach for is part of that same layer.
+        assert app.state.provider is app.state.data.fake
+        assert app.state.exchanges is app.state.data.exchanges
 
 
 async def test_stocker_logs_at_info_to_stderr_while_the_app_is_up(
@@ -147,3 +151,15 @@ async def test_a_reference_to_a_missing_row_does_not_stop_an_up_to_date_database
         with app.state.session_factory() as session:
             assert [user.id for user in session.scalars(select(User))] == [1]
             assert len(session.execute(text("PRAGMA foreign_key_check")).all()) == 1
+
+
+async def test_with_the_real_providers_the_pages_and_the_api_answer(settings: Settings) -> None:
+    app = create_app(settings.model_copy(update={"provider": "yfinance"}))
+    async with app.router.lifespan_context(app):
+        assert app.state.data.fake is None
+        assert app.state.provider is app.state.data.router
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://localhost"
+        ) as client:
+            assert (await client.get("/api/v1/notifications")).json() == []
+            assert (await client.get("/alerts")).status_code == 200

@@ -15,9 +15,8 @@ from starlette.datastructures import State
 from stocker.clock import Clock
 from stocker.config import Settings
 from stocker.data_dir import create_private_file, ensure_data_dir
-from stocker.domain.errors import SymbolNotSupported
+from stocker.datalayer import DataLayer
 from stocker.domain.types import SymbolInfo
-from stocker.providers.base import MarketDataProvider
 from stocker.scheduler.jobs import FailureLog, check_alerts_once
 from stocker.services.instruments import repair_identities
 
@@ -30,6 +29,9 @@ FIRST_RUN_DELAY = timedelta(seconds=5)
 REPAIR_JOB_ID = "repair_identities"
 # How long after start the instruments stored without an identity are given one.
 REPAIR_DELAY = timedelta(seconds=30)
+PURGE_JOB_ID = "purge_quotes"
+# How often the stored quotes that may be kept for a day at most are looked through.
+PURGE_INTERVAL = timedelta(hours=1)
 
 
 class AlreadyRunning(Exception):
@@ -65,14 +67,14 @@ class SchedulerLock:
 
 
 def start_scheduler(
-    app_state: State, settings: Settings, provider: MarketDataProvider, clock: Clock
+    app_state: State, settings: Settings, data: DataLayer, clock: Clock
 ) -> AsyncIOScheduler:
     """Take the scheduler lock and start checking alerts on a timer.
 
     Also gives the instruments stored without an identity theirs, once, shortly
     after the start: in the background, so a provider that cannot be reached
-    delays nothing, and the next start tries again. It reads
-    ``app_state.exchanges``.
+    delays nothing, and the next start tries again. And, every hour, deletes the
+    stored quotes whose provider allows them to be kept for a day at most.
 
     Must be called with the event loop running. Raises ``AlreadyRunning``,
     starting nothing, if another instance holds the lock. The scheduler and
@@ -86,7 +88,7 @@ def start_scheduler(
 
     async def check_alerts() -> None:
         result = await check_alerts_once(
-            app_state.session_factory, provider, settings, clock, failure_log=failure_log
+            app_state.session_factory, data.quotes, settings, clock, failure_log=failure_log
         )
         logger.info(
             "Alert check: %d checked, %d fired, %d could not be checked",
@@ -96,19 +98,22 @@ def start_scheduler(
         )
 
     async def describe(provider_id: str, symbol: str) -> SymbolInfo:
-        if provider_id != provider.id:
-            # Stored by another provider than the one running: not this one's to describe.
-            raise SymbolNotSupported(symbol)
-        return await provider.describe(symbol)
+        # Only the provider the symbol is stored under is asked: the symbol is its own.
+        return await data.router.describe(symbol, provider_id)
 
     async def repair() -> None:
-        result = await repair_identities(app_state.session_factory, describe, app_state.exchanges)
+        result = await repair_identities(app_state.session_factory, describe, data.exchanges)
         if result.repaired or result.failed:
             logger.info(
                 "Instrument identities: %d resolved, %d left for the next start",
                 result.repaired,
                 result.failed,
             )
+
+    async def purge() -> None:
+        deleted = await data.quotes.purge_expired()
+        if deleted:
+            logger.info("Stored quotes: %d deleted, kept as long as their source allows", deleted)
 
     try:
         scheduler = AsyncIOScheduler(timezone=UTC)
@@ -126,6 +131,13 @@ def start_scheduler(
             id=REPAIR_JOB_ID,
             # It runs once: late is better than not at all.
             misfire_grace_time=None,
+        )
+        scheduler.add_job(
+            purge,
+            IntervalTrigger(seconds=PURGE_INTERVAL.total_seconds(), timezone=UTC),
+            id=PURGE_JOB_ID,
+            max_instances=1,
+            coalesce=True,
         )
         scheduler.start()
     except BaseException:

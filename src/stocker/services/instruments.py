@@ -9,7 +9,7 @@ Nothing is guessed.
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Collection
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -21,6 +21,7 @@ from stocker.db.models import Instrument, InstrumentSymbol
 from stocker.domain.errors import ProviderError
 from stocker.domain.exchanges import ExchangeTable
 from stocker.domain.types import InstrumentKind, SymbolInfo
+from stocker.providers.router import InstrumentRef
 
 logger = logging.getLogger(__name__)
 
@@ -112,6 +113,31 @@ def instrument_for_symbol(session: Session, provider_id: str, symbol: str) -> In
         .join(InstrumentSymbol, InstrumentSymbol.instrument_id == Instrument.id)
         .where(InstrumentSymbol.provider == provider_id, InstrumentSymbol.symbol == symbol)
     )
+
+
+def instrument_refs(session: Session, instrument_ids: Collection[int]) -> dict[int, InstrumentRef]:
+    """Each stored instrument of ``instrument_ids`` as the router needs it, by id.
+
+    A ref carries every symbol the instrument is stored under, none if it has none.
+    An id that is not stored is left out.
+    """
+    if not instrument_ids:
+        return {}
+    symbols: dict[int, dict[str, str]] = {}
+    for instrument_id, provider_id, symbol in session.execute(
+        select(
+            InstrumentSymbol.instrument_id, InstrumentSymbol.provider, InstrumentSymbol.symbol
+        ).where(InstrumentSymbol.instrument_id.in_(instrument_ids))
+    ):
+        symbols.setdefault(instrument_id, {})[provider_id] = symbol
+    return {
+        instrument_id: InstrumentRef(instrument_id, kind, mic, symbols.get(instrument_id, {}))
+        for instrument_id, kind, mic in session.execute(
+            select(Instrument.id, Instrument.kind, Instrument.mic).where(
+                Instrument.id.in_(instrument_ids)
+            )
+        )
+    }
 
 
 def create_instrument(
