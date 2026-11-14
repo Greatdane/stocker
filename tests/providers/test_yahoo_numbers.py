@@ -1,5 +1,6 @@
 """How numbers, currency codes and moments from Yahoo are read. Every value is made up."""
 
+import struct
 from datetime import UTC, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any
@@ -9,8 +10,10 @@ import pytest
 
 from stocker.providers.market.yahoo_numbers import (
     currency_code,
+    history_price,
     plain,
     positive_decimal,
+    stated_amount,
     stated_price,
     utc_moment,
     without_float_noise,
@@ -171,3 +174,77 @@ def test_a_stated_price_is_exact_unless_it_shows_float_noise(
 @pytest.mark.parametrize("value", [None, True, 0, -1.0, float("nan"), float("inf"), "n/a"])
 def test_a_stated_price_that_is_no_price_is_none(value: object) -> None:
     assert stated_price(value, 2, "USD") is None
+
+
+def float32(number: float) -> float:
+    """``number`` as Yahoo's chart sends it: a float32 widened to a double."""
+    widened: float = struct.unpack("f", struct.pack("f", number))[0]
+    return widened
+
+
+@pytest.mark.parametrize(
+    ("value", "hint", "currency", "written"),
+    [
+        # A price with no more places than the hint: rounded to the hint, as a quote is.
+        (74.19999694824219, 2, "GBP", "74.2"),
+        (float32(74.2), 2, "GBP", "74.2"),
+        (73.0, 2, "GBP", "73"),
+        (72.25, 2, "GBP", "72.25"),
+        (float32(69.36), 2, "EUR", "69.36"),
+        # Seven digits would be one too few here; the hint says what was meant.
+        (float32(123456.78), 2, "USD", "123456.78"),
+        (float32(10.13), 0, "USD", "10.13"),
+        (0.00000433, 8, "USD", "0.00000433"),
+        # A price that splits since have divided: it has more places than the hint, and
+        # rounding it to the hint would move it. All that the float32 held is kept.
+        (float32(17.192667), 2, "USD", "17.19267"),
+        (float32(0.100446), 2, "USD", "0.100446"),
+        (float32(0.004), 2, "USD", "0.004"),
+        (float32(457.334015), 2, "USD", "457.334"),
+        (float32(2845.5), 0, "JPY", "2845.5"),
+        # No usable hint: seven significant digits.
+        (float32(10.13), None, "USD", "10.13"),
+        (float32(17.192667), "2", "USD", "17.19267"),
+    ],
+)
+def test_a_price_from_history_keeps_what_a_split_made_of_it(
+    value: float, hint: Any, currency: str, written: str
+) -> None:
+    price = history_price(value, hint, currency)
+    assert isinstance(price, Decimal) and str(price) == written
+
+
+@pytest.mark.parametrize(
+    "value", [None, True, 0, 0.0, -1.0, float("nan"), float("inf"), "n/a", pd.NA, pd.NaT]
+)
+def test_a_price_from_history_that_is_no_price_is_none(value: object) -> None:
+    assert history_price(value, 2, "USD") is None
+
+
+def test_a_price_too_large_for_a_float32_is_still_a_price() -> None:
+    assert history_price(1e39, 2, "USD") == Decimal("1e39")
+
+
+@pytest.mark.parametrize(
+    ("value", "written"),
+    [
+        (4.5, "4.5"),
+        (0.24, "0.24"),
+        (0.000536, "0.000536"),
+        (2, "2"),
+        # Ten decimal places are still an amount someone wrote.
+        (0.1234567891, "0.1234567891"),
+        # More are what arithmetic left behind.
+        (0.12345678912345678, "0.1234568"),
+        (4.499999999999999, "4.5"),
+        (1 / 3, "0.3333333"),
+    ],
+)
+def test_an_amount_is_kept_as_written_unless_it_shows_noise(value: object, written: str) -> None:
+    amount = stated_amount(value)
+    assert isinstance(amount, Decimal) and str(amount) == written
+
+
+@pytest.mark.parametrize("value", [None, True, 0, 0.0, -0.5, float("nan"), float("inf"), "n/a"])
+def test_an_amount_that_is_none_is_none(value: object) -> None:
+    assert stated_amount(value) is None

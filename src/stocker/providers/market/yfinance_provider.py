@@ -1,4 +1,5 @@
-"""Quotes, symbol descriptions and search from Yahoo, through the yfinance library.
+"""Quotes, symbol descriptions, search, price history, splits and dividends from Yahoo,
+through the yfinance library.
 
 yfinance is imported only when a request is made: it is slow to load, and
 nothing that merely imports this module should pay for it.
@@ -19,6 +20,14 @@ A description is read from that same call, asked about one symbol, and its
 second way is ``Ticker.info``. A search is yfinance's own public ``Search``.
 What a search finds is text Yahoo wrote: it is passed on as plain strings,
 for whatever shows it to escape.
+
+Price history is yfinance's ``Ticker.history``, asked for with the splits worked
+in and the dividends not: the ``Close`` column, never ``Adj Close``. Splits and
+dividends are its ``Ticker.actions``, one download for both. yfinance hides
+what goes wrong in either, a refusal excepted: for an answer that never came it
+hands back the same nothing as for a symbol Yahoo does not know. So when nothing
+came, not even the currency, Yahoo is asked what the symbol is, and the answer
+to that says which of the two it was (``_no_chart_came``).
 """
 
 import asyncio
@@ -26,13 +35,14 @@ import inspect
 import logging
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timedelta
-from decimal import Decimal
+from datetime import UTC, date, datetime, timedelta, tzinfo
+from decimal import Decimal, InvalidOperation
 from functools import partial
 from itertools import batched
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar, NoReturn
 
 from stocker.clock import Clock
+from stocker.domain.actions import split_ratio
 from stocker.domain.errors import (
     ProviderError,
     ProviderUnavailable,
@@ -41,18 +51,25 @@ from stocker.domain.errors import (
 )
 from stocker.domain.minor_units import to_major
 from stocker.domain.types import (
+    Bar,
+    BarSeries,
+    Dividend,
     ExtendedSession,
     InstrumentKind,
+    Interval,
     MarketState,
     Quote,
     QuoteBatch,
     QuoteRequest,
     SearchHit,
+    Split,
     SymbolInfo,
 )
 from stocker.providers.market.yahoo_numbers import (
     currency_code,
+    history_price,
     positive_decimal,
+    stated_amount,
     stated_price,
     utc_moment,
     without_float_noise,
@@ -61,7 +78,13 @@ from stocker.providers.ratelimit import Limits, Throttle
 from stocker.providers.registry import ProviderSpec
 
 if TYPE_CHECKING:
-    from stocker.providers.base import MarketDataProvider, SearchProvider
+    from stocker.providers.base import (
+        DividendsProvider,
+        HistoryProvider,
+        MarketDataProvider,
+        SearchProvider,
+        SplitsProvider,
+    )
 
 logger = logging.getLogger(__name__)
 
@@ -78,6 +101,17 @@ MAX_AHEAD_OF_CLOCK = timedelta(minutes=5)
 CLIENT_ERRORS_BEFORE_FALLBACK = 3
 # From then on the batched call is tried again no more often than this, until it works.
 BATCH_PROBE_INTERVAL = timedelta(minutes=30)
+
+# Yahoo serves bars shorter than a day for about its last sixty days and no further back.
+INTRADAY_REACH = timedelta(days=59)
+# How long the splits and dividends downloaded for a symbol are kept, so that asking for
+# the one and then the other costs one request.
+ACTIONS_KEPT = timedelta(minutes=5)
+
+_DAILY: Interval = "1d"
+_ONE_DAY = timedelta(days=1)
+# yfinance takes a start or an end at the first second of 1970 for none at all.
+_DAY_YFINANCE_MISREADS = date(1970, 1, 1)
 
 _HTTP_TOO_MANY_REQUESTS = 429
 _HTTP_CLIENT_ERRORS = range(400, 500)
@@ -236,10 +270,11 @@ def _fetch_info(symbol: str) -> Mapping[str, Any]:
 def _forget_fetched_answers() -> None:
     """Have yfinance drop the answers it keeps to requests it has already made.
 
-    It keeps the answer to a search for as long as the process runs, so the same search
-    would be answered from memory for ever: an empty answer or an error page as well as a
-    good one. If a later yfinance keeps nothing, or keeps it somewhere else, there is
-    nothing to drop here and the search is made all the same.
+    It keeps the answer to a search, and to a request for history that ends in the
+    past, for as long as the process runs, so the same request would be answered from
+    memory for ever: an empty answer or an error page as well as a good one. If a later
+    yfinance keeps nothing, or keeps it somewhere else, there is nothing to drop here
+    and the request is made all the same.
     """
     from yfinance import data
 
@@ -286,6 +321,163 @@ def _fetch_search(query: str, limit: int) -> object:
     ):
         raise _NoSearchAnswer("the answer has no list of results")
     return found.quotes
+
+
+@dataclass(frozen=True)
+class _ChartRows:
+    """A price history as yfinance handed it over, taken apart."""
+
+    # For each bar: when it starts, then its open, high, low, close and volume.
+    rows: list[tuple[object, ...]]
+    # From the metadata that came with it. Both are missing when nothing came.
+    currency: object
+    price_hint: object
+
+
+@dataclass(frozen=True)
+class _ActionRows:
+    """The splits and dividends of a symbol as yfinance handed them over, taken apart."""
+
+    # For each day something happened: the day, the dividend, the currency Yahoo says
+    # that dividend is in when it is not the one prices are in, and the split.
+    rows: list[tuple[object, ...]]
+    currency: object
+
+
+def _column(frame: Any, name: str) -> list[object]:
+    """One column of a frame from yfinance, or as many times None if it has none such."""
+    if name in frame.columns:
+        return list(frame[name])
+    return [None] * len(frame.index)
+
+
+def _fetch_history(symbol: str, interval: Interval, start: object, end: object) -> _ChartRows:
+    """Read the bars of ``symbol`` from ``start`` up to ``end`` from Yahoo. Blocking.
+
+    One download, and the metadata then read is what came with that same answer.
+    The prices are as they were traded, divided by every split since and by nothing
+    else: ``auto_adjust`` would work the dividends in as well. For a symbol Yahoo
+    does not know, and for an answer that did not come, there are no rows and no
+    currency; only a refusal is raised.
+    """
+    import yfinance
+
+    _forget_fetched_answers()
+    ticker = yfinance.Ticker(symbol)
+    frame = ticker.history(
+        start=start,
+        end=end,
+        interval=interval,
+        auto_adjust=False,
+        actions=False,
+        prepost=False,
+        repair=False,
+    )
+    metadata: Mapping[str, Any] = ticker.get_history_metadata() or {}
+    columns = (_column(frame, name) for name in ("Open", "High", "Low", "Close", "Volume"))
+    return _ChartRows(
+        rows=list(zip(list(frame.index), *columns, strict=True)),
+        currency=metadata.get("currency"),
+        price_hint=metadata.get("priceHint"),
+    )
+
+
+def _fetch_actions(symbol: str) -> _ActionRows:
+    """Read every split and dividend of ``symbol`` from Yahoo. Blocking.
+
+    One download for both, and the metadata then read came with that same answer.
+    What is missing and what is raised are as in ``_fetch_history``.
+    """
+    import yfinance
+
+    _forget_fetched_answers()
+    ticker = yfinance.Ticker(symbol)
+    frame = ticker.actions
+    metadata: Mapping[str, Any] = ticker.get_history_metadata() or {}
+    columns = (_column(frame, name) for name in ("Dividends", "Dividends FX", "Stock Splits"))
+    return _ActionRows(
+        rows=list(zip(list(frame.index), *columns, strict=True)),
+        currency=metadata.get("currency"),
+    )
+
+
+def _whole_days(start: datetime, end: datetime) -> tuple[date, date]:
+    """The days to ask yfinance for so that every daily bar from ``start`` to ``end`` comes.
+
+    A daily bar is known by its calendar day at its own exchange, and yfinance takes
+    a day to start at that exchange's midnight and stops before the last one it is
+    given. Asked with moments instead, an exchange east of Greenwich would lose its
+    first day: its day begins before the same day does in UTC.
+    """
+    first = start.astimezone(UTC).date()
+    beyond = end.astimezone(UTC).date() + _ONE_DAY
+    if first == _DAY_YFINANCE_MISREADS:
+        first -= _ONE_DAY
+    if beyond == _DAY_YFINANCE_MISREADS:
+        beyond += _ONE_DAY
+    return first, beyond
+
+
+def _exchange_day(what: str, when: object) -> tuple[date, tzinfo]:
+    """The calendar day ``when`` falls on at its own exchange, and that exchange's zone.
+
+    Raises ``ProviderUnavailable`` if ``when`` is not a time with a zone: yfinance
+    gives every row one, so an answer without is not one that can be read.
+    """
+    if not isinstance(when, datetime) or when.tzinfo is None or when.utcoffset() is None:
+        raise ProviderUnavailable(f"{what}: a row came without a time that can be read")
+    return date(when.year, when.month, when.day), when.tzinfo
+
+
+def _whole_number(value: object) -> int | None:
+    """A volume from Yahoo, or None if it is not a count of anything."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = Decimal(str(value))
+    except InvalidOperation:
+        return None
+    if not number.is_finite() or number < 0 or number != number.to_integral_value():
+        return None
+    return int(number)
+
+
+def _bar(
+    ts: datetime, values: Sequence[object], price_hint: object, currency: str, scale: int
+) -> Bar | None:
+    """The bar in one row of a price history, or None if the row has no close.
+
+    ``values`` are its open, high, low, close and volume, the prices in the quoted
+    unit: ``scale`` of those make one of ``currency``. A day without a close is a
+    gap, and is never made up. An open, high or low that is missing is the close,
+    and the high and the low are never inside the open and the close.
+    """
+
+    def price(value: object) -> Decimal | None:
+        read = history_price(value, price_hint, currency)
+        return read if read is None or scale == 1 else read / scale
+
+    opened, high, low, closed, volume = values
+    close = price(closed)
+    if close is None:
+        return None
+    open_ = price(opened) or close
+    return Bar(
+        ts=ts,
+        open=open_,
+        high=max(price(high) or close, open_, close),
+        low=min(price(low) or close, open_, close),
+        close=close,
+        volume=_whole_number(volume),
+    )
+
+
+@dataclass(frozen=True)
+class _Actions:
+    """Every split and dividend of a symbol, each kind by its day."""
+
+    splits: tuple[Split, ...]
+    dividends: tuple[Dividend, ...]
 
 
 # How Yahoo marks a currency pair: GBPJPY=X, or JPY=X for a pair that starts with the dollar.
@@ -449,6 +641,10 @@ class YFinanceProvider:
         self._probe_batch_at: datetime | None = None
         # How many symbols the chart path has asked Yahoo about: where its next pass starts.
         self._chart_asked = 0
+        # The splits and dividends last downloaded for a symbol, and when.
+        self._actions: dict[str, tuple[datetime, _Actions]] = {}
+        # Held while those of a symbol are downloaded, so that two who ask share one download.
+        self._actions_locks: dict[str, asyncio.Lock] = {}
 
     async def get_quotes(self, requests: list[QuoteRequest]) -> QuoteBatch:
         """The latest price of each request, with one request to Yahoo for every
@@ -710,12 +906,248 @@ class YFinanceProvider:
         hits = (_search_hit(item, self.id) for item in found)
         return [hit for hit in hits if hit is not None][:limit]
 
+    async def _download[Answer](self, what: str, fetch: Callable[[], Answer]) -> Answer:
+        """Take a turn, then run ``fetch``, a blocking download about ``what``, in a
+        worker thread.
+
+        Raises ``RateLimited`` if Yahoo refuses and ``ProviderUnavailable`` for
+        anything else that is raised. Never "no such symbol": of a symbol Yahoo does
+        not know, yfinance raises nothing in these downloads.
+        """
+        from yfinance.exceptions import YFRateLimitError
+
+        await self._wait_my_turn()
+        try:
+            return await asyncio.to_thread(fetch)
+        except YFRateLimitError as error:
+            raise RateLimited(self.id) from error
+        except Exception as error:
+            raise _unavailable(what, error) from error
+
+    async def _no_chart_came(self, symbol: str) -> NoReturn:
+        """Raise the reason no chart of ``symbol`` came, not even its currency.
+
+        yfinance does not say. Either Yahoo does not know the symbol or the answer
+        got lost, and the second must never pass for the first, nor for a symbol
+        with no history. So Yahoo is asked what the symbol is. That raises
+        ``SymbolNotSupported`` if it does not know it, and ``RateLimited`` or
+        ``ProviderUnavailable`` if it cannot be asked now. If Yahoo knows the
+        symbol, its chart should have come: that is ``ProviderUnavailable`` too.
+        """
+        await self.describe(symbol)
+        raise ProviderUnavailable(f"{symbol}: Yahoo knows it, and no chart of it came")
+
+    def _today_at(self, zone: tzinfo, now: datetime) -> date:
+        """The latest calendar day that can have begun at an exchange in ``zone``."""
+        return (now + MAX_AHEAD_OF_CLOCK).astimezone(zone).date()
+
+    async def get_history(
+        self, symbol: str, interval: Interval, start: datetime, end: datetime
+    ) -> BarSeries:
+        """The bars of ``symbol`` from ``start`` to ``end``, for one request to Yahoo.
+
+        Prices are adjusted for every split up to now and for no dividend. A bar
+        without a usable close is left out: a gap, never a zero. A daily bar is
+        timed at midnight UTC of its own calendar day at its exchange, any other at
+        its start. Bars shorter than a day reach back ``INTRADAY_REACH`` and no
+        further: an earlier ``start`` is moved up to that.
+
+        Empty when Yahoo knows the symbol and has no bars in those days. Raises
+        ``SymbolNotSupported`` if it does not know the symbol or prices it in a
+        currency Stocker does not handle, ``RateLimited`` if it refuses and
+        ``ProviderUnavailable`` if no answer came.
+        """
+        now = self._clock.now()
+        if interval != _DAILY:
+            start = max(start, now - INTRADAY_REACH)
+        if start > end:
+            # Nothing lies between them, so no chart is asked for. A series still names
+            # its currency, and that is asked: one request, which also tells whether
+            # Yahoo knows the symbol.
+            info = await self.describe(symbol)
+            return self._series(symbol, interval, info.currency, {}, now)
+        asked: tuple[object, object] = (start, end)
+        if interval == _DAILY:
+            asked = _whole_days(start, end)
+        chart = await self._download(symbol, partial(_fetch_history, symbol, interval, *asked))
+        if chart.currency is None:
+            await self._no_chart_came(symbol)
+        quoted_currency = currency_code(chart.currency)
+        if quoted_currency is None:
+            raise SymbolNotSupported(symbol)
+        currency, _one, scale = to_major(quoted_currency, Decimal(1))
+        bars: dict[datetime, Bar] = {}
+        for when, *values in chart.rows:
+            ts = self._bar_time(symbol, interval, when, now)
+            if ts is None or not start <= ts <= end or ts in bars:
+                continue
+            bar = _bar(ts, values, chart.price_hint, currency, scale)
+            if bar is not None:
+                bars[ts] = bar
+        return self._series(symbol, interval, currency, bars, now)
+
+    def _series(
+        self,
+        symbol: str,
+        interval: Interval,
+        currency: str,
+        bars: Mapping[datetime, Bar],
+        now: datetime,
+    ) -> BarSeries:
+        return BarSeries(
+            symbol=symbol,
+            interval=interval,
+            currency=currency,
+            bars=tuple(bars[ts] for ts in sorted(bars)),
+            # Yahoo's chart is adjusted for every split up to the moment it is fetched.
+            adjusted_through=now.date(),
+            source=self.id,
+        )
+
+    def _bar_time(
+        self, symbol: str, interval: Interval, when: object, now: datetime
+    ) -> datetime | None:
+        """The ``ts`` of the bar yfinance times at ``when``, or None for a bar that our
+        clock says cannot have begun yet.
+
+        Raises ``ProviderUnavailable`` if ``when`` is not a time with a zone.
+        """
+        day, zone = _exchange_day(symbol, when)
+        if interval == _DAILY:
+            if day > self._today_at(zone, now):
+                return None
+            return datetime(day.year, day.month, day.day, tzinfo=UTC)
+        moment = utc_moment(when)
+        if moment is None or moment > now + MAX_AHEAD_OF_CLOCK:
+            return None
+        return moment
+
+    async def get_splits(self, symbol: str, since: date | None = None) -> list[Split]:
+        """The splits of ``symbol`` with an ex-date on or after ``since``, the earliest
+        first. They and its dividends are one request to Yahoo, kept ``ACTIONS_KEPT``.
+
+        Raises as ``get_history`` does.
+        """
+        actions = await self._actions_of(symbol)
+        return [split for split in actions.splits if since is None or split.ex_date >= since]
+
+    async def get_dividends(self, symbol: str, since: date | None = None) -> list[Dividend]:
+        """The dividends of ``symbol`` with an ex-date on or after ``since``, the earliest
+        first. They and its splits are one request to Yahoo, kept ``ACTIONS_KEPT``.
+
+        An amount is for one share as shares are counted today: Yahoo divides it by
+        every split since, as it does prices. Raises as ``get_history`` does.
+        """
+        actions = await self._actions_of(symbol)
+        return [paid for paid in actions.dividends if since is None or paid.ex_date >= since]
+
+    def _still_kept(self, fetched_at: datetime, now: datetime) -> bool:
+        # The first half is for a clock that was set back: nothing is kept for longer.
+        return timedelta(0) <= now - fetched_at < ACTIONS_KEPT
+
+    async def _actions_of(self, symbol: str) -> _Actions:
+        """Every split and dividend of ``symbol`` that has happened, downloaded now or
+        within the last ``ACTIONS_KEPT``. An answer that failed is not kept."""
+        async with self._actions_locks.setdefault(symbol, asyncio.Lock()):
+            now = self._clock.now()
+            kept = self._actions.get(symbol)
+            if kept is not None and self._still_kept(kept[0], now):
+                return kept[1]
+            try:
+                rows = await self._download(symbol, partial(_fetch_actions, symbol))
+                actions = await self._actions_in(symbol, rows, now)
+                self._actions[symbol] = (now, actions)
+            finally:
+                # Nothing is held for a symbol nobody is asking about any more.
+                self._actions = {
+                    name: (at, answer)
+                    for name, (at, answer) in self._actions.items()
+                    if self._still_kept(at, now)
+                }
+                self._actions_locks = {
+                    name: lock
+                    for name, lock in self._actions_locks.items()
+                    if lock.locked() or name in self._actions
+                }
+            return actions
+
+    async def _actions_in(self, symbol: str, answer: _ActionRows, now: datetime) -> _Actions:
+        if answer.currency is None:
+            await self._no_chart_came(symbol)
+        quoted_currency = currency_code(answer.currency)
+        if quoted_currency is None:
+            raise SymbolNotSupported(symbol)
+        splits: list[Split] = []
+        dividends: list[Dividend] = []
+        for when, amount, own_currency, ratio in answer.rows:
+            day, zone = _exchange_day(symbol, when)
+            if day > self._today_at(zone, now):
+                # Announced, and not yet happened: the prices are not adjusted for it.
+                continue
+            split = self._split(symbol, day, ratio)
+            if split is not None:
+                splits.append(split)
+            paid = self._dividend(symbol, day, amount, _text(own_currency) or quoted_currency)
+            if paid is not None:
+                dividends.append(paid)
+        return _Actions(
+            splits=tuple(sorted(splits, key=lambda split: split.ex_date)),
+            dividends=tuple(sorted(dividends, key=lambda paid: paid.ex_date)),
+        )
+
+    def _split(self, symbol: str, day: date, value: object) -> Split | None:
+        """The split Yahoo gives as ``value`` new shares for each old one, or None if
+        there is none on that day or its ratio cannot be trusted."""
+        ratio = split_ratio(value)
+        if ratio is None:
+            sent = positive_decimal(value)
+            if sent is not None and sent != 1:
+                logger.warning(
+                    "Yahoo gives a split of %s on %s as %s new shares for each old one, which "
+                    "is not the ratio of two whole numbers: it is left out.",
+                    symbol,
+                    day,
+                    value,
+                )
+            return None
+        ratio_from, ratio_to = ratio
+        return Split(ex_date=day, ratio_from=ratio_from, ratio_to=ratio_to, source=self.id)
+
+    def _dividend(
+        self, symbol: str, day: date, value: object, quoted_currency: str
+    ) -> Dividend | None:
+        """The dividend of ``value`` for each share, in the quoted unit it is said to be
+        in, or None if there is none on that day or its currency cannot be told."""
+        amount = stated_amount(value)
+        if amount is None:
+            return None
+        if currency_code(quoted_currency) is None:
+            logger.warning(
+                "Yahoo gives a dividend of %s on %s in a currency Stocker cannot price in: "
+                "it is left out.",
+                symbol,
+                day,
+            )
+            return None
+        currency, in_major, _scale = to_major(quoted_currency, amount)
+        return Dividend(ex_date=day, amount=in_major, currency=currency, source=self.id)
+
 
 SPEC = ProviderSpec(
     id=YFinanceProvider.id,
     display_name=YFinanceProvider.display_name,
     requires_api_key=YFinanceProvider.requires_api_key,
-    capabilities=frozenset({"quote", "describe", "search"}),
+    capabilities=frozenset(
+        {
+            "quote",
+            "describe",
+            "search",
+            "history_daily",
+            "history_intraday",
+            "splits",
+            "dividends",
+        }
+    ),
     factory=lambda context: YFinanceProvider(
         context.clock, context.throttle, batch_size=context.settings.quote_batch_size
     ),
@@ -736,3 +1168,6 @@ if TYPE_CHECKING:
     # Type-checked proof that the provider fulfils the contract.
     _provider: MarketDataProvider = YFinanceProvider(SystemClock(), batch_size=1)
     _search: SearchProvider = YFinanceProvider(SystemClock(), batch_size=1)
+    _history: HistoryProvider = YFinanceProvider(SystemClock(), batch_size=1)
+    _splits: SplitsProvider = YFinanceProvider(SystemClock(), batch_size=1)
+    _dividends: DividendsProvider = YFinanceProvider(SystemClock(), batch_size=1)

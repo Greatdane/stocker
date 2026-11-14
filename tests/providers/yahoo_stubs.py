@@ -1,4 +1,4 @@
-"""Stand-ins for the three ways the Yahoo provider reads yfinance.
+"""Stand-ins for the ways the Yahoo provider reads yfinance.
 
 Nothing here touches the network and every value a test puts in is made up.
 
@@ -17,6 +17,18 @@ no ``quoteType``. ``regularMarketTime`` in the chart metadata is a pandas
 ``Timestamp`` in the exchange's time zone, which is what yfinance makes of
 the seconds Yahoo sends.
 
+``Ticker(symbol).history(...)`` is a pandas frame with the columns ``Open``,
+``High``, ``Low``, ``Close``, ``Adj Close`` and ``Volume`` and one row for each bar,
+under an index of Timestamps in the exchange's time zone: its midnight for a daily
+bar, the bar's start otherwise. ``Ticker(symbol).actions`` is a frame with a float64
+column ``Dividends`` and one ``Stock Splits`` (each only if it has a value that is
+not zero) under the same kind of index. After either, ``get_history_metadata()`` is
+what came with that download. yfinance hides what goes wrong in both, a refusal
+excepted: for a symbol Yahoo does not know, and for an answer that never came, it
+hands back an empty frame under a plain index and leaves no metadata. And it takes
+a start at the very first second of 1970 for no start at all, and begins a month
+before the end.
+
 ``StubSearch`` answers ``yfinance.Search``: ``Search(query, ...).quotes`` is a
 list of dicts with ``symbol``, ``quoteType``, ``exchange``, ``exchDisp``,
 ``shortname`` and, for some, ``longname``. The request is made when the object
@@ -28,6 +40,7 @@ came, and ``quotes`` is ``[]`` either way.
 
 import threading
 import time
+from datetime import date, datetime
 from typing import Any
 
 import curl_cffi.requests.exceptions as curl_errors
@@ -216,10 +229,61 @@ class StubFastInfo:
         raise AssertionError("the previous close must not be fetched")
 
 
+_PRICE_COLUMNS = ["Open", "High", "Low", "Close", "Adj Close", "Volume"]
+
+
+def _no_prices() -> pd.DataFrame:
+    """What yfinance hands back when it has no prices: nothing, under a plain index."""
+    frame = pd.DataFrame(index=[], data=dict.fromkeys(_PRICE_COLUMNS, float("nan")))
+    frame.index.name = "Date"
+    return frame
+
+
+def _instant(value: Any, zone: Any) -> pd.Timestamp | None:
+    """The moment yfinance takes ``value`` to name, as a start or an end, or None if it
+    takes it for no moment at all."""
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        moment = pd.Timestamp(value)
+        moment = moment.tz_localize(zone) if moment.tzinfo is None else moment.tz_convert(zone)
+    elif isinstance(value, date):
+        # A day is taken to start at the exchange's own midnight.
+        moment = pd.Timestamp(value).tz_localize(zone)
+    else:
+        raise ValueError(f"Unable to parse input dt {value} of type {type(value)}")
+    # yfinance tests the seconds since 1970 for truth, so the first of them is "none".
+    return moment if int(moment.timestamp()) else None
+
+
+class _Chart:
+    """The price history Yahoo has of one symbol at one interval."""
+
+    def __init__(self, frame: pd.DataFrame) -> None:
+        self.frame = frame
+
+    def between(self, start: Any, end: Any) -> pd.DataFrame:
+        """The rows from ``start`` up to, and not including, ``end``."""
+        frame = self.frame
+        zone = frame.index.tz
+        if zone is None:
+            return frame
+        first, beyond = _instant(start, zone), _instant(end, zone)
+        if first is None and beyond is not None:
+            first = beyond - pd.DateOffset(months=1)
+        if first is not None:
+            frame = frame[frame.index >= first]
+        if beyond is not None:
+            frame = frame[frame.index < beyond]
+        return _no_prices() if frame.empty else frame
+
+
 class StubTicker:
     def __init__(self, stub: "Stub", symbol: str) -> None:
         self._stub = stub
         self._symbol = symbol
+        # The metadata that came with this object's own download of history or actions.
+        self._left_behind: dict[str, Any] | None = None
 
     @property
     def fast_info(self) -> StubFastInfo:
@@ -227,7 +291,37 @@ class StubTicker:
 
     def get_history_metadata(self) -> dict[str, Any]:
         self._stub.metadata_reads.append(self._symbol)
+        if self._left_behind is not None:
+            return self._left_behind
         return self._stub.metadata.get(self._symbol, {})
+
+    def _download(self) -> bool:
+        """Raise what Yahoo is set to raise for this symbol. Whether an answer came."""
+        error = self._stub.errors.get(self._symbol)
+        if error is not None:
+            raise error
+        came = self._symbol in self._stub.chart_metadata and self._symbol not in self._stub.lost
+        self._left_behind = self._stub.chart_metadata[self._symbol] if came else {}
+        return came
+
+    def history(self, **options: Any) -> pd.DataFrame:
+        with self._stub.fetching():
+            self._stub.history_kwargs = options
+            self._stub.history_calls.append((self._symbol, options))
+            if not self._download():
+                return _no_prices()
+            chart = self._stub.charts.get((self._symbol, options.get("interval", "1d")))
+            if chart is None:
+                return _no_prices()
+            return chart.between(options.get("start"), options.get("end"))
+
+    @property
+    def actions(self) -> pd.DataFrame:
+        with self._stub.fetching():
+            self._stub.count_actions_read()
+            if not self._download():
+                return pd.DataFrame(index=pd.Index([], name="Date"))
+            return self._stub.actions[self._symbol]
 
     @property
     def info(self) -> dict[str, Any]:
@@ -249,6 +343,17 @@ class Stub:
         self.info_reads: list[str] = []
         self.errors: dict[str, Exception] = {}
         self.info_errors: dict[str, Exception] = {}
+        # Price history by symbol and interval, and the metadata that comes with it.
+        self.charts: dict[tuple[str, str], _Chart] = {}
+        self.chart_metadata: dict[str, dict[str, Any]] = {}
+        # The keyword arguments of the last ``history`` call, and symbol and arguments of each.
+        self.history_kwargs: dict[str, Any] = {}
+        self.history_calls: list[tuple[str, dict[str, Any]]] = []
+        # Dividends and splits by symbol, and how many times any were downloaded.
+        self.actions: dict[str, pd.DataFrame] = {}
+        self.actions_reads = 0
+        # Symbols whose history and actions never arrive, which yfinance does not say.
+        self.lost: set[str] = set()
         self.fetch_seconds = 0.0
         self.most_in_flight = 0
         self._in_flight = 0
@@ -284,6 +389,101 @@ class Stub:
 
     def add_info(self, symbol: str, **info: Any) -> None:
         self.infos[symbol] = info
+
+    def _know_chart(self, symbol: str, currency: Any, price_hint: Any, tz: str | None) -> None:
+        metadata = {
+            "symbol": symbol,
+            "currency": currency,
+            "priceHint": price_hint,
+            "exchangeTimezoneName": tz,
+            "instrumentType": "EQUITY",
+        }
+        self.chart_metadata[symbol] = {k: v for k, v in metadata.items() if v is not None}
+
+    def add_history(
+        self,
+        symbol: str,
+        *,
+        currency: Any,
+        rows: list[tuple[Any, ...]],
+        price_hint: Any = 2,
+        tz: str | None = "Europe/London",
+        interval: str = "1d",
+    ) -> None:
+        """Make Yahoo have ``rows`` as the history of ``symbol`` at ``interval``.
+
+        A row is ``(when, open, high, low, close, volume)`` and may end with the
+        adjusted close. ``when`` is the bar's day, or its start as the exchange's
+        clock shows it (``"2026-11-13 09:30"``). A value of None is one Yahoo does
+        not have. ``tz`` None gives an index without a zone, which yfinance never does.
+        """
+        index = pd.DatetimeIndex([row[0] for row in rows])
+        if tz is not None:
+            index = index.tz_localize(tz)
+        index.name = "Date" if interval == "1d" else "Datetime"
+
+        def column(position: int) -> list[float]:
+            # A row that names no adjusted close is given its close for one.
+            values = [row[position] if position < len(row) else row[4] for row in rows]
+            return [float("nan") if value is None else float(value) for value in values]
+
+        # Where each column is in a row, which has the volume before the adjusted close.
+        places = {"Open": 1, "High": 2, "Low": 3, "Close": 4, "Adj Close": 6, "Volume": 5}
+        frame = pd.DataFrame(
+            {name: column(places[name]) for name in _PRICE_COLUMNS},
+            index=index,
+            dtype="float64",
+        )
+        if rows and all(row[5] is not None for row in rows):
+            # As yfinance leaves it. It writes 0 where Yahoo has no volume; a volume that
+            # is missing outright is for a library that stops doing so.
+            frame["Volume"] = frame["Volume"].astype("int64")
+        self._know_chart(symbol, currency, price_hint, tz)
+        self.charts[symbol, interval] = _Chart(frame)
+
+    def add_actions(
+        self,
+        symbol: str,
+        *,
+        currency: Any,
+        dividends: list[tuple[str, Any]],
+        splits: list[tuple[str, Any]],
+        tz: str | None = "Europe/London",
+        own_currencies: dict[str, str] | None = None,
+    ) -> None:
+        """Make Yahoo have these ``dividends`` and ``splits`` of ``symbol``.
+
+        Each is ``(day, value)``: an amount in the quoted unit, or new shares for
+        each old one. ``own_currencies`` names, by day, the currency of a dividend
+        that Yahoo says was paid in another one than the prices are in.
+        """
+        days = sorted({day for day, _value in [*dividends, *splits]})
+        index = pd.DatetimeIndex(days, name="Date")
+        if tz is not None:
+            index = index.tz_localize(tz)
+        columns: dict[str, list[Any]] = {}
+        for name, values in (("Dividends", dict(dividends)), ("Stock Splits", dict(splits))):
+            column = [values.get(day, 0.0) for day in days]
+            column = [float("nan") if value is None else float(value) for value in column]
+            # yfinance leaves out a column in which nothing ever happened.
+            if any(value != 0 for value in column):
+                columns[name] = column
+            if name == "Dividends" and own_currencies is not None:
+                columns["Dividends FX"] = [own_currencies.get(day, "") for day in days]
+        self._know_chart(symbol, currency, 2, tz)
+        self.actions[symbol] = pd.DataFrame(columns, index=index)
+
+    def lose_chart(self, symbol: str) -> None:
+        """Make the history and the actions of ``symbol`` never arrive.
+
+        yfinance hides that: what it hands back is what it hands back for a symbol
+        Yahoo does not know.
+        """
+        self.lost.add(symbol)
+
+    def count_actions_read(self) -> None:
+        with self._lock:
+            self.actions_reads += 1
 
     def fail(self, symbol: str, error: Exception) -> None:
         """Make everything asked about ``symbol`` raise ``error``."""

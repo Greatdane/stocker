@@ -173,7 +173,17 @@ def test_provider_identity() -> None:
     provider: MarketDataProvider = YFinanceProvider(FixedClock(), batch_size=BATCH_SIZE)
     searching: SearchProvider = YFinanceProvider(FixedClock(), batch_size=BATCH_SIZE)
     assert searching.id == provider.id
-    assert SPEC.capabilities == frozenset({"quote", "describe", "search"})
+    assert SPEC.capabilities == frozenset(
+        {
+            "quote",
+            "describe",
+            "search",
+            "history_daily",
+            "history_intraday",
+            "splits",
+            "dividends",
+        }
+    )
     assert (provider.id, provider.display_name, provider.requires_api_key) == (
         "yfinance",
         "Yahoo",

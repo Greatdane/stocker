@@ -99,7 +99,17 @@ def test_registry_loads_yahoo_from_its_module() -> None:
 
 def test_yahoo_declares_what_it_can_do_and_how_often_it_may_be_asked() -> None:
     spec = load_registry().get("yfinance")
-    assert spec.capabilities == frozenset({"quote", "describe", "search"})
+    assert spec.capabilities == frozenset(
+        {
+            "quote",
+            "describe",
+            "search",
+            "history_daily",
+            "history_intraday",
+            "splits",
+            "dividends",
+        }
+    )
     assert spec.limits == Limits(per_minute=30, burst=10)
     assert spec.enabled_by_default is True
     assert spec.redistributable is True

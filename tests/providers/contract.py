@@ -28,7 +28,7 @@ from typing import Any
 
 import pytest
 from pydantic import BaseModel
-from yahoo_stubs import TRADED, Stub, StubSearch, StubYahoo
+from yahoo_stubs import Stub, StubSearch, StubYahoo, chart_time
 from yfinance.exceptions import YFRateLimitError
 
 from stocker.domain.errors import ProviderUnavailable, RateLimited
@@ -207,9 +207,16 @@ def _break_fake(provider: Provider) -> None:
     provider.fail_all(ProviderUnavailable("fake"))
 
 
+# The Yahoo provider's clock. It serves intraday history only for its last weeks, so
+# the clock stands just after the days whose history the rules ask for.
+_YAHOO_NOW = HISTORY_END + timedelta(days=1)
+# When its made-up prices were traded: seconds since 1970, as Yahoo writes a time.
+_YAHOO_TRADED = int((_YAHOO_NOW - timedelta(days=2)).timestamp())
+
+
 class _Clock:
     def now(self) -> datetime:
-        return datetime.fromtimestamp(TRADED, UTC) + timedelta(days=2)
+        return _YAHOO_NOW
 
 
 # The stubs each Yahoo provider built here reads from, for ``refuse`` and ``break_``.
@@ -227,7 +234,7 @@ def _build_yfinance(monkeypatch: pytest.MonkeyPatch) -> Provider:
         "ZZZT",
         regularMarketPrice=float(PRICE),
         regularMarketPreviousClose=12.0,
-        regularMarketTime=TRADED,
+        regularMarketTime=_YAHOO_TRADED,
         currency="USD",
         marketState="REGULAR",
         longName="Made-up Company",
@@ -238,11 +245,11 @@ def _build_yfinance(monkeypatch: pytest.MonkeyPatch) -> Provider:
         "ZZZP.L",
         regularMarketPrice=float(MINOR_PRICE),
         regularMarketPreviousClose=73.0,
-        regularMarketTime=TRADED,
+        regularMarketTime=_YAHOO_TRADED,
         currency="GBp",
         marketState="POST",
         postMarketPrice=74.6,
-        postMarketTime=TRADED + 3600,
+        postMarketTime=_YAHOO_TRADED + 3600,
         longName="Made-up Company",
         quoteType="EQUITY",
         exchange="LSE",
@@ -276,15 +283,43 @@ def _build_yfinance(monkeypatch: pytest.MonkeyPatch) -> Provider:
             },
         ],
     )
+    ticker.add_history(
+        "ZZZT",
+        currency="USD",
+        tz="America/New_York",
+        rows=[
+            (f"2026-01-0{6 + i}", 12.1 + i, 12.5 + i, 12.0 + i, float(PRICE) + i, 1000 * (i + 1))
+            for i in range(3)
+        ],
+    )
+    ticker.add_history(
+        "ZZZT",
+        currency="USD",
+        tz="America/New_York",
+        interval=INTRADAY,
+        rows=[
+            (f"2026-01-06 09:{30 + 5 * i}", 12.1 + i, 12.5 + i, 12.0 + i, float(PRICE) + i, 1000)
+            for i in range(3)
+        ],
+    )
+    ticker.add_actions(
+        "ZZZT",
+        currency="USD",
+        tz="America/New_York",
+        dividends=[("2025-09-15", 0.24)],
+        splits=[("2025-06-02", 3.0)],
+    )
     provider = YFinanceProvider(_Clock(), batch_size=50)
     _yahoo_stubs[provider] = (yahoo, ticker, search)
     return provider
 
 
 def _refuse_yfinance(provider: Provider) -> None:
-    yahoo, _ticker, search = _yahoo_stubs[provider]
+    yahoo, ticker, search = _yahoo_stubs[provider]
     yahoo.error = YFRateLimitError()
     search.error = YFRateLimitError()
+    # History and actions are downloads of their own, and yfinance passes a refusal on.
+    ticker.fail("ZZZT", YFRateLimitError())
 
 
 def _break_yfinance(provider: Provider) -> None:
@@ -295,7 +330,10 @@ def _break_yfinance(provider: Provider) -> None:
     yahoo.error = ConnectionError("no route to the made-up host")
     search.error = ConnectionError("no route to the made-up host")
     for symbol in ("ZZZT", "ZZZP.L"):
-        ticker.add(symbol, last_price=1.0, currency="USD")
+        ticker.add(symbol, last_price=1.0, currency="USD", market_time=chart_time(_YAHOO_TRADED))
+        # Its history and actions do not arrive either. yfinance hides that, handing back
+        # what it does for a symbol Yahoo does not know, so the provider has to find out.
+        ticker.lose_chart(symbol)
 
 
 # Each provider task appends its case.
@@ -326,7 +364,17 @@ CASES: list[ContractCase] = [
     ContractCase(
         name="yfinance",
         build=_build_yfinance,
-        capabilities=frozenset({"quote", "describe", "search"}),
+        capabilities=frozenset(
+            {
+                "quote",
+                "describe",
+                "search",
+                "history_daily",
+                "history_intraday",
+                "splits",
+                "dividends",
+            }
+        ),
         symbol="ZZZT",
         minor_symbol="ZZZP.L",
         unknown_symbol="NOPE",
