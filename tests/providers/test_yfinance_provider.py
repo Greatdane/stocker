@@ -55,6 +55,7 @@ from stocker.providers.market import yfinance_provider
 from stocker.providers.market.yfinance_provider import SPEC, YFinanceProvider
 from stocker.providers.ratelimit import LocallyThrottled
 from stocker.providers.registry import ProviderContext
+from stocker.providers.router import _ABOUT_THE_REQUEST
 
 TRADED_AT = datetime.fromtimestamp(TRADED, UTC)
 # The provider's clock: after every time a made-up price is given here.
@@ -881,8 +882,9 @@ async def test_an_error_that_is_not_an_outage_is_not_logged_as_one(
     provider: YFinanceProvider, chart: Stub, caplog: pytest.LogCaptureFixture
 ) -> None:
     caplog.set_level(logging.DEBUG, logger=LOGGER)
+    chart.add("GOOD", last_price=10.0, currency="USD")
     chart.fail("LIMITED", YFRateLimitError())
-    batch = await provider.get_quotes(ask("NOSUCH", "LIMITED"))
+    batch = await provider.get_quotes(ask("NOSUCH", "LIMITED", "GOOD"))
     assert isinstance(batch.failures[1], SymbolNotSupported)
     assert isinstance(batch.failures[2], RateLimited)
     assert [r for r in caplog.records if r.levelno == logging.DEBUG] == []
@@ -1025,9 +1027,41 @@ async def test_float_noise_in_a_batched_answer_is_rounded_away(
     assert digits(batch.quotes[3].price) == "69.36"
 
 
-async def test_a_batched_price_within_two_places_of_its_hint_is_kept_as_written(
+async def test_a_batched_price_that_is_not_float_noise_is_kept_as_written(
     provider: YFinanceProvider, yahoo: StubYahoo
 ) -> None:
+    # However many places it has, and whether or not a hint came with it.
+    yahoo.add("ZZZB", regularMarketPrice=140123456.789, regularMarketTime=TRADED, currency="USD")
+    yahoo.add(
+        "TINY-USD",
+        regularMarketPrice=0.000012345678,
+        regularMarketPreviousClose=0.000012345699,
+        regularMarketTime=TRADED,
+        currency="USD",
+        priceHint=8,
+    )
+    # A float32 exactly, and a price as it stands.
+    yahoo.add(
+        "ZZZH",
+        regularMarketPrice=74.25,
+        regularMarketPreviousClose=0.5,
+        regularMarketTime=TRADED,
+        currency="USD",
+        priceHint=2,
+        marketState="POST",
+        postMarketPrice=271.0625,
+        postMarketTime=TRADED + 60,
+    )
+    yahoo.add(
+        "ZZZK.KW", regularMarketPrice=1.012, regularMarketTime=TRADED, currency="KWD", priceHint=2
+    )
+    exact = await provider.get_quotes(ask("ZZZB", "TINY-USD", "ZZZH", "ZZZK.KW"))
+    assert digits(exact.quotes[1].price) == "140123456.789"
+    assert digits(exact.quotes[2].price) == "0.000012345678"
+    assert digits(exact.quotes[2].prev_close or Decimal(0)) == "0.000012345699"
+    assert (digits(exact.quotes[3].price), exact.quotes[3].prev_close) == ("74.25", Decimal("0.5"))
+    assert digits(exact.quotes[3].extended_price or Decimal(0)) == "271.0625"
+    assert digits(exact.quotes[4].price) == "1.012"
     # Four places where two are hinted, as Yahoo writes an after-hours price: exact.
     yahoo.add(
         "ZZZT",
@@ -1322,6 +1356,107 @@ async def test_describing_counts_towards_the_switch_and_follows_it(
     assert yahoo.requests == 3
 
 
+# --- yfinance failing before anything is sent ---------------------------------------
+
+
+@pytest.mark.parametrize(
+    "error",
+    [OSError("too many open files"), RuntimeError("no session"), ValueError("bad proxy")],
+)
+async def test_a_session_that_cannot_be_set_up_is_an_outage(
+    provider: YFinanceProvider,
+    yahoo: StubYahoo,
+    stub: Stub,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    throttle_count: Callable[[], int],
+    error: Exception,
+) -> None:
+    def no_session(session: Any = None) -> Any:
+        raise error
+
+    _priced(yahoo, stub)
+    stub.add_info("ZZZT", quoteType="EQUITY", currency="USD", exchange="NMS")
+    monkeypatch.setattr(yfinance.data, "YfData", no_session)
+    with pytest.raises(ProviderUnavailable) as raised:
+        await provider.get_quotes(ask("ZZZT"))
+    assert raised.value.__cause__ is error
+    with pytest.raises(ProviderUnavailable):
+        await provider.describe("ZZZT")
+    # One failure each, nothing sent, no turn taken, and not taken for a changed library.
+    assert yahoo.requests == 0 and throttle_count() == 0
+    assert stub.metadata_reads == [] and stub.info_reads == []
+    assert _warnings(caplog) == []
+
+
+# --- an outage while falling back ---------------------------------------------------
+
+
+def _nothing_came(chart: Stub, symbol: str) -> None:
+    """Leave of ``symbol`` what yfinance 1.8.0 leaves of a chart it could not get, be
+    it for an outage or for a symbol Yahoo does not know: no price and no metadata."""
+    chart.fast[symbol] = {"last_price": None}
+    chart.metadata[symbol] = {}
+
+
+@pytest.mark.parametrize("as_yfinance_leaves_it", [True, False])
+async def test_an_outage_while_falling_back_is_unavailable_for_every_symbol(
+    provider: YFinanceProvider, chart: Stub, as_yfinance_leaves_it: bool
+) -> None:
+    symbols = [f"ZZ{n}" for n in range(6)]
+    if as_yfinance_leaves_it:
+        for symbol in symbols:
+            _nothing_came(chart, symbol)
+    # Otherwise the stub raises a KeyError for each, as older yfinance did.
+    batch = await provider.get_quotes(ask(*symbols))
+    assert batch.quotes == {} and set(batch.failures) == set(range(1, 7))
+    # Nothing but outages and no quote: what the router counts as one failure of the
+    # provider. One "unknown symbol" among them and it would blame nobody.
+    assert all(type(error) is ProviderUnavailable for error in batch.failures.values())
+    assert not any(isinstance(error, _ABOUT_THE_REQUEST) for error in batch.failures.values())
+
+
+@pytest.mark.parametrize("as_yfinance_leaves_it", [True, False])
+async def test_an_unknown_symbol_among_known_ones_is_still_unsupported_in_fallback(
+    provider: YFinanceProvider, chart: Stub, as_yfinance_leaves_it: bool
+) -> None:
+    chart.add("GOOD", last_price=10.0, currency="USD")
+    chart.add("ALSO", last_price=11.0, currency="USD")
+    if as_yfinance_leaves_it:
+        _nothing_came(chart, "NOSUCH")
+    batch = await provider.get_quotes(ask("GOOD", "NOSUCH", "ALSO"))
+    # A price came for the others, so Yahoo was answering: it does not know this one.
+    assert isinstance(batch.failures[2], SymbolNotSupported)
+    assert set(batch.quotes) == {1, 3} and set(batch.failures) == {2}
+
+
+async def test_what_yahoo_said_of_a_symbol_is_believed_whatever_became_of_the_others(
+    provider: YFinanceProvider, chart: Stub
+) -> None:
+    # A currency came with it, so an answer came: these are about the symbol.
+    chart.add("ODD", last_price=250.0, currency="XQZ")
+    chart.add("BAD", last_price=None, currency="USD")
+    _nothing_came(chart, "LOST")
+    chart.fail("DOWN", ConnectionError("refused"))
+    chart.fail("LIMITED", YFRateLimitError())
+    batch = await provider.get_quotes(ask("ODD", "BAD", "LOST", "DOWN", "LIMITED"))
+    assert isinstance(batch.failures[1], SymbolNotSupported)
+    assert isinstance(batch.failures[2], SymbolNotSupported)
+    assert type(batch.failures[3]) is ProviderUnavailable
+    assert type(batch.failures[4]) is ProviderUnavailable
+    assert isinstance(batch.failures[5], RateLimited)
+
+
+async def test_no_request_is_added_to_tell_an_outage_from_an_unknown_symbol(
+    provider: YFinanceProvider, chart: Stub, throttle_count: Callable[[], int]
+) -> None:
+    chart.add("GOOD", last_price=10.0, currency="USD")
+    await provider.get_quotes(ask("GOOD", "NOSUCH"))
+    await provider.get_quotes(ask("NOSUCH", "NOWAY"))
+    # One turn and one download for each symbol asked, and no description read.
+    assert throttle_count() == 4 and chart.info_reads == []
+
+
 # --- rules both paths keep ----------------------------------------------------------
 
 
@@ -1426,8 +1561,10 @@ async def test_missing_currency_is_a_failure(
 
 
 async def test_unknown_symbol_is_a_failure(provider: YFinanceProvider, either: Either) -> None:
-    batch = await provider.get_quotes(ask("NOSUCH"))
+    either.add("GOOD", 10.0, "USD")
+    batch = await provider.get_quotes(ask("NOSUCH", "GOOD"))
     assert isinstance(batch.failures[1], SymbolNotSupported)
+    assert set(batch.quotes) == {2}
 
 
 # --- the chart path: prices that come as floats --------------------------------------

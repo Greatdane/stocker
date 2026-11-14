@@ -9,7 +9,7 @@ which is exact: ``positive_decimal`` takes it as written. The other comes from
 a price chart and is a float32 widened to a double (74.2 arrives as
 74.19999694824219): ``without_float_noise`` rounds that back to what it says.
 ``stated_price`` is for a price Yahoo states that might still be of the second
-kind: it is kept as written unless it has the digits that give the noise away.
+kind: it is kept as written unless it is shown to be one.
 
 A price in a chart's history is of the second kind too, with one difference
 (``history_price``): Yahoo has divided it by every split since, so it may have
@@ -31,9 +31,6 @@ _FLOAT32_DIGITS = Context(prec=7)
 # Room to round any price Yahoo could send to any number of places it could hint at.
 _ROUNDING = Context(prec=60)
 _MAX_PRICE_HINT = 18
-# A price Yahoo states may have this many decimal places more than its hint, or its
-# currency, leads one to expect before the extra ones are taken for float noise.
-NOISE_MARGIN_PLACES = 2
 # An amount Yahoo states with more decimal places than this was not written by anyone:
 # they are what arithmetic left behind.
 MAX_STATED_PLACES = 10
@@ -103,18 +100,25 @@ def _hinted_places(price_hint: object) -> int | None:
 def stated_price(value: object, price_hint: object, major_currency: str) -> Decimal | None:
     """A price Yahoo states itself, or None if it is not a usable one.
 
-    It is taken exactly as written, unless it is written with more decimal
-    places than its ``priceHint`` and ``major_currency`` call for, and
-    ``NOISE_MARGIN_PLACES`` more: then it is a float32 widened to a double
-    after all, and is rounded as ``without_float_noise`` rounds one.
+    It is kept exactly as written, however long, unless it is float noise, which is
+    tested and not guessed from its length. A price is noise when all of this holds:
+    it is exactly a float32 widened to a double; it is not already written with the
+    places ``priceHint`` and ``major_currency`` call for; and rounding it as
+    ``without_float_noise`` does takes nothing but the widening away, which is to say
+    the rounded price is still that same float32. Only then is the rounded price
+    returned. The last test keeps a price such as 271.0625 with a hint of two places:
+    it is a float32 exactly, and it is also what Yahoo meant.
     """
     price = positive_decimal(value)
     if price is None:
         return None
-    expected = max(_hinted_places(price_hint) or 0, numbers.get_currency_precision(major_currency))
-    if -int(price.as_tuple().exponent) <= expected + NOISE_MARGIN_PLACES:
+    sent = _as_float32(price)
+    if sent is None or sent != float(price):
         return price
-    return without_float_noise(price, price_hint, major_currency)
+    rounded = without_float_noise(price, price_hint, major_currency)
+    if rounded is None or rounded == price or _as_float32(rounded) != sent:
+        return price
+    return rounded
 
 
 def _as_float32(number: Decimal) -> float | None:

@@ -157,6 +157,14 @@ class _BatchCallChanged(Exception):
     """yfinance's internal quote call is missing, or no longer answers the way it did."""
 
 
+class _NoChartCame(Exception):
+    """A chart download left nothing behind for a symbol: no currency and no time.
+
+    yfinance leaves the same nothing for a symbol Yahoo does not know and for an answer
+    that got lost, so this says neither.
+    """
+
+
 _QUOTE_PATH = "/v7/finance/quote?"
 
 
@@ -691,8 +699,16 @@ class YFinanceProvider:
         # The second half is for a clock that was set back: the wait is never longer.
         if probe_at is not None and now < probe_at <= now + BATCH_PROBE_INTERVAL:
             raise _BatchCallChanged("Yahoo answers it with a client error")
+        what = symbols[0] if len(symbols) == 1 else f"{len(symbols)} symbols"
         # yfinance is synchronous, and slow to load: both steps are for a worker thread.
-        send = await asyncio.to_thread(_batched_call, symbols)
+        try:
+            send = await asyncio.to_thread(_batched_call, symbols)
+        except _BatchCallChanged:
+            raise
+        except Exception as error:
+            # yfinance could not be loaded, or could not set up its session. That says
+            # nothing of the call having changed, and nothing was sent.
+            raise _unavailable(what, error) from error
         await self._wait_my_turn()
         if probe_at is not None:
             self._probe_batch_at = now + BATCH_PROBE_INTERVAL
@@ -711,7 +727,6 @@ class YFinanceProvider:
                     raise _BatchCallChanged(
                         f"HTTP {status}, {self._client_errors} times running"
                     ) from error
-            what = symbols[0] if len(symbols) == 1 else f"{len(symbols)} symbols"
             raise _unavailable(what, error) from error
         rows = _rows_in(answer)
         self._client_errors = 0
@@ -800,36 +815,60 @@ class YFinanceProvider:
         The throttle lets only so many requests through in one call, the first to ask.
         So each call starts where the last one stopped being let through, and over
         successive calls for the same symbols every one of them is priced.
+
+        yfinance hides an outage in this download: a symbol Yahoo does not know and
+        an answer that got lost both leave nothing, and nothing here tells them apart
+        (asking what the symbol is would cost a turn for each, and on this path that
+        question hides an error page the same way). So "nothing came" means the symbol
+        is unknown only if a price came for another symbol of the same call, which
+        shows Yahoo was answering. If none did, it is ``ProviderUnavailable`` for each
+        of them: an outage must not pass for a list of unknown symbols.
         """
         in_flight = asyncio.Semaphore(MAX_IN_FLIGHT)
         sent = 0
 
-        async def fetch(request: QuoteRequest) -> Quote | ProviderError:
+        async def fetch(request: QuoteRequest) -> Quote | ProviderError | None:
+            """The quote, why there is none, or None if nothing came to say why."""
             nonlocal sent
             async with in_flight:
                 try:
                     await self._wait_my_turn()
                     sent += 1
                     return await self._chart_quote(request)
+                except _NoChartCame:
+                    return None
+                except ProviderError as error:
+                    return error
                 except Exception as error:
-                    return _classify(request.symbol, error)
+                    classified = _classify(request.symbol, error)
+                    # yfinance raises for data that is missing: nothing came, again.
+                    return None if isinstance(classified, SymbolNotSupported) else classified
 
         start = self._chart_asked % len(requests)
         in_turn = [*requests[start:], *requests[:start]]
         answers = await asyncio.gather(*(fetch(request) for request in in_turn))
         self._chart_asked += sent
         results = [*answers[len(requests) - start :], *answers[: len(requests) - start]]
+        yahoo_answered = any(isinstance(answer, Quote) for answer in answers)
         quotes: dict[int, Quote] = {}
         failures: dict[int, ProviderError] = {}
         for request, result in zip(requests, results, strict=True):
             if isinstance(result, Quote):
                 quotes[request.instrument_id] = result
-            else:
+            elif result is not None:
                 failures[request.instrument_id] = result
+            elif yahoo_answered:
+                failures[request.instrument_id] = SymbolNotSupported(request.symbol)
+            else:
+                failures[request.instrument_id] = ProviderUnavailable(
+                    f"{request.symbol}: no chart came, nor a price for any symbol asked with it"
+                )
         return QuoteBatch(quotes=quotes, failures=failures)
 
     async def _chart_quote(self, request: QuoteRequest) -> Quote:
         fields = await asyncio.to_thread(_fetch_quote_fields, request.symbol)
+        if fields.currency is None and fields.market_time is None:
+            raise _NoChartCame(request.symbol)
         quoted_currency = currency_code(fields.currency)
         if quoted_currency is None:
             raise SymbolNotSupported(request.symbol)

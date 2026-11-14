@@ -147,24 +147,43 @@ def test_what_names_no_moment_is_none(value: object) -> None:
 @pytest.mark.parametrize(
     ("value", "hint", "currency", "written"),
     [
-        # As many places as expected, or up to two more: exactly as written.
+        # Not a float32 widened to a double: exactly as written, however long.
         (74.2, 2, "GBP", "74.2"),
         (12.3456, 2, "USD", "12.3456"),
+        (12.34567, 2, "USD", "12.34567"),
         (0.1234567891, 8, "USD", "0.1234567891"),
+        (0.000012345678, 8, "USD", "0.000012345678"),
+        (140123456.789, None, "USD", "140123456.789"),
+        (140123456.789, 2, "USD", "140123456.789"),
         (2845.55, 0, "JPY", "2845.55"),
-        (12.3456, None, "USD", "12.3456"),
-        (1012, 2, "KWD", "1012"),
-        # More than that: a float32 widened to a double, rounded as a chart price is.
-        (74.19999694824219, 2, "GBP", "74.2"),
-        (12.34567, 2, "USD", "12.35"),
-        (0.12345678359270096, 8, "USD", "0.12345678"),
-        (2845.5500488, 0, "JPY", "2846"),
-        (69.36000061035156, None, "EUR", "69.36"),
-        # Too small for its hint: seven significant digits, never nothing.
+        (2845.5500488, 0, "JPY", "2845.5500488"),
         (0.00001234, 2, "USD", "0.00001234"),
+        (1012, 2, "KWD", "1012"),
+        # A currency with three decimal places.
+        (1.012, 2, "KWD", "1.012"),
+        (0.385, 3, "BHD", "0.385"),
+        # A float32 exactly, and a price as it stands: kept.
+        (0.5, 2, "USD", "0.5"),
+        (74.25, 2, "GBP", "74.25"),
+        (2845.0, 0, "JPY", "2845"),
+        (2845.5, 0, "JPY", "2845.5"),
+        (0.125, 3, "KWD", "0.125"),
+        (16777216.0, None, "USD", "16777216"),
+        # A float32 exactly, with more places than hinted, that rounding would change
+        # by more than noise: kept.
+        (271.0625, 2, "USD", "271.0625"),
+        (0.125, 2, "USD", "0.125"),
+        (12.375, None, "USD", "12.375"),
+        # A float32 widened to a double: rounded as a chart price is.
+        (74.19999694824219, 2, "GBP", "74.2"),
+        (73.4000015258789, 2, "GBP", "73.4"),
+        (0.12345678359270096, 8, "USD", "0.12345678"),
+        (69.36000061035156, None, "EUR", "69.36"),
+        (10.130000114440918, 0, "USD", "10.13"),
+        (1.2339999557298142e-05, 2, "USD", "0.00001234"),
     ],
 )
-def test_a_stated_price_is_exact_unless_it_shows_float_noise(
+def test_a_stated_price_is_exact_unless_it_is_float_noise(
     value: object, hint: Any, currency: str, written: str
 ) -> None:
     price = stated_price(value, hint, currency)
