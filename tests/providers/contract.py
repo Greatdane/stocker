@@ -28,7 +28,7 @@ from typing import Any
 
 import pytest
 from pydantic import BaseModel
-from yahoo_stubs import TRADED, Stub, StubYahoo
+from yahoo_stubs import TRADED, Stub, StubSearch, StubYahoo
 from yfinance.exceptions import YFRateLimitError
 
 from stocker.domain.errors import ProviderUnavailable, RateLimited
@@ -213,15 +213,16 @@ class _Clock:
 
 
 # The stubs each Yahoo provider built here reads from, for ``refuse`` and ``break_``.
-_yahoo_stubs: weakref.WeakKeyDictionary[Provider, tuple[StubYahoo, Stub]] = (
+_yahoo_stubs: weakref.WeakKeyDictionary[Provider, tuple[StubYahoo, Stub, StubSearch]] = (
     weakref.WeakKeyDictionary()
 )
 
 
 def _build_yfinance(monkeypatch: pytest.MonkeyPatch) -> Provider:
-    yahoo, ticker = StubYahoo(), Stub()
+    yahoo, ticker, search = StubYahoo(), Stub(), StubSearch()
     yahoo.install(monkeypatch)
     ticker.install(monkeypatch)
+    search.install(monkeypatch)
     yahoo.add(
         "ZZZT",
         regularMarketPrice=float(PRICE),
@@ -229,6 +230,9 @@ def _build_yfinance(monkeypatch: pytest.MonkeyPatch) -> Provider:
         regularMarketTime=TRADED,
         currency="USD",
         marketState="REGULAR",
+        longName="Made-up Company",
+        quoteType="EQUITY",
+        exchange="NMS",
     )
     yahoo.add(
         "ZZZP.L",
@@ -239,33 +243,58 @@ def _build_yfinance(monkeypatch: pytest.MonkeyPatch) -> Provider:
         marketState="POST",
         postMarketPrice=74.6,
         postMarketTime=TRADED + 3600,
+        longName="Made-up Company",
+        quoteType="EQUITY",
+        exchange="LSE",
     )
+    # What ``Ticker.info`` would say. It is read only when the batched call is broken,
+    # which no rule here makes it: a description read from it during a refusal or an
+    # outage would come back as an answer and fail the rule.
     ticker.add_info(
         "ZZZT", longName="Made-up Company", quoteType="EQUITY", currency="USD", exchange="NMS"
     )
     ticker.add_info(
         "ZZZP.L", longName="Made-up Company", quoteType="EQUITY", currency="GBp", exchange="LSE"
     )
+    search.answer(
+        "ZZZT",
+        [
+            {
+                "symbol": "ZZZT",
+                "longname": "Made-up Company",
+                "shortname": "MADE-UP CO",
+                "quoteType": "EQUITY",
+                "exchange": "NMS",
+                "exchDisp": "NASDAQ",
+            },
+            {
+                "symbol": "ZZZT.L",
+                "shortname": "MADE-UP CO",
+                "quoteType": "EQUITY",
+                "exchange": "LSE",
+                "exchDisp": "London",
+            },
+        ],
+    )
     provider = YFinanceProvider(_Clock(), batch_size=50)
-    _yahoo_stubs[provider] = (yahoo, ticker)
+    _yahoo_stubs[provider] = (yahoo, ticker, search)
     return provider
 
 
 def _refuse_yfinance(provider: Provider) -> None:
-    yahoo, ticker = _yahoo_stubs[provider]
+    yahoo, _ticker, search = _yahoo_stubs[provider]
     yahoo.error = YFRateLimitError()
-    for symbol in ("ZZZT", "ZZZP.L"):
-        ticker.fail(symbol, YFRateLimitError())
+    search.error = YFRateLimitError()
 
 
 def _break_yfinance(provider: Provider) -> None:
-    # The batched call cannot connect, and nor can a description. The chart's prices are
-    # left answering: an outage must not be met by asking again symbol by symbol, and a
-    # provider that did so would come back with quotes here.
-    yahoo, ticker = _yahoo_stubs[provider]
+    # The batched call cannot connect, and nor can a search. The chart's prices and
+    # ``Ticker.info`` are left answering: an outage must not be met by asking again symbol
+    # by symbol, and a provider that did so would come back with answers here.
+    yahoo, ticker, search = _yahoo_stubs[provider]
     yahoo.error = ConnectionError("no route to the made-up host")
+    search.error = ConnectionError("no route to the made-up host")
     for symbol in ("ZZZT", "ZZZP.L"):
-        ticker.fail_info(symbol, ConnectionError("no route to the made-up host"))
         ticker.add(symbol, last_price=1.0, currency="USD")
 
 
@@ -297,7 +326,7 @@ CASES: list[ContractCase] = [
     ContractCase(
         name="yfinance",
         build=_build_yfinance,
-        capabilities=frozenset({"quote", "describe"}),
+        capabilities=frozenset({"quote", "describe", "search"}),
         symbol="ZZZT",
         minor_symbol="ZZZP.L",
         unknown_symbol="NOPE",

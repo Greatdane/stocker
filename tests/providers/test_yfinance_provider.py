@@ -8,6 +8,10 @@ symbols in one request, and every number in its answer is exact. The chart one
 ``chart`` fixture breaks it) asks symbol by symbol, and its prices written with
 many digits, such as ``74.19999694824219``, are what a float32 (here 74.2)
 becomes when widened to a double.
+
+A description is read from the same batched call, one symbol in one request,
+and from ``Ticker.info`` only when that call is broken. A search is its own
+call (the ``search_stub`` fixture).
 """
 
 import logging
@@ -21,15 +25,16 @@ from typing import Any
 import curl_cffi.requests.exceptions as curl_errors
 import pandas as pd
 import pytest
-from yahoo_stubs import CHART_TRADED, TRADED, Stub, StubYahoo
-from yfinance.exceptions import YFRateLimitError
+from yahoo_stubs import CHART_TRADED, TRADED, Stub, StubSearch, StubYahoo
+from yfinance.exceptions import YFDataException, YFRateLimitError
 
 from stocker.config import Settings
-from stocker.domain.types import QuoteRequest
+from stocker.domain.types import QuoteRequest, SearchHit, SymbolInfo
 from stocker.providers.base import (
     MarketDataProvider,
     ProviderUnavailable,
     RateLimited,
+    SearchProvider,
     SymbolNotSupported,
 )
 from stocker.providers.fake import FakeProvider
@@ -70,6 +75,13 @@ def stub(monkeypatch: pytest.MonkeyPatch) -> Stub:
     stub = Stub()
     stub.install(monkeypatch)
     return stub
+
+
+@pytest.fixture
+def search_stub(monkeypatch: pytest.MonkeyPatch) -> StubSearch:
+    search_stub = StubSearch()
+    search_stub.install(monkeypatch)
+    return search_stub
 
 
 @pytest.fixture
@@ -134,6 +146,9 @@ def digits(value: Decimal) -> str:
 
 def test_provider_identity() -> None:
     provider: MarketDataProvider = YFinanceProvider(FixedClock(), batch_size=BATCH_SIZE)
+    searching: SearchProvider = YFinanceProvider(FixedClock(), batch_size=BATCH_SIZE)
+    assert searching.id == provider.id
+    assert SPEC.capabilities == frozenset({"quote", "describe", "search"})
     assert (provider.id, provider.display_name, provider.requires_api_key) == (
         "yfinance",
         "Yahoo",
@@ -226,6 +241,41 @@ async def test_a_symbol_asked_for_in_small_letters_is_found(
     yahoo.add("ZZZT", regularMarketPrice=12.34, regularMarketTime=TRADED, currency="USD")
     batch = await provider.get_quotes(ask("zzzt"))
     assert batch.quotes[1].price == Decimal("12.34") and batch.failures == {}
+
+
+@pytest.mark.parametrize(
+    ("asked", "answered"), [("JPY=X", "USDJPY=X"), ("USDJPY=X", "JPY=X"), ("jpy=x", "USDJPY=X")]
+)
+async def test_a_dollar_pair_answered_under_its_other_spelling_is_found(
+    provider: YFinanceProvider, yahoo: StubYahoo, asked: str, answered: str
+) -> None:
+    # Yahoo writes the same pair with and without the dollar, and not always as it was asked.
+    yahoo.add(answered, regularMarketPrice=151.25, regularMarketTime=TRADED, currency="JPY")
+    yahoo.add("GBPJPY=X", regularMarketPrice=191.5, regularMarketTime=TRADED, currency="JPY")
+    yahoo.rename(asked, answered)
+    batch = await provider.get_quotes(ask(asked, "GBPJPY=X"))
+    assert batch.failures == {}
+    assert (batch.quotes[1].price, batch.quotes[2].price) == (Decimal("151.25"), Decimal("191.5"))
+
+
+@pytest.mark.parametrize(
+    ("asked", "other"),
+    [
+        # Only the dollar is ever left out, and only of a pair.
+        ("EURJPY=X", "JPY=X"),
+        ("JPY=X", "EURJPY=X"),
+        ("JPY", "USDJPY=X"),
+        ("ZZZT", "USDZZZT"),
+        ("USDJPY", "JPY=X"),
+    ],
+)
+async def test_no_other_symbol_is_taken_for_the_one_asked(
+    provider: YFinanceProvider, yahoo: StubYahoo, asked: str, other: str
+) -> None:
+    yahoo.add(other, regularMarketPrice=151.25, regularMarketTime=TRADED, currency="JPY")
+    yahoo.rename(asked, other)
+    batch = await provider.get_quotes(ask(asked))
+    assert isinstance(batch.failures[1], SymbolNotSupported) and batch.quotes == {}
 
 
 async def test_quote_carries_yahoos_own_time_previous_close_and_state(
@@ -717,7 +767,7 @@ async def test_an_unexpected_error_is_logged_at_debug_with_its_class(
     batch = await provider.get_quotes(ask("ODD"))
     assert isinstance(batch.failures[1], ProviderUnavailable)
     # And when describing a symbol.
-    stub.fail("DOWN", ConnectionError("refused by the made-up host"))
+    yahoo.error = ConnectionError("refused by the made-up host")
     with pytest.raises(ProviderUnavailable):
         await provider.describe("DOWN")
     debug = [r.getMessage() for r in caplog.records if r.levelno == logging.DEBUG]
@@ -774,15 +824,12 @@ async def test_fils_are_converted(provider: YFinanceProvider, either: Either) ->
 
 
 async def test_three_letters_that_are_no_currency_are_a_failure(
-    provider: YFinanceProvider, either: Either, stub: Stub
+    provider: YFinanceProvider, either: Either
 ) -> None:
     either.add("ODD", 250.0, "XQZ")
     batch = await provider.get_quotes(ask("ODD"))
     assert isinstance(batch.failures[1], SymbolNotSupported)
     assert not batch.quotes
-    stub.add_info("ODD", shortName="Example", quoteType="EQUITY", currency="XQZ", exchange="X")
-    with pytest.raises(SymbolNotSupported):
-        await provider.describe("ODD")
 
 
 # A minor unit Stocker has no entry for, and other things that are not ISO currency codes.
@@ -811,13 +858,14 @@ async def test_unrecognised_currency_code_is_a_failure(
     assert set(batch.quotes) == {1}
 
 
-@pytest.mark.parametrize("currency", STRANGE_CURRENCIES)
+@pytest.mark.parametrize("currency", [*STRANGE_CURRENCIES, "XQZ"])
 async def test_describe_refuses_an_unrecognised_currency_code(
-    provider: YFinanceProvider, stub: Stub, currency: Any
+    provider: YFinanceProvider, yahoo: StubYahoo, stub: Stub, currency: Any
 ) -> None:
-    stub.add_info("ODD", shortName="Example", quoteType="EQUITY", currency=currency, exchange="X")
+    yahoo.add("ODD", shortName="Example", quoteType="EQUITY", currency=currency, exchange="X")
     with pytest.raises(SymbolNotSupported):
         await provider.describe("ODD")
+    assert stub.info_reads == []
 
 
 @pytest.mark.parametrize("bad", [None, float("nan"), 0.0, -1.0, float("inf"), "n/a", True])
@@ -988,8 +1036,62 @@ async def test_at_most_four_symbols_in_flight(provider: YFinanceProvider, chart:
 # --- describing a symbol ------------------------------------------------------------
 
 
-async def test_describe_crypto(provider: YFinanceProvider, stub: Stub) -> None:
-    stub.add_info(
+async def test_describe_costs_one_request_and_prefers_the_long_name(
+    provider: YFinanceProvider, yahoo: StubYahoo, stub: Stub, throttle_count: Callable[[], int]
+) -> None:
+    yahoo.add(
+        "ZZZP.L",
+        quoteType="EQUITY",
+        currency="GBp",
+        exchange="LSE",
+        longName="Made-up Holdings plc",
+        shortName="MADE-UP HLDGS",
+        regularMarketPrice=74.2,
+        regularMarketTime=1794578400,
+    )
+    info = await provider.describe("ZZZP.L")
+    assert info == SymbolInfo(
+        symbol="ZZZP.L",
+        name="Made-up Holdings plc",
+        kind="share",
+        currency="GBP",
+        unit_scale=100,
+        exchange_code="LSE",
+        base_asset=None,
+        source="yfinance",
+    )
+    assert yahoo.requests == 1 and throttle_count() == 1
+    assert yahoo.asked() == [["ZZZP.L"]]
+    assert yahoo.urls[0].endswith("/v7/finance/quote?")
+    assert stub.info_reads == []
+
+
+async def test_describe_needs_no_price(provider: YFinanceProvider, yahoo: StubYahoo) -> None:
+    # A symbol that cannot be priced just now can still be said to exist.
+    yahoo.add("ZZZT", quoteType="EQUITY", currency="USD", exchange="NMS", shortName="Made-up")
+    assert (await provider.describe("ZZZT")).name == "Made-up"
+
+
+async def test_describe_finds_a_symbol_asked_for_in_small_letters(
+    provider: YFinanceProvider, yahoo: StubYahoo
+) -> None:
+    yahoo.add("ZZZT", quoteType="EQUITY", currency="USD", exchange="NMS", longName="Made-up Inc.")
+    info = await provider.describe("zzzt")
+    # The symbol stays as it was asked for: it is what the caller stores and asks again.
+    assert (info.symbol, info.name) == ("zzzt", "Made-up Inc.")
+
+
+async def test_describe_finds_a_dollar_pair_answered_under_its_other_spelling(
+    provider: YFinanceProvider, yahoo: StubYahoo
+) -> None:
+    yahoo.add("USDJPY=X", quoteType="CURRENCY", currency="JPY", exchange="CCY", shortName="USD/JPY")
+    yahoo.rename("JPY=X", "USDJPY=X")
+    info = await provider.describe("JPY=X")
+    assert (info.symbol, info.kind, info.currency, info.base_asset) == ("JPY=X", "fx", "JPY", "USD")
+
+
+async def test_describe_crypto(provider: YFinanceProvider, yahoo: StubYahoo) -> None:
+    yahoo.add(
         "BTC-USD",
         shortName="Bitcoin USD",
         quoteType="CRYPTOCURRENCY",
@@ -1007,8 +1109,39 @@ async def test_describe_crypto(provider: YFinanceProvider, stub: Stub) -> None:
     assert (info.symbol, info.name, info.exchange_code) == ("BTC-USD", "Bitcoin USD", "CCC")
 
 
-async def test_describe_share_quoted_in_pence(provider: YFinanceProvider, stub: Stub) -> None:
-    stub.add_info(
+@pytest.mark.parametrize(
+    ("symbol", "fields", "currency", "base"),
+    [
+        ("ZZZ-USD", {"quoteType": "CRYPTOCURRENCY", "fromCurrency": "ZZZ"}, "USD", "ZZZ"),
+        # Yahoo's own word is believed before the symbol is read.
+        ("ZZZ-USD", {"quoteType": "CRYPTOCURRENCY", "fromCurrency": "ZZZ9"}, "USD", "ZZZ9"),
+        ("ZZZ-USD", {"quoteType": "CRYPTOCURRENCY"}, "USD", "ZZZ"),
+        ("ZZZ-USD", {"quoteType": "CRYPTOCURRENCY", "fromCurrency": ""}, "USD", "ZZZ"),
+        ("ZZZ-USD", {"quoteType": "CRYPTOCURRENCY", "fromCurrency": 7}, "USD", "ZZZ"),
+        # Up to the last dash: the base may have one of its own.
+        ("ZZ-Z-EUR", {"quoteType": "CRYPTOCURRENCY"}, "EUR", "ZZ-Z"),
+        # Nothing before a dash, or no dash: nothing is guessed.
+        ("-USD", {"quoteType": "CRYPTOCURRENCY"}, "USD", None),
+        ("ZZZUSD", {"quoteType": "CRYPTOCURRENCY"}, "USD", None),
+        ("GBPJPY=X", {"quoteType": "CURRENCY"}, "JPY", "GBP"),
+        ("JPY=X", {"quoteType": "CURRENCY"}, "JPY", "USD"),
+    ],
+)
+async def test_describe_crypto_and_currency_pairs_name_their_base(
+    provider: YFinanceProvider,
+    yahoo: StubYahoo,
+    symbol: str,
+    fields: dict[str, Any],
+    currency: str,
+    base: str | None,
+) -> None:
+    yahoo.add(symbol, shortName="Made-up pair", currency=currency, exchange="CCC", **fields)
+    info = await provider.describe(symbol)
+    assert (info.currency, info.base_asset) == (currency, base)
+
+
+async def test_describe_share_quoted_in_pence(provider: YFinanceProvider, yahoo: StubYahoo) -> None:
+    yahoo.add(
         "VOD.L", longName="Example Group plc", quoteType="EQUITY", currency="GBp", exchange="LSE"
     )
     info = await provider.describe("VOD.L")
@@ -1021,8 +1154,8 @@ async def test_describe_share_quoted_in_pence(provider: YFinanceProvider, stub: 
     )
 
 
-async def test_describe_prefers_the_long_name(provider: YFinanceProvider, stub: Stub) -> None:
-    stub.add_info(
+async def test_describe_prefers_the_long_name(provider: YFinanceProvider, yahoo: StubYahoo) -> None:
+    yahoo.add(
         "ZZZP.L",
         shortName="EXAMPLE GRP PLC ORD USD0.20",
         longName="Example Group plc",
@@ -1036,9 +1169,9 @@ async def test_describe_prefers_the_long_name(provider: YFinanceProvider, stub: 
 
 
 async def test_describe_without_any_name_uses_the_symbol(
-    provider: YFinanceProvider, stub: Stub
+    provider: YFinanceProvider, yahoo: StubYahoo
 ) -> None:
-    stub.add_info("ZZZT", quoteType="EQUITY", currency="USD", exchange="NMS", longName="")
+    yahoo.add("ZZZT", quoteType="EQUITY", currency="USD", exchange="NMS", longName="")
     assert (await provider.describe("ZZZT")).name == "ZZZT"
 
 
@@ -1057,9 +1190,9 @@ async def test_describe_without_any_name_uses_the_symbol(
     ],
 )
 async def test_describe_reads_the_base_of_a_currency_pair_from_its_symbol(
-    provider: YFinanceProvider, stub: Stub, symbol: str, currency: str, base: str | None
+    provider: YFinanceProvider, yahoo: StubYahoo, symbol: str, currency: str, base: str | None
 ) -> None:
-    stub.add_info(
+    yahoo.add(
         symbol, shortName="Example pair", quoteType="CURRENCY", currency=currency, exchange="CCY"
     )
     info = await provider.describe(symbol)
@@ -1067,17 +1200,17 @@ async def test_describe_reads_the_base_of_a_currency_pair_from_its_symbol(
 
 
 async def test_describe_gives_only_crypto_and_currency_pairs_a_base_asset(
-    provider: YFinanceProvider, stub: Stub
+    provider: YFinanceProvider, yahoo: StubYahoo
 ) -> None:
-    stub.add_info(
-        "ZZZT",
+    yahoo.add(
+        "ZZZ-T",
         shortName="Example",
         quoteType="EQUITY",
         currency="USD",
         exchange="NMS",
         fromCurrency="USD",
     )
-    assert (await provider.describe("ZZZT")).base_asset is None
+    assert (await provider.describe("ZZZ-T")).base_asset is None
 
 
 @pytest.mark.parametrize(
@@ -1092,36 +1225,410 @@ async def test_describe_gives_only_crypto_and_currency_pairs_a_base_asset(
     ],
 )
 async def test_describe_maps_every_kind(
-    provider: YFinanceProvider, stub: Stub, quote_type: str, kind: str
+    provider: YFinanceProvider, yahoo: StubYahoo, quote_type: str, kind: str
 ) -> None:
-    stub.add_info("AAA", shortName="Example", quoteType=quote_type, currency="USD", exchange="XXX")
+    yahoo.add("AAA", shortName="Example", quoteType=quote_type, currency="USD", exchange="XXX")
     assert (await provider.describe("AAA")).kind == kind
 
 
-async def test_describe_unknown_type_is_refused(provider: YFinanceProvider, stub: Stub) -> None:
-    stub.add_info("AAA=F", shortName="Example", quoteType="FUTURE", currency="USD", exchange="XXX")
+@pytest.mark.parametrize("quote_type", ["FUTURE", "OPTION", "equity", "", None, 7, ["EQUITY"]])
+async def test_describe_unknown_type_is_refused(
+    provider: YFinanceProvider, yahoo: StubYahoo, quote_type: Any
+) -> None:
+    yahoo.add("AAA=F", shortName="Example", quoteType=quote_type, currency="USD", exchange="XXX")
     with pytest.raises(SymbolNotSupported):
         await provider.describe("AAA=F")
 
 
-async def test_describe_unknown_symbol_is_refused(provider: YFinanceProvider, stub: Stub) -> None:
+async def test_describe_unknown_symbol_is_refused(
+    provider: YFinanceProvider, yahoo: StubYahoo, stub: Stub, caplog: pytest.LogCaptureFixture
+) -> None:
+    yahoo.add("ZZZT", quoteType="EQUITY", currency="USD", exchange="NMS")
     with pytest.raises(SymbolNotSupported):
         await provider.describe("NOSUCH")
+    # Yahoo answered: it is no reason to ask a second way.
+    assert yahoo.requests == 1 and stub.info_reads == []
+    assert caplog.records == []
 
 
-async def test_describe_without_currency_is_refused(provider: YFinanceProvider, stub: Stub) -> None:
-    stub.add_info("AAA", shortName="Example", quoteType="EQUITY", exchange="XXX")
+async def test_describe_without_currency_is_refused(
+    provider: YFinanceProvider, yahoo: StubYahoo
+) -> None:
+    yahoo.add("AAA", shortName="Example", quoteType="EQUITY", exchange="XXX")
     with pytest.raises(SymbolNotSupported):
         await provider.describe("AAA")
 
 
-async def test_describe_classifies_errors(provider: YFinanceProvider, stub: Stub) -> None:
+async def test_describe_classifies_errors(
+    provider: YFinanceProvider, yahoo: StubYahoo, stub: Stub, caplog: pytest.LogCaptureFixture
+) -> None:
+    yahoo.add("ZZZT", quoteType="EQUITY", currency="USD", exchange="NMS")
+    stub.add_info("ZZZT", quoteType="EQUITY", currency="USD", exchange="NMS")
+    yahoo.error = YFRateLimitError()
+    with pytest.raises(RateLimited) as raised:
+        await provider.describe("ZZZT")
+    assert not isinstance(raised.value, LocallyThrottled)
+    for error in (
+        ConnectionError("refused"),
+        TimeoutError("slow"),
+        curl_errors.HTTPError("HTTP Error 502: "),
+        ValueError("Expecting value: line 1 column 1 (char 0)"),
+        RuntimeError("unexpected"),
+    ):
+        yahoo.error = error
+        with pytest.raises(ProviderUnavailable):
+            await provider.describe("ZZZT")
+    # Neither a refusal nor an outage is met by asking again another way.
+    assert yahoo.requests == 6 and stub.info_reads == []
+    assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
+
+
+async def test_describe_sends_nothing_when_the_throttle_refuses(
+    yahoo: StubYahoo, stub: Stub
+) -> None:
+    async def throttle() -> None:
+        raise LocallyThrottled("yfinance is not asked again yet")
+
+    provider = YFinanceProvider(FixedClock(), throttle, batch_size=BATCH_SIZE)
+    with pytest.raises(LocallyThrottled):
+        await provider.describe("ZZZT")
+    assert yahoo.requests == 0 and stub.info_reads == []
+
+
+async def test_describe_falls_back_to_info_when_the_batch_call_is_broken(
+    provider: YFinanceProvider,
+    yahoo: StubYahoo,
+    stub: Stub,
+    caplog: pytest.LogCaptureFixture,
+    throttle_count: Callable[[], int],
+) -> None:
+    yahoo.error = AttributeError("type object 'YfData' has no attribute 'get_raw_json'")
+    stub.add_info(
+        "ZZZP.L",
+        quoteType="EQUITY",
+        currency="GBp",
+        exchange="LSE",
+        longName="Made-up Holdings plc",
+        shortName="MADE-UP HLDGS",
+    )
+    stub.add_info("ZZZ-USD", quoteType="CRYPTOCURRENCY", currency="USD", exchange="CCC")
+    info = await provider.describe("ZZZP.L")
+    assert info == SymbolInfo(
+        symbol="ZZZP.L",
+        name="Made-up Holdings plc",
+        kind="share",
+        currency="GBP",
+        unit_scale=100,
+        exchange_code="LSE",
+        base_asset=None,
+        source="yfinance",
+    )
+    assert stub.info_reads == ["ZZZP.L"]
+    # One turn for the batched call that was tried, and one for the description's own request.
+    assert throttle_count() == 2
+    # The same rules on this path, and the warning only once.
+    coin = await provider.describe("ZZZ-USD")
+    assert (coin.kind, coin.base_asset, coin.name) == ("crypto", "ZZZ", "ZZZ-USD")
+    with pytest.raises(SymbolNotSupported):
+        await provider.describe("NOSUCH")
+    warnings = [r for r in caplog.records if r.levelno >= logging.WARNING]
+    assert len(warnings) == 1
+    assert "batched quote call is unavailable" in warnings[0].getMessage()
+
+
+async def test_describe_falls_back_on_an_answer_of_another_shape(
+    provider: YFinanceProvider, yahoo: StubYahoo, stub: Stub
+) -> None:
+    yahoo.answer = {"finance": {"result": []}}
+    stub.add_info("ZZZT", quoteType="ETF", currency="USD", exchange="PCX", shortName="Made-up")
+    assert (await provider.describe("ZZZT")).kind == "etf"
+
+
+async def test_describe_classifies_errors_on_the_fallback_path(
+    provider: YFinanceProvider, yahoo: StubYahoo, stub: Stub
+) -> None:
+    yahoo.error = KeyError("quoteResponse")
     stub.fail("LIMITED", YFRateLimitError())
     stub.fail("DOWN", ConnectionError("refused"))
     with pytest.raises(RateLimited):
         await provider.describe("LIMITED")
     with pytest.raises(ProviderUnavailable):
         await provider.describe("DOWN")
+
+
+async def test_describe_tries_the_batched_call_again_next_time(
+    provider: YFinanceProvider, yahoo: StubYahoo, stub: Stub
+) -> None:
+    yahoo.add("ZZZT", quoteType="EQUITY", currency="USD", exchange="NMS", longName="By batch")
+    stub.add_info("ZZZT", quoteType="EQUITY", currency="USD", exchange="NMS", longName="By info")
+    yahoo.error = TypeError("get_raw_json() got an unexpected keyword argument 'params'")
+    assert (await provider.describe("ZZZT")).name == "By info"
+    yahoo.error = None
+    assert (await provider.describe("ZZZT")).name == "By batch"
+
+
+# --- searching ----------------------------------------------------------------------
+
+
+async def test_search_maps_yahoos_fields(
+    provider: YFinanceProvider, search_stub: StubSearch, throttle_count: Callable[[], int]
+) -> None:
+    search_stub.answer(
+        "made up",
+        [
+            {
+                "symbol": "ZZZP.L",
+                "longname": "Made-up Holdings plc",
+                "shortname": "MADE-UP HLDGS",
+                "quoteType": "EQUITY",
+                "exchange": "LSE",
+                "exchDisp": "London",
+            },
+            {
+                "symbol": "ZZZ=F",
+                "shortname": "Made-up future",
+                "quoteType": "FUTURE",
+                "exchange": "CME",
+                "exchDisp": "CME",
+            },
+            {
+                "symbol": "ZZZ-USD",
+                "shortname": "Made-up Coin USD",
+                "quoteType": "CRYPTOCURRENCY",
+                "exchange": "CCC",
+                "exchDisp": "CCC",
+            },
+        ],
+    )
+    hits = await provider.search("made up")
+    assert hits == [
+        SearchHit(
+            symbol="ZZZP.L",
+            name="Made-up Holdings plc",
+            kind="share",
+            exchange_code="LSE",
+            exchange_name="London",
+            source="yfinance",
+        ),
+        SearchHit(
+            symbol="ZZZ-USD",
+            name="Made-up Coin USD",
+            kind="crypto",
+            exchange_code="CCC",
+            exchange_name="CCC",
+            source="yfinance",
+        ),
+    ]
+    assert search_stub.requests == 1 and throttle_count() == 1
+    assert search_stub.calls[0] == (
+        "made up",
+        {
+            "max_results": 10,
+            "news_count": 0,
+            "lists_count": 0,
+            "include_cb": False,
+            "recommended": 0,
+            "enable_fuzzy_query": False,
+            "raise_errors": True,
+        },
+    )
+
+
+@pytest.mark.parametrize("query", ["", "   ", "\t\n", "\u00a0"])
+async def test_blank_search_asks_nothing(
+    provider: YFinanceProvider,
+    search_stub: StubSearch,
+    throttle_count: Callable[[], int],
+    query: str,
+) -> None:
+    assert await provider.search(query) == []
+    assert search_stub.requests == 0 and throttle_count() == 0
+
+
+async def test_search_passes_the_limit(provider: YFinanceProvider, search_stub: StubSearch) -> None:
+    search_stub.answer(
+        "made up",
+        [
+            {"symbol": f"ZZ{n}", "shortname": "Made-up", "quoteType": "EQUITY", "exchange": "NMS"}
+            for n in range(8)
+        ],
+    )
+    hits = await provider.search("made up", limit=5)
+    assert search_stub.calls[0][1]["max_results"] == 5
+    assert [hit.symbol for hit in hits] == ["ZZ0", "ZZ1", "ZZ2", "ZZ3", "ZZ4"]
+
+
+async def test_search_never_returns_more_than_the_limit(
+    provider: YFinanceProvider, search_stub: StubSearch
+) -> None:
+    # Whatever Yahoo does with the number it was given.
+    search_stub.quotes = [
+        {"symbol": f"ZZ{n}", "shortname": "Made-up", "quoteType": "EQUITY"} for n in range(8)
+    ]
+    assert [hit.symbol for hit in await provider.search("made up", limit=3)] == [
+        "ZZ0",
+        "ZZ1",
+        "ZZ2",
+    ]
+
+
+@pytest.mark.parametrize("limit", [0, -1])
+async def test_search_for_no_results_asks_nothing(
+    provider: YFinanceProvider, search_stub: StubSearch, limit: int
+) -> None:
+    assert await provider.search("made up", limit=limit) == []
+    assert search_stub.requests == 0
+
+
+async def test_search_query_is_sent_without_the_space_around_it(
+    provider: YFinanceProvider, search_stub: StubSearch
+) -> None:
+    search_stub.answer("made up", [{"symbol": "ZZZT", "quoteType": "EQUITY"}])
+    assert [hit.symbol for hit in await provider.search("  made up\n")] == ["ZZZT"]
+
+
+async def test_search_names_and_drops(provider: YFinanceProvider, search_stub: StubSearch) -> None:
+    search_stub.answer(
+        "zzz",
+        [
+            {"symbol": "ZZZA", "shortname": "SHORT ONLY", "quoteType": "ETF", "exchange": "PCX"},
+            {"symbol": "ZZZB", "longname": "", "shortname": "", "quoteType": "MUTUALFUND"},
+            {"symbol": "^ZZZ", "longname": "Made-up Index", "quoteType": "INDEX", "exchDisp": 7},
+            {"symbol": "ZZZJPY=X", "shortname": "ZZZ/JPY", "quoteType": "CURRENCY"},
+            # Dropped: no symbol, a symbol that is not text, a type that is not listed or
+            # not text, and things that are not results at all.
+            {"symbol": "", "shortname": "No symbol", "quoteType": "EQUITY"},
+            {"symbol": 7, "shortname": "Odd symbol", "quoteType": "EQUITY"},
+            {"shortname": "No symbol at all", "quoteType": "EQUITY"},
+            {"symbol": "ZZZC", "shortname": "Made-up option", "quoteType": "OPTION"},
+            {"symbol": "ZZZD", "shortname": "No type"},
+            {"symbol": "ZZZE", "shortname": "Odd type", "quoteType": ["EQUITY"]},
+            {"symbol": "ZZZF", "shortname": "Small letters", "quoteType": "equity"},
+            "ZZZG",
+            None,
+        ],
+    )
+    hits = await provider.search("zzz", limit=20)
+    assert [(h.symbol, h.name, h.kind, h.exchange_code, h.exchange_name) for h in hits] == [
+        ("ZZZA", "SHORT ONLY", "etf", "PCX", None),
+        ("ZZZB", "ZZZB", "fund", None, None),
+        ("^ZZZ", "Made-up Index", "index", None, None),
+        ("ZZZJPY=X", "ZZZ/JPY", "fx", None, None),
+    ]
+
+
+async def test_search_keeps_symbols_and_names_exactly_as_yahoo_wrote_them(
+    provider: YFinanceProvider, search_stub: StubSearch
+) -> None:
+    name = '<script>alert("made up")</script> & Sons'
+    search_stub.answer(
+        "zzz",
+        [
+            {
+                "symbol": "zzz.L",
+                "longname": name,
+                "quoteType": "EQUITY",
+                "exchange": "<b>LSE</b>",
+                "exchDisp": "<i>London</i>",
+            }
+        ],
+    )
+    (hit,) = await provider.search("zzz")
+    assert (hit.symbol, hit.name) == ("zzz.L", name)
+    assert (hit.exchange_code, hit.exchange_name) == ("<b>LSE</b>", "<i>London</i>")
+    # Plain text for a page to escape, never something that says it is safe to show as it is.
+    for text in (hit.symbol, hit.name, hit.exchange_code, hit.exchange_name):
+        assert type(text) is str and not hasattr(text, "__html__")
+
+
+async def test_each_search_is_a_request_of_its_own(
+    provider: YFinanceProvider, search_stub: StubSearch, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # yfinance keeps the answer to a search for as long as the process runs, an empty one
+    # or an error page included. It is told to forget before each search.
+    search_stub.answer("made up", [{"symbol": "ZZZT", "quoteType": "EQUITY"}])
+    await provider.search("made up")
+    await provider.search("made up")
+    assert search_stub.forgotten_before == [0, 1]
+    # And if a later yfinance keeps nothing, or keeps it elsewhere, a search still answers.
+    from yfinance.data import YfData
+
+    monkeypatch.delattr(YfData.cache_get, "cache_clear")
+    assert [hit.symbol for hit in await provider.search("made up")] == ["ZZZT"]
+    monkeypatch.delattr(YfData, "cache_get")
+    assert [hit.symbol for hit in await provider.search("made up")] == ["ZZZT"]
+
+
+async def test_search_that_finds_nothing_is_empty(
+    provider: YFinanceProvider, search_stub: StubSearch
+) -> None:
+    assert await provider.search("nothing by this name") == []
+    assert search_stub.requests == 1
+
+
+async def test_search_refusal_and_outage_are_classified(
+    provider: YFinanceProvider,
+    search_stub: StubSearch,
+    caplog: pytest.LogCaptureFixture,
+    throttle_count: Callable[[], int],
+) -> None:
+    caplog.set_level(logging.DEBUG, logger=LOGGER)
+    search_stub.answer("made up", [{"symbol": "ZZZT", "quoteType": "EQUITY"}])
+    search_stub.error = YFRateLimitError()
+    with pytest.raises(RateLimited) as refused:
+        await provider.search("made up")
+    assert not isinstance(refused.value, LocallyThrottled)
+    assert caplog.records == []
+    outages = [
+        ConnectionError("refused by the made-up host"),
+        TimeoutError("slow"),
+        curl_errors.ConnectionError("refused"),
+        curl_errors.Timeout("slow"),
+        curl_errors.HTTPError("HTTP Error 502: "),
+        YFDataException("*** YAHOO! FINANCE IS CURRENTLY DOWN! ***"),
+        # Not an answer yfinance could read. Never "no such symbol": nothing was looked up.
+        ValueError("Expecting value: line 1 column 1 (char 0)"),
+        KeyError("quotes"),
+        RuntimeError("unexpected"),
+    ]
+    for error in outages:
+        search_stub.error = error
+        with pytest.raises(ProviderUnavailable) as down:
+            await provider.search("made up")
+        assert type(down.value.__cause__) is type(error)
+    assert search_stub.requests == throttle_count() == 1 + len(outages)
+    debug = [r.getMessage() for r in caplog.records if r.levelno == logging.DEBUG]
+    assert any("ConnectionError" in m and "refused by the made-up host" in m for m in debug)
+    assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
+
+
+@pytest.mark.parametrize("quotes", [None, "ZZZT", {"symbol": "ZZZT"}, 7])
+async def test_search_answer_that_is_no_list_is_unavailable(
+    provider: YFinanceProvider, search_stub: StubSearch, quotes: Any
+) -> None:
+    search_stub.quotes = quotes
+    with pytest.raises(ProviderUnavailable):
+        await provider.search("made up")
+
+
+async def test_search_sends_nothing_when_the_throttle_refuses(search_stub: StubSearch) -> None:
+    async def throttle() -> None:
+        raise LocallyThrottled("yfinance is not asked again yet")
+
+    provider = YFinanceProvider(FixedClock(), throttle, batch_size=BATCH_SIZE)
+    with pytest.raises(LocallyThrottled):
+        await provider.search("made up")
+    assert search_stub.requests == 0
+
+
+async def test_without_a_throttle_search_and_describe_still_answer(
+    yahoo: StubYahoo, search_stub: StubSearch
+) -> None:
+    yahoo.add("ZZZT", quoteType="EQUITY", currency="USD", exchange="NMS")
+    search_stub.answer("zzz", [{"symbol": "ZZZT", "quoteType": "EQUITY"}])
+    provider = YFinanceProvider(FixedClock(), batch_size=BATCH_SIZE)
+    assert (await provider.describe("ZZZT")).kind == "share"
+    assert [hit.symbol for hit in await provider.search("zzz")] == ["ZZZT"]
 
 
 def test_a_fake_provider_made_directly_starts_empty() -> None:

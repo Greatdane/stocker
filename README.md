@@ -106,6 +106,12 @@ checked, how many fired and how many could not be checked. A stock whose price
 cannot be had (a symbol Yahoo no longer knows, or Yahoo refusing to answer) is
 named in a warning when the trouble starts, and again when it is over.
 
+Every price carries the time Yahoo gives for it, which is when it was last
+traded, not when stocker fetched it. A price more than an hour old never fires
+an alert. So an alert on a market that is closed waits until that market opens
+again: it fires on the first fresh price that meets it, not on the last price
+of the day before.
+
 Times in notifications and on the pages are in UTC, and say so.
 
 ## Settings

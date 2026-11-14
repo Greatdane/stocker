@@ -40,3 +40,21 @@ async def test_real_quotes_have_the_expected_shape() -> None:
         assert quote.market_state in ("pre", "regular", "post", "closed")
         assert isinstance(quote.prev_close, Decimal)
         assert quote.prev_close > 0
+
+
+@pytest.mark.live
+async def test_a_real_search_finds_a_london_listing_and_describes_it_in_pence() -> None:
+    provider = YFinanceProvider(SystemClock(), batch_size=Settings().quote_batch_size)
+    hits = await provider.search("vodafone")
+    assert hits
+    for hit in hits:
+        assert hit.symbol and hit.name
+        assert hit.source == "yfinance"
+    london = [hit for hit in hits if hit.symbol == "VOD.L"]
+    assert london
+    assert london[0].exchange_code
+
+    info = await provider.describe("VOD.L")
+    assert info.unit_scale == 100
+    assert (info.currency, info.kind, info.source) == ("GBP", "share", "yfinance")
+    assert info.name and info.exchange_code

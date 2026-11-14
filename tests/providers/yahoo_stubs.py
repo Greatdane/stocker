@@ -1,4 +1,4 @@
-"""Stand-ins for the two ways the Yahoo provider reads yfinance.
+"""Stand-ins for the three ways the Yahoo provider reads yfinance.
 
 Nothing here touches the network and every value a test puts in is made up.
 
@@ -14,6 +14,11 @@ left behind (``currency``, ``priceHint``, ``regularMarketTime`` and, usually,
 ``regularMarketPrice``), and ``Ticker(symbol).info`` is a plain dict. An
 unknown symbol raises ``KeyError`` from ``fast_info`` and has an ``info`` with
 no ``quoteType``.
+
+``StubSearch`` answers ``yfinance.Search``: ``Search(query, ...).quotes`` is a
+list of dicts with ``symbol``, ``quoteType``, ``exchange``, ``exchDisp``,
+``shortname`` and, for some, ``longname``. The request is made when the object
+is built, so that is where it raises.
 """
 
 import threading
@@ -36,6 +41,8 @@ class StubYahoo:
 
     def __init__(self) -> None:
         self.results: dict[str, dict[str, Any]] = {}
+        # A symbol Yahoo answers under another spelling -> that spelling.
+        self.renamed: dict[str, str] = {}
         # Raised by every call, when set.
         self.error: Exception | None = None
         # Returned whole by every call, when set, whatever was asked.
@@ -47,6 +54,10 @@ class StubYahoo:
     def add(self, symbol: str, **fields: Any) -> None:
         """Make Yahoo know ``symbol``, with ``fields`` as its quote."""
         self.results[symbol] = {"symbol": symbol, **fields}
+
+    def rename(self, asked: str, answered: str) -> None:
+        """Make Yahoo answer for ``asked`` with the row it has as ``answered``."""
+        self.renamed[asked] = answered
 
     def asked(self) -> list[list[str]]:
         """The symbols of each request, in the order the requests were made."""
@@ -60,7 +71,7 @@ class StubYahoo:
             raise self.error
         if self.answer is not _NOT_SET:
             return self.answer
-        wanted = params["symbols"].split(",")
+        wanted = [self.renamed.get(s, s) for s in params["symbols"].split(",")]
         # Yahoo answers in capitals whatever it was asked in.
         rows = [self.results.get(s) or self.results.get(s.upper()) for s in wanted]
         found = [row for row in rows if row is not None]
@@ -71,6 +82,51 @@ class StubYahoo:
             return self.get_raw_json(url, params, timeout)
 
         monkeypatch.setattr(YfData, "get_raw_json", get_raw_json)
+
+
+class StubSearch:
+    """What the stubbed ``yfinance.Search`` finds, and a record of how it was used."""
+
+    def __init__(self) -> None:
+        self.answers: dict[str, list[Any]] = {}
+        # Raised by every search, when set.
+        self.error: Exception | None = None
+        # Returned as ``quotes`` by every search, when set, whatever was asked.
+        self.quotes: Any = _NOT_SET
+        # The query and the keyword arguments of each search, in order.
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+        # How many searches had been made each time yfinance was told to forget its answers.
+        self.forgotten_before: list[int] = []
+
+    def answer(self, query: str, quotes: list[Any]) -> None:
+        """Make a search for exactly ``query`` find ``quotes``."""
+        self.answers[query] = quotes
+
+    @property
+    def requests(self) -> int:
+        return len(self.calls)
+
+    def search(self, query: str, **options: Any) -> "_Found":
+        self.calls.append((query, options))
+        if self.error is not None:
+            raise self.error
+        if self.quotes is not _NOT_SET:
+            return _Found(self.quotes)
+        # Yahoo sends no more than it was asked for.
+        return _Found(self.answers.get(query, [])[: options.get("max_results", 8)])
+
+    def install(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(yfinance, "Search", self.search)
+        # yfinance keeps what it fetched for a search; the provider has it forgotten.
+        monkeypatch.setattr(YfData.cache_get, "cache_clear", self._forget)
+
+    def _forget(self) -> None:
+        self.forgotten_before.append(self.requests)
+
+
+class _Found:
+    def __init__(self, quotes: Any) -> None:
+        self.quotes = quotes
 
 
 class StubFastInfo:
@@ -112,6 +168,7 @@ class StubTicker:
 
     @property
     def info(self) -> dict[str, Any]:
+        self._stub.info_reads.append(self._symbol)
         error = self._stub.info_errors.get(self._symbol) or self._stub.errors.get(self._symbol)
         if error is not None:
             raise error
@@ -126,6 +183,7 @@ class Stub:
         self.metadata: dict[str, dict[str, Any]] = {}
         self.metadata_reads: list[str] = []
         self.infos: dict[str, dict[str, Any]] = {}
+        self.info_reads: list[str] = []
         self.errors: dict[str, Exception] = {}
         self.info_errors: dict[str, Exception] = {}
         self.fetch_seconds = 0.0
