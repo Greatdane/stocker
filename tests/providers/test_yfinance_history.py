@@ -11,7 +11,7 @@ import logging
 import struct
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
-from typing import Any
+from typing import Any, ClassVar
 
 import curl_cffi.requests.exceptions as curl_errors
 import pandas as pd
@@ -101,6 +101,7 @@ def provider(
     clock: FixedClock, throttle: CountingThrottle, stub: Stub, monkeypatch: pytest.MonkeyPatch
 ) -> YFinanceProvider:
     monkeypatch.setattr(yfinance_provider, "_fallback_warned", False)
+    monkeypatch.setattr(yfinance_provider, "_frame_warned", False)
     return YFinanceProvider(clock, throttle, batch_size=BATCH_SIZE)
 
 
@@ -440,7 +441,7 @@ async def test_a_price_that_splits_made_finer_than_the_hint_is_not_rounded_to_it
         Decimal("0.004"),
         Decimal("0.120535"),
     )
-    assert (second.open, second.close) == (Decimal("17.19267"), Decimal("17.25"))
+    assert (second.open, second.close) == (Decimal("17.192667"), Decimal("17.25"))
 
 
 async def test_fils_become_dinars(provider: YFinanceProvider, stub: Stub) -> None:
@@ -692,6 +693,166 @@ async def test_history_is_fetched_anew_every_time(
     assert len(stub.history_calls) == 2 and throttle.count == 2
 
 
+async def test_no_time_zone_found_is_an_outage_not_an_empty_series(
+    provider: YFinanceProvider, stub: Stub, yahoo: StubYahoo
+) -> None:
+    known(yahoo, "ZZZT")
+    stub.add_history("ZZZT", currency="USD", rows=[("2026-11-10", 1.0, 1.0, 1.0, 1.0, 1)])
+    stub.add_actions("ZZZT", currency="USD", dividends=[("2026-06-05", 0.5)], splits=[])
+    stub.lose_time_zone("ZZZT")
+    for ask in (
+        lambda: provider.get_history("ZZZT", "1d", START, END),
+        lambda: provider.get_history("ZZZT", "5m", START, END),
+        lambda: provider.get_splits("ZZZT"),
+        lambda: provider.get_dividends("ZZZT"),
+    ):
+        with pytest.raises(ProviderUnavailable) as raised:
+            await ask()
+        assert not isinstance(raised.value, SymbolNotSupported)
+
+    # Nothing was kept as "no splits, no dividends": found again, they are fetched.
+    stub.zoneless.clear()
+    reads = stub.actions_reads
+    assert len(await provider.get_dividends("ZZZT")) == 1
+    assert stub.actions_reads == reads + 1
+    assert len((await provider.get_history("ZZZT", "1d", START, END)).bars) == 1
+
+
+async def test_no_time_zone_found_for_a_symbol_yahoo_does_not_know_is_unsupported(
+    provider: YFinanceProvider, stub: Stub, yahoo: StubYahoo
+) -> None:
+    stub.add_history("NOPE", currency="USD", rows=[])
+    stub.lose_time_zone("NOPE")
+    with pytest.raises(SymbolNotSupported):
+        await provider.get_history("NOPE", "1d", START, END)
+
+
+@pytest.mark.parametrize(
+    ("zone", "moment", "today"),
+    [
+        # 21:00 in New York on the 12th: the 13th has begun in UTC, and not there.
+        ("America/New_York", datetime(2026, 11, 13, 2, 0, tzinfo=UTC), date(2026, 11, 12)),
+        ("America/New_York", datetime(2026, 11, 13, 4, 55, tzinfo=UTC), date(2026, 11, 13)),
+        # 09:00 in Auckland on the 14th: still the 13th in UTC.
+        ("Pacific/Auckland", datetime(2026, 11, 13, 20, 0, tzinfo=UTC), date(2026, 11, 14)),
+        ("Europe/London", datetime(2026, 11, 13, 20, 0, tzinfo=UTC), date(2026, 11, 13)),
+    ],
+)
+async def test_history_is_adjusted_through_the_day_it_is_at_the_exchange(
+    provider: YFinanceProvider,
+    stub: Stub,
+    clock: FixedClock,
+    zone: str,
+    moment: datetime,
+    today: date,
+) -> None:
+    clock.moment = moment
+    stub.add_history("ZZZT", currency="USD", tz=zone, rows=[("2026-11-10", 1.0, 1.0, 1.0, 1.0, 1)])
+    # A split that goes ex on the 13th.
+    stub.add_actions("ZZZT", currency="USD", tz=zone, dividends=[], splits=[("2026-11-13", 2.0)])
+    series = await provider.get_history("ZZZT", "1d", START, moment)
+    assert series.adjusted_through == today
+    # The one rule for both: a series is adjusted through a split's day exactly when
+    # that split is given as having happened.
+    happened = [split.ex_date for split in await provider.get_splits("ZZZT")]
+    assert (happened == [date(2026, 11, 13)]) is (series.adjusted_through >= date(2026, 11, 13))
+
+    # With no bar to show the zone, the metadata names it.
+    stub.add_history("ZZZT", currency="USD", tz=zone, rows=[])
+    assert (await provider.get_history("ZZZT", "1d", START, moment)).adjusted_through == today
+
+
+async def test_with_no_exchange_known_history_is_adjusted_through_the_earliest_today(
+    provider: YFinanceProvider, stub: Stub, yahoo: StubYahoo, clock: FixedClock
+) -> None:
+    known(yahoo, "ZZZT")
+    # 09:00 UTC on the 13th: the 12th still, far enough west.
+    clock.moment = datetime(2026, 11, 13, 9, 0, tzinfo=UTC)
+    series = await provider.get_history("ZZZT", "1d", END, START)
+    assert series.bars == () and series.adjusted_through == date(2026, 11, 12)
+
+
+async def test_a_frame_that_cannot_be_read_is_an_outage_and_is_said_once(
+    provider: YFinanceProvider, stub: Stub, yahoo: StubYahoo, caplog: pytest.LogCaptureFixture
+) -> None:
+    stub.add_history("ZZZT", currency="USD", rows=[("2026-11-10", 1.0, 1.0, 1.0, 1.0, 1)])
+    chart = stub.charts["ZZZT", "1d"]
+    # A yfinance that calls the column something else.
+    chart.frame = chart.frame.rename(columns={"Close": "Last"})
+    stub.add_actions("ZZZT", currency="USD", tz=None, dividends=[("2026-06-05", 0.5)], splits=[])
+    for ask in (
+        lambda: provider.get_history("ZZZT", "1d", START, END),
+        lambda: provider.get_dividends("ZZZT"),
+        lambda: provider.get_history("ZZZT", "1d", START, END),
+    ):
+        with pytest.raises(ProviderUnavailable) as raised:
+            await ask()
+        assert not isinstance(raised.value, SymbolNotSupported | RateLimited)
+    said = warnings_in(caplog)
+    assert len(said) == 1 and "yfinance may have changed" in said[0] and "Close" in said[0]
+    assert yahoo.requests == 0
+
+
+async def test_a_frame_yfinance_cannot_even_take_apart_is_said_too(
+    provider: YFinanceProvider, stub: Stub, caplog: pytest.LogCaptureFixture
+) -> None:
+    class Odd:
+        """A frame whose columns no longer answer as they did."""
+
+        index: ClassVar[list[Any]] = [1]
+
+        @property
+        def columns(self) -> Any:
+            raise KeyError("columns")
+
+    stub.add_actions("ZZZT", currency="USD", dividends=[("2026-06-05", 0.5)], splits=[])
+    stub.actions["ZZZT"] = Odd()  # type: ignore[assignment]
+    with pytest.raises(ProviderUnavailable):
+        await provider.get_splits("ZZZT")
+    said = warnings_in(caplog)
+    assert len(said) == 1 and "KeyError" in said[0]
+
+
+async def test_an_outage_is_not_said_to_be_a_changed_yfinance(
+    provider: YFinanceProvider, stub: Stub, caplog: pytest.LogCaptureFixture
+) -> None:
+    stub.add_history("ZZZT", currency="USD", rows=[("2026-11-10", 1.0, 1.0, 1.0, 1.0, 1)])
+    stub.fail("ZZZT", KeyError("chart"))
+    with pytest.raises(ProviderUnavailable):
+        await provider.get_history("ZZZT", "1d", START, END)
+    assert warnings_in(caplog) == []
+
+
+async def test_the_high_and_the_low_hold_the_rest_among_neighbouring_float32s(
+    provider: YFinanceProvider, stub: Stub
+) -> None:
+    def above(number: float, steps: int) -> float:
+        bits: int = struct.unpack("I", struct.pack("f", number))[0]
+        moved: float = struct.unpack("f", struct.pack("I", bits + steps))[0]
+        return moved
+
+    rows = []
+    for n, base in enumerate([123456.8, 0.0000043, 17.19, 9999.99]):
+        low = float32(base)
+        for step in range(6):
+            day = f"2026-10-{1 + n * 7 + step:02d}"
+            rows.append(
+                (
+                    day,
+                    above(low, step + 1),
+                    above(low, step + 3),
+                    above(low, step),
+                    above(low, 2),
+                    1,
+                )
+            )
+    stub.add_history("ZZZT", currency="USD", rows=rows)
+    series = await provider.get_history("ZZZT", "1d", datetime(2026, 9, 1, tzinfo=UTC), END)
+    assert len(series.bars) == len(rows)
+    for bar in series.bars:
+        assert bar.low <= min(bar.open, bar.close) <= max(bar.open, bar.close) <= bar.high
+
+
 # ---------------------------------------------------------------------------------------
 # Splits
 # ---------------------------------------------------------------------------------------
@@ -846,7 +1007,8 @@ async def test_dividends_skip_noise_and_honour_since(
     )
     dividends = await provider.get_dividends("ZZZT")
     assert [(d.ex_date, d.amount) for d in dividends] == [
-        (date(2020, 1, 2), Decimal("0.24")),
+        # Yahoo states it halved by the split of 2023: 0.48 was paid.
+        (date(2020, 1, 2), Decimal("0.48")),
         (date(2024, 1, 2), Decimal("0.3")),
         (date(2025, 6, 2), Decimal("0.000536")),
     ]
@@ -859,6 +1021,108 @@ async def test_dividends_skip_noise_and_honour_since(
         2025,
     ]
     assert await provider.get_dividends("ZZZT", since=date(2025, 6, 3)) == []
+
+
+async def test_a_dividend_is_what_was_paid_not_what_splits_have_made_of_it(
+    provider: YFinanceProvider, stub: Stub, caplog: pytest.LogCaptureFixture
+) -> None:
+    # As Yahoo states them: each divided by every split since.
+    stub.add_actions(
+        "ZZZT",
+        currency="USD",
+        dividends=[
+            ("1987-05-11", 0.000536),
+            ("2000-03-01", 0.002143),
+            ("2014-05-08", 0.1175),
+            ("2020-08-07", 0.205),
+            ("2020-11-06", 0.205),
+        ],
+        splits=[
+            ("1987-06-16", 2.0),
+            ("2000-06-21", 2.0),
+            ("2005-02-28", 2.0),
+            ("2014-06-09", 7.0),
+            ("2020-08-31", 4.0),
+        ],
+    )
+    dividends = await provider.get_dividends("ZZZT")
+    assert [(d.ex_date.year, d.amount) for d in dividends] == [
+        (1987, Decimal("0.12")),
+        (2000, Decimal("0.24")),
+        (2014, Decimal("3.29")),
+        (2020, Decimal("0.82")),
+        (2020, Decimal("0.205")),
+    ]
+    assert all(type(d.amount) is Decimal for d in dividends) and floats_in(dividends) == []
+    assert warnings_in(caplog) == []
+    # ``since`` is still by the day, and the amounts are the same whichever are asked for.
+    since = await provider.get_dividends("ZZZT", since=date(2020, 8, 7))
+    assert [d.amount for d in since] == [Decimal("0.82"), Decimal("0.205")]
+
+
+async def test_a_dividend_on_the_day_of_a_split_was_paid_on_the_shares_before_it(
+    provider: YFinanceProvider, stub: Stub
+) -> None:
+    # Yahoo divides a dividend by a split of its own day: where a share goes
+    # ex-dividend and splits five for one on one day, it states a fifth of what was paid.
+    stub.add_actions(
+        "9999.T",
+        currency="JPY",
+        tz="Asia/Tokyo",
+        dividends=[("2021-03-30", 27.0), ("2021-09-29", 24.0), ("2022-03-30", 28.0)],
+        splits=[("2021-09-29", 5.0)],
+    )
+    dividends = await provider.get_dividends("9999.T")
+    assert [d.amount for d in dividends] == [Decimal("135"), Decimal("120"), Decimal("28")]
+
+
+async def test_a_dividend_before_shares_were_put_together_is_restored_too(
+    provider: YFinanceProvider, stub: Stub
+) -> None:
+    # One for ten, then six for eleven: Yahoo states what was paid times 55/3.
+    stub.add_actions(
+        "ZZZP.L",
+        currency="GBp",
+        dividends=[("2010-06-01", 82.5), ("2013-06-03", 8.25), ("2015-06-01", 6.0)],
+        splits=[("2012-01-02", 0.1), ("2014-02-24", 6 / 11)],
+    )
+    dividends = await provider.get_dividends("ZZZP.L")
+    # In pounds: 4.5p, 4.5p and 6p were paid.
+    assert [(d.amount, d.currency) for d in dividends] == [
+        (Decimal("0.045"), "GBP"),
+        (Decimal("0.045"), "GBP"),
+        (Decimal("0.06"), "GBP"),
+    ]
+
+
+async def test_dividends_from_before_a_split_that_was_refused_are_left_out_with_one_warning(
+    provider: YFinanceProvider, stub: Stub, caplog: pytest.LogCaptureFixture
+) -> None:
+    stub.add_actions(
+        "ZZZT",
+        currency="USD",
+        dividends=[
+            ("2010-06-01", 0.1),
+            ("2011-06-01", 0.1),
+            ("2012-01-02", 0.1),
+            ("2013-06-03", 0.2),
+            ("2021-06-01", 0.5),
+        ],
+        # The second is no ratio of whole numbers, so nobody knows what Yahoo divided by.
+        splits=[("2009-01-02", 2.0), ("2012-01-02", 3.14159265), ("2020-08-31", 4.0)],
+    )
+    dividends = await provider.get_dividends("ZZZT")
+    # Those after it are restored as ever; those before it, and on its day, are not
+    # given half-restored.
+    assert [(d.ex_date.year, d.amount) for d in dividends] == [
+        (2013, Decimal("0.8")),
+        (2021, Decimal("0.5")),
+    ]
+    assert [s.ex_date.year for s in await provider.get_splits("ZZZT")] == [2009, 2020]
+    said = warnings_in(caplog)
+    assert len(said) == 2
+    assert "split" in said[0] and "3.14159265" in said[0]
+    assert "3 dividends of ZZZT up to 2012-01-02 are left out" in said[1]
 
 
 async def test_a_dividend_in_fils_is_in_dinars(provider: YFinanceProvider, stub: Stub) -> None:
@@ -1077,6 +1341,8 @@ class MadeUpYahoo:
         # Raised by every request, when set.
         self.error: Exception | None = None
         self.known = True
+        # How many of the next requests fail to connect.
+        self.fail_next = 0
         # Sent as the whole answer to every request, when set.
         self.body: Any = None
         made_up = self
@@ -1085,9 +1351,17 @@ class MadeUpYahoo:
             made_up.requests.append(dict(params or {}))
             if made_up.error is not None:
                 raise made_up.error
+            if made_up.fail_next:
+                made_up.fail_next -= 1
+                raise ConnectionError("no route to the made-up host")
             if made_up.body is not None:
                 return _Body(made_up.body)
-            return _Body(made_up.chart() if made_up.known else made_up.not_found())
+            if not made_up.known:
+                return _Body(made_up.not_found())
+            chart = made_up.chart()
+            # Yahoo names the range it was asked for by name, and none otherwise.
+            chart["chart"]["result"][0]["meta"]["range"] = dict(params or {}).get("range", "")
+            return _Body(chart)
 
         monkeypatch.setattr(YfData, "get", get)
         # yfinance remembers each symbol's time zone in a file of its own. Not here.
@@ -1166,6 +1440,11 @@ class MadeUpYahoo:
 @pytest.fixture
 def made_up_yahoo(monkeypatch: pytest.MonkeyPatch, yahoo: StubYahoo) -> MadeUpYahoo:
     return MadeUpYahoo(monkeypatch)
+
+
+@pytest.fixture
+def stub_free() -> None:
+    """Marks a test that runs the installed yfinance, not the ``Stub``."""
 
 
 @pytest.fixture
@@ -1255,6 +1534,30 @@ async def test_an_answer_that_is_no_chart_is_an_outage_and_is_not_kept_by_yfinan
     made_up_yahoo.body = None
     assert len((await real.get_history("ZZZP.L", "1d", START, END)).bars) == 2
     assert len(await real.get_dividends("ZZZP.L")) == 1
+
+
+async def test_a_first_request_that_fails_is_an_outage_though_yfinance_then_finds_a_currency(
+    real: YFinanceProvider, made_up_yahoo: MadeUpYahoo, yahoo: StubYahoo, stub_free: None
+) -> None:
+    # The first thing yfinance asks about a symbol new to it is its time zone. When
+    # that fails it asks for no history at all, and its metadata, when read, is a
+    # request of its own for five days, which is answered: a currency, and no rows.
+    known(yahoo, "ZZZP.L", currency="GBp")
+    made_up_yahoo.fail_next = 1
+    with pytest.raises(ProviderUnavailable) as raised:
+        await real.get_history("ZZZP.L", "1d", START, END)
+    assert not isinstance(raised.value, SymbolNotSupported)
+    # yfinance did make that request of its own, and it was answered.
+    assert made_up_yahoo.requests[-1].get("range") == "5d"
+    assert len((await real.get_history("ZZZP.L", "1d", START, END)).bars) == 2
+
+    made_up_yahoo.fail_next = 1
+    with pytest.raises(ProviderUnavailable):
+        await real.get_dividends("ZZZP.L")
+    assert made_up_yahoo.requests[-1].get("range") == "5d"
+    # Nothing was kept of that: the next to ask gets the dividend and the split.
+    assert len(await real.get_dividends("ZZZP.L")) == 1
+    assert len(await real.get_splits("ZZZP.L")) == 1
 
 
 async def test_the_installed_yfinance_says_nothing_of_an_unknown_symbol_and_the_provider_asks(

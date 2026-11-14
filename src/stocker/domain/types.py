@@ -130,8 +130,11 @@ class Split(_Frozen):
 
 
 class Dividend(_Frozen):
+    """What was paid for one share: as paid on the ex-date, not split-adjusted."""
+
     ex_date: date
-    # Per share, in the major unit of ``currency``.
+    # Per share as shares were counted on ``ex_date``, in the major unit of ``currency``.
+    # A split since does not change it.
     amount: Decimal
     currency: str
     source: str

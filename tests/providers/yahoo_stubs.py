@@ -300,7 +300,13 @@ class StubTicker:
         error = self._stub.errors.get(self._symbol)
         if error is not None:
             raise error
-        came = self._symbol in self._stub.chart_metadata and self._symbol not in self._stub.lost
+        known = self._symbol in self._stub.chart_metadata
+        if known and self._symbol in self._stub.zoneless:
+            # Nothing came of what was asked, and yfinance's metadata is then what its
+            # own request for the last five days was answered with.
+            self._left_behind = {**self._stub.chart_metadata[self._symbol], "range": "5d"}
+            return False
+        came = known and self._symbol not in self._stub.lost
         self._left_behind = self._stub.chart_metadata[self._symbol] if came else {}
         return came
 
@@ -354,6 +360,8 @@ class Stub:
         self.actions_reads = 0
         # Symbols whose history and actions never arrive, which yfinance does not say.
         self.lost: set[str] = set()
+        # Symbols whose time zone yfinance fails to find, so that it asks for nothing.
+        self.zoneless: set[str] = set()
         self.fetch_seconds = 0.0
         self.most_in_flight = 0
         self._in_flight = 0
@@ -397,6 +405,8 @@ class Stub:
             "priceHint": price_hint,
             "exchangeTimezoneName": tz,
             "instrumentType": "EQUITY",
+            # A download that asks for days by their dates names no range.
+            "range": "",
         }
         self.chart_metadata[symbol] = {k: v for k, v in metadata.items() if v is not None}
 
@@ -480,6 +490,15 @@ class Stub:
         Yahoo does not know.
         """
         self.lost.add(symbol)
+
+    def lose_time_zone(self, symbol: str) -> None:
+        """Make yfinance fail to find the time zone of ``symbol``'s exchange.
+
+        It then asks Yahoo for neither history nor actions and hands back nothing,
+        and its metadata, when read, is what a request of its own for the last five
+        days brought: the currency is there, and nothing that was asked for.
+        """
+        self.zoneless.add(symbol)
 
     def count_actions_read(self) -> None:
         with self._lock:

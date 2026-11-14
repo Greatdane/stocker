@@ -28,6 +28,10 @@ what goes wrong in either, a refusal excepted: for an answer that never came it
 hands back the same nothing as for a symbol Yahoo does not know. So when nothing
 came, not even the currency, Yahoo is asked what the symbol is, and the answer
 to that says which of the two it was (``_no_chart_came``).
+
+Yahoo divides a dividend by every split since, as of the day it is asked. A
+dividend leaves here as it was paid: the same download holds every split, and
+the division is undone (``_actions_in``).
 """
 
 import asyncio
@@ -35,11 +39,13 @@ import inspect
 import logging
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import UTC, date, datetime, timedelta, tzinfo
+from datetime import UTC, date, datetime, timedelta, timezone, tzinfo
 from decimal import Decimal, InvalidOperation
+from fractions import Fraction
 from functools import partial
 from itertools import batched
 from typing import TYPE_CHECKING, Any, ClassVar, NoReturn
+from zoneinfo import ZoneInfo
 
 from stocker.clock import Clock
 from stocker.domain.actions import split_ratio
@@ -66,6 +72,7 @@ from stocker.domain.types import (
     SymbolInfo,
 )
 from stocker.providers.market.yahoo_numbers import (
+    amount_before_splits,
     currency_code,
     history_price,
     positive_decimal,
@@ -331,15 +338,38 @@ def _fetch_search(query: str, limit: int) -> object:
     return found.quotes
 
 
+class _FrameChanged(Exception):
+    """What yfinance handed back is not laid out the way it is read here."""
+
+
+# Whether this process has already said that a frame from yfinance could not be read.
+_frame_warned = False
+
+
+def _warn_of_changed_frame_once(changed: _FrameChanged) -> None:
+    global _frame_warned
+    if _frame_warned:
+        return
+    _frame_warned = True
+    logger.warning(
+        "What yfinance handed back for a price history or for splits and dividends could "
+        "not be read (%s): Yahoo is reported as unavailable for these until it can. The "
+        "installed yfinance may have changed.",
+        changed,
+    )
+
+
 @dataclass(frozen=True)
 class _ChartRows:
     """A price history as yfinance handed it over, taken apart."""
 
     # For each bar: when it starts, then its open, high, low, close and volume.
     rows: list[tuple[object, ...]]
-    # From the metadata that came with it. Both are missing when nothing came.
+    # From the metadata that came with it. All are missing when nothing came.
     currency: object
     price_hint: object
+    # The name of the exchange's time zone.
+    zone: object
 
 
 @dataclass(frozen=True)
@@ -359,14 +389,51 @@ def _column(frame: Any, name: str) -> list[object]:
     return [None] * len(frame.index)
 
 
+def _taken_apart(
+    frame: Any, metadata: Mapping[str, Any], columns: Sequence[str], needed: str | None
+) -> tuple[list[tuple[object, ...]], Mapping[str, Any]]:
+    """The rows of a frame yfinance handed back, each its time and then ``columns``,
+    and the metadata that came with that same download: none, if none did.
+
+    When a download leaves no metadata, asking yfinance for it makes it send a
+    request of its own, for the last few days. If that one is answered there is a
+    currency although nothing came of what was asked. It is told by the ``range``
+    it names: a download made here asks for days by their dates, and names none.
+    Metadata beside an empty frame that names a range is therefore not this
+    download's, and is not believed.
+
+    Raises ``_FrameChanged`` if the frame is not laid out as it is read here: it
+    cannot be taken apart, a row has no time with a zone, or there are rows and
+    no column ``needed``.
+    """
+    try:
+        times = list(frame.index)
+        if times and needed is not None and needed not in frame.columns:
+            raise _FrameChanged(f"no column {needed}")
+        rows = list(zip(times, *(_column(frame, name) for name in columns), strict=True))
+        if not rows and _text(metadata.get("range")):
+            metadata = {}
+        came_with = {
+            name: metadata.get(name) for name in ("currency", "priceHint", "exchangeTimezoneName")
+        }
+    except _FrameChanged:
+        raise
+    except Exception as error:
+        raise _FrameChanged(f"{type(error).__name__}: {error}") from error
+    for when in times:
+        if not isinstance(when, datetime) or when.tzinfo is None or when.utcoffset() is None:
+            raise _FrameChanged("a row without a time in a time zone")
+    return rows, came_with
+
+
 def _fetch_history(symbol: str, interval: Interval, start: object, end: object) -> _ChartRows:
     """Read the bars of ``symbol`` from ``start`` up to ``end`` from Yahoo. Blocking.
 
-    One download, and the metadata then read is what came with that same answer.
-    The prices are as they were traded, divided by every split since and by nothing
-    else: ``auto_adjust`` would work the dividends in as well. For a symbol Yahoo
-    does not know, and for an answer that did not come, there are no rows and no
-    currency; only a refusal is raised.
+    One download, and the metadata is what came with that same answer. The prices
+    are as they were traded, divided by every split since and by nothing else:
+    ``auto_adjust`` would work the dividends in as well. For a symbol Yahoo does not
+    know, and for an answer that did not come, there are no rows and no currency.
+    A refusal is raised, and ``_FrameChanged`` for a frame that cannot be read.
     """
     import yfinance
 
@@ -382,18 +449,21 @@ def _fetch_history(symbol: str, interval: Interval, start: object, end: object) 
         repair=False,
     )
     metadata: Mapping[str, Any] = ticker.get_history_metadata() or {}
-    columns = (_column(frame, name) for name in ("Open", "High", "Low", "Close", "Volume"))
+    rows, came_with = _taken_apart(
+        frame, metadata, ("Open", "High", "Low", "Close", "Volume"), needed="Close"
+    )
     return _ChartRows(
-        rows=list(zip(list(frame.index), *columns, strict=True)),
-        currency=metadata.get("currency"),
-        price_hint=metadata.get("priceHint"),
+        rows=rows,
+        currency=came_with["currency"],
+        price_hint=came_with["priceHint"],
+        zone=came_with["exchangeTimezoneName"],
     )
 
 
 def _fetch_actions(symbol: str) -> _ActionRows:
     """Read every split and dividend of ``symbol`` from Yahoo. Blocking.
 
-    One download for both, and the metadata then read came with that same answer.
+    One download for both, and the metadata is what came with that same answer.
     What is missing and what is raised are as in ``_fetch_history``.
     """
     import yfinance
@@ -402,11 +472,11 @@ def _fetch_actions(symbol: str) -> _ActionRows:
     ticker = yfinance.Ticker(symbol)
     frame = ticker.actions
     metadata: Mapping[str, Any] = ticker.get_history_metadata() or {}
-    columns = (_column(frame, name) for name in ("Dividends", "Dividends FX", "Stock Splits"))
-    return _ActionRows(
-        rows=list(zip(list(frame.index), *columns, strict=True)),
-        currency=metadata.get("currency"),
+    # No column is needed: one in which nothing ever happened is left out by yfinance.
+    rows, came_with = _taken_apart(
+        frame, metadata, ("Dividends", "Dividends FX", "Stock Splits"), needed=None
     )
+    return _ActionRows(rows=rows, currency=came_with["currency"])
 
 
 def _whole_days(start: datetime, end: datetime) -> tuple[date, date]:
@@ -435,6 +505,36 @@ def _exchange_day(what: str, when: object) -> tuple[date, tzinfo]:
     if not isinstance(when, datetime) or when.tzinfo is None or when.utcoffset() is None:
         raise ProviderUnavailable(f"{what}: a row came without a time that can be read")
     return date(when.year, when.month, when.day), when.tzinfo
+
+
+def _exchange_zone(chart: _ChartRows) -> tzinfo | None:
+    """The time zone of the exchange a price history is from, or None if it names none."""
+    for when, *_values in chart.rows:
+        if isinstance(when, datetime) and when.tzinfo is not None:
+            return when.tzinfo
+    name = _text(chart.zone)
+    if name is None:
+        return None
+    try:
+        return ZoneInfo(name)
+    except (KeyError, ValueError, OSError):
+        # No such zone here, or no name of one at all.
+        return None
+
+
+# The zone in which a calendar day begins last of all.
+_LAST_ZONE = timezone(timedelta(hours=-12))
+
+
+def _earliest_today(now: datetime) -> date:
+    """Today's date where it is earliest: the day that has begun at every exchange."""
+    return now.astimezone(_LAST_ZONE).date()
+
+
+def _is_a_split(value: object) -> bool:
+    """Whether Yahoo's ``value`` for a day says that a share was split on it."""
+    sent = positive_decimal(value)
+    return sent is not None and sent != 1
 
 
 def _whole_number(value: object) -> int | None:
@@ -951,7 +1051,9 @@ class YFinanceProvider:
 
         Raises ``RateLimited`` if Yahoo refuses and ``ProviderUnavailable`` for
         anything else that is raised. Never "no such symbol": of a symbol Yahoo does
-        not know, yfinance raises nothing in these downloads.
+        not know, yfinance raises nothing in these downloads. An answer that came and
+        could not be read is unavailable too, and the first of those in a process is
+        a warning: waiting does not mend it.
         """
         from yfinance.exceptions import YFRateLimitError
 
@@ -960,6 +1062,9 @@ class YFinanceProvider:
             return await asyncio.to_thread(fetch)
         except YFRateLimitError as error:
             raise RateLimited(self.id) from error
+        except _FrameChanged as changed:
+            _warn_of_changed_frame_once(changed)
+            raise _unavailable(what, changed) from changed
         except Exception as error:
             raise _unavailable(what, error) from error
 
@@ -985,7 +1090,8 @@ class YFinanceProvider:
     ) -> BarSeries:
         """The bars of ``symbol`` from ``start`` to ``end``, for one request to Yahoo.
 
-        Prices are adjusted for every split up to now and for no dividend. A bar
+        Prices are adjusted for every split up to ``adjusted_through``, which is
+        today's date at the symbol's exchange, and for no dividend. A bar
         without a usable close is left out: a gap, never a zero. A daily bar is
         timed at midnight UTC of its own calendar day at its exchange, any other at
         its start. Bars shorter than a day reach back ``INTRADAY_REACH`` and no
@@ -1004,7 +1110,7 @@ class YFinanceProvider:
             # its currency, and that is asked: one request, which also tells whether
             # Yahoo knows the symbol.
             info = await self.describe(symbol)
-            return self._series(symbol, interval, info.currency, {}, now)
+            return self._series(symbol, interval, info.currency, {}, _earliest_today(now))
         asked: tuple[object, object] = (start, end)
         if interval == _DAILY:
             asked = _whole_days(start, end)
@@ -1023,7 +1129,10 @@ class YFinanceProvider:
             bar = _bar(ts, values, chart.price_hint, currency, scale)
             if bar is not None:
                 bars[ts] = bar
-        return self._series(symbol, interval, currency, bars, now)
+        zone = _exchange_zone(chart)
+        # The same day a split is counted as having happened by, in ``_actions_in``.
+        today = _earliest_today(now) if zone is None else self._today_at(zone, now)
+        return self._series(symbol, interval, currency, bars, today)
 
     def _series(
         self,
@@ -1031,15 +1140,16 @@ class YFinanceProvider:
         interval: Interval,
         currency: str,
         bars: Mapping[datetime, Bar],
-        now: datetime,
+        today: date,
     ) -> BarSeries:
         return BarSeries(
             symbol=symbol,
             interval=interval,
             currency=currency,
             bars=tuple(bars[ts] for ts in sorted(bars)),
-            # Yahoo's chart is adjusted for every split up to the moment it is fetched.
-            adjusted_through=now.date(),
+            # Yahoo's chart is adjusted for every split up to the moment it is fetched,
+            # and a split happens on its day at the exchange.
+            adjusted_through=today,
             source=self.id,
         )
 
@@ -1074,8 +1184,11 @@ class YFinanceProvider:
         """The dividends of ``symbol`` with an ex-date on or after ``since``, the earliest
         first. They and its splits are one request to Yahoo, kept ``ACTIONS_KEPT``.
 
-        An amount is for one share as shares are counted today: Yahoo divides it by
-        every split since, as it does prices. Raises as ``get_history`` does.
+        An amount is what was paid for one share on the ex-date, as shares were
+        counted then: it is not adjusted for the splits since. Yahoo states it
+        divided by them, and that is undone with the splits of the same download. A
+        dividend from before a split whose ratio could not be trusted cannot be
+        restored, and is left out. Raises as ``get_history`` does.
         """
         actions = await self._actions_of(symbol)
         return [paid for paid in actions.dividends if since is None or paid.ex_date >= since]
@@ -1111,36 +1224,37 @@ class YFinanceProvider:
             return actions
 
     async def _actions_in(self, symbol: str, answer: _ActionRows, now: datetime) -> _Actions:
+        """The splits and dividends in what yfinance handed over, those that have
+        happened by today at the exchange.
+
+        Yahoo states a dividend divided by every split with an ex-date on that
+        dividend's own day or later. (On the same day too: where a share splits on
+        the day it goes ex-dividend, Yahoo gives a fifth of what was paid on a
+        five-for-one.) Each dividend is multiplied back by exactly those splits.
+        """
         if answer.currency is None:
             await self._no_chart_came(symbol)
         quoted_currency = currency_code(answer.currency)
         if quoted_currency is None:
             raise SymbolNotSupported(symbol)
-        splits: list[Split] = []
-        dividends: list[Dividend] = []
+        happened: list[tuple[date, object, object, object]] = []
         for when, amount, own_currency, ratio in answer.rows:
             day, zone = _exchange_day(symbol, when)
             if day > self._today_at(zone, now):
-                # Announced, and not yet happened: the prices are not adjusted for it.
+                # Announced, and not yet happened: nothing is adjusted for it.
                 continue
-            split = self._split(symbol, day, ratio)
-            if split is not None:
-                splits.append(split)
-            paid = self._dividend(symbol, day, amount, _text(own_currency) or quoted_currency)
-            if paid is not None:
-                dividends.append(paid)
-        return _Actions(
-            splits=tuple(sorted(splits, key=lambda split: split.ex_date)),
-            dividends=tuple(sorted(dividends, key=lambda paid: paid.ex_date)),
-        )
+            happened.append((day, amount, own_currency, ratio))
 
-    def _split(self, symbol: str, day: date, value: object) -> Split | None:
-        """The split Yahoo gives as ``value`` new shares for each old one, or None if
-        there is none on that day or its ratio cannot be trusted."""
-        ratio = split_ratio(value)
-        if ratio is None:
-            sent = positive_decimal(value)
-            if sent is not None and sent != 1:
+        splits: list[Split] = []
+        # The day of the latest split whose ratio could not be trusted.
+        unknown_through: date | None = None
+        for day, _amount, _own_currency, value in happened:
+            ratio = split_ratio(value)
+            if ratio is not None:
+                splits.append(
+                    Split(ex_date=day, ratio_from=ratio[0], ratio_to=ratio[1], source=self.id)
+                )
+            elif _is_a_split(value):
                 logger.warning(
                     "Yahoo gives a split of %s on %s as %s new shares for each old one, which "
                     "is not the ratio of two whole numbers: it is left out.",
@@ -1148,18 +1262,47 @@ class YFinanceProvider:
                     day,
                     value,
                 )
-            return None
-        ratio_from, ratio_to = ratio
-        return Split(ex_date=day, ratio_from=ratio_from, ratio_to=ratio_to, source=self.id)
+                unknown_through = day if unknown_through is None else max(unknown_through, day)
+
+        dividends: list[Dividend] = []
+        not_restored = 0
+        for day, value, own_currency, _ratio in happened:
+            stated = stated_amount(value)
+            if stated is None:
+                continue
+            if unknown_through is not None and day <= unknown_through:
+                not_restored += 1
+                continue
+            splits_since = Fraction(1)
+            for split in splits:
+                if split.ex_date >= day:
+                    splits_since *= Fraction(split.ratio_to, split.ratio_from)
+            paid = self._dividend(
+                symbol,
+                day,
+                amount_before_splits(stated, splits_since),
+                _text(own_currency) or quoted_currency,
+            )
+            if paid is not None:
+                dividends.append(paid)
+        if not_restored:
+            logger.warning(
+                "%d dividends of %s up to %s are left out: Yahoo states them divided by a "
+                "split whose ratio could not be trusted, so what was paid cannot be told.",
+                not_restored,
+                symbol,
+                unknown_through,
+            )
+        return _Actions(
+            splits=tuple(sorted(splits, key=lambda split: split.ex_date)),
+            dividends=tuple(sorted(dividends, key=lambda paid: paid.ex_date)),
+        )
 
     def _dividend(
-        self, symbol: str, day: date, value: object, quoted_currency: str
+        self, symbol: str, day: date, amount: Decimal, quoted_currency: str
     ) -> Dividend | None:
-        """The dividend of ``value`` for each share, in the quoted unit it is said to be
-        in, or None if there is none on that day or its currency cannot be told."""
-        amount = stated_amount(value)
-        if amount is None:
-            return None
+        """The dividend of ``amount`` for each share, in the quoted unit it is said to be
+        in, or None if its currency cannot be told."""
         if currency_code(quoted_currency) is None:
             logger.warning(
                 "Yahoo gives a dividend of %s on %s in a currency Stocker cannot price in: "

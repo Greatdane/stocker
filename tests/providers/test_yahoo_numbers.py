@@ -3,12 +3,14 @@
 import struct
 from datetime import UTC, datetime, timedelta, timezone
 from decimal import Decimal
+from fractions import Fraction
 from typing import Any
 
 import pandas as pd
 import pytest
 
 from stocker.providers.market.yahoo_numbers import (
+    amount_before_splits,
     currency_code,
     history_price,
     plain,
@@ -181,6 +183,10 @@ def test_what_names_no_moment_is_none(value: object) -> None:
         (69.36000061035156, None, "EUR", "69.36"),
         (10.130000114440918, 0, "USD", "10.13"),
         (1.2339999557298142e-05, 2, "USD", "0.00001234"),
+        # Float noise, and a hint too coarse to round it by: the shortest decimal that
+        # is still that float32, not the long one.
+        (0.07432100176811218, 4, "USD", "0.074321"),
+        (17.19266700744629, 2, "USD", "17.192667"),
     ],
 )
 def test_a_stated_price_is_exact_unless_it_is_float_noise(
@@ -216,14 +222,18 @@ def float32(number: float) -> float:
         (0.00000433, 8, "USD", "0.00000433"),
         # A price that splits since have divided: it has more places than the hint, and
         # rounding it to the hint would move it. All that the float32 held is kept.
-        (float32(17.192667), 2, "USD", "17.19267"),
+        (float32(17.192667), 2, "USD", "17.192667"),
         (float32(0.100446), 2, "USD", "0.100446"),
         (float32(0.004), 2, "USD", "0.004"),
         (float32(457.334015), 2, "USD", "457.334"),
         (float32(2845.5), 0, "JPY", "2845.5"),
         # No usable hint: seven significant digits.
         (float32(10.13), None, "USD", "10.13"),
-        (float32(17.192667), "2", "USD", "17.19267"),
+        (float32(17.192667), "2", "USD", "17.192667"),
+        # The hint cannot be kept without changing the float32: the shortest decimal
+        # that is still that float32, and never fewer places for the larger price.
+        (123456.828125, 2, "USD", "123456.83"),
+        (123456.8359375, 2, "USD", "123456.836"),
     ],
 )
 def test_a_price_from_history_keeps_what_a_split_made_of_it(
@@ -267,3 +277,96 @@ def test_an_amount_is_kept_as_written_unless_it_shows_noise(value: object, writt
 @pytest.mark.parametrize("value", [None, True, 0, 0.0, -0.5, float("nan"), float("inf"), "n/a"])
 def test_an_amount_that_is_none_is_none(value: object) -> None:
     assert stated_amount(value) is None
+
+
+def next_float32(number: float) -> float:
+    """The float32 just above ``number``, which is one itself and positive."""
+    bits: int = struct.unpack("I", struct.pack("f", number))[0]
+    above: float = struct.unpack("f", struct.pack("I", bits + 1))[0]
+    return above
+
+
+@pytest.mark.parametrize(
+    ("first", "hint"),
+    [
+        (123456.8, 2),
+        (123456.8, None),
+        (0.0000043, 2),
+        (0.0000043, 8),
+        (17.19, 2),
+        (0.1, 2),
+        (2845.0, 0),
+        (9999999.0, 2),
+        (16777214.0, 2),
+    ],
+)
+def test_prices_from_history_keep_the_order_of_the_float32s_they_came_as(
+    first: float, hint: Any
+) -> None:
+    sent = float32(first)
+    prices = []
+    for _ in range(400):
+        price = history_price(sent, hint, "USD")
+        assert price is not None
+        # Nothing but the widening is taken away: it is still the float32 that came.
+        assert float32(float(price)) == sent
+        prices.append(price)
+        sent = next_float32(sent)
+    assert prices == sorted(prices) and len(set(prices)) == len(prices)
+
+
+@pytest.mark.parametrize("first", [123456.8, 0.0000043, 0.074321, 271.06])
+def test_stated_prices_that_are_float_noise_keep_their_order_too(first: float) -> None:
+    sent = float32(first)
+    prices = []
+    for _ in range(400):
+        price = stated_price(sent, 2, "USD")
+        assert price is not None and float32(float(price)) == sent
+        # Never the long decimal a widened float32 is written as, unless it is exact.
+        assert len(str(price).replace(".", "").lstrip("0")) <= 9 or price == Decimal(str(sent))
+        prices.append(price)
+        sent = next_float32(sent)
+    assert prices == sorted(prices) and len(set(prices)) == len(prices)
+
+
+@pytest.mark.parametrize(
+    ("stated", "splits_since", "paid"),
+    [
+        # Divided by a four-for-one split, and by 224 in all: what was paid.
+        ("0.205", Fraction(4), "0.82"),
+        ("0.000536", Fraction(224), "0.12"),
+        ("0.000714", Fraction(224), "0.16"),
+        ("0.1825", Fraction(4), "0.73"),
+        ("21", Fraction(5), "105"),
+        ("7.375", Fraction(4), "29.5"),
+        ("0.2", Fraction(4), "0.8"),
+        ("0.25", Fraction(4), "1"),
+        # A paid amount that is not round is not made round.
+        ("0.205125", Fraction(4), "0.8205"),
+        # No more places than Yahoo's own rounding leaves certain: 1.234568 give or
+        # take 0.000002.
+        ("0.308642", Fraction(4), "1.23457"),
+        ("0.000551", Fraction(224), "0.1234"),
+        # Three for two, and a hundred and three for a hundred.
+        ("0.16", Fraction(3, 2), "0.24"),
+        ("0.000249", Fraction(103, 100), "0.000256"),
+        # Shares put together: one for ten, and six for eleven.
+        ("1.5", Fraction(1, 10), "0.15"),
+        ("0.12", Fraction(1, 3), "0.04"),
+        ("11", Fraction(6, 11), "6"),
+        ("4.4", Fraction(6, 11), "2.4"),
+        # More places than six are believed as they are written.
+        ("0.12345678", Fraction(2), "0.24691356"),
+    ],
+)
+def test_an_amount_yahoo_divided_by_splits_is_what_was_paid(
+    stated: str, splits_since: Fraction, paid: str
+) -> None:
+    amount = amount_before_splits(Decimal(stated), splits_since)
+    assert isinstance(amount, Decimal) and str(amount) == paid
+
+
+@pytest.mark.parametrize("stated", ["0.205", "0.000536", "21.699999", "4.5", "0.30"])
+def test_an_amount_no_split_has_touched_is_left_as_it_is(stated: str) -> None:
+    assert amount_before_splits(Decimal(stated), Fraction(1)) is not None
+    assert str(amount_before_splits(Decimal(stated), Fraction(1))) == stated

@@ -5,6 +5,7 @@ It asserts only the shape of the answer, never a value, and stores nothing.
 
 from datetime import date, timedelta
 from decimal import Decimal
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -85,7 +86,10 @@ async def test_real_history_splits_and_dividends_have_the_expected_shape() -> No
     series = await provider.get_history("AAPL", "1d", now - timedelta(days=30), now)
     assert (series.symbol, series.interval, series.source) == ("AAPL", "1d", "yfinance")
     assert series.currency == "USD"
-    assert series.adjusted_through == now.date()
+    # Today at the exchange, which is not always today in UTC; and a day either way,
+    # for a run that crosses midnight.
+    there = now.astimezone(ZoneInfo("America/New_York")).date()
+    assert abs((series.adjusted_through - there).days) <= 1
     assert len(series.bars) >= 10
     stamps = [bar.ts for bar in series.bars]
     assert stamps == sorted(set(stamps))

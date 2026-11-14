@@ -13,14 +13,20 @@ kind: it is kept as written unless it is shown to be one.
 
 A price in a chart's history is of the second kind too, with one difference
 (``history_price``): Yahoo has divided it by every split since, so it may have
-more decimal places than a price is quoted with today. An amount that is no
-price, such as a dividend, is ``stated_amount``.
+more decimal places than a price is quoted with today. Where float noise
+cannot be rounded away by the hint, the shortest decimal that is still the same
+float32 is what was meant (``_shortest_for``).
+
+An amount that is no price, such as a dividend, is ``stated_amount``. Yahoo
+divides a dividend by every split since, as it does prices, and
+``amount_before_splits`` undoes that.
 """
 
 import math
 import struct
 from datetime import UTC, datetime
 from decimal import Context, Decimal, InvalidOperation
+from fractions import Fraction
 
 from babel import numbers
 
@@ -34,6 +40,13 @@ _MAX_PRICE_HINT = 18
 # An amount Yahoo states with more decimal places than this was not written by anyone:
 # they are what arithmetic left behind.
 MAX_STATED_PLACES = 10
+# A float32 is told from every other by nine significant digits, and often by fewer.
+_FLOAT32_TELLING_DIGITS = 9
+# Yahoo states an amount it has divided by splits to at least this many decimal places,
+# whatever fewer it is written with: 0.205 is 0.205000.
+STATED_AMOUNT_PLACES = 6
+# An amount restored from one Yahoo divided is given no more decimal places than this.
+_MAX_RESTORED_PLACES = 12
 
 
 def positive_decimal(value: object) -> Decimal | None:
@@ -105,9 +118,11 @@ def stated_price(value: object, price_hint: object, major_currency: str) -> Deci
     it is exactly a float32 widened to a double; it is not already written with the
     places ``priceHint`` and ``major_currency`` call for; and rounding it as
     ``without_float_noise`` does takes nothing but the widening away, which is to say
-    the rounded price is still that same float32. Only then is the rounded price
-    returned. The last test keeps a price such as 271.0625 with a hint of two places:
-    it is a float32 exactly, and it is also what Yahoo meant.
+    the rounded price is still that same float32. Then the rounded price is
+    returned. A float32 that rounding to the hint would change (the hint is too
+    coarse for it) becomes the shortest decimal that is still that float32:
+    0.07432100176811218 is 0.074321, and 271.0625, which is a float32 exactly and
+    also what Yahoo meant, stays 271.0625.
     """
     price = positive_decimal(value)
     if price is None:
@@ -116,9 +131,11 @@ def stated_price(value: object, price_hint: object, major_currency: str) -> Deci
     if sent is None or sent != float(price):
         return price
     rounded = without_float_noise(price, price_hint, major_currency)
-    if rounded is None or rounded == price or _as_float32(rounded) != sent:
+    if rounded is None or rounded == price:
         return price
-    return rounded
+    if _as_float32(rounded) == sent:
+        return rounded
+    return _shortest_for(price, sent)
 
 
 def _as_float32(number: Decimal) -> float | None:
@@ -128,6 +145,20 @@ def _as_float32(number: Decimal) -> float | None:
     except (OverflowError, struct.error):
         return None
     return nearest
+
+
+def _shortest_for(price: Decimal, sent: float) -> Decimal:
+    """The shortest decimal that is the float32 ``sent``, which ``price`` is too.
+
+    That is what was written before it became a float32, as far as anyone can tell.
+    Neighbouring float32s give decimals in the same order, which rounding each to a
+    fixed number of significant digits does not.
+    """
+    for digits in range(1, _FLOAT32_TELLING_DIGITS):
+        shorter = Context(prec=digits).plus(price)
+        if _as_float32(shorter) == sent:
+            return plain(shorter)
+    return plain(Context(prec=_FLOAT32_TELLING_DIGITS).plus(price))
 
 
 def history_price(value: object, price_hint: object, major_currency: str) -> Decimal | None:
@@ -140,19 +171,19 @@ def history_price(value: object, price_hint: object, major_currency: str) -> Dec
     ten-for-one splits arrives as 0.1205, and rounding that to two places
     would move it by a part in thirty. So the rounded price is kept only if it
     is the same float32 as the one that came, which is to say that nothing but
-    noise was rounded away. Otherwise the seven significant digits a float32
-    holds are kept.
+    noise was rounded away. Otherwise the price is the shortest decimal that is
+    that float32. A value that is no float32 at all is kept as it is written.
     """
     price = positive_decimal(value)
     if price is None:
         return None
-    hinted = without_float_noise(price, price_hint, major_currency)
-    if hinted is None:
-        return None
     sent = _as_float32(price)
-    if sent is None or _as_float32(hinted) == sent:
+    if sent is None or sent != float(price):
+        return plain(price)
+    hinted = without_float_noise(price, price_hint, major_currency)
+    if hinted is not None and _as_float32(hinted) == sent:
         return hinted
-    return plain(_FLOAT32_DIGITS.plus(price))
+    return _shortest_for(price, sent)
 
 
 def stated_amount(value: object) -> Decimal | None:
@@ -169,6 +200,30 @@ def stated_amount(value: object) -> Decimal | None:
     if -int(amount.as_tuple().exponent) <= MAX_STATED_PLACES:
         return plain(amount)
     return plain(_FLOAT32_DIGITS.plus(amount))
+
+
+def amount_before_splits(stated: Decimal, splits_since: Fraction) -> Decimal:
+    """The amount that was paid for each share, from the one Yahoo states for it.
+
+    Yahoo divides an amount by every split since, and ``splits_since`` is what it
+    divided by: new shares for each old one, all those splits multiplied. The
+    product is exact. But Yahoo rounded after dividing, to the places ``stated`` is
+    written with and to no fewer than ``STATED_AMOUNT_PLACES``, so the product is
+    only known to within half a unit of that last place, times ``splits_since``.
+    The amount paid is taken to be the decimal with the fewest places that lies
+    that close: 0.000536, divided by 224, is 0.120064 give or take 0.000112, and
+    0.12 was paid. An amount no split has touched is returned as it is.
+    """
+    if splits_since == 1:
+        return stated
+    places = max(-int(stated.as_tuple().exponent), STATED_AMOUNT_PLACES)
+    exact = Fraction(stated) * splits_since
+    slack = splits_since / (2 * 10**places)
+    for fewer in range(_MAX_RESTORED_PLACES):
+        units = round(exact * 10**fewer)
+        if units > 0 and abs(Fraction(units, 10**fewer) - exact) <= slack:
+            return plain(Decimal(units).scaleb(-fewer))
+    return plain(Decimal(round(exact * 10**_MAX_RESTORED_PLACES)).scaleb(-_MAX_RESTORED_PLACES))
 
 
 def utc_moment(value: object) -> datetime | None:
