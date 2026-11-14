@@ -19,6 +19,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from stocker import datalayer
 from stocker.config import Settings
 from stocker.datalayer import build_data_layer
+from stocker.db.models import Instrument
 from stocker.domain.errors import ProviderUnavailable, RateLimited, SymbolNotSupported
 from stocker.domain.types import QuoteRequest
 from stocker.providers.fake import FakeProvider, fake_spec
@@ -144,6 +145,37 @@ async def test_fake_layer_knows_the_demo_stocks(
     assert [info.kind for info in described] == ["share", "share", "crypto"]
     assert len({info.currency for info in described}) == 3
     await data.aclose()
+
+
+async def test_the_layer_keeps_history_and_actions_for_a_stored_instrument(
+    settings: Settings, session_factory: sessionmaker[Session], clock: FixedClock
+) -> None:
+    data = build_data_layer(settings, clock, session_factory)
+    try:
+        with session_factory.begin() as session:
+            instrument = Instrument(
+                kind="share",
+                ticker="DEMO.A",
+                name="Made-up plc",
+                quote_currency="GBP",
+                quote_unit_scale=1,
+                created_at=NOON,
+            )
+            session.add(instrument)
+            session.flush()
+            ref = InstrumentRef(instrument.id, "share", None, {"fake": "DEMO.A"})
+
+        bars = await data.history.get(ref, "1d", NOON - timedelta(days=60), NOON)
+        assert len(bars) == 30
+        assert data.history.adjusted_through(ref.instrument_id, "1d") == NOON.date()
+
+        # The two services are wired to each other: a new split empties the stored history.
+        result = await data.actions.sync(ref)
+        assert len(result.new_splits) == 1
+        assert data.actions.splits(ref.instrument_id) == list(result.new_splits)
+        assert data.history.adjusted_through(ref.instrument_id, "1d") is None
+    finally:
+        await data.aclose()
 
 
 async def test_demo_prices_are_always_fresh(

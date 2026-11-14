@@ -41,6 +41,11 @@ class Settings(BaseSettings):
     backoff_ceiling_hours: int = Field(default=24, ge=1)
     # A stored daily price series older than this is fetched whole again.
     history_refetch_days: int = Field(default=7, ge=1)
+    # How many days of 30-minute and 5-minute prices are fetched and kept.
+    history_intraday_days: int = Field(default=10, ge=1)
+    # Stored 30-minute and 5-minute prices whose newest bar is older than this are brought
+    # up to date before they are used, and no stored series is asked for more often.
+    history_recheck_minutes: int = Field(default=30, ge=0)
 
     @field_validator("allowed_hosts", mode="before")
     @classmethod

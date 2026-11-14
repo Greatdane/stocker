@@ -33,6 +33,8 @@ def test_settings_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
         "BACKOFF_MAX_SECONDS",
         "BACKOFF_CEILING_HOURS",
         "HISTORY_REFETCH_DAYS",
+        "HISTORY_INTRADAY_DAYS",
+        "HISTORY_RECHECK_MINUTES",
     ):
         monkeypatch.delenv(f"STOCKER_{name}", raising=False)
     s = Settings()
@@ -52,6 +54,8 @@ def test_settings_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
     assert s.backoff_max_seconds == 3600
     assert s.backoff_ceiling_hours == 24
     assert s.history_refetch_days == 7
+    assert s.history_intraday_days == 10
+    assert s.history_recheck_minutes == 30
 
 
 @pytest.mark.parametrize("raw", ["", "   ", " , "])
@@ -132,6 +136,8 @@ def test_settings_bounds(monkeypatch: pytest.MonkeyPatch) -> None:
         ("backoff_max_seconds", 0),
         ("backoff_ceiling_hours", 0),
         ("history_refetch_days", 0),
+        ("history_intraday_days", 0),
+        ("history_recheck_minutes", -1),
     ],
 )
 def test_data_layer_setting_outside_its_bounds_is_refused(field: str, value: int) -> None:
@@ -150,6 +156,8 @@ def test_data_layer_setting_outside_its_bounds_is_refused(field: str, value: int
         ("backoff_max_seconds", 1),
         ("backoff_ceiling_hours", 1),
         ("history_refetch_days", 1),
+        ("history_intraday_days", 1),
+        ("history_recheck_minutes", 0),
     ],
 )
 def test_data_layer_setting_at_its_bound_is_accepted(field: str, value: int) -> None:
@@ -163,6 +171,8 @@ def test_data_layer_settings_from_the_environment(monkeypatch: pytest.MonkeyPatc
     monkeypatch.setenv("STOCKER_BACKOFF_INITIAL_SECONDS", "90")
     monkeypatch.setenv("STOCKER_BACKOFF_MAX_SECONDS", "7200")
     monkeypatch.setenv("STOCKER_HISTORY_REFETCH_DAYS", "3")
+    monkeypatch.setenv("STOCKER_HISTORY_INTRADAY_DAYS", "5")
+    monkeypatch.setenv("STOCKER_HISTORY_RECHECK_MINUTES", "15")
     s = Settings()
     assert (
         s.quote_batch_size,
@@ -171,7 +181,9 @@ def test_data_layer_settings_from_the_environment(monkeypatch: pytest.MonkeyPatc
         s.backoff_initial_seconds,
         s.backoff_max_seconds,
         s.history_refetch_days,
-    ) == (20, 30, 600, 90, 7200, 3)
+        s.history_intraday_days,
+        s.history_recheck_minutes,
+    ) == (20, 30, 600, 90, 7200, 3, 5, 15)
 
 
 def test_backoff_ceiling_from_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:

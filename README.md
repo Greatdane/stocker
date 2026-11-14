@@ -136,6 +136,8 @@ stocker is set up with environment variables. All of them are optional.
 | `STOCKER_BACKOFF_MAX_SECONDS` | `3600` | The longest stocker leaves a source alone after refusals in a row, unless the source itself asks for longer. |
 | `STOCKER_BACKOFF_CEILING_HOURS` | `24` | When a source says how long to stay away, stocker believes it, but never for longer than this many hours. The least it can be is `1`. |
 | `STOCKER_HISTORY_REFETCH_DAYS` | `7` | Stored daily prices that were last fetched more than this many days ago are fetched whole again instead of being added to. |
+| `STOCKER_HISTORY_INTRADAY_DAYS` | `10` | How many days of 30-minute and 5-minute prices stocker fetches and keeps. Older ones are deleted as newer ones arrive. The least it can be is `1`. |
+| `STOCKER_HISTORY_RECHECK_MINUTES` | `30` | Stored 30-minute and 5-minute prices whose newest bar is older than this many minutes are brought up to date before they are used. No stored price history, daily prices included, is asked for more often than this. `0` asks every time. |
 
 With Docker Compose, put `STOCKER_ALLOWED_HOSTS` and `STOCKER_SECRET_KEY` in a
 file named `.env` beside `docker-compose.yml`:

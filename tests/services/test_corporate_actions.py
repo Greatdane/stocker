@@ -1,0 +1,598 @@
+"""Stored splits and dividends: what a sync adds, and what it never touches.
+
+Every provider here is a ``FakeProvider`` under a made-up id, and every symbol, split
+and dividend is made up.
+"""
+
+import logging
+from datetime import date
+from decimal import Decimal
+from typing import Any
+
+import pytest
+from sqlalchemy import select
+from sqlalchemy.orm import Session, sessionmaker
+from stored_data import (
+    MAIN,
+    NOON,
+    SYMBOL,
+    Breakable,
+    ManualClock,
+    bar,
+    day,
+    named,
+    series,
+    stored_ref,
+    wired,
+)
+
+from stocker.config import Settings
+from stocker.db.models import CorporateAction, CorporateActionStatus, PriceBar, PriceSeries
+from stocker.domain.errors import (
+    ProviderError,
+    ProviderUnavailable,
+    RateLimited,
+    SymbolNotSupported,
+)
+from stocker.domain.types import Dividend, Split
+from stocker.providers.router import InstrumentRef
+from stocker.services.corporate_actions import CorporateActionsService, SyncResult
+from stocker.services.history import HistoryService
+
+SPLIT = Split(ex_date=date(2022, 8, 25), ratio_from=1, ratio_to=3, source=MAIN)
+DIVIDEND = Dividend(ex_date=date(2026, 3, 5), amount=Decimal("0.24"), currency="EUR", source=MAIN)
+
+
+@pytest.fixture
+def clock() -> ManualClock:
+    return ManualClock()
+
+
+@pytest.fixture
+def fake(clock: ManualClock) -> Breakable:
+    return named(MAIN, clock)
+
+
+@pytest.fixture
+def history(
+    session_factory: sessionmaker[Session], settings: Settings, clock: ManualClock, fake: Breakable
+) -> HistoryService:
+    router, registry = wired(settings, clock, [fake])
+    return HistoryService(router, session_factory, registry, settings, clock)
+
+
+@pytest.fixture
+def actions(
+    session_factory: sessionmaker[Session],
+    settings: Settings,
+    clock: ManualClock,
+    fake: Breakable,
+    history: HistoryService,
+) -> CorporateActionsService:
+    router, _registry = wired(settings, clock, [fake])
+    return CorporateActionsService(router, session_factory, history, clock)
+
+
+@pytest.fixture
+def ref(session_factory: sessionmaker[Session]) -> InstrumentRef:
+    return stored_ref(session_factory)
+
+
+def rows(session_factory: sessionmaker[Session]) -> list[Any]:
+    """Every stored action, as plain values."""
+    with session_factory() as session:
+        return list(
+            session.execute(
+                select(CorporateAction.__table__).order_by(
+                    CorporateAction.instrument_id, CorporateAction.type, CorporateAction.ex_date
+                )
+            ).all()
+        )
+
+
+def add_split(
+    session_factory: sessionmaker[Session],
+    instrument_id: int,
+    status: CorporateActionStatus,
+    *,
+    ex_date: date = SPLIT.ex_date,
+    ratio_from: int = 1,
+    ratio_to: int = 3,
+    source: str = MAIN,
+) -> None:
+    with session_factory.begin() as session:
+        session.add(
+            CorporateAction(
+                instrument_id=instrument_id,
+                type="split",
+                ex_date=ex_date,
+                ratio_from=ratio_from,
+                ratio_to=ratio_to,
+                source=source,
+                status=status,
+                detected_at=NOON,
+            )
+        )
+
+
+def add_dividend(
+    session_factory: sessionmaker[Session],
+    instrument_id: int,
+    status: CorporateActionStatus,
+    amount: str,
+) -> None:
+    with session_factory.begin() as session:
+        session.add(
+            CorporateAction(
+                instrument_id=instrument_id,
+                type="dividend",
+                ex_date=DIVIDEND.ex_date,
+                amount=Decimal(amount),
+                currency="EUR",
+                source=MAIN,
+                status=status,
+                detected_at=NOON,
+            )
+        )
+
+
+async def store_history(history: HistoryService, fake: Breakable, ref: InstrumentRef) -> None:
+    symbol = ref.symbols[MAIN]
+    fake.set_history(
+        symbol,
+        series(
+            [bar(day(11), "74.2"), bar(day(12), "75.0")],
+            adjusted_through=NOON.date(),
+            symbol=symbol,
+        ),
+    )
+    assert await history.refresh(ref, "1d") == 2
+
+
+def history_rows(session_factory: sessionmaker[Session], instrument_id: int) -> tuple[int, int]:
+    """How many bars and how many series are stored for the instrument."""
+    with session_factory() as session:
+        bars = session.scalars(select(PriceBar).where(PriceBar.instrument_id == instrument_id))
+        kept = session.scalars(
+            select(PriceSeries).where(PriceSeries.instrument_id == instrument_id)
+        )
+        return len(bars.all()), len(kept.all())
+
+
+# --- what a sync adds -------------------------------------------------------------------
+
+
+async def test_sync_stores_new_actions_once(
+    actions: CorporateActionsService,
+    fake: Breakable,
+    ref: InstrumentRef,
+    session_factory: sessionmaker[Session],
+    clock: ManualClock,
+) -> None:
+    fake.set_splits(SYMBOL, [SPLIT])
+    fake.set_dividends(SYMBOL, [DIVIDEND])
+
+    assert await actions.sync(ref) == SyncResult(new_splits=(SPLIT,), new_dividends=1)
+    stored = rows(session_factory)
+    clock.advance(days=1)
+    assert await actions.sync(ref) == SyncResult(new_splits=(), new_dividends=0)
+    # The second sync wrote nothing: not a row more, and not a value changed.
+    assert rows(session_factory) == stored
+
+    dividend, split = stored
+    assert (split.type, split.ex_date, split.ratio_from, split.ratio_to) == (
+        "split",
+        SPLIT.ex_date,
+        1,
+        3,
+    )
+    # A split is its two ratios and nothing else.
+    assert (split.amount, split.currency) == (None, None)
+    assert (split.source, split.status, split.detected_at) == (MAIN, "applied", NOON)
+    assert (dividend.type, dividend.ex_date, dividend.amount, dividend.currency) == (
+        "dividend",
+        DIVIDEND.ex_date,
+        Decimal("0.24"),
+        "EUR",
+    )
+    assert (dividend.ratio_from, dividend.ratio_to) == (None, None)
+    assert (dividend.source, dividend.status, dividend.detected_at) == (MAIN, "applied", NOON)
+
+    assert actions.splits(ref.instrument_id) == [SPLIT]
+    assert actions.dividends(ref.instrument_id) == [DIVIDEND]
+    # Everything the provider has is asked for, each time.
+    assert [call for call in fake.calls if call[0] == "get_splits"] == [
+        ("get_splits", (SYMBOL, None))
+    ] * 2
+
+
+async def test_only_the_actions_that_are_new_are_added(
+    actions: CorporateActionsService, fake: Breakable, ref: InstrumentRef
+) -> None:
+    fake.set_splits(SYMBOL, [SPLIT])
+    fake.set_dividends(SYMBOL, [DIVIDEND])
+    await actions.sync(ref)
+
+    later_split = Split(ex_date=date(2026, 3, 10), ratio_from=10, ratio_to=1, source=MAIN)
+    later_dividend = Dividend(
+        ex_date=date(2026, 3, 11), amount=Decimal("0.31"), currency="EUR", source=MAIN
+    )
+    # Given newest first: what is stored comes back oldest first all the same.
+    fake.set_splits(SYMBOL, [later_split, SPLIT])
+    fake.set_dividends(SYMBOL, [later_dividend, DIVIDEND])
+
+    assert await actions.sync(ref) == SyncResult(new_splits=(later_split,), new_dividends=1)
+    assert actions.splits(ref.instrument_id) == [SPLIT, later_split]
+    assert actions.dividends(ref.instrument_id) == [DIVIDEND, later_dividend]
+
+
+async def test_an_action_the_provider_no_longer_reports_is_kept(
+    actions: CorporateActionsService,
+    fake: Breakable,
+    ref: InstrumentRef,
+    session_factory: sessionmaker[Session],
+) -> None:
+    fake.set_splits(SYMBOL, [SPLIT])
+    fake.set_dividends(SYMBOL, [DIVIDEND])
+    await actions.sync(ref)
+    stored = rows(session_factory)
+
+    fake.set_splits(SYMBOL, [])
+    fake.set_dividends(SYMBOL, [])
+    assert await actions.sync(ref) == SyncResult(new_splits=(), new_dividends=0)
+    assert rows(session_factory) == stored
+
+
+async def test_actions_of_one_instrument_are_not_those_of_another(
+    actions: CorporateActionsService,
+    fake: Breakable,
+    ref: InstrumentRef,
+    session_factory: sessionmaker[Session],
+) -> None:
+    other = stored_ref(session_factory, symbol="ZZZU")
+    fake.set_splits(SYMBOL, [SPLIT])
+    fake.set_splits("ZZZU", [SPLIT])
+    await actions.sync(ref)
+
+    # The same day and ratio, but another instrument: new for that one.
+    assert (await actions.sync(other)).new_splits == (SPLIT,)
+    assert actions.splits(other.instrument_id) == [SPLIT]
+    assert actions.dividends(other.instrument_id) == []
+
+
+async def test_a_split_and_a_dividend_on_one_day_are_both_stored(
+    actions: CorporateActionsService, fake: Breakable, ref: InstrumentRef
+) -> None:
+    same_day = DIVIDEND.model_copy(update={"ex_date": SPLIT.ex_date})
+    fake.set_splits(SYMBOL, [SPLIT])
+    fake.set_dividends(SYMBOL, [same_day])
+    assert await actions.sync(ref) == SyncResult(new_splits=(SPLIT,), new_dividends=1)
+
+
+async def test_an_action_given_twice_is_stored_once(
+    actions: CorporateActionsService, fake: Breakable, ref: InstrumentRef
+) -> None:
+    fake.set_splits(SYMBOL, [SPLIT, SPLIT])
+    fake.set_dividends(SYMBOL, [DIVIDEND, DIVIDEND])
+    assert await actions.sync(ref) == SyncResult(new_splits=(SPLIT,), new_dividends=1)
+
+
+async def test_a_split_that_is_no_ratio_is_left_out_and_said(
+    actions: CorporateActionsService,
+    fake: Breakable,
+    ref: InstrumentRef,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    nonsense = Split(ex_date=date(2026, 3, 10), ratio_from=0, ratio_to=2, source=MAIN)
+    fake.set_splits(SYMBOL, [nonsense, SPLIT])
+    fake.set_dividends(SYMBOL, [])
+    with caplog.at_level(logging.WARNING, logger="stocker.services.corporate_actions"):
+        assert await actions.sync(ref) == SyncResult(new_splits=(SPLIT,), new_dividends=0)
+    assert len(caplog.records) == 1
+    assert actions.splits(ref.instrument_id) == [SPLIT]
+
+
+async def test_an_instrument_that_is_not_stored_has_no_stored_actions(
+    actions: CorporateActionsService, fake: Breakable
+) -> None:
+    fake.set_splits(SYMBOL, [SPLIT])
+    with pytest.raises(ValueError, match="not stored"):
+        await actions.sync(InstrumentRef(0, "share", None, {MAIN: SYMBOL}))
+    assert fake.calls == []
+
+
+# --- a new split and the stored history --------------------------------------------------
+
+
+async def test_a_new_split_discards_stored_history(
+    actions: CorporateActionsService,
+    history: HistoryService,
+    fake: Breakable,
+    ref: InstrumentRef,
+    session_factory: sessionmaker[Session],
+) -> None:
+    other = stored_ref(session_factory, symbol="ZZZU")
+    await store_history(history, fake, ref)
+    await store_history(history, fake, other)
+    fake.set_splits(SYMBOL, [SPLIT])
+    fake.set_dividends(SYMBOL, [])
+
+    await actions.sync(ref)
+
+    assert history_rows(session_factory, ref.instrument_id) == (0, 0)
+    assert history.adjusted_through(ref.instrument_id, "1d") is None
+    # Nobody else's history is touched.
+    assert history_rows(session_factory, other.instrument_id) == (2, 1)
+
+
+async def test_a_sync_that_finds_no_new_split_keeps_stored_history(
+    actions: CorporateActionsService,
+    history: HistoryService,
+    fake: Breakable,
+    ref: InstrumentRef,
+    session_factory: sessionmaker[Session],
+) -> None:
+    fake.set_splits(SYMBOL, [SPLIT])
+    fake.set_dividends(SYMBOL, [])
+    await actions.sync(ref)
+    await store_history(history, fake, ref)
+
+    # The same split again, and a dividend that is new: neither changes a price.
+    fake.set_dividends(SYMBOL, [DIVIDEND])
+    assert await actions.sync(ref) == SyncResult(new_splits=(), new_dividends=1)
+    assert history_rows(session_factory, ref.instrument_id) == (2, 1)
+
+
+async def test_history_that_could_not_be_discarded_leaves_the_split_new(
+    actions: CorporateActionsService,
+    history: HistoryService,
+    fake: Breakable,
+    ref: InstrumentRef,
+    session_factory: sessionmaker[Session],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Were the split stored first, no later sync would know the old bars had to go."""
+    await store_history(history, fake, ref)
+    fake.set_splits(SYMBOL, [SPLIT])
+    fake.set_dividends(SYMBOL, [])
+
+    async def failing(_instrument_id: int) -> None:
+        raise OSError("made-up failure: the disk is full")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(history, "discard", failing)
+        with pytest.raises(OSError, match="made-up failure"):
+            await actions.sync(ref)
+    assert rows(session_factory) == []
+    assert history_rows(session_factory, ref.instrument_id) == (2, 1)
+
+    assert (await actions.sync(ref)).new_splits == (SPLIT,)
+    assert history_rows(session_factory, ref.instrument_id) == (0, 0)
+
+
+# --- what the user decided is never touched ----------------------------------------------
+
+
+async def test_an_ignored_split_is_not_resurrected_or_changed(
+    actions: CorporateActionsService,
+    history: HistoryService,
+    fake: Breakable,
+    ref: InstrumentRef,
+    session_factory: sessionmaker[Session],
+    clock: ManualClock,
+) -> None:
+    add_split(session_factory, ref.instrument_id, "ignored")
+    stored = rows(session_factory)
+    await store_history(history, fake, ref)
+    # The provider reports it still, and by now with another ratio.
+    fake.set_splits(SYMBOL, [SPLIT.model_copy(update={"ratio_to": 4})])
+    fake.set_dividends(SYMBOL, [])
+
+    clock.advance(days=1)
+    assert await actions.sync(ref) == SyncResult(new_splits=(), new_dividends=0)
+
+    assert rows(session_factory) == stored
+    assert stored[0].status == "ignored"
+    # It does not apply, so it is not among the splits, and no history was thrown away for it.
+    assert actions.splits(ref.instrument_id) == []
+    assert history_rows(session_factory, ref.instrument_id) == (2, 1)
+
+
+async def test_a_split_entered_by_hand_is_kept_as_entered(
+    actions: CorporateActionsService,
+    history: HistoryService,
+    fake: Breakable,
+    ref: InstrumentRef,
+    session_factory: sessionmaker[Session],
+) -> None:
+    add_split(session_factory, ref.instrument_id, "manual", ratio_to=2, source="made_up_user")
+    stored = rows(session_factory)
+    await store_history(history, fake, ref)
+    fake.set_splits(SYMBOL, [SPLIT])
+    fake.set_dividends(SYMBOL, [])
+
+    assert await actions.sync(ref) == SyncResult(new_splits=(), new_dividends=0)
+    assert rows(session_factory) == stored
+    assert actions.splits(ref.instrument_id) == [
+        Split(ex_date=SPLIT.ex_date, ratio_from=1, ratio_to=2, source="made_up_user")
+    ]
+    assert history_rows(session_factory, ref.instrument_id) == (2, 1)
+
+
+async def test_a_stored_split_the_provider_now_reports_differently_is_left_and_said(
+    actions: CorporateActionsService,
+    history: HistoryService,
+    fake: Breakable,
+    ref: InstrumentRef,
+    session_factory: sessionmaker[Session],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Holdings and alerts were scaled by the stored ratio: it is not changed under them."""
+    fake.set_splits(SYMBOL, [SPLIT])
+    fake.set_dividends(SYMBOL, [])
+    await actions.sync(ref)
+    stored = rows(session_factory)
+    await store_history(history, fake, ref)
+
+    fake.set_splits(SYMBOL, [SPLIT.model_copy(update={"ratio_to": 4})])
+    with caplog.at_level(logging.WARNING, logger="stocker.services.corporate_actions"):
+        assert await actions.sync(ref) == SyncResult(new_splits=(), new_dividends=0)
+        assert await actions.sync(ref) == SyncResult(new_splits=(), new_dividends=0)
+
+    assert rows(session_factory) == stored
+    assert history_rows(session_factory, ref.instrument_id) == (2, 1)
+    # Said once, not at every sync from now on.
+    assert len(caplog.records) == 1
+
+
+@pytest.mark.parametrize("status", ["ignored", "manual"])
+async def test_a_dividend_the_user_decided_about_is_not_changed(
+    actions: CorporateActionsService,
+    fake: Breakable,
+    ref: InstrumentRef,
+    session_factory: sessionmaker[Session],
+    status: CorporateActionStatus,
+) -> None:
+    add_dividend(session_factory, ref.instrument_id, status, "0.30")
+    stored = rows(session_factory)
+    fake.set_splits(SYMBOL, [])
+    fake.set_dividends(SYMBOL, [DIVIDEND])
+
+    assert await actions.sync(ref) == SyncResult(new_splits=(), new_dividends=0)
+    assert rows(session_factory) == stored
+    listed = actions.dividends(ref.instrument_id)
+    assert [d.amount for d in listed] == ([] if status == "ignored" else [Decimal("0.30")])
+
+
+async def test_a_dividend_the_provider_restates_follows_the_provider(
+    actions: CorporateActionsService,
+    fake: Breakable,
+    ref: InstrumentRef,
+    session_factory: sessionmaker[Session],
+    clock: ManualClock,
+) -> None:
+    """After a split a provider states its old dividends per share as shares are counted now."""
+    fake.set_splits(SYMBOL, [])
+    fake.set_dividends(SYMBOL, [DIVIDEND])
+    await actions.sync(ref)
+
+    clock.advance(days=1)
+    restated = DIVIDEND.model_copy(update={"amount": Decimal("0.08")})
+    fake.set_dividends(SYMBOL, [restated])
+    # Restated, not new.
+    assert await actions.sync(ref) == SyncResult(new_splits=(), new_dividends=0)
+
+    assert actions.dividends(ref.instrument_id) == [restated]
+    (row,) = rows(session_factory)
+    # Still the one row, found when it was first found.
+    assert (row.amount, row.status, row.detected_at) == (Decimal("0.08"), "applied", NOON)
+
+
+# --- a provider that cannot answer -------------------------------------------------------
+
+
+async def test_splits_survive_a_dividend_outage(
+    actions: CorporateActionsService,
+    fake: Breakable,
+    ref: InstrumentRef,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    fake.set_splits(SYMBOL, [SPLIT])
+    fake.set_dividends(SYMBOL, [DIVIDEND])
+    outage = ProviderUnavailable("made-up outage")
+    fake.broken["get_dividends"] = outage
+
+    with caplog.at_level(logging.WARNING, logger="stocker.services.corporate_actions"):
+        result = await actions.sync(ref)
+    assert (result.new_splits, result.new_dividends) == ((SPLIT,), 0)
+    # The caller can tell "no dividends" from "could not ask".
+    assert result.splits_error is None
+    assert result.dividends_error is outage
+    assert actions.splits(ref.instrument_id) == [SPLIT]
+    assert actions.dividends(ref.instrument_id) == []
+    assert "ProviderUnavailable" in caplog.text and "made-up outage" not in caplog.text
+
+    # When the provider answers again, the dividend is still new.
+    del fake.broken["get_dividends"]
+    assert await actions.sync(ref) == SyncResult(new_splits=(), new_dividends=1)
+
+
+async def test_dividends_survive_a_split_outage(
+    actions: CorporateActionsService,
+    history: HistoryService,
+    fake: Breakable,
+    ref: InstrumentRef,
+    session_factory: sessionmaker[Session],
+) -> None:
+    await store_history(history, fake, ref)
+    fake.set_splits(SYMBOL, [SPLIT])
+    fake.set_dividends(SYMBOL, [DIVIDEND])
+    outage = ProviderUnavailable("made-up outage")
+    fake.broken["get_splits"] = outage
+
+    result = await actions.sync(ref)
+    assert (result.new_splits, result.new_dividends) == ((), 1)
+    assert result.splits_error is outage
+    assert result.dividends_error is None
+    assert actions.dividends(ref.instrument_id) == [DIVIDEND]
+    # Not knowing the splits is no reason to throw the history away.
+    assert history_rows(session_factory, ref.instrument_id) == (2, 1)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        ProviderUnavailable("made-up outage"),
+        RateLimited("made-up refusal"),
+        SymbolNotSupported("made-up refusal of the symbol"),
+    ],
+)
+async def test_when_neither_can_be_had_the_first_error_is_raised(
+    actions: CorporateActionsService,
+    history: HistoryService,
+    fake: Breakable,
+    ref: InstrumentRef,
+    session_factory: sessionmaker[Session],
+    error: ProviderError,
+) -> None:
+    await store_history(history, fake, ref)
+    add_split(session_factory, ref.instrument_id, "applied")
+    stored = rows(session_factory)
+    fake.broken["get_splits"] = error
+    fake.broken["get_dividends"] = ProviderUnavailable("made-up second outage")
+
+    with pytest.raises(type(error)) as raised:
+        await actions.sync(ref)
+    assert raised.value is error
+    # Nothing is written, and nothing is taken to mean "it has no splits".
+    assert rows(session_factory) == stored
+    assert history_rows(session_factory, ref.instrument_id) == (2, 1)
+    assert actions.splits(ref.instrument_id) == [SPLIT]
+
+
+async def test_an_instrument_no_provider_holds_raises_and_stores_nothing(
+    actions: CorporateActionsService, session_factory: sessionmaker[Session]
+) -> None:
+    ref = stored_ref(session_factory, providers=("made_up_absent",))
+    with pytest.raises(SymbolNotSupported):
+        await actions.sync(ref)
+    assert rows(session_factory) == []
+
+
+async def test_a_refusal_of_the_one_keeps_the_other_from_being_asked(
+    actions: CorporateActionsService,
+    fake: Breakable,
+    ref: InstrumentRef,
+    session_factory: sessionmaker[Session],
+) -> None:
+    """A provider that refuses is left alone at once, so neither answer is to be had."""
+    fake.set_splits(SYMBOL, [SPLIT])
+    fake.set_dividends(SYMBOL, [DIVIDEND])
+    refusal = RateLimited("made-up refusal")
+    fake.broken["get_splits"] = refusal
+
+    with pytest.raises(RateLimited) as raised:
+        await actions.sync(ref)
+    assert raised.value is refusal
+    assert [method for method, _ in fake.calls] == ["get_splits"]
+    assert rows(session_factory) == []

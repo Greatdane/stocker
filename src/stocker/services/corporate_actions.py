@@ -1,0 +1,297 @@
+"""Splits and dividends: fetched through the router and kept in ``corporate_actions``.
+
+A sync adds what a provider reports and is not yet stored. It deletes nothing. It never
+changes a row the user has decided about (``ignored`` or ``manual``), and it never
+changes a stored split: holdings and alerts are scaled by a split once, by the ratio
+stored then. The one thing it brings up to date is the amount of a dividend the user
+has not touched, which a provider restates after a split.
+
+A provider that cannot be asked is not a provider with nothing to report: a failed
+call stores nothing and marks nothing.
+"""
+
+import asyncio
+import logging
+from collections.abc import Awaitable, Sequence
+from dataclasses import dataclass
+from datetime import date, datetime
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session, sessionmaker
+
+from stocker.clock import Clock
+from stocker.db.models import CorporateAction
+from stocker.domain.errors import ProviderError
+from stocker.domain.types import Dividend, Split
+from stocker.providers.router import InstrumentRef, ProviderRouter
+from stocker.services.history import HistoryService
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class SyncResult:
+    """What one sync added.
+
+    ``new_splits`` are the splits stored by this sync, oldest first. On the first sync
+    of an instrument that is every split it ever had, however long ago.
+
+    When one of the two questions could not be asked, the other's answer is stored all
+    the same and the error is here: None means the provider answered, so an empty
+    result with an error is "not known", not "none".
+    """
+
+    new_splits: tuple[Split, ...]
+    new_dividends: int
+    splits_error: ProviderError | None = None
+    dividends_error: ProviderError | None = None
+
+
+class CorporateActionsService:
+    """The stored splits and dividends of stored instruments.
+
+    A ref whose id is zero or negative stands for an instrument that is not saved, and
+    is refused with ``ValueError``.
+    """
+
+    def __init__(
+        self,
+        router: ProviderRouter,
+        session_factory: sessionmaker[Session],
+        history: HistoryService,
+        clock: Clock,
+    ) -> None:
+        self._router = router
+        self._session_factory = session_factory
+        self._history = history
+        self._clock = clock
+        # The stored splits already reported as differing from the provider's, by
+        # instrument and ex-date, so that each is said once and not at every sync.
+        self._reported: set[tuple[int, date]] = set()
+
+    async def sync(self, ref: InstrumentRef) -> SyncResult:
+        """Fetch the splits and dividends of ``ref`` and store those not yet stored.
+
+        An action is new when no row has its instrument, type and ex-date. A new one is
+        stored as ``applied``. A stored split is never changed, whatever the provider
+        says now. A stored dividend is brought into line with the provider only while
+        its status is ``applied``: a provider restates old dividends after a split, per
+        share as shares are counted since.
+
+        When a split is new, the instrument's stored price history is discarded first,
+        so that the next look at it fetches bars adjusted for the split.
+
+        When one of the two calls fails, the other's answer is stored and the error is
+        in the result. When both fail, the first error (that of the splits) is raised.
+        """
+        if ref.instrument_id <= 0:
+            raise ValueError(
+                "corporate actions are kept for stored instruments only: this one is not stored"
+            )
+        instrument_id = ref.instrument_id
+        splits, dividends = await asyncio.gather(
+            _answer_or_error(self._router.splits(ref)),
+            _answer_or_error(self._router.dividends(ref)),
+        )
+        splits_error = splits if isinstance(splits, ProviderError) else None
+        dividends_error = dividends if isinstance(dividends, ProviderError) else None
+        if splits_error is not None and dividends_error is not None:
+            raise splits_error
+        for what, error in (("splits", splits_error), ("dividends", dividends_error)):
+            if error is not None:
+                # Only the class: the message may repeat what the provider sent.
+                logger.warning(
+                    "The %s of instrument %d could not be fetched (%s)",
+                    what,
+                    instrument_id,
+                    type(error).__name__,
+                )
+        found_splits = [] if isinstance(splits, ProviderError) else self._usable(ref, splits)
+        found_dividends = [] if isinstance(dividends, ProviderError) else _one_a_day(dividends)
+
+        # Discarded before the split is stored, not after: were the split stored and the
+        # discard then to fail, no later sync would know the bars are on the old basis.
+        if await asyncio.to_thread(self._any_new, instrument_id, found_splits):
+            await self._history.discard(instrument_id)
+        new_splits, new_dividends = await asyncio.to_thread(
+            self._store, instrument_id, found_splits, found_dividends, self._clock.now()
+        )
+        return SyncResult(
+            new_splits=new_splits,
+            new_dividends=new_dividends,
+            splits_error=splits_error,
+            dividends_error=dividends_error,
+        )
+
+    def splits(self, instrument_id: int) -> list[Split]:
+        """The stored splits that apply (``applied`` or ``manual``), oldest first.
+
+        Reads the database: call it from a worker thread, not from the event loop.
+        """
+        return [
+            Split(
+                ex_date=row.ex_date,
+                ratio_from=row.ratio_from,
+                ratio_to=row.ratio_to,
+                source=row.source,
+            )
+            for row in self._applying(instrument_id, "split")
+            # The table's CHECK keeps both present on a split.
+            if row.ratio_from is not None and row.ratio_to is not None
+        ]
+
+    def dividends(self, instrument_id: int) -> list[Dividend]:
+        """The stored dividends that apply (``applied`` or ``manual``), oldest first.
+
+        Reads the database: call it from a worker thread, not from the event loop.
+        """
+        return [
+            Dividend(
+                ex_date=row.ex_date,
+                amount=row.amount,
+                currency=row.currency,
+                source=row.source,
+            )
+            for row in self._applying(instrument_id, "dividend")
+            # The table's CHECK keeps both present on a dividend.
+            if row.amount is not None and row.currency is not None
+        ]
+
+    # --- what a provider gave ---------------------------------------------------------------
+
+    def _usable(self, ref: InstrumentRef, splits: Sequence[Split]) -> list[Split]:
+        """The splits that can be stored: one for an ex-date, each a ratio of two counts."""
+        usable = []
+        for split in _one_a_day(splits):
+            if split.ratio_from < 1 or split.ratio_to < 1:
+                logger.warning(
+                    "A split of instrument %d on %s is left out: %d for %d is not a ratio",
+                    ref.instrument_id,
+                    split.ex_date,
+                    split.ratio_to,
+                    split.ratio_from,
+                )
+                continue
+            usable.append(split)
+        return usable
+
+    # --- the table (on a worker thread) -----------------------------------------------------
+
+    def _applying(self, instrument_id: int, type_: str) -> list[CorporateAction]:
+        with self._session_factory() as session:
+            return list(
+                session.scalars(
+                    select(CorporateAction)
+                    .where(
+                        CorporateAction.instrument_id == instrument_id,
+                        CorporateAction.type == type_,
+                        CorporateAction.status.in_(("applied", "manual")),
+                    )
+                    .order_by(CorporateAction.ex_date)
+                )
+            )
+
+    def _any_new(self, instrument_id: int, splits: list[Split]) -> bool:
+        if not splits:
+            return False
+        with self._session_factory() as session:
+            stored = _stored(session, instrument_id)
+        return any(("split", split.ex_date) not in stored for split in splits)
+
+    def _store(
+        self,
+        instrument_id: int,
+        splits: list[Split],
+        dividends: list[Dividend],
+        now: datetime,
+    ) -> tuple[tuple[Split, ...], int]:
+        """Add the actions not yet stored. One transaction. Returns what was added."""
+        new_splits: list[Split] = []
+        new_dividends = 0
+        with self._session_factory.begin() as session:
+            stored = _stored(session, instrument_id)
+            for split in splits:
+                row = stored.get(("split", split.ex_date))
+                if row is None:
+                    session.add(
+                        CorporateAction(
+                            instrument_id=instrument_id,
+                            type="split",
+                            ex_date=split.ex_date,
+                            ratio_from=split.ratio_from,
+                            ratio_to=split.ratio_to,
+                            source=split.source,
+                            status="applied",
+                            detected_at=now,
+                        )
+                    )
+                    new_splits.append(split)
+                elif row.status == "applied":
+                    self._report_if_different(row, split)
+            for dividend in dividends:
+                row = stored.get(("dividend", dividend.ex_date))
+                if row is None:
+                    session.add(
+                        CorporateAction(
+                            instrument_id=instrument_id,
+                            type="dividend",
+                            ex_date=dividend.ex_date,
+                            amount=dividend.amount,
+                            currency=dividend.currency,
+                            source=dividend.source,
+                            status="applied",
+                            detected_at=now,
+                        )
+                    )
+                    new_dividends += 1
+                elif row.status == "applied" and (row.amount, row.currency) != (
+                    dividend.amount,
+                    dividend.currency,
+                ):
+                    row.amount = dividend.amount
+                    row.currency = dividend.currency
+                    row.source = dividend.source
+        return tuple(new_splits), new_dividends
+
+    def _report_if_different(self, row: CorporateAction, split: Split) -> None:
+        if (row.ratio_from, row.ratio_to) == (split.ratio_from, split.ratio_to):
+            return
+        key = (row.instrument_id, row.ex_date)
+        if key in self._reported:
+            return
+        self._reported.add(key)
+        logger.warning(
+            "The split of instrument %d on %s is stored as %s for %s, and %s now reports"
+            " %d for %d. The stored one is kept.",
+            row.instrument_id,
+            row.ex_date,
+            row.ratio_to,
+            row.ratio_from,
+            split.source,
+            split.ratio_to,
+            split.ratio_from,
+        )
+
+
+async def _answer_or_error[T](call: Awaitable[list[T]]) -> list[T] | ProviderError:
+    """What the call returned, or the ``ProviderError`` it raised. Anything else is raised."""
+    try:
+        return await call
+    except ProviderError as error:
+        return error
+
+
+def _one_a_day[A: (Split, Dividend)](actions: Sequence[A]) -> list[A]:
+    """The actions oldest first, one for an ex-date (the first one given for it)."""
+    by_date: dict[date, A] = {}
+    for action in actions:
+        by_date.setdefault(action.ex_date, action)
+    return [by_date[ex_date] for ex_date in sorted(by_date)]
+
+
+def _stored(session: Session, instrument_id: int) -> dict[tuple[str, date], CorporateAction]:
+    """Every stored action of the instrument, whatever its status, by type and ex-date."""
+    rows = session.scalars(
+        select(CorporateAction).where(CorporateAction.instrument_id == instrument_id)
+    )
+    return {(row.type, row.ex_date): row for row in rows}

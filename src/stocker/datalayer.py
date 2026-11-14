@@ -2,7 +2,8 @@
 
 ``build_data_layer`` reads what the user chose (which providers are switched on, their
 keys, limits and chains), builds each provider that can be used, and wires the rate
-limiter, the health board, the router and the quote service around them.
+limiter, the health board, the router and the services that keep what was fetched
+(quotes, price history, splits and dividends) around them.
 """
 
 import asyncio
@@ -32,6 +33,8 @@ from stocker.providers.registry import (
     load_registry,
 )
 from stocker.providers.router import ProviderRouter
+from stocker.services.corporate_actions import CorporateActionsService
+from stocker.services.history import HistoryService
 from stocker.services.provider_config import (
     Chains,
     api_key,
@@ -128,6 +131,8 @@ class DataLayer:
     health: HealthBoard
     router: ProviderRouter
     quotes: QuoteService
+    history: HistoryService
+    actions: CorporateActionsService
     # Set only when ``Settings.provider`` is ``fake``.
     fake: FakeProvider | None
     _settings: Settings = field(repr=False)
@@ -214,6 +219,7 @@ def build_data_layer(
         batch_size=settings.quote_batch_size,
         probed=wiring.probed,
     )
+    history = HistoryService(router, session_factory, registry, settings, clock)
     return DataLayer(
         registry=registry,
         exchanges=exchanges,
@@ -221,6 +227,8 @@ def build_data_layer(
         health=health,
         router=router,
         quotes=QuoteService(router, session_factory, registry, settings, clock),
+        history=history,
+        actions=CorporateActionsService(router, session_factory, history, clock),
         fake=fake,
         _settings=settings,
         _clock=clock,
