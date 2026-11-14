@@ -377,10 +377,8 @@ async def test_symbol_unknown_to_the_first_is_asked_of_the_second_and_blames_nob
     assert batch.quotes[1].source == B
     assert batch.failures == {}
     assert quote_calls(a) == [("A1",)]
-    # A answered: it said it does not know the symbol.
-    assert health.get(A).consecutive_failures == 0
-    assert health.get(A).last_error is None
-    assert health.get(A).last_success_at == START
+    # No quote and an unknown symbol: A is neither praised nor blamed.
+    assert A not in health.snapshot()
 
 
 async def test_a_refusal_for_one_symbol_does_not_block_the_provider(
@@ -403,19 +401,179 @@ async def test_a_refusal_for_one_symbol_does_not_block_the_provider(
     assert health.get(A).last_error is None
 
 
-async def test_an_answer_in_which_every_symbol_failed_is_neither_success_nor_failure(
+# What a returned answer with no quote in it says about the provider. (One with a quote
+# is a success: ``test_a_refusal_for_one_symbol_does_not_block_the_provider``.)
+
+
+async def test_an_answer_in_which_every_symbol_was_refused_is_one_refusal(
+    router: ProviderRouter,
+    a: FakeProvider,
+    b: FakeProvider,
+    health: HealthBoard,
+    limiter: RateLimiter,
+) -> None:
+    # A provider that asks symbol by symbol reports a refusal this way.
+    a.fail("A1", RateLimited("A1", retry_after=timedelta(minutes=5)))
+    a.fail("A2", RateLimited("A2", retry_after=timedelta(minutes=20)))
+    a.fail("A3", RateLimited("A3"))
+    b.set_quote("B3", Decimal("30"))
+    refs = [ref(1, a="A1"), ref(2, a="A2"), ref(3, a="A3", b="B3")]
+
+    batch = await router.quotes(refs)
+
+    assert isinstance(batch.failures[1], RateLimited)
+    assert isinstance(batch.failures[2], RateLimited)
+    assert batch.quotes[3].source == B
+    # Blocked once, for the longest time any of them asked for, not once per symbol.
+    assert limiter.blocked_until(A) == START + timedelta(minutes=20)
+    assert health.get(A).state == "backing_off"
+    assert health.get(A).blocked_until == START + timedelta(minutes=20)
+    assert health.get(A).last_error == "RateLimited"
+
+    a.calls.clear()
+    await router.quotes(refs)
+    assert a.calls == []
+
+
+async def test_refusals_without_a_time_block_for_one_step_of_back_off(
     router: ProviderRouter, a: FakeProvider, health: HealthBoard, limiter: RateLimiter
 ) -> None:
-    # A provider that asks symbol by symbol reports an outage this way.
-    a.fail("A1", ProviderUnavailable("down"))
+    a.fail("A1", RateLimited("A1"))
     a.fail("A2", RateLimited("A2"))
+
+    await router.quotes([ref(1, a="A1"), ref(2, a="A2")])
+
+    assert limiter.blocked_until(A) == START + INITIAL
+    assert health.get(A).state == "backing_off"
+
+
+async def test_an_answer_in_which_every_symbol_failed_is_one_failure_of_the_provider(
+    router: ProviderRouter, a: FakeProvider, health: HealthBoard, limiter: RateLimiter
+) -> None:
+    a.fail("A1", ProviderUnavailable("down"))
+    a.fail("A2", AuthError("no"))
 
     batch = await router.quotes([ref(1, a="A1"), ref(2, a="A2")])
 
+    # Each symbol keeps what was said about it.
     assert isinstance(batch.failures[1], ProviderUnavailable)
-    assert isinstance(batch.failures[2], RateLimited)
+    assert isinstance(batch.failures[2], AuthError)
+    assert health.get(A).consecutive_failures == 1
+    assert health.get(A).last_error == "ProviderUnavailable"
+    assert health.get(A).last_success_at is None
+    assert limiter.blocked_until(A) is None
+
+
+async def test_one_refusal_among_the_failures_of_every_symbol_blocks_the_provider(
+    router: ProviderRouter, a: FakeProvider, health: HealthBoard, limiter: RateLimiter
+) -> None:
+    a.fail("A1", ProviderUnavailable("down"))
+    a.fail("A2", RateLimited("A2", retry_after=timedelta(minutes=20)))
+
+    await router.quotes([ref(1, a="A1"), ref(2, a="A2")])
+
+    assert limiter.blocked_until(A) == START + timedelta(minutes=20)
+    assert health.get(A).state == "backing_off"
+    # A refusal is not counted towards failing, and nothing else was recorded.
+    assert health.get(A).consecutive_failures == 0
+
+
+async def test_a_provider_whose_every_symbol_failed_is_not_asked_for_its_other_slices(
+    router: ProviderRouter, a: FakeProvider, b: FakeProvider, health: HealthBoard
+) -> None:
+    refs = []
+    for number in range(1, 121):
+        a.fail(f"A{number}", ProviderUnavailable("down"))
+        refs.append(ref(number, a=f"A{number}", b=f"B{number}"))
+    b.set_quote("B120", Decimal("120"))
+
+    batch = await router.quotes(refs)
+
+    assert len(quote_calls(a)) == 1
+    assert health.get(A).consecutive_failures == 1
+    assert batch.quotes[120].source == B
+    # B does not know it, but the reason kept is the first one: A was down.
+    assert isinstance(batch.failures[1], ProviderUnavailable)
+    assert isinstance(batch.failures[119], ProviderUnavailable)
+    assert len(batch.failures) == 119
+
+
+async def test_an_answer_of_unknown_symbols_only_says_nothing_about_the_provider(
+    router: ProviderRouter, a: FakeProvider, health: HealthBoard, limiter: RateLimiter
+) -> None:
+    refs = [ref(number, a=f"A{number}") for number in range(1, 121)]
+
+    batch = await router.quotes(refs)
+
+    assert all(isinstance(error, SymbolNotSupported) for error in batch.failures.values())
+    assert len(batch.failures) == 120
     assert A not in health.snapshot()
     assert limiter.blocked_until(A) is None
+    # Not passed over: every slice was asked.
+    assert [len(symbols) for symbols in quote_calls(a)] == [50, 50, 20]
+
+
+async def test_an_unknown_symbol_among_the_failures_keeps_them_from_counting(
+    router: ProviderRouter, a: FakeProvider, health: HealthBoard, limiter: RateLimiter
+) -> None:
+    # No quote, but the provider did answer about A3, so it is not simply down.
+    a.fail("A1", ProviderUnavailable("down"))
+    a.fail("A2", RateLimited("A2"))
+    refs = [ref(1, a="A1"), ref(2, a="A2"), ref(3, a="A3")]
+
+    batch = await router.quotes(refs)
+
+    assert isinstance(batch.failures[1], ProviderUnavailable)
+    assert isinstance(batch.failures[2], RateLimited)
+    assert isinstance(batch.failures[3], SymbolNotSupported)
+    assert A not in health.snapshot()
+    assert limiter.blocked_until(A) is None
+    a.calls.clear()
+    await router.quotes(refs)
+    assert len(quote_calls(a)) == 1
+
+
+async def test_requests_the_limiter_held_back_for_every_symbol_blame_nobody(
+    router: ProviderRouter,
+    a: FakeProvider,
+    b: FakeProvider,
+    health: HealthBoard,
+    limiter: RateLimiter,
+) -> None:
+    a.fail("A1", LocallyThrottled("wait"))
+    a.fail("A2", LocallyThrottled("wait"))
+    b.set_quote("B2", Decimal("20"))
+
+    batch = await router.quotes([ref(1, a="A1"), ref(2, a="A2", b="B2")])
+
+    assert isinstance(batch.failures[1], LocallyThrottled)
+    assert batch.quotes[2].source == B
+    assert A not in health.snapshot()
+    assert limiter.blocked_until(A) is None
+
+
+async def test_an_empty_answer_is_one_failure_of_the_provider(
+    clock: ManualClock,
+    registry: Registry,
+    limiter: RateLimiter,
+    health: HealthBoard,
+    b: FakeProvider,
+    c: FakeProvider,
+) -> None:
+    class Silent(FakeProvider):
+        id = A
+
+        async def get_quotes(self, requests: list[QuoteRequest]) -> QuoteBatch:
+            return QuoteBatch(quotes={}, failures={})
+
+    router = ProviderRouter(
+        {A: Silent(clock), B: b, C: c}, registry, chains(A), limiter, health, batch_size=BATCH
+    )
+
+    batch = await router.quotes([ref(1, a="A1")])
+
+    assert isinstance(batch.failures[1], ProviderUnavailable)
+    assert health.get(A).consecutive_failures == 1
 
 
 # --- which chain ---------------------------------------------------------------------
@@ -643,9 +801,8 @@ async def test_a_refusal_in_one_slice_spares_the_provider_the_rest(
 
     assert len(quote_calls(a)) == 1
     assert len(batch.failures) == 120
-    assert isinstance(batch.failures[1], RateLimited)
-    # Never asked, of anyone.
-    assert isinstance(batch.failures[120], ProviderUnavailable)
+    # Asked or not, the refusal is why none of them has a price.
+    assert all(type(error) is RateLimited for error in batch.failures.values())
     # One refusal, one step of back-off.
     assert limiter.blocked_until(A) == START + INITIAL
     assert b.calls == []
@@ -679,15 +836,108 @@ async def test_a_ref_the_provider_left_out_of_its_answer_is_asked_of_the_next(
     assert isinstance(batch.failures[3], ProviderUnavailable)
 
 
-async def test_all_usable_providers_blocked_fails_the_ref_without_a_call(
-    router: ProviderRouter, a: FakeProvider, limiter: RateLimiter
+async def test_a_ref_whose_every_provider_is_blocked_fails_as_held_back(
+    router: ProviderRouter,
+    a: FakeProvider,
+    b: FakeProvider,
+    health: HealthBoard,
+    limiter: RateLimiter,
 ) -> None:
     limiter.refused(A)
+    limiter.refused(B, timedelta(minutes=20))
+    b.set_quote("B3", Decimal("30"))
 
-    batch = await router.quotes([ref(1, a="A1")])
+    batch = await router.quotes([ref(1, a="A1"), ref(2, a="A2", b="B2")])
+
+    # A refusal still standing, not an outage: the same class as the refusal itself.
+    for error in batch.failures.values():
+        assert isinstance(error, LocallyThrottled)
+        assert isinstance(error, RateLimited)
+    assert set(batch.failures) == {1, 2}
+    assert a.calls == [] and b.calls == []
+    # Nothing was sent, so nothing is recorded and no block grows.
+    assert health.snapshot() == {}
+    assert limiter.blocked_until(A) == START + INITIAL
+    assert limiter.blocked_until(B) == START + timedelta(minutes=20)
+
+
+async def test_a_refusal_reads_the_same_on_the_check_that_met_it_and_on_those_after(
+    router: ProviderRouter, a: FakeProvider, clock: ManualClock
+) -> None:
+    a.fail_all(RateLimited("a"))
+    one = ref(1, a="A1")
+
+    first = await router.quotes([one])
+    clock.advance(10)
+    later = await router.quotes([one])
+
+    assert isinstance(first.failures[1], RateLimited)
+    assert isinstance(later.failures[1], RateLimited)
+    assert len(a.calls) == 1
+
+
+async def test_an_error_met_outranks_a_block_passed_by(
+    router: ProviderRouter, a: FakeProvider, b: FakeProvider, limiter: RateLimiter
+) -> None:
+    limiter.refused(A)
+    b.fail_all(ProviderUnavailable("down"))
+
+    batch = await router.quotes([ref(1, a="A1", b="B1")])
 
     assert isinstance(batch.failures[1], ProviderUnavailable)
-    assert a.calls == []
+    with pytest.raises(ProviderUnavailable):
+        await router.history(ref(1, a="A1", b="B1"), "1d", START, START)
+
+
+async def test_one_slice_answered_and_the_next_one_failing(
+    clock: ManualClock,
+    registry: Registry,
+    limiter: RateLimiter,
+    health: HealthBoard,
+    b: FakeProvider,
+    c: FakeProvider,
+) -> None:
+    down = ProviderUnavailable("down")
+
+    class Fading(FakeProvider):
+        id = A
+
+        async def get_quotes(self, requests: list[QuoteRequest]) -> QuoteBatch:
+            if len(quote_calls(self)) == 1:
+                self.calls.append(("get_quotes", tuple(r.symbol for r in requests)))
+                raise down
+            return await super().get_quotes(requests)
+
+    a = Fading(clock)
+    router = ProviderRouter(
+        {A: a, B: b, C: c}, registry, chains(A, B), limiter, health, batch_size=BATCH
+    )
+    refs = []
+    for number in range(1, 121):
+        a.set_quote(f"A{number}", Decimal(number))
+        # B has a symbol for part of the third slice only.
+        symbols = {"a": f"A{number}", "b": f"B{number}"} if number > 110 else {"a": f"A{number}"}
+        refs.append(ref(number, **symbols))
+        b.set_quote(f"B{number}", Decimal(1000 + number))
+
+    batch = await router.quotes(refs)
+
+    # The first slice's quotes are kept.
+    assert sorted(i for i, quote in batch.quotes.items() if quote.source == A) == list(range(1, 51))
+    # A was not asked for the third slice; what B has a symbol for went to B.
+    assert [len(symbols) for symbols in quote_calls(a)] == [50, 50]
+    assert quote_calls(b) == [tuple(f"B{number}" for number in range(111, 121))]
+    assert sorted(i for i, quote in batch.quotes.items() if quote.source == B) == list(
+        range(111, 121)
+    )
+    # The rest of the second and third slices carry the error A raised.
+    assert sorted(batch.failures) == list(range(51, 111))
+    assert all(error is down for error in batch.failures.values())
+    # A failure after the success.
+    assert health.get(A).last_success_at == START
+    assert health.get(A).last_failure_at == START
+    assert health.get(A).consecutive_failures == 1
+    assert health.get(A).last_error == "ProviderUnavailable"
 
 
 # --- which providers can be asked at all ---------------------------------------------
@@ -1121,7 +1371,7 @@ async def test_describe_by_one_provider_asks_only_that_one(
         await router.describe("ZZZT", UNREGISTERED)
     limiter.refused(B)
     b.calls.clear()
-    with pytest.raises(ProviderUnavailable, match="no provider"):
+    with pytest.raises(LocallyThrottled):
         await router.describe("ZZZT", B)
     assert a.calls == [] and b.calls == []
 
@@ -1183,3 +1433,97 @@ def test_provider_error_is_the_root_of_what_the_router_handles() -> None:
     # The router's promise is about ``ProviderError``; these must stay inside it.
     for error in (RateLimited, LocallyThrottled, AuthError, SymbolNotSupported):
         assert issubclass(error, ProviderError)
+
+
+# --- nobody could be asked, and why --------------------------------------------------
+
+
+async def test_every_walk_says_held_back_when_blocks_alone_kept_it_from_asking(
+    router: ProviderRouter,
+    a: FakeProvider,
+    b: FakeProvider,
+    health: HealthBoard,
+    limiter: RateLimiter,
+) -> None:
+    limiter.refused(A)
+    limiter.refused(B)
+    one = ref(1, a="A1", b="B1")
+    on = date(2026, 2, 27)
+
+    with pytest.raises(LocallyThrottled):
+        await router.describe("ZZZT")
+    with pytest.raises(LocallyThrottled):
+        await router.search("zzz")
+    with pytest.raises(LocallyThrottled):
+        await router.history(one, "1d", START, START)
+    with pytest.raises(LocallyThrottled):
+        await router.splits(one)
+    with pytest.raises(LocallyThrottled):
+        await router.dividends(one)
+    with pytest.raises(LocallyThrottled):
+        await router.fx_historical("GBP", "USD", on)
+
+    assert a.calls == [] and b.calls == []
+    assert health.snapshot() == {}
+    assert limiter.blocked_until(A) == limiter.blocked_until(B) == START + INITIAL
+
+
+async def test_fx_live_with_every_provider_blocked_finds_nothing_and_raises_nothing(
+    router: ProviderRouter, a: FakeProvider, b: FakeProvider, limiter: RateLimiter
+) -> None:
+    limiter.refused(A)
+    limiter.refused(B)
+
+    assert await router.fx_live("GBP", ["USD"]) == {}
+    assert a.calls == [] and b.calls == []
+
+
+async def test_search_with_one_provider_blocked_and_one_finding_nothing_is_empty(
+    router: ProviderRouter, limiter: RateLimiter
+) -> None:
+    limiter.refused(A)
+
+    assert await router.search("zzz") == []
+
+
+async def test_no_provider_in_use_stays_no_provider_for_every_walk(
+    registry: Registry, limiter: RateLimiter, health: HealthBoard
+) -> None:
+    router = ProviderRouter({}, registry, chains(A, B), limiter, health, batch_size=BATCH)
+    # A block on a provider that is not in use changes nothing.
+    limiter.refused(A)
+    one = ref(1, a="A1")
+
+    for walk in (
+        router.describe("ZZZT"),
+        router.search("zzz"),
+        router.history(one, "1d", START, START),
+        router.splits(one),
+        router.dividends(one),
+        router.fx_historical("GBP", "USD", date(2026, 2, 27)),
+    ):
+        with pytest.raises(ProviderUnavailable, match="no provider"):
+            await walk
+    assert isinstance((await router.quotes([one])).failures[1], ProviderUnavailable)
+
+
+async def test_history_splits_and_dividends_of_a_ref_nobody_has_a_symbol_for(
+    router: ProviderRouter, a: FakeProvider, b: FakeProvider, limiter: RateLimiter
+) -> None:
+    # C is in use, but in no chain: as for quotes, a symbol for it alone is no use.
+    for one in (ref(1), ref(2, c="C2")):
+        with pytest.raises(SymbolNotSupported):
+            await router.history(one, "1d", START, START)
+        with pytest.raises(SymbolNotSupported):
+            await router.history(one, "5m", START, START)
+        with pytest.raises(SymbolNotSupported):
+            await router.splits(one)
+        with pytest.raises(SymbolNotSupported):
+            await router.dividends(one)
+    assert a.calls == [] and b.calls == []
+
+    # It is about the ref, whatever state the providers are in.
+    limiter.refused(A)
+    limiter.refused(B)
+    with pytest.raises(SymbolNotSupported):
+        await router.splits(ref(1))

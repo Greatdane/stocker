@@ -13,7 +13,7 @@ import logging
 from collections import deque
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from itertools import batched
 from types import MappingProxyType
 from typing import Any
@@ -81,6 +81,10 @@ class _Config:
 
 def _no_provider() -> ProviderUnavailable:
     return ProviderUnavailable("no provider")
+
+
+def _no_symbol(ref: InstrumentRef) -> SymbolNotSupported:
+    return SymbolNotSupported(f"no provider in use has a symbol for instrument {ref.instrument_id}")
 
 
 class ProviderRouter:
@@ -183,9 +187,17 @@ class ProviderRouter:
         probed = config.probed.get(provider_id)
         return probed is None or capability in probed
 
-    def _blocked(self, provider_id: str) -> bool:
-        """Whether the provider is being left alone after a refusal. The limiter owns the clock."""
-        return self._limiter.blocked_until(provider_id) is not None
+    def _held_back(self, provider_id: str) -> LocallyThrottled | None:
+        """Why the provider is not asked now, if it is being left alone after a refusal.
+
+        The limiter owns the clock: it says whether a block is still running. The error
+        is what a request would get from the provider's own throttle, were it sent. It is
+        never reported to the limiter or the board, since nobody was asked anything.
+        """
+        until = self._limiter.blocked_until(provider_id)
+        if until is None:
+            return None
+        return LocallyThrottled(f"{provider_id} is not asked again until {until.isoformat()}")
 
     # --- one request to one provider -------------------------------------------------
 
@@ -201,23 +213,33 @@ class ProviderRouter:
         method = getattr(config.providers[provider_id], METHOD_FOR[capability])
         try:
             return await method(*args)
-        except _ABOUT_THE_REQUEST:
-            raise
-        except LocallyThrottled:
-            # The limiter held the request back: nothing was sent, so nobody refused.
-            logger.debug("%s: %s held back by the rate limit", provider_id, capability)
-            raise
-        except RateLimited as error:
-            # ``retry_after`` goes as the provider gave it: the limiter decides its worth.
-            blocked_until = self._limiter.refused(provider_id, error.retry_after)
-            self._health.failure(provider_id, error, blocked_until)
-            logger.debug("%s refused %s for asking too often", provider_id, capability)
-            raise
         except ProviderError as error:
-            self._health.failure(provider_id, error)
-            # The class only: a message may hold what must not be logged.
-            logger.debug("%s failed %s: %s", provider_id, capability, type(error).__name__)
+            retry_after = error.retry_after if isinstance(error, RateLimited) else None
+            self._failed(provider_id, capability, error, retry_after)
             raise
+
+    def _failed(
+        self,
+        provider_id: str,
+        capability: Capability,
+        error: ProviderError,
+        retry_after: timedelta | None,
+    ) -> None:
+        """Report one failure of a provider to the limiter and the board, where it is one.
+
+        An error about the request, and a request the limiter held back, are held
+        against nobody. ``retry_after`` goes to the limiter as the provider gave it:
+        the limiter decides what it is worth.
+        """
+        # The class only: a message may hold what must not be logged.
+        logger.debug("%s failed %s: %s", provider_id, capability, type(error).__name__)
+        if isinstance(error, (*_ABOUT_THE_REQUEST, LocallyThrottled)):
+            return
+        if isinstance(error, RateLimited):
+            blocked_until = self._limiter.refused(provider_id, retry_after)
+            self._health.failure(provider_id, error, blocked_until)
+        else:
+            self._health.failure(provider_id, error)
 
     def _answered(self, provider_id: str) -> None:
         self._limiter.succeeded(provider_id)
@@ -243,29 +265,39 @@ class ProviderRouter:
     ) -> tuple[str, Any]:
         """The first answer from ``candidates``, each a provider and what to call it with.
 
-        Returns the provider's id with its answer. Raises the first error met, or
-        ``ProviderUnavailable`` if no provider was asked.
+        Returns the provider's id with its answer. Raises the first error met. If none
+        was met because every candidate is being left alone after a refusal, raises
+        ``LocallyThrottled``; if there was no candidate at all, ``ProviderUnavailable``.
         """
         first_error: ProviderError | None = None
+        held_back: LocallyThrottled | None = None
         for provider_id, args in candidates:
-            if self._blocked(provider_id):
+            blocked = self._held_back(provider_id)
+            if blocked is not None:
+                held_back = held_back or blocked
                 continue
             try:
                 return provider_id, await self._ask(config, provider_id, capability, *args)
             except ProviderError as error:
                 if first_error is None:
                     first_error = error
-        raise first_error if first_error is not None else _no_provider()
+        raise first_error or held_back or _no_provider()
 
-    def _for_ref(
+    async def _first_for_ref(
         self, config: _Config, capability: Capability, ref: InstrumentRef, *args: object
-    ) -> list[tuple[str, tuple[object, ...]]]:
-        """The ref's chain, each provider with its own symbol for the ref ahead of ``args``."""
-        return [
-            (provider_id, (ref.symbols[provider_id], *args))
-            for provider_id in self._usable(config, capability, mic=ref.mic, kind=ref.kind)
-            if ref.symbols.get(provider_id)
-        ]
+    ) -> Any:
+        """The first answer down the ref's chain, each provider called with its own symbol
+        for the ref ahead of ``args``.
+
+        Raises as ``_first`` does, and ``SymbolNotSupported`` if providers are in use
+        for this but none of them has a symbol for the ref.
+        """
+        usable = self._usable(config, capability, mic=ref.mic, kind=ref.kind)
+        candidates = [(p, (ref.symbols[p], *args)) for p in usable if ref.symbols.get(p)]
+        if usable and not candidates:
+            raise _no_symbol(ref)
+        _, answer = await self._first(config, capability, candidates)
+        return answer
 
     # --- quotes ----------------------------------------------------------------------
 
@@ -290,35 +322,53 @@ class ProviderRouter:
             if chain:
                 waiting[ref.instrument_id] = chain
             elif usable:
-                failures[ref.instrument_id] = SymbolNotSupported(
-                    f"no provider in use has a symbol for instrument {ref.instrument_id}"
-                )
+                failures[ref.instrument_id] = _no_symbol(ref)
             else:
                 failures[ref.instrument_id] = _no_provider()
 
-        # Providers not to ask (again) in this call: left alone after a refusal, or failed.
-        passed_over: set[str] = set()
+        # Providers not asked again in this call, each with the reason: it failed as a
+        # whole here, or the limiter is leaving it alone after an earlier refusal.
+        failed: dict[str, ProviderError] = {}
+        held_back: dict[str, LocallyThrottled] = {}
+        # For a ref passed from one blocked provider to the next: the first block met.
+        only_held_back: dict[int, LocallyThrottled] = {}
         while waiting:
             groups: dict[str, list[InstrumentRef]] = {}
             for instrument_id, chain in list(waiting.items()):
-                while chain and (chain[0] in passed_over or self._blocked(chain[0])):
-                    passed_over.add(chain.popleft())
+                while chain:
+                    head = chain[0]
+                    if head in failed:
+                        # The failure that kept this ref from being asked is its failure too.
+                        first_errors.setdefault(instrument_id, failed[head])
+                    else:
+                        blocked = held_back.get(head) or self._held_back(head)
+                        if blocked is None:
+                            break
+                        held_back[head] = blocked
+                        only_held_back.setdefault(instrument_id, blocked)
+                    chain.popleft()
                 if chain:
                     groups.setdefault(chain[0], []).append(wanted[instrument_id])
                 else:
                     del waiting[instrument_id]
-                    failures[instrument_id] = first_errors.get(instrument_id, _no_provider())
+                    # A provider that was asked, or failed, left an error. With none,
+                    # every provider of the chain was one the limiter is holding back.
+                    failures[instrument_id] = (
+                        first_errors.get(instrument_id) or only_held_back[instrument_id]
+                    )
             for provider_id, group in groups.items():
                 for some in batched(group, self._batch_size):
-                    if provider_id in passed_over:
+                    if provider_id in failed:
                         # An earlier slice failed. These are regrouped on the next round.
                         continue
                     try:
-                        answers = await self._quote_slice(config, provider_id, some)
+                        answers, failure = await self._quote_slice(config, provider_id, some)
                     except ProviderError as error:
-                        if not isinstance(error, SymbolNotSupported):
-                            passed_over.add(provider_id)
+                        # An unknown symbol is about this slice, not about the provider.
+                        failure = None if isinstance(error, SymbolNotSupported) else error
                         answers = dict.fromkeys((ref.instrument_id for ref in some), error)
+                    if failure is not None:
+                        failed[provider_id] = failure
                     for instrument_id, answer in answers.items():
                         if isinstance(answer, Quote):
                             quotes[instrument_id] = answer
@@ -330,12 +380,19 @@ class ProviderRouter:
 
     async def _quote_slice(
         self, config: _Config, provider_id: str, refs: tuple[InstrumentRef, ...]
-    ) -> dict[int, Quote | ProviderError]:
-        """One ``get_quotes`` call: what the provider said about each of ``refs``.
+    ) -> tuple[dict[int, Quote | ProviderError], ProviderError | None]:
+        """One ``get_quotes`` call: what the provider said about each of ``refs``, and
+        the error that stands for the provider's failure if the answer amounts to one.
 
-        Raises the ``ProviderError`` of a call that failed as a whole. A failure the
-        provider reported for one symbol is returned, and is held against nobody: only
-        an error the call raised blocks a provider or counts against its health.
+        Raises the ``ProviderError`` of a call that failed as a whole. Of what the call
+        returned:
+
+        * with at least one quote it is a success, and a failure beside the quotes is
+          about that symbol alone and is held against nobody;
+        * with no quote and an error about the request (an unknown symbol) among the
+          failures, the provider is neither praised nor blamed;
+        * with no quote and nothing but outage-class failures, the provider has failed,
+          once: that is how one that asks symbol by symbol reports being down or refused.
         """
         requests = [
             QuoteRequest(instrument_id=ref.instrument_id, symbol=ref.symbols[provider_id])
@@ -351,11 +408,15 @@ class ProviderRouter:
                 answers[request.instrument_id] = batch.failures.get(
                     request.instrument_id
                 ) or ProviderUnavailable(f"{provider_id} gave no answer for {request.symbol}")
-        # An answer in which every symbol failed for a reason of the provider's own is
-        # how a provider that asks symbol by symbol reports being down. It is no success.
-        if any(isinstance(answer, (Quote, *_ABOUT_THE_REQUEST)) for answer in answers.values()):
+        errors = [answer for answer in answers.values() if not isinstance(answer, Quote)]
+        if len(errors) < len(answers):
             self._answered(provider_id)
-        return answers
+            return answers, None
+        if any(isinstance(error, _ABOUT_THE_REQUEST) for error in errors):
+            return answers, None
+        failure, retry_after = _one_failure(errors)
+        self._failed(provider_id, "quote", failure, retry_after)
+        return answers, failure
 
     # --- everything else -------------------------------------------------------------
 
@@ -363,8 +424,9 @@ class ProviderRouter:
         """What ``symbol`` is, with ``source`` naming the provider that said so.
 
         With a ``provider_id``, only that provider is asked, whether or not the chain
-        names it. Raises the first error met, or ``ProviderUnavailable`` if no provider
-        could be asked.
+        names it. Raises the first error met; ``LocallyThrottled`` if nobody was asked
+        because each is being left alone after a refusal; ``ProviderUnavailable`` if no
+        provider is in use for this.
         """
         config = self._config
         if provider_id is None:
@@ -378,14 +440,17 @@ class ProviderRouter:
     async def search(self, query: str, limit: int = 10) -> list[SearchHit]:
         """The first answer down the chain that found anything. Providers are not merged.
 
-        Empty if a provider answered and none found anything. Raises the first error
-        met, or ``ProviderUnavailable``, if no provider answered at all.
+        Empty if a provider answered and none found anything. If none answered at all,
+        raises as ``describe`` does.
         """
         config = self._config
         first_error: ProviderError | None = None
+        held_back: LocallyThrottled | None = None
         answered = False
         for provider_id in self._usable(config, "search"):
-            if self._blocked(provider_id):
+            blocked = self._held_back(provider_id)
+            if blocked is not None:
+                held_back = held_back or blocked
                 continue
             try:
                 hits: list[SearchHit] = await self._ask(config, provider_id, "search", query, limit)
@@ -398,32 +463,30 @@ class ProviderRouter:
             answered = True
         if answered:
             return []
-        raise first_error if first_error is not None else _no_provider()
+        raise first_error or held_back or _no_provider()
 
     async def history(
         self, ref: InstrumentRef, interval: Interval, start: datetime, end: datetime
     ) -> BarSeries:
-        """The bars of ``ref`` from ``start`` to ``end``. Raises as ``describe`` does."""
-        config = self._config
+        """The bars of ``ref`` from ``start`` to ``end``.
+
+        Raises as ``describe`` does, and ``SymbolNotSupported`` if no provider in use
+        for this has a symbol for ``ref``.
+        """
         capability: Capability = "history_daily" if interval == "1d" else "history_intraday"
-        candidates = self._for_ref(config, capability, ref, interval, start, end)
-        _, answer = await self._first(config, capability, candidates)
-        series: BarSeries = answer
+        series: BarSeries = await self._first_for_ref(
+            self._config, capability, ref, interval, start, end
+        )
         return series
 
     async def splits(self, ref: InstrumentRef, since: date | None = None) -> list[Split]:
-        """The splits of ``ref`` from ``since`` on. Raises as ``describe`` does."""
-        config = self._config
-        _, answer = await self._first(config, "splits", self._for_ref(config, "splits", ref, since))
-        splits: list[Split] = answer
+        """The splits of ``ref`` from ``since`` on. Raises as ``history`` does."""
+        splits: list[Split] = await self._first_for_ref(self._config, "splits", ref, since)
         return splits
 
     async def dividends(self, ref: InstrumentRef, since: date | None = None) -> list[Dividend]:
-        """The dividends of ``ref`` from ``since`` on. Raises as ``describe`` does."""
-        config = self._config
-        candidates = self._for_ref(config, "dividends", ref, since)
-        _, answer = await self._first(config, "dividends", candidates)
-        dividends: list[Dividend] = answer
+        """The dividends of ``ref`` from ``since`` on. Raises as ``history`` does."""
+        dividends: list[Dividend] = await self._first_for_ref(self._config, "dividends", ref, since)
         return dividends
 
     async def fx_live(self, base: str, quotes: list[str]) -> dict[str, FxRate]:
@@ -438,7 +501,7 @@ class ProviderRouter:
         for provider_id in self._usable(config, "fx_live"):
             if not missing:
                 break
-            if self._blocked(provider_id):
+            if self._held_back(provider_id) is not None:
                 continue
             try:
                 rates: list[FxRate] = await self._ask(config, provider_id, "fx_live", base, missing)
@@ -473,3 +536,25 @@ def _distinct(refs: Iterable[InstrumentRef]) -> dict[int, InstrumentRef]:
                 f"instrument id {ref.instrument_id} was given for two different instruments"
             )
     return distinct
+
+
+def _one_failure(errors: list[ProviderError]) -> tuple[ProviderError, timedelta | None]:
+    """The one error that stands for an answer in which every symbol failed with ``errors``,
+    and how long the provider said to stay away, if it is a refusal.
+
+    A refusal by the provider outranks the rest, and the longest ``retry_after`` among
+    the refusals is the one to respect. Next comes any other failure of the provider.
+    Only when every request was held back by the limiter is that the error.
+    """
+    refusals = [
+        error
+        for error in errors
+        if isinstance(error, RateLimited) and not isinstance(error, LocallyThrottled)
+    ]
+    if refusals:
+        waits = [error.retry_after for error in refusals if error.retry_after is not None]
+        longest = max(waits, default=None)
+        named = next((error for error in refusals if error.retry_after == longest), refusals[0])
+        return named, longest
+    sent = [error for error in errors if not isinstance(error, LocallyThrottled)]
+    return (sent or errors)[0], None
