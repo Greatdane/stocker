@@ -1,15 +1,23 @@
+import dataclasses
 import logging
+import sys
+import types
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from typing import Any
 
 import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import inspect, select, text
+from sqlalchemy.orm import Session
 
 from stocker.config import Settings
-from stocker.db.models import Alert, Instrument, InstrumentSymbol, User
+from stocker.datalayer import build_data_layer
+from stocker.db.models import Alert, Instrument, InstrumentSymbol, QuoteCache, User
 from stocker.db.session import make_engine, run_migrations
 from stocker.main import create_app
+from stocker.providers.fake import FakeProvider, fake_spec
 
 
 async def test_startup_migrates_and_creates_the_local_user(
@@ -163,3 +171,75 @@ async def test_with_the_real_providers_the_pages_and_the_api_answer(settings: Se
         ) as client:
             assert (await client.get("/api/v1/notifications")).json() == []
             assert (await client.get("/alerts")).status_code == 200
+
+
+async def test_quotes_kept_too_long_are_deleted_at_start_without_the_scheduler(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    # A made-up source whose terms let its quotes be kept for a day at most.
+    module = types.ModuleType("made_up_short_module")
+    module.SPEC = dataclasses.replace(  # type: ignore[attr-defined]
+        fake_spec(FakeProvider()), id="made_up_short", storage="cache_24h"
+    )
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+
+    def build(settings: Settings, clock: Any, session_factory: Any) -> Any:
+        return build_data_layer(settings, clock, session_factory, modules=[module.__name__])
+
+    monkeypatch.setattr("stocker.main.build_data_layer", build)
+    settings = settings.model_copy(update={"provider": "yfinance"})
+    assert settings.scheduler_enabled is False
+    now = datetime.now(UTC)
+    engine = make_engine(settings)
+    try:
+        run_migrations(engine)
+        with Session(engine) as session, session.begin():
+            for instrument_id, age in ((1, timedelta(hours=25)), (2, timedelta(hours=23))):
+                session.add(
+                    Instrument(
+                        id=instrument_id,
+                        kind="crypto",
+                        ticker=f"ZZZ{instrument_id}-EUR",
+                        name="Made-up Coin",
+                        quote_currency="EUR",
+                        quote_unit_scale=1,
+                        created_at=now,
+                    )
+                )
+                session.flush()
+                session.add(
+                    QuoteCache(
+                        instrument_id=instrument_id,
+                        price=Decimal("25000"),
+                        currency="EUR",
+                        as_of=now - age,
+                        provider="made_up_short",
+                        fetched_at=now - age,
+                    )
+                )
+    finally:
+        engine.dispose()
+
+    app = create_app(settings)
+    with caplog.at_level(logging.INFO, logger="stocker.main"):
+        async with app.router.lifespan_context(app):
+            assert app.state.scheduler is None
+            with app.state.session_factory() as session:
+                assert session.scalars(select(QuoteCache.instrument_id)).all() == [2]
+    assert [r.getMessage() for r in caplog.records] == [
+        "Stored quotes: 1 deleted, kept as long as their source allows"
+    ]
+
+
+async def test_a_purge_that_fails_does_not_stop_the_start(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    async def purge_expired(self: object) -> int:
+        raise OSError("disk says madeupmadeup5678")
+
+    monkeypatch.setattr("stocker.services.quotes.QuoteService.purge_expired", purge_expired)
+    app = create_app(settings)
+    async with app.router.lifespan_context(app):
+        assert app.state.data is not None
+    (warning,) = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert "OSError" in warning and "madeupmadeup5678" not in warning

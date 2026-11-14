@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from stocker.clock import Clock
 from stocker.config import Settings
 from stocker.db.models import Alert, Instrument
-from stocker.domain.errors import SymbolNotSupported
+from stocker.domain.errors import ProviderError, RateLimited, SymbolNotSupported
 from stocker.domain.types import QuoteBatch
 from stocker.providers.base import Notifier
 from stocker.providers.router import InstrumentRef
@@ -140,6 +140,15 @@ async def _fire(
     return True
 
 
+def _cause(error: ProviderError) -> str:
+    """What the log calls the reason a price was not to be had.
+
+    A refusal, and being left alone because of one, are one cause under one name: a
+    back-off is the same failure from its first refusal to its end, not a new one each run.
+    """
+    return RateLimited.__name__ if isinstance(error, RateLimited) else type(error).__name__
+
+
 def _names(items: Collection[str]) -> str:
     return ", ".join(items)
 
@@ -211,7 +220,7 @@ async def check_alerts_once(
     if asked:
         current.add(prices_subject)
         if outage:
-            classes = sorted({type(error).__name__ for error in batch.failures.values()})
+            classes = sorted({_cause(error) for error in batch.failures.values()})
             failure_log.failing(
                 prices_subject,
                 f"none to be had ({_names(classes)}), asked for {_names(symbols.values())}",
@@ -227,7 +236,7 @@ async def check_alerts_once(
             continue
         error = batch.failures.get(instrument_id)
         if error is not None:
-            failure_log.failing(subject, f"not available ({type(error).__name__})")
+            failure_log.failing(subject, f"not available ({_cause(error)})")
         elif instrument_id in batch.quotes:
             failure_log.working(subject)
         else:

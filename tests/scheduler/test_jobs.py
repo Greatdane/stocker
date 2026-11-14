@@ -1158,3 +1158,47 @@ async def test_no_provider_in_use_at_all_is_said_of_each_alert(
     assert warning == (
         f"Alert {alert_id}: not checked, no provider in use has a symbol for its stock"
     )
+
+
+async def test_a_whole_back_off_is_one_warning_and_one_recovery(
+    session_factory: sessionmaker[Session],
+    fake_provider: RecordingProvider,
+    quotes: QuoteService,
+    settings: Settings,
+    clock: FixedClock,
+    phone: FakeNotifier,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    add_alert(session_factory, add_instrument(session_factory, "GOOD"), "500")
+    add_alert(session_factory, add_instrument(session_factory, "ELSE"), "500")
+    fake_provider.set_quote("GOOD", Decimal("10"), "EUR")
+    fake_provider.set_quote("ELSE", Decimal("10"), "EUR")
+    failure_log = FailureLog()
+    step = timedelta(seconds=settings.backoff_initial_seconds // 3)
+
+    async def check() -> CheckResult:
+        result = await check_alerts_once(
+            session_factory, quotes, settings, clock, [phone], failure_log=failure_log
+        )
+        clock.moment += step
+        return result
+
+    with caplog.at_level(logging.INFO):
+        fake_provider.fail_all(RateLimited("fake"))
+        # The refusal, two runs while the provider is left alone, the refusal when the
+        # block ends, and the runs of the longer block that follows.
+        for _ in range(8):
+            assert await check() == CheckResult(checked=0, fired=0, failures=2)
+        assert len(fake_provider.calls) == 2  # asked again once, and refused again
+
+        (warning,) = messages(caplog, logging.WARNING)
+        assert warning.startswith("Prices from Fake: none to be had (RateLimited)")
+        assert messages(caplog, logging.INFO) == []
+
+        fake_provider.fail_all(None)
+        clock.moment += timedelta(seconds=settings.backoff_max_seconds)
+        assert await check() == CheckResult(checked=2, fired=0, failures=0)
+        assert await check() == CheckResult(checked=2, fired=0, failures=0)
+
+    assert len(messages(caplog, logging.WARNING)) == 1
+    assert messages(caplog, logging.INFO) == ["Prices from Fake: working again"]

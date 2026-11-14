@@ -9,7 +9,7 @@ from fastapi.staticfiles import StaticFiles
 
 from stocker.clock import SystemClock
 from stocker.config import Settings
-from stocker.datalayer import build_data_layer
+from stocker.datalayer import DataLayer, build_data_layer
 from stocker.db.session import ensure_local_user, make_engine, make_session_factory, run_migrations
 from stocker.i18n import make_jinja_env
 from stocker.scheduler.runner import AlreadyRunning, start_scheduler, stop_scheduler
@@ -42,6 +42,18 @@ def stocker_logging() -> Iterator[None]:
         log.setLevel(level_before)
 
 
+async def _purge_quotes(data: DataLayer) -> None:
+    """Delete the stored quotes that may not be kept any longer. Never stops the start."""
+    try:
+        deleted = await data.quotes.purge_expired()
+    except Exception as error:
+        # Only the class: a database error's text repeats the statement it could not run.
+        logger.warning("Stored quotes could not be looked through (%s)", type(error).__name__)
+        return
+    if deleted:
+        logger.info("Stored quotes: %d deleted, kept as long as their source allows", deleted)
+
+
 def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or Settings()
 
@@ -67,6 +79,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     # The fake provider when that is what runs, for a test or a
                     # demonstration to load with prices; otherwise the router.
                     app.state.provider = data.router if data.fake is None else data.fake
+                    # Whether or not this instance runs the scheduler: the pages store
+                    # quotes too, and some may be kept for a day at most.
+                    await _purge_quotes(data)
                     if settings.scheduler_enabled:
                         try:
                             start_scheduler(app.state, settings, data, clock)
