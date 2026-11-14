@@ -20,7 +20,10 @@ the seconds Yahoo sends.
 ``StubSearch`` answers ``yfinance.Search``: ``Search(query, ...).quotes`` is a
 list of dicts with ``symbol``, ``quoteType``, ``exchange``, ``exchDisp``,
 ``shortname`` and, for some, ``longname``. The request is made when the object
-is built, so that is where it raises.
+is built, so that is where it raises. ``Search(...).response`` is the whole body
+Yahoo sent, parsed. yfinance 1.8.0 does not raise for a body it cannot use: of
+one that is not JSON it keeps ``{}``, of one without ``quotes`` it keeps what
+came, and ``quotes`` is ``[]`` either way.
 """
 
 import threading
@@ -136,6 +139,11 @@ class StubSearch:
         self.error: Exception | None = None
         # Returned as ``quotes`` by every search, when set, whatever was asked.
         self.quotes: Any = _NOT_SET
+        # The whole body every search is answered with, when set, as yfinance keeps it:
+        # ``{}`` is what it keeps of a body that was not JSON.
+        self.body: Any = _NOT_SET
+        # A later yfinance whose search no longer keeps the body it was sent.
+        self.keeps_response = True
         # The query and the keyword arguments of each search, in order.
         self.calls: list[tuple[str, dict[str, Any]]] = []
         # How many searches had been made each time yfinance was told to forget its answers.
@@ -153,10 +161,15 @@ class StubSearch:
         self.calls.append((query, options))
         if self.error is not None:
             raise self.error
-        if self.quotes is not _NOT_SET:
-            return _Found(self.quotes)
-        # Yahoo sends no more than it was asked for.
-        return _Found(self.answers.get(query, [])[: options.get("max_results", 8)])
+        if self.body is not _NOT_SET:
+            body = self.body
+        elif self.quotes is not _NOT_SET:
+            body = {"count": 0, "quotes": self.quotes, "news": [], "lists": []}
+        else:
+            # Yahoo sends no more than it was asked for.
+            quotes = self.answers.get(query, [])[: options.get("max_results", 8)]
+            body = {"count": len(quotes), "quotes": quotes, "news": [], "lists": []}
+        return _Found(body) if self.keeps_response else _FoundWithoutResponse(body)
 
     def install(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(yfinance, "Search", self.search)
@@ -167,9 +180,16 @@ class StubSearch:
         self.forgotten_before.append(self.requests)
 
 
-class _Found:
-    def __init__(self, quotes: Any) -> None:
-        self.quotes = quotes
+class _FoundWithoutResponse:
+    def __init__(self, body: Any) -> None:
+        # As yfinance reads them out of the body: nothing, when there is no such part.
+        self.quotes = body.get("quotes", [])
+
+
+class _Found(_FoundWithoutResponse):
+    def __init__(self, body: Any) -> None:
+        super().__init__(body)
+        self.response = body
 
 
 class StubFastInfo:

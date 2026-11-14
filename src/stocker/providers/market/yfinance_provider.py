@@ -249,12 +249,29 @@ def _forget_fetched_answers() -> None:
         forget()
 
 
+class _NoSearchAnswer(Exception):
+    """Yahoo answered a search with something that is not an answer to it."""
+
+
+_NOT_KEPT: Any = object()
+
+
 def _fetch_search(query: str, limit: int) -> object:
-    """Read what Yahoo finds for ``query``, and nothing else it would send along. Blocking."""
+    """Read what Yahoo finds for ``query``, and nothing else it would send along. Blocking.
+
+    Raises ``_NoSearchAnswer`` if what Yahoo sent is not an answer to a search.
+    yfinance does not raise for that itself (it has an argument that reads as if it
+    would, which it ignores): of an error page it keeps an empty body, of an error in
+    JSON it keeps the error, and it reports that nothing was found. So the body it
+    kept is looked at here: an answer has ``quotes``, a list, also when nothing was
+    found. This reads only the one object just made and changes no setting of
+    yfinance, so searches on other threads do not touch each other. If a later
+    yfinance keeps no body, the two cannot be told apart and what it reports stands.
+    """
     import yfinance
 
     _forget_fetched_answers()
-    return yfinance.Search(
+    found = yfinance.Search(
         query,
         max_results=limit,
         news_count=0,
@@ -262,8 +279,13 @@ def _fetch_search(query: str, limit: int) -> object:
         include_cb=False,
         recommended=0,
         enable_fuzzy_query=False,
-        raise_errors=True,
-    ).quotes
+    )
+    body = getattr(found, "response", _NOT_KEPT)
+    if body is not _NOT_KEPT and not (
+        isinstance(body, Mapping) and isinstance(body.get("quotes"), list)
+    ):
+        raise _NoSearchAnswer("the answer has no list of results")
+    return found.quotes
 
 
 # How Yahoo marks a currency pair: GBPJPY=X, or JPY=X for a pair that starts with the dollar.
@@ -290,9 +312,10 @@ _CRYPTO_MARK = "-"
 
 def _base_asset(kind: InstrumentKind, symbol: str, info: Mapping[str, Any]) -> str | None:
     if kind == "crypto":
-        # Yahoo's own word for it when it gives one; else the symbol up to its last dash.
+        # Yahoo's own word for it when it gives one; else the symbol up to its last dash,
+        # in capitals, which is how Yahoo writes it whatever it was asked in.
         named = _text(info.get("fromCurrency"))
-        return named or symbol.rpartition(_CRYPTO_MARK)[0] or None
+        return named or symbol.rpartition(_CRYPTO_MARK)[0].upper() or None
     if kind == "fx":
         return _fx_base(symbol)
     return None
@@ -664,6 +687,10 @@ class YFinanceProvider:
     async def search(self, query: str, limit: int = 10) -> list[SearchHit]:
         """Up to ``limit`` things Yahoo finds for ``query`` that Stocker handles, in
         Yahoo's order, for one request. A blank query finds nothing and asks nothing.
+
+        Empty only when Yahoo answered and found nothing. Raises ``RateLimited`` if it
+        refuses and ``ProviderUnavailable`` if it cannot be reached or sends something
+        that is not an answer, so that another source can be asked.
         """
         from yfinance.exceptions import YFRateLimitError
 

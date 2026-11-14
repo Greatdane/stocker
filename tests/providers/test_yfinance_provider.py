@@ -14,6 +14,7 @@ and from ``Ticker.info`` only when that call is broken. A search is its own
 call (the ``search_stub`` fixture).
 """
 
+import json
 import logging
 import subprocess
 import sys
@@ -1647,6 +1648,9 @@ async def test_describe_crypto(provider: YFinanceProvider, yahoo: StubYahoo) -> 
         # Nothing before a dash, or no dash: nothing is guessed.
         ("-USD", {"quoteType": "CRYPTOCURRENCY"}, "USD", None),
         ("ZZZUSD", {"quoteType": "CRYPTOCURRENCY"}, "USD", None),
+        # Read from the symbol, the base is written in capitals, as Yahoo writes it.
+        ("zzz-usd", {"quoteType": "CRYPTOCURRENCY"}, "USD", "ZZZ"),
+        ("Zz-z-eur", {"quoteType": "CRYPTOCURRENCY"}, "EUR", "ZZ-Z"),
         ("GBPJPY=X", {"quoteType": "CURRENCY"}, "JPY", "GBP"),
         ("JPY=X", {"quoteType": "CURRENCY"}, "JPY", "USD"),
     ],
@@ -1954,7 +1958,6 @@ async def test_search_maps_yahoos_fields(
             "include_cb": False,
             "recommended": 0,
             "enable_fuzzy_query": False,
-            "raise_errors": True,
         },
     )
 
@@ -2133,6 +2136,112 @@ async def test_search_answer_that_is_no_list_is_unavailable(
 ) -> None:
     search_stub.quotes = quotes
     with pytest.raises(ProviderUnavailable):
+        await provider.search("made up")
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        # What yfinance keeps of a body that was not JSON: an error page, a block page.
+        {},
+        # JSON, but an error and not an answer to the search.
+        {"finance": {"result": None, "error": {"code": "Made-up", "description": "made up"}}},
+        {"count": 0, "news": [], "lists": []},
+        {"count": 0, "quotes": None},
+        {"count": 1, "quotes": {"symbol": "ZZZT", "quoteType": "EQUITY"}},
+        None,
+        [],
+    ],
+)
+async def test_search_answer_that_is_no_answer_is_unavailable_not_empty(
+    provider: YFinanceProvider,
+    search_stub: StubSearch,
+    caplog: pytest.LogCaptureFixture,
+    throttle_count: Callable[[], int],
+    body: Any,
+) -> None:
+    # yfinance raises for none of these: its ``quotes`` is just empty. "Yahoo found
+    # nothing" would send nobody to another source and tell nobody Yahoo is unwell.
+    caplog.set_level(logging.DEBUG, logger=LOGGER)
+    search_stub.body = body
+    with pytest.raises(ProviderUnavailable) as raised:
+        await provider.search("made up")
+    assert not isinstance(raised.value, RateLimited)
+    assert "Made-up" not in str(raised.value)
+    assert search_stub.requests == 1 and throttle_count() == 1
+    assert [r.levelno for r in caplog.records] == [logging.DEBUG]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"count": 0, "quotes": [], "news": [], "lists": []},
+        {"quotes": []},
+    ],
+)
+async def test_search_answer_that_is_whole_and_empty_is_empty(
+    provider: YFinanceProvider, search_stub: StubSearch, caplog: pytest.LogCaptureFixture, body: Any
+) -> None:
+    caplog.set_level(logging.DEBUG, logger=LOGGER)
+    search_stub.body = body
+    assert await provider.search("nothing by this name") == []
+    assert caplog.records == []
+
+
+class _Page:
+    """What yfinance's HTTP client hands back: here a page made up for the test."""
+
+    def __init__(self, text: str) -> None:
+        self.text = text
+        self.status_code = 200
+
+    def json(self) -> Any:
+        return json.loads(self.text)
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("<html><body>Made-up error page</body></html>", None),
+        ('{"finance": {"result": null, "error": {"code": "Made-up"}}}', None),
+        ('{"count": 0, "quotes": [], "news": []}', []),
+        ('{"count": 1, "quotes": [{"symbol": "ZZZT", "quoteType": "EQUITY"}]}', ["ZZZT"]),
+    ],
+)
+async def test_the_installed_search_keeps_a_body_the_way_the_provider_reads_it(
+    provider: YFinanceProvider, monkeypatch: pytest.MonkeyPatch, text: str, expected: Any
+) -> None:
+    # yfinance's own Search, with only its request replaced: if an upgrade changes what
+    # it keeps of a bad answer, this fails here and not in production.
+    from yfinance.data import YfData
+
+    def cache_get(_data: YfData, url: str, params: Any = None, timeout: int = 30) -> _Page:
+        return _Page(text)
+
+    monkeypatch.setattr(YfData, "cache_get", cache_get)
+    logging.getLogger("yfinance").addFilter(quiet := logging.Filter("nothing of yfinance's"))
+    try:
+        if expected is None:
+            with pytest.raises(ProviderUnavailable):
+                await provider.search("made up")
+        else:
+            assert [hit.symbol for hit in await provider.search("made up")] == expected
+    finally:
+        logging.getLogger("yfinance").removeFilter(quiet)
+
+
+async def test_search_still_answers_when_yfinance_no_longer_keeps_the_body(
+    provider: YFinanceProvider, search_stub: StubSearch
+) -> None:
+    # Then a body that was no answer cannot be told from one that found nothing.
+    search_stub.keeps_response = False
+    search_stub.answer("made up", [{"symbol": "ZZZT", "quoteType": "EQUITY"}])
+    assert [hit.symbol for hit in await provider.search("made up")] == ["ZZZT"]
+    assert await provider.search("nothing by this name") == []
+    search_stub.body = {}
+    assert await provider.search("made up") == []
+    search_stub.error = YFRateLimitError()
+    with pytest.raises(RateLimited):
         await provider.search("made up")
 
 
