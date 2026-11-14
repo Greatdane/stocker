@@ -19,6 +19,7 @@ What a case's provider must be able to answer, for the capabilities it declares:
 
 import math
 import re
+import weakref
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
@@ -27,6 +28,8 @@ from typing import Any
 
 import pytest
 from pydantic import BaseModel
+from yahoo_stubs import TRADED, Stub, StubYahoo
+from yfinance.exceptions import YFRateLimitError
 
 from stocker.domain.errors import ProviderUnavailable, RateLimited
 from stocker.domain.minor_units import is_currency
@@ -43,6 +46,7 @@ from stocker.domain.types import (
 )
 from stocker.providers.base import Provider
 from stocker.providers.fake import FakeProvider
+from stocker.providers.market.yfinance_provider import YFinanceProvider
 
 PRICE = Decimal("12.34")
 MINOR_PRICE = Decimal("74.2")
@@ -203,6 +207,68 @@ def _break_fake(provider: Provider) -> None:
     provider.fail_all(ProviderUnavailable("fake"))
 
 
+class _Clock:
+    def now(self) -> datetime:
+        return datetime(2026, 1, 12, 12, 0, tzinfo=UTC)
+
+
+# The stubs each Yahoo provider built here reads from, for ``refuse`` and ``break_``.
+_yahoo_stubs: weakref.WeakKeyDictionary[Provider, tuple[StubYahoo, Stub]] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _build_yfinance(monkeypatch: pytest.MonkeyPatch) -> Provider:
+    yahoo, ticker = StubYahoo(), Stub()
+    yahoo.install(monkeypatch)
+    ticker.install(monkeypatch)
+    yahoo.add(
+        "ZZZT",
+        regularMarketPrice=float(PRICE),
+        regularMarketPreviousClose=12.0,
+        regularMarketTime=TRADED,
+        currency="USD",
+        marketState="REGULAR",
+    )
+    yahoo.add(
+        "ZZZP.L",
+        regularMarketPrice=float(MINOR_PRICE),
+        regularMarketPreviousClose=73.0,
+        regularMarketTime=TRADED,
+        currency="GBp",
+        marketState="POST",
+        postMarketPrice=74.6,
+        postMarketTime=TRADED + 3600,
+    )
+    ticker.add_info(
+        "ZZZT", longName="Made-up Company", quoteType="EQUITY", currency="USD", exchange="NMS"
+    )
+    ticker.add_info(
+        "ZZZP.L", longName="Made-up Company", quoteType="EQUITY", currency="GBp", exchange="LSE"
+    )
+    provider = YFinanceProvider(_Clock(), batch_size=50)
+    _yahoo_stubs[provider] = (yahoo, ticker)
+    return provider
+
+
+def _refuse_yfinance(provider: Provider) -> None:
+    yahoo, ticker = _yahoo_stubs[provider]
+    yahoo.error = YFRateLimitError()
+    for symbol in ("ZZZT", "ZZZP.L"):
+        ticker.fail(symbol, YFRateLimitError())
+
+
+def _break_yfinance(provider: Provider) -> None:
+    # The batched call cannot connect, and nor can a description. The chart's prices are
+    # left answering: an outage must not be met by asking again symbol by symbol, and a
+    # provider that did so would come back with quotes here.
+    yahoo, ticker = _yahoo_stubs[provider]
+    yahoo.error = ConnectionError("no route to the made-up host")
+    for symbol in ("ZZZT", "ZZZP.L"):
+        ticker.fail_info(symbol, ConnectionError("no route to the made-up host"))
+        ticker.add(symbol, last_price=1.0, currency="USD")
+
+
 # Each provider task appends its case.
 CASES: list[ContractCase] = [
     ContractCase(
@@ -227,5 +293,16 @@ CASES: list[ContractCase] = [
         fx_pair=("GBP", "JPY"),
         refuse=_refuse_fake,
         break_=_break_fake,
+    ),
+    ContractCase(
+        name="yfinance",
+        build=_build_yfinance,
+        capabilities=frozenset({"quote", "describe"}),
+        symbol="ZZZT",
+        minor_symbol="ZZZP.L",
+        unknown_symbol="NOPE",
+        fx_pair=None,
+        refuse=_refuse_yfinance,
+        break_=_break_yfinance,
     ),
 ]

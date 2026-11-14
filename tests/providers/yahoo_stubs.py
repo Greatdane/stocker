@@ -1,0 +1,195 @@
+"""Stand-ins for the two ways the Yahoo provider reads yfinance.
+
+Nothing here touches the network and every value a test puts in is made up.
+
+``StubYahoo`` answers ``YfData.get_raw_json``, the call that prices many
+symbols in one request. Its answer has the shape of Yahoo's: ``{"quoteResponse":
+{"result": [...], "error": None}}``, one dict for each symbol it knows, and a
+symbol it does not know simply left out.
+
+``Stub`` answers ``yfinance.Ticker`` and has the shape of yfinance 1.x:
+``Ticker(symbol).fast_info.last_price`` fetches (and so can raise) when read,
+``Ticker(symbol).get_history_metadata()`` is the chart metadata that fetch
+left behind (``currency``, ``priceHint``, ``regularMarketTime`` and, usually,
+``regularMarketPrice``), and ``Ticker(symbol).info`` is a plain dict. An
+unknown symbol raises ``KeyError`` from ``fast_info`` and has an ``info`` with
+no ``quoteType``.
+"""
+
+import threading
+import time
+from typing import Any
+
+import pytest
+import yfinance
+from yfinance.data import YfData
+
+# When the made-up prices were traded: seconds since 1970, as Yahoo writes a time.
+TRADED = 1794578400
+CHART_TRADED = 1794574800
+
+_NOT_SET: Any = object()
+
+
+class StubYahoo:
+    """What the stubbed batched call answers, and a record of how it was used."""
+
+    def __init__(self) -> None:
+        self.results: dict[str, dict[str, Any]] = {}
+        # Raised by every call, when set.
+        self.error: Exception | None = None
+        # Returned whole by every call, when set, whatever was asked.
+        self.answer: Any = _NOT_SET
+        self.requests = 0
+        self.urls: list[str] = []
+        self.params: list[dict[str, Any]] = []
+
+    def add(self, symbol: str, **fields: Any) -> None:
+        """Make Yahoo know ``symbol``, with ``fields`` as its quote."""
+        self.results[symbol] = {"symbol": symbol, **fields}
+
+    def asked(self) -> list[list[str]]:
+        """The symbols of each request, in the order the requests were made."""
+        return [params["symbols"].split(",") for params in self.params]
+
+    def get_raw_json(self, url: str, params: Any = None, timeout: int = 30) -> Any:
+        self.requests += 1
+        self.urls.append(url)
+        self.params.append(dict(params))
+        if self.error is not None:
+            raise self.error
+        if self.answer is not _NOT_SET:
+            return self.answer
+        wanted = params["symbols"].split(",")
+        # Yahoo answers in capitals whatever it was asked in.
+        rows = [self.results.get(s) or self.results.get(s.upper()) for s in wanted]
+        found = [row for row in rows if row is not None]
+        return {"quoteResponse": {"result": found, "error": None}}
+
+    def install(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        def get_raw_json(_data: YfData, url: str, params: Any = None, timeout: int = 30) -> Any:
+            return self.get_raw_json(url, params, timeout)
+
+        monkeypatch.setattr(YfData, "get_raw_json", get_raw_json)
+
+
+class StubFastInfo:
+    def __init__(self, stub: "Stub", symbol: str) -> None:
+        self._stub = stub
+        self._symbol = symbol
+
+    def _read(self, field: str) -> Any:
+        with self._stub.fetching():
+            error = self._stub.errors.get(self._symbol)
+            if error is not None:
+                raise error
+            if self._symbol not in self._stub.fast:
+                raise KeyError(field)
+            return self._stub.fast[self._symbol][field]
+
+    @property
+    def last_price(self) -> Any:
+        return self._read("last_price")
+
+    @property
+    def previous_close(self) -> Any:
+        # A second download in the real library.
+        raise AssertionError("the previous close must not be fetched")
+
+
+class StubTicker:
+    def __init__(self, stub: "Stub", symbol: str) -> None:
+        self._stub = stub
+        self._symbol = symbol
+
+    @property
+    def fast_info(self) -> StubFastInfo:
+        return StubFastInfo(self._stub, self._symbol)
+
+    def get_history_metadata(self) -> dict[str, Any]:
+        self._stub.metadata_reads.append(self._symbol)
+        return self._stub.metadata.get(self._symbol, {})
+
+    @property
+    def info(self) -> dict[str, Any]:
+        error = self._stub.info_errors.get(self._symbol) or self._stub.errors.get(self._symbol)
+        if error is not None:
+            raise error
+        return self._stub.infos.get(self._symbol, {"trailingPegRatio": None})
+
+
+class Stub:
+    """What the stubbed ``yfinance.Ticker`` answers, and a record of how it was used."""
+
+    def __init__(self) -> None:
+        self.fast: dict[str, dict[str, Any]] = {}
+        self.metadata: dict[str, dict[str, Any]] = {}
+        self.metadata_reads: list[str] = []
+        self.infos: dict[str, dict[str, Any]] = {}
+        self.errors: dict[str, Exception] = {}
+        self.info_errors: dict[str, Exception] = {}
+        self.fetch_seconds = 0.0
+        self.most_in_flight = 0
+        self._in_flight = 0
+        self._lock = threading.Lock()
+
+    def add(
+        self,
+        symbol: str,
+        *,
+        last_price: Any,
+        currency: Any,
+        price_hint: Any = 2,
+        market_price: Any = None,
+        market_time: Any = CHART_TRADED,
+    ) -> None:
+        """Make ``symbol`` quote at ``last_price``.
+
+        ``market_price`` is the metadata's ``regularMarketPrice``; when it is
+        None the metadata has none, and the provider is left with ``last_price``.
+        ``market_time`` is its ``regularMarketTime``.
+        """
+        self.fast[symbol] = {"last_price": last_price}
+        metadata = {
+            "currency": currency,
+            "priceHint": price_hint,
+            "regularMarketTime": market_time,
+        }
+        if market_price is not None:
+            metadata["regularMarketPrice"] = market_price
+        self.metadata[symbol] = {k: v for k, v in metadata.items() if v is not None}
+
+    def add_info(self, symbol: str, **info: Any) -> None:
+        self.infos[symbol] = info
+
+    def fail(self, symbol: str, error: Exception) -> None:
+        """Make everything asked about ``symbol`` raise ``error``."""
+        self.errors[symbol] = error
+
+    def fail_info(self, symbol: str, error: Exception) -> None:
+        """Make only the description of ``symbol`` raise ``error``; its price still answers."""
+        self.info_errors[symbol] = error
+
+    def ticker(self, symbol: str) -> StubTicker:
+        return StubTicker(self, symbol)
+
+    def install(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(yfinance, "Ticker", self.ticker)
+
+    def fetching(self) -> "_Fetch":
+        return _Fetch(self)
+
+
+class _Fetch:
+    def __init__(self, stub: Stub) -> None:
+        self._stub = stub
+
+    def __enter__(self) -> None:
+        with self._stub._lock:
+            self._stub._in_flight += 1
+            self._stub.most_in_flight = max(self._stub.most_in_flight, self._stub._in_flight)
+        time.sleep(self._stub.fetch_seconds)
+
+    def __exit__(self, *exc: object) -> None:
+        with self._stub._lock:
+            self._stub._in_flight -= 1

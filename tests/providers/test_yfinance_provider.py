@@ -1,31 +1,30 @@
-"""The Yahoo provider, with ``yfinance.Ticker`` replaced by a stub.
+"""The Yahoo provider, with yfinance replaced by the stubs in ``yahoo_stubs``.
 
-Nothing here touches the network and every value is made up. The stub has the
-shape of yfinance 1.x: ``Ticker(symbol).fast_info.last_price`` fetches (and so
-can raise) when read, ``Ticker(symbol).get_history_metadata()`` is the chart
-metadata that fetch left behind (``currency``, ``priceHint`` and, usually,
-``regularMarketPrice``), and ``Ticker(symbol).info`` is a plain dict. An
-unknown symbol raises ``KeyError`` from ``fast_info`` and has an ``info`` with
-no ``quoteType``.
+Nothing here touches the network and every value is made up.
 
-Prices written with many digits, such as ``74.19999694824219``, are what a
-float32 (here 74.2) becomes when widened to a double: Yahoo's chart prices
-arrive like that.
+Quotes have two paths. The batched one (the ``yahoo`` fixture) prices many
+symbols in one request, and every number in its answer is exact. The chart one
+(the ``stub`` fixture, reached only when the batched call is broken: the
+``chart`` fixture breaks it) asks symbol by symbol, and its prices written with
+many digits, such as ``74.19999694824219``, are what a float32 (here 74.2)
+becomes when widened to a double.
 """
 
+import logging
 import subprocess
 import sys
-import threading
-import time
+from collections.abc import Callable
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
 
 import curl_cffi.requests.exceptions as curl_errors
+import pandas as pd
 import pytest
-import yfinance
+from yahoo_stubs import CHART_TRADED, TRADED, Stub, StubYahoo
 from yfinance.exceptions import YFRateLimitError
 
+from stocker.config import Settings
 from stocker.domain.types import QuoteRequest
 from stocker.providers.base import (
     MarketDataProvider,
@@ -34,9 +33,16 @@ from stocker.providers.base import (
     SymbolNotSupported,
 )
 from stocker.providers.fake import FakeProvider
-from stocker.providers.market.yfinance_provider import YFinanceProvider
+from stocker.providers.market import yfinance_provider
+from stocker.providers.market.yfinance_provider import SPEC, YFinanceProvider
+from stocker.providers.ratelimit import LocallyThrottled
+from stocker.providers.registry import ProviderContext
 
 NOON = datetime(2026, 3, 4, 12, 0, tzinfo=UTC)
+TRADED_AT = datetime.fromtimestamp(TRADED, UTC)
+CHART_TRADED_AT = datetime.fromtimestamp(CHART_TRADED, UTC)
+BATCH_SIZE = 50
+LOGGER = "stocker.providers.market.yfinance_provider"
 
 
 class FixedClock:
@@ -44,154 +50,81 @@ class FixedClock:
         return NOON
 
 
-class StubFastInfo:
-    def __init__(self, stub: "Stub", symbol: str) -> None:
-        self._stub = stub
-        self._symbol = symbol
-
-    def _read(self, field: str) -> Any:
-        with self._stub.fetching():
-            error = self._stub.errors.get(self._symbol)
-            if error is not None:
-                raise error
-            if self._symbol not in self._stub.fast:
-                raise KeyError(field)
-            return self._stub.fast[self._symbol][field]
-
-    @property
-    def last_price(self) -> Any:
-        return self._read("last_price")
-
-    @property
-    def previous_close(self) -> Any:
-        # A second download in the real library, for a value nothing uses yet.
-        raise AssertionError("the previous close must not be fetched")
-
-
-class StubTicker:
-    def __init__(self, stub: "Stub", symbol: str) -> None:
-        self._stub = stub
-        self._symbol = symbol
-
-    @property
-    def fast_info(self) -> StubFastInfo:
-        return StubFastInfo(self._stub, self._symbol)
-
-    def get_history_metadata(self) -> dict[str, Any]:
-        self._stub.metadata_reads.append(self._symbol)
-        return self._stub.metadata.get(self._symbol, {})
-
-    @property
-    def info(self) -> dict[str, Any]:
-        error = self._stub.errors.get(self._symbol)
-        if error is not None:
-            raise error
-        return self._stub.infos.get(self._symbol, {"trailingPegRatio": None})
-
-
-class Stub:
-    """What the stubbed ``yfinance.Ticker`` answers, and a record of how it was used."""
-
+class CountingThrottle:
     def __init__(self) -> None:
-        self.fast: dict[str, dict[str, Any]] = {}
-        self.metadata: dict[str, dict[str, Any]] = {}
-        self.metadata_reads: list[str] = []
-        self.infos: dict[str, dict[str, Any]] = {}
-        self.errors: dict[str, Exception] = {}
-        self.fetch_seconds = 0.0
-        self.most_in_flight = 0
-        self._in_flight = 0
-        self._lock = threading.Lock()
+        self.count = 0
 
-    def add(
-        self,
-        symbol: str,
-        *,
-        last_price: Any,
-        currency: Any,
-        price_hint: Any = 2,
-        market_price: Any = None,
-    ) -> None:
-        """Make ``symbol`` quote at ``last_price``.
-
-        ``market_price`` is the metadata's ``regularMarketPrice``; when it is
-        None the metadata has none, and the provider is left with ``last_price``.
-        """
-        self.fast[symbol] = {"last_price": last_price}
-        metadata = {"currency": currency, "priceHint": price_hint}
-        if market_price is not None:
-            metadata["regularMarketPrice"] = market_price
-        self.metadata[symbol] = {k: v for k, v in metadata.items() if v is not None}
-
-    def add_info(self, symbol: str, **info: Any) -> None:
-        self.infos[symbol] = info
-
-    def fail(self, symbol: str, error: Exception) -> None:
-        self.errors[symbol] = error
-
-    def ticker(self, symbol: str) -> StubTicker:
-        return StubTicker(self, symbol)
-
-    def fetching(self) -> "_Fetch":
-        return _Fetch(self)
+    async def __call__(self) -> None:
+        self.count += 1
 
 
-class _Fetch:
-    def __init__(self, stub: Stub) -> None:
-        self._stub = stub
-
-    def __enter__(self) -> None:
-        with self._stub._lock:
-            self._stub._in_flight += 1
-            self._stub.most_in_flight = max(self._stub.most_in_flight, self._stub._in_flight)
-        time.sleep(self._stub.fetch_seconds)
-
-    def __exit__(self, *exc: object) -> None:
-        with self._stub._lock:
-            self._stub._in_flight -= 1
+@pytest.fixture
+def yahoo(monkeypatch: pytest.MonkeyPatch) -> StubYahoo:
+    yahoo = StubYahoo()
+    yahoo.install(monkeypatch)
+    return yahoo
 
 
 @pytest.fixture
 def stub(monkeypatch: pytest.MonkeyPatch) -> Stub:
     stub = Stub()
-    monkeypatch.setattr(yfinance, "Ticker", stub.ticker)
+    stub.install(monkeypatch)
     return stub
 
 
 @pytest.fixture
-def provider() -> YFinanceProvider:
-    return YFinanceProvider(FixedClock())
+def chart(yahoo: StubYahoo, stub: Stub) -> Stub:
+    """The chart path alone: the batched call is gone, as after a change in yfinance."""
+    yahoo.error = AttributeError("type object 'YfData' has no attribute 'get_raw_json'")
+    return stub
 
 
-def test_provider_identity() -> None:
-    provider: MarketDataProvider = YFinanceProvider(FixedClock())
-    assert (provider.id, provider.display_name, provider.requires_api_key) == (
-        "yfinance",
-        "Yahoo",
-        False,
-    )
+@pytest.fixture
+def throttle() -> CountingThrottle:
+    return CountingThrottle()
 
 
-async def test_quote_is_decimal_in_major_units(provider: YFinanceProvider, stub: Stub) -> None:
-    stub.add("VOD.L", last_price=74.2, currency="GBp")
-    batch = await provider.get_quotes([QuoteRequest(instrument_id=7, symbol="VOD.L")])
-    q = batch.quotes[7]
-    assert (q.price, q.currency, q.prev_close, q.source) == (
-        Decimal("0.742"),
-        "GBP",
-        None,
-        "yfinance",
-    )
-    assert isinstance(q.price, Decimal)
-    assert (q.instrument_id, q.as_of, q.market_state) == (7, NOON, None)
-    assert batch.failures == {}
+@pytest.fixture
+def throttle_count(throttle: CountingThrottle) -> Callable[[], int]:
+    return lambda: throttle.count
 
 
-async def test_major_unit_quote_is_unchanged(provider: YFinanceProvider, stub: Stub) -> None:
-    stub.add("AAA", last_price=10.1, currency="USD")
-    batch = await provider.get_quotes([QuoteRequest(instrument_id=1, symbol="AAA")])
-    q = batch.quotes[1]
-    assert (q.price, q.currency, q.prev_close) == (Decimal("10.1"), "USD", None)
+@pytest.fixture
+def provider(throttle: CountingThrottle, monkeypatch: pytest.MonkeyPatch) -> YFinanceProvider:
+    # Each test starts as a new process does: nothing has been warned of yet.
+    monkeypatch.setattr(yfinance_provider, "_fallback_warned", False)
+    return YFinanceProvider(FixedClock(), throttle, batch_size=BATCH_SIZE)
+
+
+class Either:
+    """One of the two quote paths, for a rule that both must keep."""
+
+    def __init__(self, path: str, yahoo: StubYahoo, stub: Stub) -> None:
+        self.path = path
+        self._yahoo = yahoo
+        self._stub = stub
+        if path == "chart":
+            yahoo.error = AttributeError("gone")
+
+    def add(self, symbol: str, price: Any, currency: Any) -> None:
+        if self.path == "chart":
+            self._stub.add(symbol, last_price=price, currency=currency)
+            return
+        fields = {"regularMarketPrice": price, "currency": currency, "regularMarketTime": TRADED}
+        self._yahoo.add(symbol, **{k: v for k, v in fields.items() if v is not None})
+
+    @property
+    def traded_at(self) -> datetime:
+        return CHART_TRADED_AT if self.path == "chart" else TRADED_AT
+
+
+@pytest.fixture(params=["batch", "chart"])
+def either(request: pytest.FixtureRequest, yahoo: StubYahoo, stub: Stub) -> Either:
+    return Either(request.param, yahoo, stub)
+
+
+def ask(*symbols: str) -> list[QuoteRequest]:
+    return [QuoteRequest(instrument_id=n, symbol=symbol) for n, symbol in enumerate(symbols, 1)]
 
 
 def digits(value: Decimal) -> str:
@@ -199,143 +132,652 @@ def digits(value: Decimal) -> str:
     return str(value)
 
 
-async def test_float32_noise_is_rounded_away(provider: YFinanceProvider, stub: Stub) -> None:
-    stub.add("VOD.L", last_price=74.19999694824219, currency="GBp")
-    stub.add("VOW3.DE", last_price=69.36000061035156, currency="EUR")
-    stub.add("7203.T", last_price=2845.5, currency="JPY")
-    batch = await provider.get_quotes(
-        [
-            QuoteRequest(instrument_id=1, symbol="VOD.L"),
-            QuoteRequest(instrument_id=2, symbol="VOW3.DE"),
-            QuoteRequest(instrument_id=3, symbol="7203.T"),
-        ]
+def test_provider_identity() -> None:
+    provider: MarketDataProvider = YFinanceProvider(FixedClock(), batch_size=BATCH_SIZE)
+    assert (provider.id, provider.display_name, provider.requires_api_key) == (
+        "yfinance",
+        "Yahoo",
+        False,
     )
+
+
+def test_the_internal_batch_call_still_exists() -> None:
+    # The batched request is not part of yfinance's public interface. If an upgrade
+    # removes it, this fails here and not in production.
+    from yfinance import const, data
+
+    assert callable(data.YfData.get_raw_json)
+    assert const._QUERY1_URL_.startswith("https://")
+
+
+def test_batch_size_comes_from_the_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+    with pytest.raises(TypeError):
+        YFinanceProvider(FixedClock())  # type: ignore[call-arg]
+    with pytest.raises(ValueError, match="batch_size"):
+        YFinanceProvider(FixedClock(), batch_size=0)
+
+    async def throttle() -> None: ...
+
+    context = ProviderContext(
+        settings=Settings(quote_batch_size=7),
+        clock=FixedClock(),
+        throttle=throttle,
+        http=None,  # type: ignore[arg-type]
+        api_key=None,
+        exchanges=None,  # type: ignore[arg-type]
+    )
+    built = SPEC.factory(context)
+    assert isinstance(built, YFinanceProvider)
+    assert (built._batch_size, built._throttle) == (7, throttle)
+
+
+# --- the batched path ---------------------------------------------------------------
+
+
+async def test_fifty_symbols_cost_one_request(
+    provider: YFinanceProvider, yahoo: StubYahoo, stub: Stub, throttle_count: Callable[[], int]
+) -> None:
+    for n in range(50):
+        yahoo.add(f"ZZ{n}", regularMarketPrice=12.34, regularMarketTime=TRADED, currency="USD")
+    batch = await provider.get_quotes(
+        [QuoteRequest(instrument_id=n, symbol=f"ZZ{n}") for n in range(50)]
+    )
+    assert len(batch.quotes) == 50 and batch.failures == {}
+    assert yahoo.requests == 1 and throttle_count() == 1
+    assert stub.metadata_reads == []
+    assert yahoo.urls[0].startswith("https://") and yahoo.urls[0].endswith("/v7/finance/quote?")
+    assert yahoo.params[0]["formatted"] == "false"
+    assert yahoo.asked() == [[f"ZZ{n}" for n in range(50)]]
+
+
+async def test_one_hundred_and_twenty_symbols_cost_three_requests(
+    provider: YFinanceProvider, yahoo: StubYahoo, throttle_count: Callable[[], int]
+) -> None:
+    for n in range(120):
+        yahoo.add(f"ZZ{n}", regularMarketPrice=12.34, regularMarketTime=TRADED, currency="USD")
+    batch = await provider.get_quotes(
+        [QuoteRequest(instrument_id=n, symbol=f"ZZ{n}") for n in range(120)]
+    )
+    assert set(batch.quotes) == set(range(120)) and batch.failures == {}
+    assert yahoo.requests == 3 and throttle_count() == 3
+    assert [len(symbols) for symbols in yahoo.asked()] == [50, 50, 20]
+
+
+async def test_no_symbols_cost_no_request(
+    provider: YFinanceProvider, yahoo: StubYahoo, throttle_count: Callable[[], int]
+) -> None:
+    batch = await provider.get_quotes([])
+    assert (batch.quotes, batch.failures) == ({}, {})
+    assert yahoo.requests == 0 and throttle_count() == 0
+
+
+async def test_a_symbol_wanted_twice_is_asked_for_once(
+    provider: YFinanceProvider, yahoo: StubYahoo
+) -> None:
+    yahoo.add("ZZZT", regularMarketPrice=12.34, regularMarketTime=TRADED, currency="USD")
+    batch = await provider.get_quotes(ask("ZZZT", "ZZZT"))
+    assert yahoo.asked() == [["ZZZT"]]
+    assert (batch.quotes[1].instrument_id, batch.quotes[2].instrument_id) == (1, 2)
+
+
+async def test_a_symbol_asked_for_in_small_letters_is_found(
+    provider: YFinanceProvider, yahoo: StubYahoo
+) -> None:
+    yahoo.add("ZZZT", regularMarketPrice=12.34, regularMarketTime=TRADED, currency="USD")
+    batch = await provider.get_quotes(ask("zzzt"))
+    assert batch.quotes[1].price == Decimal("12.34") and batch.failures == {}
+
+
+async def test_quote_carries_yahoos_own_time_previous_close_and_state(
+    provider: YFinanceProvider, yahoo: StubYahoo
+) -> None:
+    yahoo.add(
+        "ZZZP.L",
+        regularMarketPrice=74.2,
+        regularMarketPreviousClose=73.4,
+        regularMarketTime=TRADED,
+        currency="GBp",
+        marketState="REGULAR",
+    )
+    batch = await provider.get_quotes([QuoteRequest(instrument_id=7, symbol="ZZZP.L")])
+    q = batch.quotes[7]
+    assert (q.price, q.prev_close, q.currency) == (Decimal("0.742"), Decimal("0.734"), "GBP")
+    assert isinstance(q.price, Decimal) and isinstance(q.prev_close, Decimal)
+    assert q.as_of == TRADED_AT and q.as_of != NOON
+    assert q.as_of.utcoffset() is not None and type(q.as_of) is datetime
+    assert (q.instrument_id, q.market_state, q.source) == (7, "regular", "yfinance")
+    assert (q.extended_price, q.extended_as_of, q.extended_session) == (None, None, None)
     assert batch.failures == {}
-    assert (batch.quotes[1].currency, digits(batch.quotes[1].price)) == ("GBP", "0.742")
-    assert digits(batch.quotes[2].price) == "69.36"
-    assert digits(batch.quotes[3].price) == "2845.5"
 
 
-async def test_exact_market_price_is_preferred_to_the_chart_price(
-    provider: YFinanceProvider, stub: Stub
+async def test_batched_prices_are_taken_exactly_as_written(
+    provider: YFinanceProvider, yahoo: StubYahoo
 ) -> None:
-    stub.add("VOD.L", last_price=74.19999694824219, market_price=74.2, currency="GBp")
-    # No rounding is applied to the exact value, whatever the hint says.
-    stub.add("TINY-USD", last_price=1.2339999557298142e-05, market_price=0.00001234, currency="USD")
-    batch = await provider.get_quotes(
-        [
-            QuoteRequest(instrument_id=1, symbol="VOD.L"),
-            QuoteRequest(instrument_id=2, symbol="TINY-USD"),
-        ]
+    # No rounding by any hint: these are not chart prices.
+    yahoo.add(
+        "TINY-USD",
+        regularMarketPrice=0.00001234,
+        regularMarketTime=TRADED,
+        currency="USD",
+        priceHint=2,
     )
-    assert digits(batch.quotes[1].price) == "0.742"
-    assert digits(batch.quotes[2].price) == "0.00001234"
-
-
-@pytest.mark.parametrize("market_price", [float("nan"), 0.0, -1.0, "n/a"])
-async def test_unusable_market_price_falls_back_to_the_chart_price(
-    provider: YFinanceProvider, stub: Stub, market_price: Any
-) -> None:
-    stub.add("AAA", last_price=10.130000114440918, market_price=market_price, currency="USD")
-    batch = await provider.get_quotes([QuoteRequest(instrument_id=1, symbol="AAA")])
-    assert digits(batch.quotes[1].price) == "10.13"
-
-
-async def test_crypto_price_keeps_the_digits_its_hint_allows(
-    provider: YFinanceProvider, stub: Stub
-) -> None:
-    stub.add("AAA-USD", last_price=0.12345678359270096, currency="USD", price_hint=8)
-    stub.add("TINY-USD", last_price=1.2339999557298142e-05, currency="USD", price_hint=8)
-    batch = await provider.get_quotes(
-        [
-            QuoteRequest(instrument_id=1, symbol="AAA-USD"),
-            QuoteRequest(instrument_id=2, symbol="TINY-USD"),
-        ]
-    )
-    assert digits(batch.quotes[1].price) == "0.12345678"
-    assert digits(batch.quotes[2].price) == "0.00001234"
-
-
-async def test_hint_never_rounds_below_the_standard_places_of_the_currency(
-    provider: YFinanceProvider, stub: Stub
-) -> None:
-    stub.add("AAA", last_price=10.130000114440918, currency="USD", price_hint=0)
-    stub.add("PENCE.L", last_price=74.25, currency="GBp", price_hint=0)
-    batch = await provider.get_quotes(
-        [
-            QuoteRequest(instrument_id=1, symbol="AAA"),
-            QuoteRequest(instrument_id=2, symbol="PENCE.L"),
-        ]
-    )
-    assert digits(batch.quotes[1].price) == "10.13"
-    # Two places of pence are four places of pounds.
-    assert digits(batch.quotes[2].price) == "0.7425"
-
-
-@pytest.mark.parametrize("price_hint", [None, "2", True, -1, 2.5])
-async def test_without_a_usable_hint_a_price_keeps_seven_significant_digits(
-    provider: YFinanceProvider, stub: Stub, price_hint: Any
-) -> None:
-    stub.add("AAA", last_price=10.130000114440918, currency="USD", price_hint=price_hint)
-    stub.add("TINY-USD", last_price=1.2339999557298142e-05, currency="USD", price_hint=price_hint)
-    batch = await provider.get_quotes(
-        [
-            QuoteRequest(instrument_id=1, symbol="AAA"),
-            QuoteRequest(instrument_id=2, symbol="TINY-USD"),
-        ]
-    )
-    assert digits(batch.quotes[1].price) == "10.13"
-    assert digits(batch.quotes[2].price) == "0.00001234"
-
-
-async def test_hint_too_coarse_for_the_price_does_not_round_it_to_nothing(
-    provider: YFinanceProvider, stub: Stub
-) -> None:
-    stub.add("TINY-USD", last_price=1.2339999557298142e-05, currency="USD", price_hint=2)
-    batch = await provider.get_quotes([QuoteRequest(instrument_id=1, symbol="TINY-USD")])
+    yahoo.add("ZZZJ.T", regularMarketPrice=2845.5, regularMarketTime=TRADED, currency="JPY")
+    batch = await provider.get_quotes(ask("TINY-USD", "ZZZJ.T"))
     assert digits(batch.quotes[1].price) == "0.00001234"
+    assert digits(batch.quotes[2].price) == "2845.5"
 
 
-async def test_whole_number_price_is_written_plainly(
-    provider: YFinanceProvider, stub: Stub
+@pytest.mark.parametrize("prev_close", [None, 0, -1.0, float("nan"), "n/a"])
+async def test_an_unusable_previous_close_is_left_out(
+    provider: YFinanceProvider, yahoo: StubYahoo, prev_close: Any
 ) -> None:
-    stub.add("AAA", last_price=2800.0, currency="JPY", price_hint=2)
-    batch = await provider.get_quotes([QuoteRequest(instrument_id=1, symbol="AAA")])
-    assert digits(batch.quotes[1].price) == "2800"
+    yahoo.add(
+        "ZZZT",
+        regularMarketPrice=12.34,
+        regularMarketTime=TRADED,
+        currency="USD",
+        regularMarketPreviousClose=prev_close,
+    )
+    batch = await provider.get_quotes(ask("ZZZT"))
+    assert batch.quotes[1].prev_close is None
 
 
-async def test_each_quote_reads_the_price_once_and_never_the_previous_close(
-    provider: YFinanceProvider, stub: Stub
+async def test_after_hours_price_rides_beside_the_close(
+    provider: YFinanceProvider, yahoo: StubYahoo
 ) -> None:
-    stub.add("AAA", last_price=10.0, currency="USD")
-    batch = await provider.get_quotes([QuoteRequest(instrument_id=1, symbol="AAA")])
-    # The stub's previous_close raises when read, which would make this a failure.
+    yahoo.add(
+        "ZZZT",
+        regularMarketPrice=100.0,
+        regularMarketTime=1794603600,
+        currency="USD",
+        marketState="POST",
+        postMarketPrice=101.25,
+        postMarketTime=1794607200,
+        preMarketPrice=99.5,
+        preMarketTime=1794570000,
+    )
+    q = (await provider.get_quotes(ask("ZZZT"))).quotes[1]
+    assert (q.price, q.extended_price, q.extended_session) == (
+        Decimal("100.0"),
+        Decimal("101.25"),
+        "post",
+    )
+    assert q.as_of == datetime.fromtimestamp(1794603600, UTC)
+    assert q.extended_as_of == datetime.fromtimestamp(1794607200, UTC)
+    assert q.market_state == "post"
+
+
+async def test_pre_market_price(provider: YFinanceProvider, yahoo: StubYahoo) -> None:
+    yahoo.add(
+        "ZZZT",
+        regularMarketPrice=100.0,
+        regularMarketTime=1794603600,
+        currency="USD",
+        marketState="PRE",
+        preMarketPrice=98.75,
+        preMarketTime=1794650400,
+        postMarketPrice=101.25,
+        postMarketTime=1794607200,
+    )
+    q = (await provider.get_quotes(ask("ZZZT"))).quotes[1]
+    assert (q.price, q.extended_price, q.extended_session) == (
+        Decimal("100.0"),
+        Decimal("98.75"),
+        "pre",
+    )
+    assert q.extended_as_of == datetime.fromtimestamp(1794650400, UTC)
+    assert q.market_state == "pre"
+
+
+async def test_no_extended_price_in_the_regular_session(
+    provider: YFinanceProvider, yahoo: StubYahoo
+) -> None:
+    yahoo.add(
+        "ZZZT",
+        regularMarketPrice=100.0,
+        regularMarketTime=TRADED,
+        currency="USD",
+        marketState="REGULAR",
+        preMarketPrice=98.75,
+        preMarketTime=1794570000,
+        postMarketPrice=101.25,
+        postMarketTime=1794520800,
+    )
+    q = (await provider.get_quotes(ask("ZZZT"))).quotes[1]
+    assert (q.extended_price, q.extended_as_of, q.extended_session) == (None, None, None)
+
+
+@pytest.mark.parametrize("state", ["POSTPOST", "PREPRE", "CLOSED"])
+async def test_a_closed_market_shows_the_after_hours_price(
+    provider: YFinanceProvider, yahoo: StubYahoo, state: str
+) -> None:
+    yahoo.add(
+        "ZZZT",
+        regularMarketPrice=100.0,
+        regularMarketTime=1794603600,
+        currency="USD",
+        marketState=state,
+        postMarketPrice=101.25,
+        postMarketTime=1794607200,
+    )
+    q = (await provider.get_quotes(ask("ZZZT"))).quotes[1]
+    assert (q.extended_price, q.extended_session) == (Decimal("101.25"), "post")
+    assert q.market_state == "closed"
+
+
+async def test_extended_price_in_pence_is_converted_too(
+    provider: YFinanceProvider, yahoo: StubYahoo
+) -> None:
+    yahoo.add(
+        "ZZZP.L",
+        regularMarketPrice=74.2,
+        regularMarketTime=1794603600,
+        currency="GBp",
+        marketState="POST",
+        postMarketPrice=74.6,
+        postMarketTime=1794607200,
+    )
+    q = (await provider.get_quotes(ask("ZZZP.L"))).quotes[1]
+    assert (q.price, q.extended_price, q.currency) == (Decimal("0.742"), Decimal("0.746"), "GBP")
+
+
+@pytest.mark.parametrize(
+    ("price", "time"),
+    [(None, 1794607200), (0, 1794607200), (float("nan"), 1794607200), (101.25, None), (101.25, 0)],
+)
+async def test_an_extended_price_that_is_unusable_or_undated_is_left_out(
+    provider: YFinanceProvider, yahoo: StubYahoo, price: Any, time: Any
+) -> None:
+    yahoo.add(
+        "ZZZT",
+        regularMarketPrice=100.0,
+        regularMarketTime=1794603600,
+        currency="USD",
+        marketState="POST",
+        postMarketPrice=price,
+        postMarketTime=time,
+    )
+    batch = await provider.get_quotes(ask("ZZZT"))
+    q = batch.quotes[1]
+    assert q.price == Decimal("100.0")
+    assert (q.extended_price, q.extended_as_of, q.extended_session) == (None, None, None)
+
+
+@pytest.mark.parametrize(
+    ("state", "expected"),
+    [
+        ("REGULAR", "regular"),
+        ("PRE", "pre"),
+        ("POST", "post"),
+        ("PREPRE", "closed"),
+        ("POSTPOST", "closed"),
+        ("CLOSED", "closed"),
+        ("ODD", None),
+        ("regular", None),
+        (None, None),
+        (7, None),
+        (["REGULAR"], None),
+    ],
+)
+async def test_market_state_names(
+    provider: YFinanceProvider, yahoo: StubYahoo, state: Any, expected: str | None
+) -> None:
+    yahoo.add(
+        "ZZZT",
+        regularMarketPrice=12.34,
+        regularMarketTime=TRADED,
+        currency="USD",
+        marketState=state,
+    )
+    batch = await provider.get_quotes(ask("ZZZT"))
+    assert batch.quotes[1].market_state == expected
+
+
+async def test_symbol_missing_from_the_answer_is_unsupported_and_the_rest_survive(
+    provider: YFinanceProvider, yahoo: StubYahoo, stub: Stub
+) -> None:
+    yahoo.add("ZZZT", regularMarketPrice=12.34, regularMarketTime=TRADED, currency="USD")
+    batch = await provider.get_quotes(ask("NOPE", "ZZZT"))
+    assert isinstance(batch.failures[1], SymbolNotSupported)
+    assert set(batch.failures) == {1} and set(batch.quotes) == {2}
+    assert yahoo.requests == 1 and stub.metadata_reads == []
+
+
+async def test_an_answer_that_knows_no_symbol_is_no_reason_to_ask_again(
+    provider: YFinanceProvider, yahoo: StubYahoo, stub: Stub, caplog: pytest.LogCaptureFixture
+) -> None:
+    batch = await provider.get_quotes(ask("NOPE", "NOWAY"))
+    assert all(isinstance(batch.failures[n], SymbolNotSupported) for n in (1, 2))
+    assert yahoo.requests == 1 and stub.metadata_reads == []
+    assert caplog.records == []
+
+
+@pytest.mark.parametrize(
+    "time", [None, "soon", 0, -5, True, float("nan"), float("inf"), 1e30, datetime(2026, 3, 4)]
+)
+async def test_a_price_without_a_usable_time_is_a_failure(
+    provider: YFinanceProvider, yahoo: StubYahoo, time: Any
+) -> None:
+    yahoo.add("GOOD", regularMarketPrice=10.0, regularMarketTime=TRADED, currency="USD")
+    yahoo.add("ZZZT", regularMarketPrice=12.34, regularMarketTime=time, currency="USD")
+    batch = await provider.get_quotes(ask("GOOD", "ZZZT"))
+    # Never a quote stamped with the clock's time: its age would be a guess.
+    assert isinstance(batch.failures[2], ProviderUnavailable)
+    assert set(batch.quotes) == {1} and set(batch.failures) == {2}
+
+
+async def test_refusal_of_the_batch_is_rate_limited(
+    provider: YFinanceProvider, yahoo: StubYahoo, stub: Stub, caplog: pytest.LogCaptureFixture
+) -> None:
+    yahoo.add("ZZZT", regularMarketPrice=12.34, regularMarketTime=TRADED, currency="USD")
+    stub.add("ZZZT", last_price=12.34, currency="USD")
+    yahoo.error = YFRateLimitError()
+    with pytest.raises(RateLimited) as raised:
+        await provider.get_quotes(ask("ZZZT"))
+    assert not isinstance(raised.value, LocallyThrottled)
+    # A refusal is answered by staying away, not by asking symbol by symbol.
+    assert yahoo.requests == 1 and stub.metadata_reads == []
+    assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
+
+
+async def test_a_refusal_stops_the_slices_that_were_still_to_come(
+    throttle: CountingThrottle, yahoo: StubYahoo, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    provider = YFinanceProvider(FixedClock(), throttle, batch_size=2)
+    yahoo.error = YFRateLimitError()
+    with pytest.raises(RateLimited):
+        await provider.get_quotes(ask("ZZ1", "ZZ2", "ZZ3", "ZZ4", "ZZ5"))
+    assert yahoo.requests == 1 and throttle.count == 1
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        ConnectionError("refused"),
+        TimeoutError("slow"),
+        curl_errors.ConnectionError("refused"),
+        curl_errors.Timeout("slow"),
+        curl_errors.HTTPError("HTTP Error 502: "),
+        # Not an answer yfinance could read, which says nothing of the call having changed.
+        ValueError("Expecting value: line 1 column 1 (char 0)"),
+        RuntimeError("unexpected"),
+    ],
+)
+async def test_an_outage_costs_one_request_and_is_not_taken_for_a_changed_library(
+    provider: YFinanceProvider,
+    yahoo: StubYahoo,
+    stub: Stub,
+    caplog: pytest.LogCaptureFixture,
+    throttle_count: Callable[[], int],
+    error: Exception,
+) -> None:
+    for n in range(10):
+        stub.add(f"ZZ{n}", last_price=12.34, currency="USD")
+    yahoo.error = error
+    with pytest.raises(ProviderUnavailable):
+        await provider.get_quotes(
+            [QuoteRequest(instrument_id=n, symbol=f"ZZ{n}") for n in range(10)]
+        )
+    assert yahoo.requests == 1 and throttle_count() == 1
+    assert stub.metadata_reads == []
+    assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
+
+
+async def test_a_throttle_that_refuses_sends_nothing(yahoo: StubYahoo, stub: Stub) -> None:
+    async def throttle() -> None:
+        raise LocallyThrottled("yfinance is not asked again yet")
+
+    provider = YFinanceProvider(FixedClock(), throttle, batch_size=BATCH_SIZE)
+    with pytest.raises(LocallyThrottled):
+        await provider.get_quotes(ask("ZZZT"))
+    assert yahoo.requests == 0 and stub.metadata_reads == []
+
+
+async def test_without_a_throttle_quotes_are_still_fetched(yahoo: StubYahoo) -> None:
+    yahoo.add("ZZZT", regularMarketPrice=12.34, regularMarketTime=TRADED, currency="USD")
+    provider = YFinanceProvider(FixedClock(), batch_size=BATCH_SIZE)
+    assert (await provider.get_quotes(ask("ZZZT"))).quotes[1].price == Decimal("12.34")
+
+
+# --- falling back to the chart path -------------------------------------------------
+
+
+async def test_broken_batch_call_falls_back_to_the_chart_path_and_warns_once(
+    provider: YFinanceProvider,
+    yahoo: StubYahoo,
+    stub: Stub,
+    caplog: pytest.LogCaptureFixture,
+    throttle_count: Callable[[], int],
+) -> None:
+    yahoo.error = AttributeError("type object 'YfData' has no attribute 'get_raw_json'")
+    stub.add("ZZZT", last_price=12.34000015258789, currency="USD")
+    stub.add("ZZZP.L", last_price=74.19999694824219, currency="GBp")
+    first = await provider.get_quotes(ask("ZZZT", "ZZZP.L"))
+    assert first.failures == {}
+    assert (digits(first.quotes[1].price), digits(first.quotes[2].price)) == ("12.34", "0.742")
+    # One turn for the batched call that was tried, and one for each symbol's own request.
+    assert throttle_count() == 3
+    second = await provider.get_quotes(ask("ZZZT"))
+    assert digits(second.quotes[1].price) == "12.34"
+    warnings = [r for r in caplog.records if r.levelno >= logging.WARNING]
+    assert len(warnings) == 1
+    assert warnings[0].name == LOGGER and warnings[0].levelno == logging.WARNING
+    assert "batched quote call is unavailable" in warnings[0].getMessage()
+    assert "AttributeError" in warnings[0].getMessage()
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        AttributeError("module 'yfinance.const' has no attribute '_QUERY1_URL_'"),
+        ImportError("cannot import name 'data' from 'yfinance'"),
+        TypeError("get_raw_json() got an unexpected keyword argument 'params'"),
+        KeyError("quoteResponse"),
+    ],
+)
+async def test_every_sign_of_a_changed_library_falls_back(
+    provider: YFinanceProvider, yahoo: StubYahoo, stub: Stub, error: Exception
+) -> None:
+    yahoo.error = error
+    stub.add("ZZZT", last_price=12.34, currency="USD")
+    batch = await provider.get_quotes(ask("ZZZT"))
+    assert batch.quotes[1].price == Decimal("12.34") and batch.failures == {}
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        None,
+        [],
+        "<html>",
+        {},
+        {"quoteResponse": None},
+        {"quoteResponse": {}},
+        {"quoteResponse": {"result": None, "error": None}},
+        {"quoteResponse": {"result": {"ZZZT": {}}}},
+        {"quoteResponse": {"result": ["ZZZT"]}},
+        {"finance": {"result": []}},
+    ],
+)
+async def test_an_answer_of_another_shape_falls_back(
+    provider: YFinanceProvider,
+    yahoo: StubYahoo,
+    stub: Stub,
+    caplog: pytest.LogCaptureFixture,
+    answer: Any,
+) -> None:
+    yahoo.answer = answer
+    stub.add("ZZZT", last_price=12.34, currency="USD")
+    batch = await provider.get_quotes(ask("ZZZT"))
+    assert batch.quotes[1].price == Decimal("12.34") and batch.failures == {}
+    assert len([r for r in caplog.records if r.levelno == logging.WARNING]) == 1
+
+
+async def test_the_batched_call_is_tried_again_on_the_next_call(
+    provider: YFinanceProvider, yahoo: StubYahoo, stub: Stub
+) -> None:
+    yahoo.add("ZZZT", regularMarketPrice=12.34, regularMarketTime=TRADED, currency="USD")
+    stub.add("ZZZT", last_price=12.34, currency="USD")
+    yahoo.error = KeyError("quoteResponse")
+    assert (await provider.get_quotes(ask("ZZZT"))).quotes[1].as_of == CHART_TRADED_AT
+    yahoo.error = None
+    assert (await provider.get_quotes(ask("ZZZT"))).quotes[1].as_of == TRADED_AT
+
+
+async def test_a_bug_in_reading_the_answer_is_not_swallowed(
+    provider: YFinanceProvider, yahoo: StubYahoo, stub: Stub, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Only the call to yfinance is watched for signs of change, not our own reading of it.
+    def broken(_request: Any, _row: Any) -> Any:
+        raise AttributeError("a mistake of ours")
+
+    yahoo.add("ZZZT", regularMarketPrice=12.34, regularMarketTime=TRADED, currency="USD")
+    stub.add("ZZZT", last_price=12.34, currency="USD")
+    monkeypatch.setattr(provider, "_quote_from", broken)
+    with pytest.raises(AttributeError, match="a mistake of ours"):
+        await provider.get_quotes(ask("ZZZT"))
+    assert stub.metadata_reads == []
+
+
+async def test_chart_path_uses_the_metadata_time(provider: YFinanceProvider, chart: Stub) -> None:
+    # yfinance turns the chart's time into a pandas Timestamp in the exchange's zone.
+    in_tokyo = pd.Timestamp(CHART_TRADED, unit="s", tz="UTC").tz_convert("Asia/Tokyo")
+    chart.add("ZZZJ.T", last_price=2845.5, currency="JPY", market_time=in_tokyo)
+    chart.add("ZZZT", last_price=12.34, currency="USD", market_time=CHART_TRADED)
+    batch = await provider.get_quotes(ask("ZZZJ.T", "ZZZT"))
+    for q in batch.quotes.values():
+        assert q.as_of == CHART_TRADED_AT and q.as_of != NOON
+        assert type(q.as_of) is datetime and q.as_of.utcoffset() is not None
+        assert (q.prev_close, q.market_state, q.extended_price, q.source) == (
+            None,
+            None,
+            None,
+            "yfinance",
+        )
+    assert set(batch.quotes) == {1, 2}
+
+
+@pytest.mark.parametrize("time", [None, "soon", 0, -5, pd.NaT, pd.Timestamp("2026-03-04 12:00")])
+async def test_chart_price_without_a_usable_time_is_a_failure(
+    provider: YFinanceProvider, chart: Stub, time: Any
+) -> None:
+    chart.add("GOOD", last_price=10.0, currency="USD")
+    chart.add("ZZZT", last_price=12.34, currency="USD", market_time=time)
+    batch = await provider.get_quotes(ask("GOOD", "ZZZT"))
+    assert isinstance(batch.failures[2], ProviderUnavailable)
+    assert set(batch.quotes) == {1}
+
+
+async def test_each_chart_quote_takes_one_turn_and_one_download(
+    provider: YFinanceProvider, chart: Stub, throttle_count: Callable[[], int]
+) -> None:
+    chart.add("AAA", last_price=10.0, currency="USD")
+    batch = await provider.get_quotes(ask("AAA"))
+    # The stub's previous_close raises when read, which would make this a failure:
+    # on this path the previous close would cost a second download.
     assert batch.failures == {}
     assert batch.quotes[1].prev_close is None
-    assert stub.metadata_reads == ["AAA"]
+    assert chart.metadata_reads == ["AAA"]
+    assert throttle_count() == 2
+
+
+async def test_a_chart_symbol_the_throttle_holds_back_is_a_failure_of_its_own(
+    yahoo: StubYahoo, stub: Stub, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    turns = 0
+
+    async def throttle() -> None:
+        nonlocal turns
+        turns += 1
+        if turns > 2:
+            raise LocallyThrottled("yfinance: the next request is 20 seconds away")
+
+    monkeypatch.setattr(yfinance_provider, "_fallback_warned", True)
+    yahoo.error = AttributeError("gone")
+    stub.add("AAA", last_price=10.0, currency="USD")
+    stub.add("BBB", last_price=11.0, currency="USD")
+    provider = YFinanceProvider(FixedClock(), throttle, batch_size=BATCH_SIZE)
+    batch = await provider.get_quotes(ask("AAA", "BBB"))
+    assert len(batch.quotes) == 1 and len(batch.failures) == 1
+    assert isinstance(next(iter(batch.failures.values())), LocallyThrottled)
+    assert len(stub.metadata_reads) == 1
+
+
+async def test_an_unexpected_error_is_logged_at_debug_with_its_class(
+    provider: YFinanceProvider, yahoo: StubYahoo, stub: Stub, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG, logger=LOGGER)
+    yahoo.error = RuntimeError("the batch went wrong")
+    with pytest.raises(ProviderUnavailable) as raised:
+        await provider.get_quotes(ask("ZZZT"))
+    assert isinstance(raised.value.__cause__, RuntimeError)
+    # The same on the chart path, where the error is one symbol's.
+    yahoo.error = AttributeError("gone")
+    stub.fail("ODD", ZeroDivisionError("the chart went wrong"))
+    batch = await provider.get_quotes(ask("ODD"))
+    assert isinstance(batch.failures[1], ProviderUnavailable)
+    # And when describing a symbol.
+    stub.fail("DOWN", ConnectionError("refused by the made-up host"))
+    with pytest.raises(ProviderUnavailable):
+        await provider.describe("DOWN")
+    debug = [r.getMessage() for r in caplog.records if r.levelno == logging.DEBUG]
+    assert any("RuntimeError" in m and "the batch went wrong" in m for m in debug)
+    assert any("ZeroDivisionError" in m and "the chart went wrong" in m for m in debug)
+    assert any("ConnectionError" in m and "refused by the made-up host" in m for m in debug)
+
+
+async def test_an_error_that_is_not_an_outage_is_not_logged_as_one(
+    provider: YFinanceProvider, chart: Stub, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG, logger=LOGGER)
+    chart.fail("LIMITED", YFRateLimitError())
+    batch = await provider.get_quotes(ask("NOSUCH", "LIMITED"))
+    assert isinstance(batch.failures[1], SymbolNotSupported)
+    assert isinstance(batch.failures[2], RateLimited)
+    assert [r for r in caplog.records if r.levelno == logging.DEBUG] == []
+
+
+# --- rules both paths keep ----------------------------------------------------------
+
+
+async def test_quote_is_decimal_in_major_units(provider: YFinanceProvider, either: Either) -> None:
+    either.add("ZZZP.L", 74.2, "GBp")
+    batch = await provider.get_quotes([QuoteRequest(instrument_id=7, symbol="ZZZP.L")])
+    q = batch.quotes[7]
+    assert (q.price, q.currency, q.source) == (Decimal("0.742"), "GBP", "yfinance")
+    assert isinstance(q.price, Decimal)
+    assert (q.instrument_id, q.as_of) == (7, either.traded_at)
+    assert batch.failures == {}
+
+
+async def test_major_unit_quote_is_unchanged(provider: YFinanceProvider, either: Either) -> None:
+    either.add("AAA", 10.1, "USD")
+    batch = await provider.get_quotes(ask("AAA"))
+    q = batch.quotes[1]
+    assert (q.price, q.currency, q.as_of) == (Decimal("10.1"), "USD", either.traded_at)
 
 
 @pytest.mark.parametrize("currency", ["GBp", "GBX", "ZAc", "ILA"])
 async def test_known_minor_units_are_converted(
-    provider: YFinanceProvider, stub: Stub, currency: str
+    provider: YFinanceProvider, either: Either, currency: str
 ) -> None:
-    stub.add("AAA", last_price=250.0, currency=currency)
-    batch = await provider.get_quotes([QuoteRequest(instrument_id=1, symbol="AAA")])
+    either.add("AAA", 250.0, currency)
+    batch = await provider.get_quotes(ask("AAA"))
     assert batch.quotes[1].price == Decimal("2.5")
     assert batch.quotes[1].currency in ("GBP", "ZAR", "ILS")
 
 
-async def test_fils_are_converted_to_dinars(provider: YFinanceProvider, stub: Stub) -> None:
-    stub.add("ZZZK.KW", last_price=1012.0, market_price=1012, currency="KWF")
-    batch = await provider.get_quotes([QuoteRequest(instrument_id=1, symbol="ZZZK.KW")])
+async def test_fils_are_converted(provider: YFinanceProvider, either: Either) -> None:
+    either.add("ZZZK.KW", 1012, "KWF")
+    batch = await provider.get_quotes(ask("ZZZK.KW"))
     assert (batch.quotes[1].price, batch.quotes[1].currency) == (Decimal("1.012"), "KWD")
 
 
 async def test_three_letters_that_are_no_currency_are_a_failure(
-    provider: YFinanceProvider, stub: Stub
+    provider: YFinanceProvider, either: Either, stub: Stub
 ) -> None:
-    stub.add("ODD", last_price=250.0, market_price=250.0, currency="XQZ")
-    batch = await provider.get_quotes([QuoteRequest(instrument_id=1, symbol="ODD")])
+    either.add("ODD", 250.0, "XQZ")
+    batch = await provider.get_quotes(ask("ODD"))
     assert isinstance(batch.failures[1], SymbolNotSupported)
     assert not batch.quotes
     stub.add_info("ODD", shortName="Example", quoteType="EQUITY", currency="XQZ", exchange="X")
@@ -360,13 +802,11 @@ STRANGE_CURRENCIES = [
 
 @pytest.mark.parametrize("currency", STRANGE_CURRENCIES)
 async def test_unrecognised_currency_code_is_a_failure(
-    provider: YFinanceProvider, stub: Stub, currency: Any
+    provider: YFinanceProvider, either: Either, currency: Any
 ) -> None:
-    stub.add("GOOD", last_price=10.0, currency="USD")
-    stub.add("ODD", last_price=250.0, market_price=250.0, currency=currency)
-    batch = await provider.get_quotes(
-        [QuoteRequest(instrument_id=1, symbol="GOOD"), QuoteRequest(instrument_id=2, symbol="ODD")]
-    )
+    either.add("GOOD", 10.0, "USD")
+    either.add("ODD", 250.0, currency)
+    batch = await provider.get_quotes(ask("GOOD", "ODD"))
     assert isinstance(batch.failures[2], SymbolNotSupported)
     assert set(batch.quotes) == {1}
 
@@ -380,15 +820,13 @@ async def test_describe_refuses_an_unrecognised_currency_code(
         await provider.describe("ODD")
 
 
-@pytest.mark.parametrize("bad", [None, float("nan"), 0.0, -1.0, float("inf")])
+@pytest.mark.parametrize("bad", [None, float("nan"), 0.0, -1.0, float("inf"), "n/a", True])
 async def test_unpriceable_symbol_is_a_failure_and_others_survive(
-    provider: YFinanceProvider, stub: Stub, bad: float | None
+    provider: YFinanceProvider, either: Either, bad: Any
 ) -> None:
-    stub.add("GOOD", last_price=10.0, currency="USD")
-    stub.add("BAD", last_price=bad, currency="USD")
-    batch = await provider.get_quotes(
-        [QuoteRequest(instrument_id=1, symbol="GOOD"), QuoteRequest(instrument_id=2, symbol="BAD")]
-    )
+    either.add("GOOD", 10.0, "USD")
+    either.add("BAD", bad, "USD")
+    batch = await provider.get_quotes(ask("GOOD", "BAD"))
     assert 1 in batch.quotes and isinstance(batch.failures[2], SymbolNotSupported)
     assert set(batch.quotes) == {1}
     assert set(batch.failures) == {2}
@@ -396,28 +834,112 @@ async def test_unpriceable_symbol_is_a_failure_and_others_survive(
 
 @pytest.mark.parametrize("currency", [None, ""])
 async def test_missing_currency_is_a_failure(
-    provider: YFinanceProvider, stub: Stub, currency: str | None
+    provider: YFinanceProvider, either: Either, currency: str | None
 ) -> None:
-    stub.add("AAA", last_price=10.0, currency=currency)
-    batch = await provider.get_quotes([QuoteRequest(instrument_id=1, symbol="AAA")])
+    either.add("AAA", 10.0, currency)
+    batch = await provider.get_quotes(ask("AAA"))
     assert isinstance(batch.failures[1], SymbolNotSupported)
     assert batch.quotes == {}
 
 
-async def test_unknown_symbol_is_a_failure(provider: YFinanceProvider, stub: Stub) -> None:
-    batch = await provider.get_quotes([QuoteRequest(instrument_id=1, symbol="NOSUCH")])
+async def test_unknown_symbol_is_a_failure(provider: YFinanceProvider, either: Either) -> None:
+    batch = await provider.get_quotes(ask("NOSUCH"))
     assert isinstance(batch.failures[1], SymbolNotSupported)
 
 
-async def test_rate_limit_is_classified(provider: YFinanceProvider, stub: Stub) -> None:
-    stub.add("GOOD", last_price=10.0, currency="USD")
-    stub.fail("LIMITED", YFRateLimitError())
-    batch = await provider.get_quotes(
-        [
-            QuoteRequest(instrument_id=1, symbol="GOOD"),
-            QuoteRequest(instrument_id=2, symbol="LIMITED"),
-        ]
+# --- the chart path: prices that come as floats --------------------------------------
+
+
+async def test_float32_noise_is_rounded_away(provider: YFinanceProvider, chart: Stub) -> None:
+    chart.add("VOD.L", last_price=74.19999694824219, currency="GBp")
+    chart.add("VOW3.DE", last_price=69.36000061035156, currency="EUR")
+    chart.add("7203.T", last_price=2845.5, currency="JPY")
+    batch = await provider.get_quotes(ask("VOD.L", "VOW3.DE", "7203.T"))
+    assert batch.failures == {}
+    assert (batch.quotes[1].currency, digits(batch.quotes[1].price)) == ("GBP", "0.742")
+    assert digits(batch.quotes[2].price) == "69.36"
+    assert digits(batch.quotes[3].price) == "2845.5"
+    assert {q.as_of for q in batch.quotes.values()} == {CHART_TRADED_AT}
+
+
+async def test_exact_market_price_is_preferred_to_the_chart_price(
+    provider: YFinanceProvider, chart: Stub
+) -> None:
+    chart.add("VOD.L", last_price=74.19999694824219, market_price=74.2, currency="GBp")
+    # No rounding is applied to the exact value, whatever the hint says.
+    chart.add(
+        "TINY-USD", last_price=1.2339999557298142e-05, market_price=0.00001234, currency="USD"
     )
+    batch = await provider.get_quotes(ask("VOD.L", "TINY-USD"))
+    assert digits(batch.quotes[1].price) == "0.742"
+    assert digits(batch.quotes[2].price) == "0.00001234"
+    assert batch.quotes[1].as_of == CHART_TRADED_AT
+
+
+@pytest.mark.parametrize("market_price", [float("nan"), 0.0, -1.0, "n/a"])
+async def test_unusable_market_price_falls_back_to_the_chart_price(
+    provider: YFinanceProvider, chart: Stub, market_price: Any
+) -> None:
+    chart.add("AAA", last_price=10.130000114440918, market_price=market_price, currency="USD")
+    batch = await provider.get_quotes(ask("AAA"))
+    assert digits(batch.quotes[1].price) == "10.13"
+
+
+async def test_crypto_price_keeps_the_digits_its_hint_allows(
+    provider: YFinanceProvider, chart: Stub
+) -> None:
+    chart.add("AAA-USD", last_price=0.12345678359270096, currency="USD", price_hint=8)
+    chart.add("TINY-USD", last_price=1.2339999557298142e-05, currency="USD", price_hint=8)
+    batch = await provider.get_quotes(ask("AAA-USD", "TINY-USD"))
+    assert digits(batch.quotes[1].price) == "0.12345678"
+    assert digits(batch.quotes[2].price) == "0.00001234"
+    assert batch.quotes[1].as_of == CHART_TRADED_AT
+
+
+async def test_hint_never_rounds_below_the_standard_places_of_the_currency(
+    provider: YFinanceProvider, chart: Stub
+) -> None:
+    chart.add("AAA", last_price=10.130000114440918, currency="USD", price_hint=0)
+    chart.add("PENCE.L", last_price=74.25, currency="GBp", price_hint=0)
+    batch = await provider.get_quotes(ask("AAA", "PENCE.L"))
+    assert digits(batch.quotes[1].price) == "10.13"
+    # Two places of pence are four places of pounds.
+    assert digits(batch.quotes[2].price) == "0.7425"
+    assert batch.quotes[2].as_of == CHART_TRADED_AT
+
+
+@pytest.mark.parametrize("price_hint", [None, "2", True, -1, 2.5])
+async def test_without_a_usable_hint_a_price_keeps_seven_significant_digits(
+    provider: YFinanceProvider, chart: Stub, price_hint: Any
+) -> None:
+    chart.add("AAA", last_price=10.130000114440918, currency="USD", price_hint=price_hint)
+    chart.add("TINY-USD", last_price=1.2339999557298142e-05, currency="USD", price_hint=price_hint)
+    batch = await provider.get_quotes(ask("AAA", "TINY-USD"))
+    assert digits(batch.quotes[1].price) == "10.13"
+    assert digits(batch.quotes[2].price) == "0.00001234"
+    assert batch.quotes[1].as_of == CHART_TRADED_AT
+
+
+async def test_hint_too_coarse_for_the_price_does_not_round_it_to_nothing(
+    provider: YFinanceProvider, chart: Stub
+) -> None:
+    chart.add("TINY-USD", last_price=1.2339999557298142e-05, currency="USD", price_hint=2)
+    batch = await provider.get_quotes(ask("TINY-USD"))
+    assert digits(batch.quotes[1].price) == "0.00001234"
+
+
+async def test_whole_number_price_is_written_plainly(
+    provider: YFinanceProvider, chart: Stub
+) -> None:
+    chart.add("AAA", last_price=2800.0, currency="JPY", price_hint=2)
+    batch = await provider.get_quotes(ask("AAA"))
+    assert digits(batch.quotes[1].price) == "2800"
+
+
+async def test_rate_limit_is_classified(provider: YFinanceProvider, chart: Stub) -> None:
+    chart.add("GOOD", last_price=10.0, currency="USD")
+    chart.fail("LIMITED", YFRateLimitError())
+    batch = await provider.get_quotes(ask("GOOD", "LIMITED"))
     assert isinstance(batch.failures[2], RateLimited)
     assert set(batch.quotes) == {1}
 
@@ -432,38 +954,38 @@ async def test_rate_limit_is_classified(provider: YFinanceProvider, stub: Stub) 
     ],
 )
 async def test_network_error_is_classified(
-    provider: YFinanceProvider, stub: Stub, error: Exception
+    provider: YFinanceProvider, chart: Stub, error: Exception
 ) -> None:
-    stub.add("GOOD", last_price=10.0, currency="USD")
-    stub.fail("DOWN", error)
-    batch = await provider.get_quotes(
-        [QuoteRequest(instrument_id=1, symbol="GOOD"), QuoteRequest(instrument_id=2, symbol="DOWN")]
-    )
+    chart.add("GOOD", last_price=10.0, currency="USD")
+    chart.fail("DOWN", error)
+    batch = await provider.get_quotes(ask("GOOD", "DOWN"))
     assert isinstance(batch.failures[2], ProviderUnavailable)
     assert set(batch.quotes) == {1}
 
 
 async def test_unexpected_error_does_not_lose_the_batch(
-    provider: YFinanceProvider, stub: Stub
+    provider: YFinanceProvider, chart: Stub
 ) -> None:
-    stub.add("GOOD", last_price=10.0, currency="USD")
-    stub.fail("ODD", RuntimeError("unexpected"))
-    batch = await provider.get_quotes(
-        [QuoteRequest(instrument_id=1, symbol="GOOD"), QuoteRequest(instrument_id=2, symbol="ODD")]
-    )
+    chart.add("GOOD", last_price=10.0, currency="USD")
+    chart.fail("ODD", RuntimeError("unexpected"))
+    batch = await provider.get_quotes(ask("GOOD", "ODD"))
     assert isinstance(batch.failures[2], ProviderUnavailable)
     assert set(batch.quotes) == {1}
 
 
-async def test_at_most_four_symbols_in_flight(provider: YFinanceProvider, stub: Stub) -> None:
-    stub.fetch_seconds = 0.02
+async def test_at_most_four_symbols_in_flight(provider: YFinanceProvider, chart: Stub) -> None:
+    chart.fetch_seconds = 0.02
     requests = []
     for n in range(12):
-        stub.add(f"S{n}", last_price=10.0, currency="USD")
+        chart.add(f"S{n}", last_price=10.0, currency="USD")
         requests.append(QuoteRequest(instrument_id=n, symbol=f"S{n}"))
     batch = await provider.get_quotes(requests)
     assert len(batch.quotes) == 12
-    assert 1 < stub.most_in_flight <= 4
+    assert 1 < chart.most_in_flight <= 4
+    assert {q.as_of for q in batch.quotes.values()} == {CHART_TRADED_AT}
+
+
+# --- describing a symbol ------------------------------------------------------------
 
 
 async def test_describe_crypto(provider: YFinanceProvider, stub: Stub) -> None:

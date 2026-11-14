@@ -1,0 +1,140 @@
+"""How numbers, currency codes and moments from Yahoo are read. Every value is made up."""
+
+from datetime import UTC, datetime, timedelta, timezone
+from decimal import Decimal
+from typing import Any
+
+import pandas as pd
+import pytest
+
+from stocker.providers.market.yahoo_numbers import (
+    currency_code,
+    plain,
+    positive_decimal,
+    utc_moment,
+    without_float_noise,
+)
+
+EPOCH = 1794578400
+MOMENT = datetime(2026, 11, 13, 14, 0, tzinfo=UTC)
+
+
+@pytest.mark.parametrize(
+    ("value", "written"),
+    [
+        (74.2, "74.2"),
+        (1012, "1012"),
+        (0.00001234, "0.00001234"),
+        (100.0, "100.0"),
+        ("12.5", "12.5"),
+        (Decimal("0.742"), "0.742"),
+    ],
+)
+def test_a_price_is_taken_as_it_is_written(value: object, written: str) -> None:
+    number = positive_decimal(value)
+    assert isinstance(number, Decimal)
+    assert str(plain(number)) == str(plain(Decimal(written)))
+    assert number == Decimal(written)
+
+
+@pytest.mark.parametrize(
+    "value", [None, True, False, 0, 0.0, -1.0, float("nan"), float("inf"), "n/a", "", [], {}]
+)
+def test_what_is_no_price_is_none(value: object) -> None:
+    assert positive_decimal(value) is None
+
+
+@pytest.mark.parametrize("code", ["USD", "GBP", "JPY", "GBp", "GBX", "ZAc", "ILA", "KWF"])
+def test_a_currency_stocker_can_price_in_is_kept(code: str) -> None:
+    assert currency_code(code) == code
+
+
+@pytest.mark.parametrize(
+    "value", [None, "", "XQZ", "GBx", "USd", "usd", "US", "EURO", " USD", 826, ["USD"]]
+)
+def test_any_other_currency_is_none(value: object) -> None:
+    assert currency_code(value) is None
+
+
+@pytest.mark.parametrize(
+    ("number", "written"),
+    [("2800.0", "2800"), ("2.8E+3", "2800"), ("0.7420", "0.742"), ("0.00001234", "0.00001234")],
+)
+def test_plain_drops_trailing_zeros_and_e_notation(number: str, written: str) -> None:
+    assert str(plain(Decimal(number))) == written
+
+
+@pytest.mark.parametrize(
+    ("price", "hint", "currency", "written"),
+    [
+        (74.19999694824219, 2, "GBP", "74.2"),
+        (69.36000061035156, 2, "EUR", "69.36"),
+        (0.12345678359270096, 8, "USD", "0.12345678"),
+        # Never fewer places than the currency has.
+        (10.130000114440918, 0, "USD", "10.13"),
+        (2845.5, 0, "JPY", "2846"),
+        # A hint too coarse for the price: seven significant digits, all a float32 holds.
+        (1.2339999557298142e-05, 2, "USD", "0.00001234"),
+        # No usable hint: the same.
+        (10.130000114440918, None, "USD", "10.13"),
+        (10.130000114440918, True, "USD", "10.13"),
+        (10.130000114440918, "2", "USD", "10.13"),
+        (10.130000114440918, -1, "USD", "10.13"),
+        (10.130000114440918, 99, "USD", "10.13"),
+    ],
+)
+def test_float_noise_is_rounded_away(price: float, hint: Any, currency: str, written: str) -> None:
+    rounded = without_float_noise(Decimal(str(price)), hint, currency)
+    assert rounded is not None and str(rounded) == written
+
+
+@pytest.mark.parametrize("seconds", [EPOCH, float(EPOCH)])
+def test_seconds_since_1970_are_a_moment_in_utc(seconds: float) -> None:
+    moment = utc_moment(seconds)
+    assert moment == MOMENT
+    assert moment is not None and moment.tzinfo is UTC and type(moment) is datetime
+
+
+def test_half_seconds_are_kept() -> None:
+    assert utc_moment(EPOCH + 0.5) == MOMENT + timedelta(milliseconds=500)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        pd.Timestamp(EPOCH, unit="s", tz="UTC"),
+        pd.Timestamp(EPOCH, unit="s", tz="UTC").tz_convert("Asia/Tokyo"),
+        pd.Timestamp(EPOCH, unit="s", tz="UTC").tz_convert("America/New_York"),
+        MOMENT.astimezone(timezone(timedelta(hours=-5))),
+    ],
+)
+def test_a_timestamp_with_a_zone_is_the_same_moment_in_utc(value: datetime) -> None:
+    moment = utc_moment(value)
+    assert moment == MOMENT
+    # A plain datetime leaves, whatever came in.
+    assert moment is not None and moment.tzinfo is UTC and type(moment) is datetime
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        None,
+        "soon",
+        "1794578400",
+        0,
+        -5,
+        0.0,
+        True,
+        float("nan"),
+        float("inf"),
+        1e30,
+        10**30,
+        pd.NaT,
+        pd.Timestamp("2026-11-13 14:00"),
+        datetime(2026, 11, 13, 14, 0),
+        Decimal(EPOCH),
+        [EPOCH],
+    ],
+)
+def test_what_names_no_moment_is_none(value: object) -> None:
+    assert utc_moment(value) is None

@@ -2,15 +2,23 @@
 
 yfinance is imported only when a request is made: it is slow to load, and
 nothing that merely imports this module should pay for it.
+
+Quotes are asked for many symbols in one request. yfinance has no public call
+for that, so the one its own ``Ticker.info`` makes is used (``_fetch_batch``).
+That call is internal to yfinance and may change with any release, so there
+is a second way: when the call is missing or answers in a shape it did not
+have, the same symbols are asked one by one through the price chart, as
+before, and a warning says so once. A refusal or an outage is neither: asking
+again symbol by symbol would only send more requests into it.
 """
 
 import asyncio
-from collections.abc import Mapping
+import logging
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from decimal import Context, Decimal, InvalidOperation
+from decimal import Decimal
+from itertools import batched
 from typing import TYPE_CHECKING, Any, ClassVar
-
-from babel import numbers
 
 from stocker.clock import Clock
 from stocker.domain.errors import (
@@ -19,16 +27,54 @@ from stocker.domain.errors import (
     RateLimited,
     SymbolNotSupported,
 )
-from stocker.domain.minor_units import is_currency, to_major
-from stocker.domain.types import InstrumentKind, Quote, QuoteBatch, QuoteRequest, SymbolInfo
-from stocker.providers.ratelimit import Limits
+from stocker.domain.minor_units import to_major
+from stocker.domain.types import (
+    ExtendedSession,
+    InstrumentKind,
+    MarketState,
+    Quote,
+    QuoteBatch,
+    QuoteRequest,
+    SymbolInfo,
+)
+from stocker.providers.market.yahoo_numbers import (
+    currency_code,
+    positive_decimal,
+    utc_moment,
+    without_float_noise,
+)
+from stocker.providers.ratelimit import Limits, Throttle
 from stocker.providers.registry import ProviderSpec
 
 if TYPE_CHECKING:
     from stocker.providers.base import MarketDataProvider
 
-# How many symbols may be asked of Yahoo at the same time.
+logger = logging.getLogger(__name__)
+
+# How many symbols may be asked of Yahoo at the same time, when each is its own request.
 MAX_IN_FLIGHT = 4
+
+# Yahoo's ``marketState`` -> ours. A state that is not listed is not known.
+MARKET_STATES: dict[str, MarketState] = {
+    "REGULAR": "regular",
+    "PRE": "pre",
+    "POST": "post",
+    "PREPRE": "closed",
+    "POSTPOST": "closed",
+    "CLOSED": "closed",
+}
+
+# Yahoo's ``marketState`` -> where the latest price from outside the regular session is:
+# the field with the price, the field with its time, and the session it was traded in.
+# Before the open that is the pre-market; from the close until then, the after-hours.
+_AFTER_HOURS: tuple[str, str, ExtendedSession] = ("postMarketPrice", "postMarketTime", "post")
+EXTENDED_FIELDS: dict[str, tuple[str, str, ExtendedSession]] = {
+    "PRE": ("preMarketPrice", "preMarketTime", "pre"),
+    "POST": _AFTER_HOURS,
+    "POSTPOST": _AFTER_HOURS,
+    "PREPRE": _AFTER_HOURS,
+    "CLOSED": _AFTER_HOURS,
+}
 
 # Yahoo's ``quoteType`` -> our kind. A type that is not listed is not supported.
 KINDS: dict[str, InstrumentKind] = {
@@ -41,69 +87,57 @@ KINDS: dict[str, InstrumentKind] = {
 }
 
 
-def _positive_decimal(value: object) -> Decimal | None:
-    """Convert a number from yfinance, or return None if it is not a usable price."""
-    if value is None or isinstance(value, bool):
-        return None
-    try:
-        number = Decimal(str(value))
-    except InvalidOperation:
-        return None
-    if not number.is_finite() or number <= 0:
-        return None
-    return number
-
-
 def _text(value: object) -> str | None:
     return value if isinstance(value, str) and value else None
 
 
-# What a float32 can hold. Yahoo's chart prices are float32 widened to double.
-_FLOAT32_DIGITS = Context(prec=7)
-# Room to round any price Yahoo could send to any number of places it could hint at.
-_ROUNDING = Context(prec=60)
-_MAX_PRICE_HINT = 18
+class _BatchCallChanged(Exception):
+    """yfinance's internal quote call is missing, or no longer answers the way it did."""
 
 
-def _currency_code(value: object) -> str | None:
-    """``value`` if it is a currency code Stocker can price in, else None."""
-    code = _text(value)
-    if code is None or not is_currency(code):
-        return None
-    return code
+# What says the call itself has changed: a name that is gone, an argument it no longer
+# takes, an answer without the parts it had. Never a failure to reach Yahoo.
+_SIGNS_OF_CHANGE = (AttributeError, ImportError, TypeError, KeyError)
+
+_QUOTE_PATH = "/v7/finance/quote?"
 
 
-def _plain(number: Decimal) -> Decimal:
-    """``number``, which is finite, without trailing zeros after the point or E notation."""
-    stripped = number.normalize(_ROUNDING)
-    if int(stripped.as_tuple().exponent) > 0:
-        return stripped.quantize(Decimal(1), context=_ROUNDING)
-    return stripped
+def _fetch_batch(symbols: Sequence[str]) -> list[Mapping[str, Any]]:
+    """Read what Yahoo says of each of ``symbols``, in one request. Blocking.
 
-
-def _without_float_noise(price: Decimal, price_hint: object, major_currency: str) -> Decimal | None:
-    """Round a price that came as a float32 widened to double (74.19999694824219) to what it says.
-
-    ``price`` is in the quoted unit. It is rounded to the number of decimal
-    places Yahoo's ``priceHint`` gives, and never to fewer than the standard
-    places of ``major_currency``: for a price in pence that leaves two places
-    of pence, four of pounds. Without a usable hint, or with one so coarse it
-    would round the price to nothing, seven significant digits are kept,
-    which is all a float32 holds.
+    A symbol Yahoo does not know is simply left out of the answer. Raises
+    ``_BatchCallChanged`` if the call cannot be made as written here or its
+    answer has another shape; whatever else yfinance raises passes through.
     """
     try:
-        if (
-            isinstance(price_hint, int)
-            and not isinstance(price_hint, bool)
-            and 0 <= price_hint <= _MAX_PRICE_HINT
-        ):
-            places = max(price_hint, numbers.get_currency_precision(major_currency))
-            rounded = price.quantize(Decimal(1).scaleb(-places), context=_ROUNDING)
-            if rounded > 0:
-                return _plain(rounded)
-        return _plain(_FLOAT32_DIGITS.plus(price))
-    except InvalidOperation:
-        return None
+        from yfinance import const, data
+
+        answer = data.YfData(session=None).get_raw_json(
+            f"{const._QUERY1_URL_}{_QUOTE_PATH}",
+            params={"symbols": ",".join(symbols), "formatted": "false"},
+        )
+        results = answer["quoteResponse"]["result"]
+    except _SIGNS_OF_CHANGE as error:
+        raise _BatchCallChanged(type(error).__name__) from error
+    if not isinstance(results, list) or not all(isinstance(row, Mapping) for row in results):
+        raise _BatchCallChanged("the answer is not a list of quotes")
+    return results
+
+
+# Whether this process has already said that the batched call is unavailable.
+_fallback_warned = False
+
+
+def _warn_of_fallback_once(changed: _BatchCallChanged) -> None:
+    global _fallback_warned
+    if _fallback_warned:
+        return
+    _fallback_warned = True
+    logger.warning(
+        "Yahoo's batched quote call is unavailable (%s): each symbol is asked for on its own "
+        "until it works again, which is slower. The installed yfinance may have changed.",
+        changed,
+    )
 
 
 @dataclass(frozen=True)
@@ -117,6 +151,8 @@ class _QuoteFields:
     # ``priceHint``: how many decimal places Yahoo shows the price with.
     price_hint: object
     currency: object
+    # ``regularMarketTime`` from the chart metadata: when that price was traded.
+    market_time: object
 
 
 def _fetch_quote_fields(symbol: str) -> _QuoteFields:
@@ -125,7 +161,7 @@ def _fetch_quote_fields(symbol: str) -> _QuoteFields:
     One download: reading ``last_price`` fetches the price history and raises
     if Yahoo refuses or does not know the symbol, and the metadata then read
     is what came with that same answer. The previous close is not read: it
-    costs a second download and nothing uses it yet.
+    costs a second download.
     """
     import yfinance
 
@@ -137,6 +173,7 @@ def _fetch_quote_fields(symbol: str) -> _QuoteFields:
         market_price=metadata.get("regularMarketPrice"),
         price_hint=metadata.get("priceHint"),
         currency=metadata.get("currency"),
+        market_time=metadata.get("regularMarketTime"),
     )
 
 
@@ -163,7 +200,7 @@ def _fx_base(symbol: str) -> str | None:
         return _FX_UNNAMED_BASE
     if len(pair) != 2 * _CURRENCY_LENGTH:
         return None
-    return _currency_code(pair[:_CURRENCY_LENGTH])
+    return currency_code(pair[:_CURRENCY_LENGTH])
 
 
 def _base_asset(kind: InstrumentKind, symbol: str, info: Mapping[str, Any]) -> str | None:
@@ -189,7 +226,13 @@ def _classify(symbol: str, error: Exception) -> ProviderError:
     # Connection failures and timeouts are OSErrors, both the built-in ones and
     # those of yfinance's HTTP client. Anything else means Yahoo did not answer
     # in a way yfinance could read.
-    return ProviderUnavailable(symbol)
+    return _unavailable(symbol, error)
+
+
+def _unavailable(what: str, error: Exception) -> ProviderUnavailable:
+    """The error for "Yahoo did not answer", with what was really raised left in the log."""
+    logger.debug("Yahoo did not answer for %s: %s: %s", what, type(error).__name__, error)
+    return ProviderUnavailable(what)
 
 
 class YFinanceProvider:
@@ -197,17 +240,112 @@ class YFinanceProvider:
     display_name: ClassVar[str] = "Yahoo"
     requires_api_key: ClassVar[bool] = False
 
-    def __init__(self, clock: Clock) -> None:
+    def __init__(self, clock: Clock, throttle: Throttle | None = None, *, batch_size: int) -> None:
+        if batch_size < 1:
+            raise ValueError(f"batch_size must be at least 1, not {batch_size}")
         self._clock = clock
+        # Awaited once before each request for quotes.
+        self._throttle = throttle
+        self._batch_size = batch_size
 
     async def get_quotes(self, requests: list[QuoteRequest]) -> QuoteBatch:
-        # yfinance is synchronous, so each symbol is fetched on a worker thread.
+        """The latest price of each request, with one request to Yahoo for every
+        ``batch_size`` of them.
+
+        Raises ``RateLimited`` if Yahoo refuses a request and ``ProviderUnavailable``
+        if it cannot be reached: neither says anything about one symbol.
+        """
+        quotes: dict[int, Quote] = {}
+        failures: dict[int, ProviderError] = {}
+        for some in batched(requests, self._batch_size):
+            batch = await self._some_quotes(some)
+            quotes.update(batch.quotes)
+            failures.update(batch.failures)
+        return QuoteBatch(quotes=quotes, failures=failures)
+
+    async def _wait_my_turn(self) -> None:
+        if self._throttle is not None:
+            await self._throttle()
+
+    async def _some_quotes(self, requests: Sequence[QuoteRequest]) -> QuoteBatch:
+        from yfinance.exceptions import YFRateLimitError
+
+        symbols = list(dict.fromkeys(request.symbol for request in requests))
+        await self._wait_my_turn()
+        try:
+            # yfinance is synchronous, so the request is made on a worker thread.
+            rows = await asyncio.to_thread(_fetch_batch, symbols)
+        except _BatchCallChanged as changed:
+            _warn_of_fallback_once(changed)
+            return await self._chart_quotes(requests)
+        except YFRateLimitError as error:
+            raise RateLimited(self.id) from error
+        except Exception as error:
+            raise _unavailable(f"{len(symbols)} symbols", error) from error
+
+        by_symbol: dict[str, Mapping[str, Any]] = {}
+        for row in rows:
+            symbol = _text(row.get("symbol"))
+            if symbol is not None:
+                by_symbol.setdefault(symbol, row)
+        quotes: dict[int, Quote] = {}
+        failures: dict[int, ProviderError] = {}
+        for request in requests:
+            # Yahoo answers in capitals whatever it was asked in.
+            found = by_symbol.get(request.symbol) or by_symbol.get(request.symbol.upper())
+            try:
+                if found is None:
+                    raise SymbolNotSupported(request.symbol)
+                quotes[request.instrument_id] = self._quote_from(request, found)
+            except ProviderError as error:
+                failures[request.instrument_id] = error
+        return QuoteBatch(quotes=quotes, failures=failures)
+
+    def _quote_from(self, request: QuoteRequest, row: Mapping[str, Any]) -> Quote:
+        """The quote in one row of Yahoo's answer. Every number in a row is exact."""
+        quoted_currency = currency_code(row.get("currency"))
+        price = positive_decimal(row.get("regularMarketPrice"))
+        if quoted_currency is None or price is None:
+            raise SymbolNotSupported(request.symbol)
+        currency, _one, scale = to_major(quoted_currency, Decimal(1))
+        as_of = utc_moment(row.get("regularMarketTime"))
+        if as_of is None:
+            # A price of unknown age must never fire an alert, so it is no quote at all.
+            raise ProviderUnavailable(f"{request.symbol}: no time came with the price")
+        prev_close = positive_decimal(row.get("regularMarketPreviousClose"))
+        state = _text(row.get("marketState")) or ""
+        extended_price = extended_as_of = extended_session = None
+        if state in EXTENDED_FIELDS:
+            price_field, time_field, session = EXTENDED_FIELDS[state]
+            traded = positive_decimal(row.get(price_field))
+            traded_at = utc_moment(row.get(time_field))
+            # Shown only with its time: a price of unknown age says nothing.
+            if traded is not None and traded_at is not None:
+                extended_price = traded / scale
+                extended_as_of = traded_at
+                extended_session = session
+        return Quote(
+            instrument_id=request.instrument_id,
+            price=price / scale,
+            currency=currency,
+            prev_close=None if prev_close is None else prev_close / scale,
+            as_of=as_of,
+            market_state=MARKET_STATES.get(state),
+            source=self.id,
+            extended_price=extended_price,
+            extended_as_of=extended_as_of,
+            extended_session=extended_session,
+        )
+
+    async def _chart_quotes(self, requests: Sequence[QuoteRequest]) -> QuoteBatch:
+        """The same prices, one request for each symbol: the way round the batched call."""
         in_flight = asyncio.Semaphore(MAX_IN_FLIGHT)
 
         async def fetch(request: QuoteRequest) -> Quote | ProviderError:
             async with in_flight:
                 try:
-                    return await self._quote(request)
+                    await self._wait_my_turn()
+                    return await self._chart_quote(request)
                 except Exception as error:
                     return _classify(request.symbol, error)
 
@@ -221,28 +359,30 @@ class YFinanceProvider:
                 failures[request.instrument_id] = result
         return QuoteBatch(quotes=quotes, failures=failures)
 
-    async def _quote(self, request: QuoteRequest) -> Quote:
+    async def _chart_quote(self, request: QuoteRequest) -> Quote:
         fields = await asyncio.to_thread(_fetch_quote_fields, request.symbol)
-        quoted_currency = _currency_code(fields.currency)
+        quoted_currency = currency_code(fields.currency)
         if quoted_currency is None:
             raise SymbolNotSupported(request.symbol)
         currency, _one, scale = to_major(quoted_currency, Decimal(1))
         # The price as Yahoo states it, when it does; else the chart's, with its noise removed.
-        price = _positive_decimal(fields.market_price)
+        price = positive_decimal(fields.market_price)
         if price is None:
-            chart_price = _positive_decimal(fields.last_price)
+            chart_price = positive_decimal(fields.last_price)
             if chart_price is not None:
-                price = _without_float_noise(chart_price, fields.price_hint, currency)
+                price = without_float_noise(chart_price, fields.price_hint, currency)
         if price is None:
             raise SymbolNotSupported(request.symbol)
+        as_of = utc_moment(fields.market_time)
+        if as_of is None:
+            raise ProviderUnavailable(f"{request.symbol}: no time came with the price")
         return Quote(
             instrument_id=request.instrument_id,
             price=price / scale,
             currency=currency,
-            # Not fetched yet: see ``_fetch_quote_fields``.
+            # Not fetched on this path: see ``_fetch_quote_fields``.
             prev_close=None,
-            # Yahoo's fast_info carries no timestamp of its own.
-            as_of=self._clock.now(),
+            as_of=as_of,
             market_state=None,
             source=self.id,
         )
@@ -253,7 +393,7 @@ class YFinanceProvider:
         except Exception as error:
             raise _classify(symbol, error) from error
         kind = KINDS.get(info.get("quoteType") or "")
-        quoted_currency = _currency_code(info.get("currency"))
+        quoted_currency = currency_code(info.get("currency"))
         if kind is None or quoted_currency is None:
             raise SymbolNotSupported(symbol)
         currency, _, scale = to_major(quoted_currency, Decimal(1))
@@ -275,7 +415,9 @@ SPEC = ProviderSpec(
     display_name=YFinanceProvider.display_name,
     requires_api_key=YFinanceProvider.requires_api_key,
     capabilities=frozenset({"quote", "describe"}),
-    factory=lambda context: YFinanceProvider(context.clock),
+    factory=lambda context: YFinanceProvider(
+        context.clock, context.throttle, batch_size=context.settings.quote_batch_size
+    ),
     # Yahoo publishes no limit. These are kept low on purpose: the access is unofficial.
     limits=Limits(per_minute=30, burst=10),
     terms_url="https://legal.yahoo.com/us/en/yahoo/terms/otos/index.html",
@@ -291,4 +433,4 @@ if TYPE_CHECKING:
     from stocker.clock import SystemClock
 
     # Type-checked proof that the provider fulfils the contract.
-    _provider: MarketDataProvider = YFinanceProvider(SystemClock())
+    _provider: MarketDataProvider = YFinanceProvider(SystemClock(), batch_size=1)
