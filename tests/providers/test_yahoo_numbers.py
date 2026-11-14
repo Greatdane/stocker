@@ -11,6 +11,7 @@ from stocker.providers.market.yahoo_numbers import (
     currency_code,
     plain,
     positive_decimal,
+    stated_price,
     utc_moment,
     without_float_noise,
 )
@@ -138,3 +139,35 @@ def test_a_timestamp_with_a_zone_is_the_same_moment_in_utc(value: datetime) -> N
 )
 def test_what_names_no_moment_is_none(value: object) -> None:
     assert utc_moment(value) is None
+
+
+@pytest.mark.parametrize(
+    ("value", "hint", "currency", "written"),
+    [
+        # As many places as expected, or up to two more: exactly as written.
+        (74.2, 2, "GBP", "74.2"),
+        (12.3456, 2, "USD", "12.3456"),
+        (0.1234567891, 8, "USD", "0.1234567891"),
+        (2845.55, 0, "JPY", "2845.55"),
+        (12.3456, None, "USD", "12.3456"),
+        (1012, 2, "KWD", "1012"),
+        # More than that: a float32 widened to a double, rounded as a chart price is.
+        (74.19999694824219, 2, "GBP", "74.2"),
+        (12.34567, 2, "USD", "12.35"),
+        (0.12345678359270096, 8, "USD", "0.12345678"),
+        (2845.5500488, 0, "JPY", "2846"),
+        (69.36000061035156, None, "EUR", "69.36"),
+        # Too small for its hint: seven significant digits, never nothing.
+        (0.00001234, 2, "USD", "0.00001234"),
+    ],
+)
+def test_a_stated_price_is_exact_unless_it_shows_float_noise(
+    value: object, hint: Any, currency: str, written: str
+) -> None:
+    price = stated_price(value, hint, currency)
+    assert price is not None and str(plain(price)) == written
+
+
+@pytest.mark.parametrize("value", [None, True, 0, -1.0, float("nan"), float("inf"), "n/a"])
+def test_a_stated_price_that_is_no_price_is_none(value: object) -> None:
+    assert stated_price(value, 2, "USD") is None

@@ -13,7 +13,9 @@ symbol it does not know simply left out.
 left behind (``currency``, ``priceHint``, ``regularMarketTime`` and, usually,
 ``regularMarketPrice``), and ``Ticker(symbol).info`` is a plain dict. An
 unknown symbol raises ``KeyError`` from ``fast_info`` and has an ``info`` with
-no ``quoteType``.
+no ``quoteType``. ``regularMarketTime`` in the chart metadata is a pandas
+``Timestamp`` in the exchange's time zone, which is what yfinance makes of
+the seconds Yahoo sends.
 
 ``StubSearch`` answers ``yfinance.Search``: ``Search(query, ...).quotes`` is a
 list of dicts with ``symbol``, ``quoteType``, ``exchange``, ``exchDisp``,
@@ -25,6 +27,8 @@ import threading
 import time
 from typing import Any
 
+import curl_cffi.requests.exceptions as curl_errors
+import pandas as pd
 import pytest
 import yfinance
 from yfinance.data import YfData
@@ -34,6 +38,33 @@ TRADED = 1794578400
 CHART_TRADED = 1794574800
 
 _NOT_SET: Any = object()
+
+
+def chart_time(seconds: int = CHART_TRADED, zone: str = "Europe/London") -> pd.Timestamp:
+    """A time as yfinance gives it in chart metadata: a Timestamp in the exchange's zone."""
+    return pd.Timestamp(seconds, unit="s", tz="UTC").tz_convert(zone)
+
+
+class _Answered:
+    def __init__(self, status: int) -> None:
+        self.status_code = status
+
+
+def http_error(status: int) -> Exception:
+    """What yfinance's HTTP client raises when Yahoo answers with an error status."""
+    return curl_errors.HTTPError(f"HTTP Error {status}: ", 0, _Answered(status))
+
+
+def from_the_session(error: Exception) -> Exception:
+    """``error`` as it is when raised inside yfinance's session code (``yfinance.data``),
+    where cookies, consent pages and crumbs are handled."""
+    scope: dict[str, Any] = {"__name__": "yfinance.data"}
+    exec("def read_the_consent_page(error):\n    raise error", scope)
+    try:
+        scope["read_the_consent_page"](error)
+    except Exception as raised:
+        return raised
+    raise AssertionError("nothing was raised")
 
 
 class StubYahoo:
@@ -50,6 +81,7 @@ class StubYahoo:
         self.requests = 0
         self.urls: list[str] = []
         self.params: list[dict[str, Any]] = []
+        self._monkeypatch: pytest.MonkeyPatch | None = None
 
     def add(self, symbol: str, **fields: Any) -> None:
         """Make Yahoo know ``symbol``, with ``fields`` as its quote."""
@@ -81,7 +113,18 @@ class StubYahoo:
         def get_raw_json(_data: YfData, url: str, params: Any = None, timeout: int = 30) -> Any:
             return self.get_raw_json(url, params, timeout)
 
-        monkeypatch.setattr(YfData, "get_raw_json", get_raw_json)
+        self._monkeypatch = monkeypatch
+        monkeypatch.setattr(YfData, "get_raw_json", get_raw_json, raising=False)
+
+    def remove(self) -> None:
+        """Take the call out of yfinance, as an upgrade that renames it would."""
+        assert self._monkeypatch is not None
+        self._monkeypatch.delattr(YfData, "get_raw_json")
+
+    def restore(self) -> None:
+        """Put the call back after ``remove``."""
+        assert self._monkeypatch is not None
+        self.install(self._monkeypatch)
 
 
 class StubSearch:
@@ -199,7 +242,7 @@ class Stub:
         currency: Any,
         price_hint: Any = 2,
         market_price: Any = None,
-        market_time: Any = CHART_TRADED,
+        market_time: Any = _NOT_SET,
     ) -> None:
         """Make ``symbol`` quote at ``last_price``.
 
@@ -207,6 +250,8 @@ class Stub:
         None the metadata has none, and the provider is left with ``last_price``.
         ``market_time`` is its ``regularMarketTime``.
         """
+        if market_time is _NOT_SET:
+            market_time = chart_time()
         self.fast[symbol] = {"last_price": last_price}
         metadata = {
             "currency": currency,

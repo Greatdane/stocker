@@ -4,12 +4,16 @@ yfinance is imported only when a request is made: it is slow to load, and
 nothing that merely imports this module should pay for it.
 
 Quotes are asked for many symbols in one request. yfinance has no public call
-for that, so the one its own ``Ticker.info`` makes is used (``_fetch_batch``).
+for that, so the one its own ``Ticker.info`` makes is used (``_batched_call``).
 That call is internal to yfinance and may change with any release, so there
 is a second way: when the call is missing or answers in a shape it did not
 have, the same symbols are asked one by one through the price chart, as
 before, and a warning says so once. A refusal or an outage is neither: asking
-again symbol by symbol would only send more requests into it.
+again symbol by symbol would only send more requests into it. Whatever the
+call raises once it is made is therefore an outage, even an error that looks
+like a mistake in yfinance: its code for cookies and consent pages raises
+those when Yahoo answers oddly. The one exception is Yahoo saying, several
+times running, that the request itself is wrong (see ``_batch_rows``).
 
 A description is read from that same call, asked about one symbol, and its
 second way is ``Ticker.info``. A search is yfinance's own public ``Search``.
@@ -18,10 +22,13 @@ for whatever shows it to escape.
 """
 
 import asyncio
+import inspect
 import logging
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from decimal import Decimal
+from functools import partial
 from itertools import batched
 from typing import TYPE_CHECKING, Any, ClassVar
 
@@ -46,6 +53,7 @@ from stocker.domain.types import (
 from stocker.providers.market.yahoo_numbers import (
     currency_code,
     positive_decimal,
+    stated_price,
     utc_moment,
     without_float_noise,
 )
@@ -59,6 +67,20 @@ logger = logging.getLogger(__name__)
 
 # How many symbols may be asked of Yahoo at the same time, when each is its own request.
 MAX_IN_FLIGHT = 4
+
+# A price timed further ahead of our clock than this is not believed: clocks differ by
+# seconds, not by more, and a time in the future would pass for a fresh price for ever.
+MAX_AHEAD_OF_CLOCK = timedelta(minutes=5)
+
+# When Yahoo answers the batched call this many times running with a client error (HTTP
+# 4xx, other than 429), it is not down: the request is wrong for it, so the call counts
+# as changed and prices are asked for the other way.
+CLIENT_ERRORS_BEFORE_FALLBACK = 3
+# From then on the batched call is tried again no more often than this, until it works.
+BATCH_PROBE_INTERVAL = timedelta(minutes=30)
+
+_HTTP_TOO_MANY_REQUESTS = 429
+_HTTP_CLIENT_ERRORS = range(400, 500)
 
 # Yahoo's ``marketState`` -> ours. A state that is not listed is not known.
 MARKET_STATES: dict[str, MarketState] = {
@@ -101,33 +123,53 @@ class _BatchCallChanged(Exception):
     """yfinance's internal quote call is missing, or no longer answers the way it did."""
 
 
-# What says the call itself has changed: a name that is gone, an argument it no longer
-# takes, an answer without the parts it had. Never a failure to reach Yahoo.
-_SIGNS_OF_CHANGE = (AttributeError, ImportError, TypeError, KeyError)
-
 _QUOTE_PATH = "/v7/finance/quote?"
 
 
-def _fetch_batch(symbols: Sequence[str]) -> list[Mapping[str, Any]]:
-    """Read what Yahoo says of each of ``symbols``, in one request. Blocking.
+def _batched_call(symbols: Sequence[str]) -> Callable[[], Any]:
+    """The request that reads what Yahoo says of each of ``symbols``, ready to be made.
 
-    A symbol Yahoo does not know is simply left out of the answer. Raises
-    ``_BatchCallChanged`` if the call cannot be made as written here or its
-    answer has another shape; whatever else yfinance raises passes through.
+    Raises ``_BatchCallChanged`` if it cannot be made as it is written here: a name
+    that is gone, or an argument the call no longer takes. Nothing is sent to find
+    that out. May block on the first use, which loads yfinance.
     """
+    params = {"symbols": ",".join(symbols), "formatted": "false"}
     try:
         from yfinance import const, data
 
-        answer = data.YfData(session=None).get_raw_json(
-            f"{const._QUERY1_URL_}{_QUOTE_PATH}",
-            params={"symbols": ",".join(symbols), "formatted": "false"},
-        )
-        results = answer["quoteResponse"]["result"]
-    except _SIGNS_OF_CHANGE as error:
+        getter = data.YfData(session=None).get_raw_json
+        url = f"{const._QUERY1_URL_}{_QUOTE_PATH}"
+        try:
+            signature = inspect.signature(getter)
+        except ValueError:
+            # It cannot be looked at. Then the call is the only way to find out.
+            pass
+        else:
+            signature.bind(url, params=params)
+    except (AttributeError, ImportError, TypeError) as error:
         raise _BatchCallChanged(type(error).__name__) from error
+    return partial(getter, url, params=params)
+
+
+def _rows_in(answer: Any) -> list[Mapping[str, Any]]:
+    """The quotes in Yahoo's answer to the batched call, one for each symbol it knows.
+
+    Raises ``_BatchCallChanged`` if the answer is without the parts it had.
+    """
+    try:
+        results = answer["quoteResponse"]["result"]
+    except (KeyError, TypeError) as error:
+        raise _BatchCallChanged("the answer has another shape") from error
     if not isinstance(results, list) or not all(isinstance(row, Mapping) for row in results):
         raise _BatchCallChanged("the answer is not a list of quotes")
     return results
+
+
+def _http_status(error: Exception) -> int | None:
+    """The HTTP status Yahoo answered with, if ``error`` is yfinance's HTTP client
+    saying it answered with an error."""
+    status = getattr(getattr(error, "response", None), "status_code", None)
+    return status if isinstance(status, int) and not isinstance(status, bool) else None
 
 
 # Whether this process has already said that the batched call is unavailable.
@@ -298,6 +340,25 @@ def _search_hit(found: object, source: str) -> SearchHit | None:
     )
 
 
+# The yfinance module that keeps the session with Yahoo: cookies, consent, crumb, requests.
+_SESSION_MODULE = "yfinance.data"
+
+
+def _raised_by_the_session(error: Exception) -> bool:
+    """Whether ``error`` was raised in, or below, yfinance's session code.
+
+    Such an error is about reaching Yahoo, whatever its class: that code looks things
+    up in pages Yahoo sends, and raises a ``KeyError`` when a page is not the one
+    it expected.
+    """
+    step = error.__traceback__
+    while step is not None:
+        if step.tb_frame.f_globals.get("__name__") == _SESSION_MODULE:
+            return True
+        step = step.tb_next
+    return False
+
+
 def _classify(symbol: str, error: Exception) -> ProviderError:
     """Turn whatever yfinance raised for ``symbol`` into one of our errors."""
     from yfinance.exceptions import YFRateLimitError
@@ -307,8 +368,9 @@ def _classify(symbol: str, error: Exception) -> ProviderError:
     if isinstance(error, YFRateLimitError):
         return RateLimited(symbol)
     # yfinance answers an unknown symbol with a KeyError for the missing data,
-    # or a ValueError when it mistakes the symbol for an ISIN.
-    if isinstance(error, LookupError | ValueError):
+    # or a ValueError when it mistakes the symbol for an ISIN. The same classes from
+    # its session code say nothing about the symbol.
+    if isinstance(error, LookupError | ValueError) and not _raised_by_the_session(error):
         return SymbolNotSupported(symbol)
     # Connection failures and timeouts are OSErrors, both the built-in ones and
     # those of yfinance's HTTP client. Anything else means Yahoo did not answer
@@ -358,13 +420,21 @@ class YFinanceProvider:
         # Awaited once before each request for quotes.
         self._throttle = throttle
         self._batch_size = batch_size
+        # Client errors (HTTP 4xx, other than 429) from the batched call since it last worked.
+        self._client_errors = 0
+        # Set once those were too many: when the batched call may next be tried.
+        self._probe_batch_at: datetime | None = None
+        # How many symbols the chart path has asked Yahoo about: where its next pass starts.
+        self._chart_asked = 0
 
     async def get_quotes(self, requests: list[QuoteRequest]) -> QuoteBatch:
         """The latest price of each request, with one request to Yahoo for every
         ``batch_size`` of them.
 
         Raises ``RateLimited`` if Yahoo refuses a request and ``ProviderUnavailable``
-        if it cannot be reached: neither says anything about one symbol.
+        if it cannot be reached: neither says anything about one symbol. One refused
+        or unreachable slice fails the whole call, and what earlier slices answered
+        is dropped; the router slices by the same size, so it sends one slice a call.
         """
         quotes: dict[int, Quote] = {}
         failures: dict[int, ProviderError] = {}
@@ -385,20 +455,48 @@ class YFinanceProvider:
         Raises ``_BatchCallChanged`` when the call is broken and the same must be asked
         another way, ``RateLimited`` when Yahoo refuses, ``ProviderUnavailable`` when it
         cannot be reached.
+
+        The call is broken when it cannot be made as we make it, which is found out
+        before a turn is taken or anything sent, or when its answer has another shape.
+        Everything the call raises once it is made is one of the other two, with one
+        exception. A client error (HTTP 4xx, other than 429) is an outage the first
+        times, but ``CLIENT_ERRORS_BEFORE_FALLBACK`` of them with no good answer in
+        between mean Yahoo no longer takes this request, which waiting does not mend.
+        From then the call counts as changed, and is not even made, except for one
+        try every ``BATCH_PROBE_INTERVAL``; the first that works ends this.
         """
         from yfinance.exceptions import YFRateLimitError
 
+        now = self._clock.now()
+        probe_at = self._probe_batch_at
+        # The second half is for a clock that was set back: the wait is never longer.
+        if probe_at is not None and now < probe_at <= now + BATCH_PROBE_INTERVAL:
+            raise _BatchCallChanged("Yahoo answers it with a client error")
+        # yfinance is synchronous, and slow to load: both steps are for a worker thread.
+        send = await asyncio.to_thread(_batched_call, symbols)
         await self._wait_my_turn()
+        if probe_at is not None:
+            self._probe_batch_at = now + BATCH_PROBE_INTERVAL
         try:
-            # yfinance is synchronous, so the request is made on a worker thread.
-            rows = await asyncio.to_thread(_fetch_batch, symbols)
-        except _BatchCallChanged:
-            raise
+            answer = await asyncio.to_thread(send)
         except YFRateLimitError as error:
             raise RateLimited(self.id) from error
         except Exception as error:
+            status = _http_status(error)
+            if status == _HTTP_TOO_MANY_REQUESTS:
+                raise RateLimited(self.id) from error
+            if status in _HTTP_CLIENT_ERRORS:
+                self._client_errors += 1
+                if self._client_errors >= CLIENT_ERRORS_BEFORE_FALLBACK:
+                    self._probe_batch_at = now + BATCH_PROBE_INTERVAL
+                    raise _BatchCallChanged(
+                        f"HTTP {status}, {self._client_errors} times running"
+                    ) from error
             what = symbols[0] if len(symbols) == 1 else f"{len(symbols)} symbols"
             raise _unavailable(what, error) from error
+        rows = _rows_in(answer)
+        self._client_errors = 0
+        self._probe_batch_at = None
         by_symbol: dict[str, Mapping[str, Any]] = {}
         for row in rows:
             symbol = _text(row.get("symbol"))
@@ -426,25 +524,33 @@ class YFinanceProvider:
         return QuoteBatch(quotes=quotes, failures=failures)
 
     def _quote_from(self, request: QuoteRequest, row: Mapping[str, Any]) -> Quote:
-        """The quote in one row of Yahoo's answer. Every number in a row is exact."""
+        """The quote in one row of Yahoo's answer.
+
+        A number in a row is exact as a rule and is kept as written; one that shows
+        float noise all the same is rounded as a chart price is.
+        """
         quoted_currency = currency_code(row.get("currency"))
-        price = positive_decimal(row.get("regularMarketPrice"))
-        if quoted_currency is None or price is None:
+        if quoted_currency is None:
             raise SymbolNotSupported(request.symbol)
         currency, _one, scale = to_major(quoted_currency, Decimal(1))
-        as_of = utc_moment(row.get("regularMarketTime"))
+        hint = row.get("priceHint")
+        price = stated_price(row.get("regularMarketPrice"), hint, currency)
+        if price is None:
+            raise SymbolNotSupported(request.symbol)
+        as_of = self._believable_moment(row.get("regularMarketTime"))
         if as_of is None:
             # A price of unknown age must never fire an alert, so it is no quote at all.
-            raise ProviderUnavailable(f"{request.symbol}: no time came with the price")
-        prev_close = positive_decimal(row.get("regularMarketPreviousClose"))
+            raise ProviderUnavailable(f"{request.symbol}: no usable time came with the price")
+        prev_close = stated_price(row.get("regularMarketPreviousClose"), hint, currency)
         state = _text(row.get("marketState")) or ""
         extended_price = extended_as_of = extended_session = None
         if state in EXTENDED_FIELDS:
             price_field, time_field, session = EXTENDED_FIELDS[state]
-            traded = positive_decimal(row.get(price_field))
-            traded_at = utc_moment(row.get(time_field))
-            # Shown only with its time: a price of unknown age says nothing.
-            if traded is not None and traded_at is not None:
+            traded = stated_price(row.get(price_field), hint, currency)
+            traded_at = self._believable_moment(row.get(time_field))
+            # Shown only with its time, and only if it is the later price: Yahoo keeps
+            # the last session's price in these fields after the regular one has moved on.
+            if traded is not None and traded_at is not None and traded_at > as_of:
                 extended_price = traded / scale
                 extended_as_of = traded_at
                 extended_session = session
@@ -461,19 +567,39 @@ class YFinanceProvider:
             extended_session=extended_session,
         )
 
+    def _believable_moment(self, value: object) -> datetime | None:
+        """The moment Yahoo gives as the time of a price, or None if it gives none or
+        one that our clock has not reached."""
+        moment = utc_moment(value)
+        if moment is None or moment > self._clock.now() + MAX_AHEAD_OF_CLOCK:
+            return None
+        return moment
+
     async def _chart_quotes(self, requests: Sequence[QuoteRequest]) -> QuoteBatch:
-        """The same prices, one request for each symbol: the way round the batched call."""
+        """The same prices, one request for each symbol: the way round the batched call.
+
+        The throttle lets only so many requests through in one call, the first to ask.
+        So each call starts where the last one stopped being let through, and over
+        successive calls for the same symbols every one of them is priced.
+        """
         in_flight = asyncio.Semaphore(MAX_IN_FLIGHT)
+        sent = 0
 
         async def fetch(request: QuoteRequest) -> Quote | ProviderError:
+            nonlocal sent
             async with in_flight:
                 try:
                     await self._wait_my_turn()
+                    sent += 1
                     return await self._chart_quote(request)
                 except Exception as error:
                     return _classify(request.symbol, error)
 
-        results = await asyncio.gather(*(fetch(request) for request in requests))
+        start = self._chart_asked % len(requests)
+        in_turn = [*requests[start:], *requests[:start]]
+        answers = await asyncio.gather(*(fetch(request) for request in in_turn))
+        self._chart_asked += sent
+        results = [*answers[len(requests) - start :], *answers[: len(requests) - start]]
         quotes: dict[int, Quote] = {}
         failures: dict[int, ProviderError] = {}
         for request, result in zip(requests, results, strict=True):
@@ -497,9 +623,9 @@ class YFinanceProvider:
                 price = without_float_noise(chart_price, fields.price_hint, currency)
         if price is None:
             raise SymbolNotSupported(request.symbol)
-        as_of = utc_moment(fields.market_time)
+        as_of = self._believable_moment(fields.market_time)
         if as_of is None:
-            raise ProviderUnavailable(f"{request.symbol}: no time came with the price")
+            raise ProviderUnavailable(f"{request.symbol}: no usable time came with the price")
         return Quote(
             instrument_id=request.instrument_id,
             price=price / scale,

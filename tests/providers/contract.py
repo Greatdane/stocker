@@ -22,7 +22,7 @@ import re
 import weakref
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
@@ -209,7 +209,7 @@ def _break_fake(provider: Provider) -> None:
 
 class _Clock:
     def now(self) -> datetime:
-        return datetime(2026, 1, 12, 12, 0, tzinfo=UTC)
+        return datetime.fromtimestamp(TRADED, UTC) + timedelta(days=2)
 
 
 # The stubs each Yahoo provider built here reads from, for ``refuse`` and ``break_``.

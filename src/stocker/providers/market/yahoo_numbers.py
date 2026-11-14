@@ -8,6 +8,8 @@ Yahoo sends two kinds of price. One it states itself (``regularMarketPrice``),
 which is exact: ``positive_decimal`` takes it as written. The other comes from
 a price chart and is a float32 widened to a double (74.2 arrives as
 74.19999694824219): ``without_float_noise`` rounds that back to what it says.
+``stated_price`` is for a price Yahoo states that might still be of the second
+kind: it is kept as written unless it has the digits that give the noise away.
 """
 
 import math
@@ -23,6 +25,9 @@ _FLOAT32_DIGITS = Context(prec=7)
 # Room to round any price Yahoo could send to any number of places it could hint at.
 _ROUNDING = Context(prec=60)
 _MAX_PRICE_HINT = 18
+# A price Yahoo states may have this many decimal places more than its hint, or its
+# currency, leads one to expect before the extra ones are taken for float noise.
+NOISE_MARGIN_PLACES = 2
 
 
 def positive_decimal(value: object) -> Decimal | None:
@@ -64,18 +69,43 @@ def without_float_noise(price: Decimal, price_hint: object, major_currency: str)
     which is all a float32 holds.
     """
     try:
-        if (
-            isinstance(price_hint, int)
-            and not isinstance(price_hint, bool)
-            and 0 <= price_hint <= _MAX_PRICE_HINT
-        ):
-            places = max(price_hint, numbers.get_currency_precision(major_currency))
+        hinted = _hinted_places(price_hint)
+        if hinted is not None:
+            places = max(hinted, numbers.get_currency_precision(major_currency))
             rounded = price.quantize(Decimal(1).scaleb(-places), context=_ROUNDING)
             if rounded > 0:
                 return plain(rounded)
         return plain(_FLOAT32_DIGITS.plus(price))
     except InvalidOperation:
         return None
+
+
+def _hinted_places(price_hint: object) -> int | None:
+    """The decimal places Yahoo's ``priceHint`` names, or None if it names none."""
+    if (
+        isinstance(price_hint, int)
+        and not isinstance(price_hint, bool)
+        and 0 <= price_hint <= _MAX_PRICE_HINT
+    ):
+        return price_hint
+    return None
+
+
+def stated_price(value: object, price_hint: object, major_currency: str) -> Decimal | None:
+    """A price Yahoo states itself, or None if it is not a usable one.
+
+    It is taken exactly as written, unless it is written with more decimal
+    places than its ``priceHint`` and ``major_currency`` call for, and
+    ``NOISE_MARGIN_PLACES`` more: then it is a float32 widened to a double
+    after all, and is rounded as ``without_float_noise`` rounds one.
+    """
+    price = positive_decimal(value)
+    if price is None:
+        return None
+    expected = max(_hinted_places(price_hint) or 0, numbers.get_currency_precision(major_currency))
+    if -int(price.as_tuple().exponent) <= expected + NOISE_MARGIN_PLACES:
+        return price
+    return without_float_noise(price, price_hint, major_currency)
 
 
 def utc_moment(value: object) -> datetime | None:

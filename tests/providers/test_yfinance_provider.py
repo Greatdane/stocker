@@ -18,14 +18,26 @@ import logging
 import subprocess
 import sys
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
 import curl_cffi.requests.exceptions as curl_errors
 import pandas as pd
 import pytest
-from yahoo_stubs import CHART_TRADED, TRADED, Stub, StubSearch, StubYahoo
+import yfinance
+from yahoo_stubs import (
+    CHART_TRADED,
+    TRADED,
+    Stub,
+    StubSearch,
+    StubYahoo,
+    chart_time,
+    from_the_session,
+    http_error,
+)
+from yfinance import const
+from yfinance.data import YfData
 from yfinance.exceptions import YFDataException, YFRateLimitError
 
 from stocker.config import Settings
@@ -43,16 +55,21 @@ from stocker.providers.market.yfinance_provider import SPEC, YFinanceProvider
 from stocker.providers.ratelimit import LocallyThrottled
 from stocker.providers.registry import ProviderContext
 
-NOON = datetime(2026, 3, 4, 12, 0, tzinfo=UTC)
 TRADED_AT = datetime.fromtimestamp(TRADED, UTC)
+# The provider's clock: after every time a made-up price is given here.
+NOW = TRADED_AT + timedelta(days=2)
 CHART_TRADED_AT = datetime.fromtimestamp(CHART_TRADED, UTC)
 BATCH_SIZE = 50
 LOGGER = "stocker.providers.market.yfinance_provider"
 
 
 class FixedClock:
+    def __init__(self) -> None:
+        # A test that needs time to pass sets this.
+        self.moment = NOW
+
     def now(self) -> datetime:
-        return NOON
+        return self.moment
 
 
 class CountingThrottle:
@@ -87,7 +104,7 @@ def search_stub(monkeypatch: pytest.MonkeyPatch) -> StubSearch:
 @pytest.fixture
 def chart(yahoo: StubYahoo, stub: Stub) -> Stub:
     """The chart path alone: the batched call is gone, as after a change in yfinance."""
-    yahoo.error = AttributeError("type object 'YfData' has no attribute 'get_raw_json'")
+    yahoo.remove()
     return stub
 
 
@@ -102,10 +119,17 @@ def throttle_count(throttle: CountingThrottle) -> Callable[[], int]:
 
 
 @pytest.fixture
-def provider(throttle: CountingThrottle, monkeypatch: pytest.MonkeyPatch) -> YFinanceProvider:
+def clock() -> FixedClock:
+    return FixedClock()
+
+
+@pytest.fixture
+def provider(
+    clock: FixedClock, throttle: CountingThrottle, monkeypatch: pytest.MonkeyPatch
+) -> YFinanceProvider:
     # Each test starts as a new process does: nothing has been warned of yet.
     monkeypatch.setattr(yfinance_provider, "_fallback_warned", False)
-    return YFinanceProvider(FixedClock(), throttle, batch_size=BATCH_SIZE)
+    return YFinanceProvider(clock, throttle, batch_size=BATCH_SIZE)
 
 
 class Either:
@@ -116,7 +140,7 @@ class Either:
         self._yahoo = yahoo
         self._stub = stub
         if path == "chart":
-            yahoo.error = AttributeError("gone")
+            yahoo.remove()
 
     def add(self, symbol: str, price: Any, currency: Any) -> None:
         if self.path == "chart":
@@ -293,7 +317,7 @@ async def test_quote_carries_yahoos_own_time_previous_close_and_state(
     q = batch.quotes[7]
     assert (q.price, q.prev_close, q.currency) == (Decimal("0.742"), Decimal("0.734"), "GBP")
     assert isinstance(q.price, Decimal) and isinstance(q.prev_close, Decimal)
-    assert q.as_of == TRADED_AT and q.as_of != NOON
+    assert q.as_of == TRADED_AT and q.as_of != NOW
     assert q.as_of.utcoffset() is not None and type(q.as_of) is datetime
     assert (q.instrument_id, q.market_state, q.source) == (7, "regular", "yfinance")
     assert (q.extended_price, q.extended_as_of, q.extended_session) == (None, None, None)
@@ -599,14 +623,15 @@ async def test_broken_batch_call_falls_back_to_the_chart_path_and_warns_once(
     caplog: pytest.LogCaptureFixture,
     throttle_count: Callable[[], int],
 ) -> None:
-    yahoo.error = AttributeError("type object 'YfData' has no attribute 'get_raw_json'")
+    yahoo.remove()
     stub.add("ZZZT", last_price=12.34000015258789, currency="USD")
     stub.add("ZZZP.L", last_price=74.19999694824219, currency="GBp")
     first = await provider.get_quotes(ask("ZZZT", "ZZZP.L"))
     assert first.failures == {}
     assert (digits(first.quotes[1].price), digits(first.quotes[2].price)) == ("12.34", "0.742")
-    # One turn for the batched call that was tried, and one for each symbol's own request.
-    assert throttle_count() == 3
+    # One turn for each symbol's own request, and none for the batched call: that it
+    # cannot be made was found out before a turn was taken.
+    assert throttle_count() == 2
     second = await provider.get_quotes(ask("ZZZT"))
     assert digits(second.quotes[1].price) == "12.34"
     warnings = [r for r in caplog.records if r.levelno >= logging.WARNING]
@@ -616,22 +641,86 @@ async def test_broken_batch_call_falls_back_to_the_chart_path_and_warns_once(
     assert "AttributeError" in warnings[0].getMessage()
 
 
+def _rename_the_call(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delattr(YfData, "get_raw_json")
+
+
+def _rename_the_address(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delattr(const, "_QUERY1_URL_")
+
+
+def _move_the_module(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delattr(yfinance, "data")
+    monkeypatch.setitem(sys.modules, "yfinance.data", None)
+
+
+def _change_the_arguments(monkeypatch: pytest.MonkeyPatch) -> None:
+    def get_raw_json(_data: YfData, request: Any) -> Any:
+        raise AssertionError("a call that cannot be made as we make it must not be made")
+
+    monkeypatch.setattr(YfData, "get_raw_json", get_raw_json)
+
+
 @pytest.mark.parametrize(
-    "error",
+    "change",
     [
-        AttributeError("module 'yfinance.const' has no attribute '_QUERY1_URL_'"),
-        ImportError("cannot import name 'data' from 'yfinance'"),
-        TypeError("get_raw_json() got an unexpected keyword argument 'params'"),
-        KeyError("quoteResponse"),
+        _rename_the_call,
+        _rename_the_address,
+        _move_the_module,
+        _change_the_arguments,
     ],
 )
 async def test_every_sign_of_a_changed_library_falls_back(
-    provider: YFinanceProvider, yahoo: StubYahoo, stub: Stub, error: Exception
+    provider: YFinanceProvider,
+    yahoo: StubYahoo,
+    stub: Stub,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    change: Callable[[pytest.MonkeyPatch], None],
 ) -> None:
-    yahoo.error = error
+    change(monkeypatch)
     stub.add("ZZZT", last_price=12.34, currency="USD")
     batch = await provider.get_quotes(ask("ZZZT"))
     assert batch.quotes[1].price == Decimal("12.34") and batch.failures == {}
+    # Found out before anything was sent.
+    assert yahoo.requests == 0
+    assert len([r for r in caplog.records if r.levelno == logging.WARNING]) == 1
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        # What yfinance's own code for cookies and consent pages raises when Yahoo
+        # sends a page it did not expect. None of it says our call has changed.
+        KeyError("value"),
+        TypeError("'NoneType' object is not subscriptable"),
+        AttributeError("'NoneType' object has no attribute 'find'"),
+        ImportError("cannot import name 'made_up'"),
+        IndexError("list index out of range"),
+    ],
+)
+async def test_an_error_from_inside_the_call_is_an_outage_not_a_changed_library(
+    provider: YFinanceProvider,
+    yahoo: StubYahoo,
+    stub: Stub,
+    caplog: pytest.LogCaptureFixture,
+    throttle_count: Callable[[], int],
+    error: Exception,
+) -> None:
+    for n in range(10):
+        stub.add(f"ZZ{n}", last_price=12.34, currency="USD")
+    stub.add_info("ZZ0", quoteType="EQUITY", currency="USD", exchange="NMS")
+    yahoo.error = error
+    with pytest.raises(ProviderUnavailable):
+        await provider.get_quotes(
+            [QuoteRequest(instrument_id=n, symbol=f"ZZ{n}") for n in range(10)]
+        )
+    assert yahoo.requests == 1 and throttle_count() == 1
+    with pytest.raises(ProviderUnavailable):
+        await provider.describe("ZZ0")
+    assert yahoo.requests == 2
+    assert stub.metadata_reads == [] and stub.info_reads == []
+    assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
 
 
 @pytest.mark.parametrize(
@@ -668,9 +757,9 @@ async def test_the_batched_call_is_tried_again_on_the_next_call(
 ) -> None:
     yahoo.add("ZZZT", regularMarketPrice=12.34, regularMarketTime=TRADED, currency="USD")
     stub.add("ZZZT", last_price=12.34, currency="USD")
-    yahoo.error = KeyError("quoteResponse")
+    yahoo.remove()
     assert (await provider.get_quotes(ask("ZZZT"))).quotes[1].as_of == CHART_TRADED_AT
-    yahoo.error = None
+    yahoo.restore()
     assert (await provider.get_quotes(ask("ZZZT"))).quotes[1].as_of == TRADED_AT
 
 
@@ -696,7 +785,7 @@ async def test_chart_path_uses_the_metadata_time(provider: YFinanceProvider, cha
     chart.add("ZZZT", last_price=12.34, currency="USD", market_time=CHART_TRADED)
     batch = await provider.get_quotes(ask("ZZZJ.T", "ZZZT"))
     for q in batch.quotes.values():
-        assert q.as_of == CHART_TRADED_AT and q.as_of != NOON
+        assert q.as_of == CHART_TRADED_AT and q.as_of != NOW
         assert type(q.as_of) is datetime and q.as_of.utcoffset() is not None
         assert (q.prev_close, q.market_state, q.extended_price, q.source) == (
             None,
@@ -728,7 +817,7 @@ async def test_each_chart_quote_takes_one_turn_and_one_download(
     assert batch.failures == {}
     assert batch.quotes[1].prev_close is None
     assert chart.metadata_reads == ["AAA"]
-    assert throttle_count() == 2
+    assert throttle_count() == 1
 
 
 async def test_a_chart_symbol_the_throttle_holds_back_is_a_failure_of_its_own(
@@ -739,11 +828,11 @@ async def test_a_chart_symbol_the_throttle_holds_back_is_a_failure_of_its_own(
     async def throttle() -> None:
         nonlocal turns
         turns += 1
-        if turns > 2:
+        if turns > 1:
             raise LocallyThrottled("yfinance: the next request is 20 seconds away")
 
     monkeypatch.setattr(yfinance_provider, "_fallback_warned", True)
-    yahoo.error = AttributeError("gone")
+    yahoo.remove()
     stub.add("AAA", last_price=10.0, currency="USD")
     stub.add("BBB", last_price=11.0, currency="USD")
     provider = YFinanceProvider(FixedClock(), throttle, batch_size=BATCH_SIZE)
@@ -762,11 +851,12 @@ async def test_an_unexpected_error_is_logged_at_debug_with_its_class(
         await provider.get_quotes(ask("ZZZT"))
     assert isinstance(raised.value.__cause__, RuntimeError)
     # The same on the chart path, where the error is one symbol's.
-    yahoo.error = AttributeError("gone")
+    yahoo.remove()
     stub.fail("ODD", ZeroDivisionError("the chart went wrong"))
     batch = await provider.get_quotes(ask("ODD"))
     assert isinstance(batch.failures[1], ProviderUnavailable)
     # And when describing a symbol.
+    yahoo.restore()
     yahoo.error = ConnectionError("refused by the made-up host")
     with pytest.raises(ProviderUnavailable):
         await provider.describe("DOWN")
@@ -785,6 +875,440 @@ async def test_an_error_that_is_not_an_outage_is_not_logged_as_one(
     assert isinstance(batch.failures[1], SymbolNotSupported)
     assert isinstance(batch.failures[2], RateLimited)
     assert [r for r in caplog.records if r.levelno == logging.DEBUG] == []
+
+
+# --- prices whose time cannot be right ----------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("state", "field"),
+    [
+        ("POST", "postMarket"),
+        ("POSTPOST", "postMarket"),
+        ("CLOSED", "postMarket"),
+        ("PRE", "preMarket"),
+    ],
+)
+@pytest.mark.parametrize("seconds_after", [-3600, -1, 0])
+async def test_an_extended_price_no_later_than_the_regular_one_is_left_out(
+    provider: YFinanceProvider, yahoo: StubYahoo, state: str, field: str, seconds_after: int
+) -> None:
+    # Yahoo keeps yesterday's after-hours price in today's answer.
+    yahoo.add(
+        "ZZZT",
+        regularMarketPrice=100.0,
+        regularMarketTime=TRADED,
+        currency="USD",
+        marketState=state,
+        **{f"{field}Price": 101.25, f"{field}Time": TRADED + seconds_after},
+    )
+    q = (await provider.get_quotes(ask("ZZZT"))).quotes[1]
+    assert (q.price, q.as_of) == (Decimal("100.0"), TRADED_AT)
+    assert (q.extended_price, q.extended_as_of, q.extended_session) == (None, None, None)
+
+
+async def test_an_extended_price_one_second_later_is_kept(
+    provider: YFinanceProvider, yahoo: StubYahoo
+) -> None:
+    yahoo.add(
+        "ZZZT",
+        regularMarketPrice=100.0,
+        regularMarketTime=TRADED,
+        currency="USD",
+        marketState="PRE",
+        preMarketPrice=98.75,
+        preMarketTime=TRADED + 1,
+    )
+    q = (await provider.get_quotes(ask("ZZZT"))).quotes[1]
+    assert (q.extended_price, q.extended_session) == (Decimal("98.75"), "pre")
+
+
+def _seconds(moment: datetime) -> int:
+    return int(moment.timestamp())
+
+
+async def test_a_price_timed_four_minutes_ahead_of_the_clock_is_accepted(
+    provider: YFinanceProvider, either: Either, yahoo: StubYahoo, stub: Stub
+) -> None:
+    ahead = NOW + timedelta(minutes=4)
+    yahoo.add("ZZZT", regularMarketPrice=12.34, regularMarketTime=_seconds(ahead), currency="USD")
+    stub.add("ZZZT", last_price=12.34, currency="USD", market_time=chart_time(_seconds(ahead)))
+    batch = await provider.get_quotes(ask("ZZZT"))
+    assert batch.quotes[1].as_of == ahead and batch.failures == {}
+
+
+async def test_a_price_timed_six_minutes_ahead_of_the_clock_is_refused(
+    provider: YFinanceProvider, either: Either, yahoo: StubYahoo, stub: Stub
+) -> None:
+    # It would pass for a fresh price for as long as its time lay ahead.
+    ahead = NOW + timedelta(minutes=6)
+    either.add("GOOD", 10.0, "USD")
+    yahoo.add("ZZZT", regularMarketPrice=12.34, regularMarketTime=_seconds(ahead), currency="USD")
+    stub.add("ZZZT", last_price=12.34, currency="USD", market_time=chart_time(_seconds(ahead)))
+    batch = await provider.get_quotes(ask("GOOD", "ZZZT"))
+    assert isinstance(batch.failures[2], ProviderUnavailable)
+    assert set(batch.quotes) == {1} and set(batch.failures) == {2}
+
+
+@pytest.mark.parametrize(("minutes", "kept"), [(4, True), (6, False)])
+async def test_an_extended_price_timed_ahead_of_the_clock_is_dropped_past_five_minutes(
+    provider: YFinanceProvider, yahoo: StubYahoo, minutes: int, kept: bool
+) -> None:
+    ahead = NOW + timedelta(minutes=minutes)
+    yahoo.add(
+        "ZZZT",
+        regularMarketPrice=100.0,
+        regularMarketTime=TRADED,
+        currency="USD",
+        marketState="POST",
+        postMarketPrice=101.25,
+        postMarketTime=_seconds(ahead),
+    )
+    batch = await provider.get_quotes(ask("ZZZT"))
+    q = batch.quotes[1]
+    # The regular price is good either way.
+    assert (q.price, q.as_of) == (Decimal("100.0"), TRADED_AT)
+    if kept:
+        assert (q.extended_price, q.extended_as_of) == (Decimal("101.25"), ahead)
+    else:
+        assert (q.extended_price, q.extended_as_of, q.extended_session) == (None, None, None)
+
+
+def test_the_allowance_for_a_clock_that_runs_behind_is_five_minutes() -> None:
+    assert timedelta(minutes=5) == yfinance_provider.MAX_AHEAD_OF_CLOCK
+
+
+# --- float noise in a batched answer ------------------------------------------------
+
+
+async def test_float_noise_in_a_batched_answer_is_rounded_away(
+    provider: YFinanceProvider, yahoo: StubYahoo
+) -> None:
+    yahoo.add(
+        "ZZZP.L",
+        regularMarketPrice=74.19999694824219,
+        regularMarketPreviousClose=73.4000015258789,
+        regularMarketTime=TRADED,
+        currency="GBp",
+        priceHint=2,
+        marketState="POST",
+        postMarketPrice=74.5999984741211,
+        postMarketTime=TRADED + 3600,
+    )
+    yahoo.add(
+        "ZZZ-USD",
+        regularMarketPrice=0.12345678359270096,
+        regularMarketTime=TRADED,
+        currency="USD",
+        priceHint=8,
+    )
+    # No hint: seven significant digits, all a float32 holds.
+    yahoo.add(
+        "ZZZE.DE", regularMarketPrice=69.36000061035156, regularMarketTime=TRADED, currency="EUR"
+    )
+    batch = await provider.get_quotes(ask("ZZZP.L", "ZZZ-USD", "ZZZE.DE"))
+    pence = batch.quotes[1]
+    assert (digits(pence.price), digits(pence.prev_close or Decimal(0))) == ("0.742", "0.734")
+    assert digits(pence.extended_price or Decimal(0)) == "0.746"
+    assert digits(batch.quotes[2].price) == "0.12345678"
+    assert digits(batch.quotes[3].price) == "69.36"
+
+
+async def test_a_batched_price_within_two_places_of_its_hint_is_kept_as_written(
+    provider: YFinanceProvider, yahoo: StubYahoo
+) -> None:
+    # Four places where two are hinted, as Yahoo writes an after-hours price: exact.
+    yahoo.add(
+        "ZZZT",
+        regularMarketPrice=12.3456,
+        regularMarketTime=TRADED,
+        currency="USD",
+        priceHint=2,
+    )
+    yahoo.add(
+        "ZZZ-USD",
+        regularMarketPrice=0.1234567891,
+        regularMarketTime=TRADED,
+        currency="USD",
+        priceHint=8,
+    )
+    batch = await provider.get_quotes(ask("ZZZT", "ZZZ-USD"))
+    assert digits(batch.quotes[1].price) == "12.3456"
+    assert digits(batch.quotes[2].price) == "0.1234567891"
+
+
+# --- an error from the session code, on the chart path --------------------------------
+
+
+@pytest.mark.parametrize("error", [KeyError("value"), IndexError("list index out of range")])
+async def test_a_lookup_error_from_yfinances_session_code_is_not_an_unknown_symbol(
+    provider: YFinanceProvider, chart: Stub, error: Exception
+) -> None:
+    chart.add("GOOD", last_price=10.0, currency="USD")
+    chart.fail("ZZZT", from_the_session(error))
+    chart.fail("NOSUCH", type(error)(*error.args))
+    batch = await provider.get_quotes(ask("GOOD", "ZZZT", "NOSUCH"))
+    # The consent page was not the one expected: that says nothing about the symbol.
+    assert isinstance(batch.failures[2], ProviderUnavailable)
+    # The same class raised for the symbol's own data still means Yahoo does not know it.
+    assert isinstance(batch.failures[3], SymbolNotSupported)
+    assert set(batch.quotes) == {1}
+    with pytest.raises(ProviderUnavailable):
+        await provider.describe("ZZZT")
+    with pytest.raises(SymbolNotSupported):
+        await provider.describe("NOSUCH")
+
+
+# --- the chart path takes the symbols in turn ---------------------------------------
+
+
+class SomeAtATime:
+    """A throttle that lets ``admitted`` requests through after each ``open`` and holds
+    the rest back, as the limiter does when a burst is spent."""
+
+    def __init__(self, admitted: int) -> None:
+        self._admitted = admitted
+        self._left = 0
+
+    def open(self) -> None:
+        self._left = self._admitted
+
+    async def __call__(self) -> None:
+        if self._left == 0:
+            raise LocallyThrottled("yfinance: the next request is 20 seconds away")
+        self._left -= 1
+
+
+@pytest.mark.parametrize(("symbols", "admitted"), [(7, 2), (7, 3), (10, 4), (5, 1), (3, 5)])
+async def test_in_fallback_every_symbol_is_priced_in_turn(
+    yahoo: StubYahoo, stub: Stub, monkeypatch: pytest.MonkeyPatch, symbols: int, admitted: int
+) -> None:
+    monkeypatch.setattr(yfinance_provider, "_fallback_warned", True)
+    yahoo.remove()
+    for n in range(symbols):
+        stub.add(f"ZZ{n}", last_price=10.0 + n, currency="USD")
+    requests = [QuoteRequest(instrument_id=n, symbol=f"ZZ{n}") for n in range(symbols)]
+    throttle = SomeAtATime(admitted)
+    provider = YFinanceProvider(FixedClock(), throttle, batch_size=BATCH_SIZE)
+    priced: list[set[int]] = []
+    # As many calls as it takes when each prices a different handful.
+    for _ in range(-(-symbols // admitted)):
+        throttle.open()
+        batch = await provider.get_quotes(requests)
+        assert set(batch.quotes) | set(batch.failures) == set(range(symbols))
+        assert all(isinstance(e, LocallyThrottled) for e in batch.failures.values())
+        # Each answer under its own id, whatever order the symbols were asked in.
+        assert all(q.price == Decimal(10 + n) for n, q in batch.quotes.items())
+        priced.append(set(batch.quotes))
+    assert all(len(some) == min(admitted, symbols) for some in priced)
+    assert set().union(*priced) == set(range(symbols))
+
+
+async def test_without_rotation_the_same_symbols_would_be_priced_every_time(
+    yahoo: StubYahoo, stub: Stub, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # What the rotation is for: two calls in a row do not price the same two symbols.
+    monkeypatch.setattr(yfinance_provider, "_fallback_warned", True)
+    yahoo.remove()
+    for n in range(6):
+        stub.add(f"ZZ{n}", last_price=10.0, currency="USD")
+    requests = [QuoteRequest(instrument_id=n, symbol=f"ZZ{n}") for n in range(6)]
+    throttle = SomeAtATime(2)
+    provider = YFinanceProvider(FixedClock(), throttle, batch_size=BATCH_SIZE)
+    throttle.open()
+    first = set((await provider.get_quotes(requests)).quotes)
+    throttle.open()
+    second = set((await provider.get_quotes(requests)).quotes)
+    assert (first, second) == ({0, 1}, {2, 3})
+
+
+# --- Yahoo saying the request itself is wrong ---------------------------------------
+
+
+def _priced(yahoo: StubYahoo, stub: Stub) -> None:
+    yahoo.add("ZZZT", regularMarketPrice=12.34, regularMarketTime=TRADED, currency="USD")
+    stub.add("ZZZT", last_price=12.34, currency="USD")
+
+
+def _warnings(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    return [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+
+@pytest.mark.parametrize("status", [401, 403, 404])
+async def test_three_client_errors_running_switch_to_the_chart_path(
+    provider: YFinanceProvider,
+    yahoo: StubYahoo,
+    stub: Stub,
+    caplog: pytest.LogCaptureFixture,
+    status: int,
+) -> None:
+    _priced(yahoo, stub)
+    yahoo.error = http_error(status)
+    # The first two are an outage like any other: one request each, nothing asked twice.
+    for sent in (1, 2):
+        with pytest.raises(ProviderUnavailable):
+            await provider.get_quotes(ask("ZZZT"))
+        assert yahoo.requests == sent and stub.metadata_reads == []
+    assert _warnings(caplog) == []
+    # The third says the endpoint has changed: waiting will not mend that.
+    batch = await provider.get_quotes(ask("ZZZT"))
+    assert batch.quotes[1].as_of == CHART_TRADED_AT
+    assert yahoo.requests == 3
+    assert len(_warnings(caplog)) == 1 and f"HTTP {status}" in _warnings(caplog)[0].getMessage()
+    # From here the batched call is not even made.
+    batch = await provider.get_quotes(ask("ZZZT"))
+    assert batch.quotes[1].as_of == CHART_TRADED_AT
+    assert yahoo.requests == 3 and len(_warnings(caplog)) == 1
+
+
+async def test_the_numbers_of_the_switch_are_named() -> None:
+    assert yfinance_provider.CLIENT_ERRORS_BEFORE_FALLBACK == 3
+    assert timedelta(minutes=30) == yfinance_provider.BATCH_PROBE_INTERVAL
+
+
+async def test_a_good_answer_between_client_errors_starts_the_count_again(
+    provider: YFinanceProvider, yahoo: StubYahoo, stub: Stub, caplog: pytest.LogCaptureFixture
+) -> None:
+    _priced(yahoo, stub)
+    for _ in range(3):
+        yahoo.error = http_error(404)
+        for _ in range(2):
+            with pytest.raises(ProviderUnavailable):
+                await provider.get_quotes(ask("ZZZT"))
+        yahoo.error = None
+        assert (await provider.get_quotes(ask("ZZZT"))).quotes[1].as_of == TRADED_AT
+    assert stub.metadata_reads == [] and _warnings(caplog) == []
+
+
+@pytest.mark.parametrize(
+    "other",
+    [YFRateLimitError(), http_error(429), http_error(502), ConnectionError("refused")],
+)
+async def test_only_client_errors_count_towards_the_switch(
+    provider: YFinanceProvider,
+    yahoo: StubYahoo,
+    stub: Stub,
+    caplog: pytest.LogCaptureFixture,
+    other: Exception,
+) -> None:
+    _priced(yahoo, stub)
+    yahoo.error = other
+    for _ in range(5):
+        with pytest.raises((RateLimited, ProviderUnavailable)):
+            await provider.get_quotes(ask("ZZZT"))
+    assert yahoo.requests == 5 and stub.metadata_reads == [] and _warnings(caplog) == []
+
+
+async def test_a_429_is_a_refusal_however_it_arrives(
+    provider: YFinanceProvider, yahoo: StubYahoo, stub: Stub
+) -> None:
+    _priced(yahoo, stub)
+    yahoo.error = http_error(429)
+    with pytest.raises(RateLimited) as raised:
+        await provider.get_quotes(ask("ZZZT"))
+    assert not isinstance(raised.value, LocallyThrottled)
+
+
+async def _switch_to_the_chart_path(provider: YFinanceProvider, yahoo: StubYahoo) -> None:
+    yahoo.error = http_error(404)
+    for _ in range(2):
+        with pytest.raises(ProviderUnavailable):
+            await provider.get_quotes(ask("ZZZT"))
+    assert (await provider.get_quotes(ask("ZZZT"))).quotes[1].as_of == CHART_TRADED_AT
+
+
+async def test_after_the_switch_the_batched_call_is_tried_once_every_thirty_minutes(
+    provider: YFinanceProvider,
+    clock: FixedClock,
+    yahoo: StubYahoo,
+    stub: Stub,
+    throttle_count: Callable[[], int],
+) -> None:
+    _priced(yahoo, stub)
+    await _switch_to_the_chart_path(provider, yahoo)
+    assert yahoo.requests == 3
+    clock.moment = NOW + timedelta(minutes=29)
+    turns = throttle_count()
+    assert (await provider.get_quotes(ask("ZZZT"))).quotes[1].as_of == CHART_TRADED_AT
+    # No request to the batched call, and no turn spent on one: only the chart's.
+    assert yahoo.requests == 3 and throttle_count() == turns + 1
+    clock.moment = NOW + timedelta(minutes=30)
+    # The try fails as before, and the prices still come the other way.
+    assert (await provider.get_quotes(ask("ZZZT"))).quotes[1].as_of == CHART_TRADED_AT
+    assert yahoo.requests == 4
+    # And the half hour starts again from that try.
+    clock.moment = NOW + timedelta(minutes=59)
+    assert (await provider.get_quotes(ask("ZZZT"))).quotes[1].as_of == CHART_TRADED_AT
+    assert yahoo.requests == 4
+    clock.moment = NOW + timedelta(minutes=60)
+    assert (await provider.get_quotes(ask("ZZZT"))).quotes[1].as_of == CHART_TRADED_AT
+    assert yahoo.requests == 5
+
+
+async def test_one_batched_call_that_works_ends_the_switch(
+    provider: YFinanceProvider,
+    clock: FixedClock,
+    yahoo: StubYahoo,
+    stub: Stub,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    _priced(yahoo, stub)
+    await _switch_to_the_chart_path(provider, yahoo)
+    yahoo.error = None
+    # Mended at once, but not found out until the next try is due.
+    assert (await provider.get_quotes(ask("ZZZT"))).quotes[1].as_of == CHART_TRADED_AT
+    clock.moment = NOW + timedelta(minutes=30)
+    assert (await provider.get_quotes(ask("ZZZT"))).quotes[1].as_of == TRADED_AT
+    # Back to the batched call for every call, with the count at nothing again.
+    assert (await provider.get_quotes(ask("ZZZT"))).quotes[1].as_of == TRADED_AT
+    yahoo.error = http_error(404)
+    for _ in range(2):
+        with pytest.raises(ProviderUnavailable):
+            await provider.get_quotes(ask("ZZZT"))
+    assert len(_warnings(caplog)) == 1
+
+
+async def test_a_try_that_meets_an_outage_or_a_refusal_leaves_the_switch_on(
+    provider: YFinanceProvider, clock: FixedClock, yahoo: StubYahoo, stub: Stub
+) -> None:
+    _priced(yahoo, stub)
+    await _switch_to_the_chart_path(provider, yahoo)
+    clock.moment = NOW + timedelta(minutes=30)
+    yahoo.error = ConnectionError("refused")
+    with pytest.raises(ProviderUnavailable):
+        await provider.get_quotes(ask("ZZZT"))
+    clock.moment = NOW + timedelta(minutes=31)
+    yahoo.error = None
+    assert (await provider.get_quotes(ask("ZZZT"))).quotes[1].as_of == CHART_TRADED_AT
+    clock.moment = NOW + timedelta(minutes=60)
+    yahoo.error = YFRateLimitError()
+    with pytest.raises(RateLimited):
+        await provider.get_quotes(ask("ZZZT"))
+    assert yahoo.requests == 5
+
+
+async def test_a_clock_set_back_does_not_put_off_the_next_try(
+    provider: YFinanceProvider, clock: FixedClock, yahoo: StubYahoo, stub: Stub
+) -> None:
+    _priced(yahoo, stub)
+    await _switch_to_the_chart_path(provider, yahoo)
+    clock.moment = NOW - timedelta(hours=5)
+    await provider.get_quotes(ask("ZZZT"))
+    assert yahoo.requests == 4
+
+
+async def test_describing_counts_towards_the_switch_and_follows_it(
+    provider: YFinanceProvider, yahoo: StubYahoo, stub: Stub
+) -> None:
+    yahoo.add("ZZZT", quoteType="EQUITY", currency="USD", exchange="NMS", longName="By batch")
+    stub.add_info("ZZZT", quoteType="EQUITY", currency="USD", exchange="NMS", longName="By info")
+    yahoo.error = http_error(403)
+    for _ in range(2):
+        with pytest.raises(ProviderUnavailable):
+            await provider.describe("ZZZT")
+    assert (await provider.describe("ZZZT")).name == "By info"
+    assert (await provider.describe("ZZZT")).name == "By info"
+    assert yahoo.requests == 3
 
 
 # --- rules both paths keep ----------------------------------------------------------
@@ -1302,7 +1826,7 @@ async def test_describe_falls_back_to_info_when_the_batch_call_is_broken(
     caplog: pytest.LogCaptureFixture,
     throttle_count: Callable[[], int],
 ) -> None:
-    yahoo.error = AttributeError("type object 'YfData' has no attribute 'get_raw_json'")
+    yahoo.remove()
     stub.add_info(
         "ZZZP.L",
         quoteType="EQUITY",
@@ -1324,8 +1848,9 @@ async def test_describe_falls_back_to_info_when_the_batch_call_is_broken(
         source="yfinance",
     )
     assert stub.info_reads == ["ZZZP.L"]
-    # One turn for the batched call that was tried, and one for the description's own request.
-    assert throttle_count() == 2
+    # One turn for the description's own request, and none for the batched call: that
+    # it cannot be made was found out before a turn was taken.
+    assert throttle_count() == 1
     # The same rules on this path, and the warning only once.
     coin = await provider.describe("ZZZ-USD")
     assert (coin.kind, coin.base_asset, coin.name) == ("crypto", "ZZZ", "ZZZ-USD")
@@ -1347,7 +1872,7 @@ async def test_describe_falls_back_on_an_answer_of_another_shape(
 async def test_describe_classifies_errors_on_the_fallback_path(
     provider: YFinanceProvider, yahoo: StubYahoo, stub: Stub
 ) -> None:
-    yahoo.error = KeyError("quoteResponse")
+    yahoo.remove()
     stub.fail("LIMITED", YFRateLimitError())
     stub.fail("DOWN", ConnectionError("refused"))
     with pytest.raises(RateLimited):
@@ -1361,9 +1886,9 @@ async def test_describe_tries_the_batched_call_again_next_time(
 ) -> None:
     yahoo.add("ZZZT", quoteType="EQUITY", currency="USD", exchange="NMS", longName="By batch")
     stub.add_info("ZZZT", quoteType="EQUITY", currency="USD", exchange="NMS", longName="By info")
-    yahoo.error = TypeError("get_raw_json() got an unexpected keyword argument 'params'")
+    yahoo.remove()
     assert (await provider.describe("ZZZT")).name == "By info"
-    yahoo.error = None
+    yahoo.restore()
     assert (await provider.describe("ZZZT")).name == "By batch"
 
 
