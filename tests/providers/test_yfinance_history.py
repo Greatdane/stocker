@@ -1031,22 +1031,25 @@ async def test_no_dividend_is_given_out_by_a_split_until_its_day_is_over(
     caplog.set_level(logging.DEBUG, logger=LOGGER)
     as_paid = [Decimal(x) for x in paid]
 
-    # Two days before: the split is listed, announced. Whatever Yahoo has done with
-    # the dividends, none is given, and so none can be out by the ratio.
-    for divided in (False, True):
-        yahoo_has(divided)
-        clock.moment = _new_york(29, 12, 0 + divided * 30)
-        assert await dividends() == [] and await splits() == []
+    # Three weeks before, and two days: the split is announced, and listed by Yahoo.
+    # Yahoo has divided nothing by it yet. The dividends are given as they were paid:
+    # not withheld, and not multiplied by a split that has not happened.
+    yahoo_has(divided=False)
+    for moment in (_new_york(10, 12, 0), _new_york(29, 12, 0)):
+        clock.moment = moment
+        assert await dividends() == as_paid, moment
+        assert await splits() == [], moment
 
     # 23:57 the evening before: within what a slow clock is allowed, so the split is
-    # listed as happened. The dividends are still not given.
-    moments = [
-        _new_york(30, 23, 57),
-        # The morning and the evening of the day itself.
-        _new_york(31, 9, 30),
-        _new_york(31, 23, 50),
-    ]
-    for moment in moments:
+    # listed as happened. For the dividends it is still tomorrow's.
+    clock.moment = _new_york(30, 23, 57)
+    assert await dividends() == as_paid
+    assert await splits() == [kind]
+    assert not any("withheld" in r.getMessage() for r in caplog.records)
+
+    # The morning and the evening of the day itself: whether or not Yahoo has
+    # divided yet, no dividend is given, and so none can be out by the ratio.
+    for moment in (_new_york(31, 0, 5), _new_york(31, 9, 30), _new_york(31, 23, 50)):
         for divided in (False, True):
             yahoo_has(divided)
             clock.moment = moment + timedelta(minutes=6 * divided)
@@ -1062,36 +1065,30 @@ async def test_no_dividend_is_given_out_by_a_split_until_its_day_is_over(
     assert await splits() == [kind]
 
 
-async def test_a_dividend_after_a_split_of_today_is_not_withheld_with_those_before_it(
+async def test_a_split_still_to_come_changes_no_dividend_and_one_long_past_is_undone(
     provider: YFinanceProvider, stub: Stub, clock: FixedClock
 ) -> None:
-    # 23:57 in New York on the 30th: the split of the 31st is listed, and so, by the
-    # same allowance for a slow clock, is a dividend of the 31st... which is on the
-    # split's day and withheld. Only what is dated after the split's day is given,
-    # and at this hour nothing can be.
+    # Yahoo's figures on the eve of the four-for-one: divided by the seven-for-one of
+    # 2014 where they are older than it, and by nothing else.
     stub.add_actions(
         "ZZZT",
         currency="USD",
         tz="America/New_York",
-        dividends=[("2020-05-08", 0.205), ("2020-08-31", 0.1)],
-        splits=[("2014-06-09", 7.0), ("2020-08-31", 4.0)],
+        dividends=[("2014-05-08", 0.47), ("2020-05-08", 0.82), ("2020-08-31", 0.1)],
+        splits=[("2014-06-09", 7.0), ("2020-08-31", 4.0), ("2020-09-21", 3.14159265)],
     )
     clock.moment = _new_york(30, 23, 57)
-    assert await provider.get_dividends("ZZZT") == []
-    assert [s.ex_date.year for s in await provider.get_splits("ZZZT")] == [2014, 2020]
-
-    # A split long over is undone as ever for a share with nothing pending.
-    stub.add_actions(
-        "ZZZP.L",
-        currency="USD",
-        tz="America/New_York",
-        dividends=[("2014-05-08", 0.47), ("2020-05-08", 0.82)],
-        splits=[("2014-06-09", 7.0)],
-    )
-    assert [d.amount for d in await provider.get_dividends("ZZZP.L")] == [
+    # The dividend dated tomorrow is listed by the same allowance as the split is.
+    assert [d.amount for d in await provider.get_dividends("ZZZT")] == [
         Decimal("3.29"),
         Decimal("0.82"),
+        Decimal("0.1"),
     ]
+    assert [s.ex_date.year for s in await provider.get_splits("ZZZT")] == [2014, 2020]
+
+    # On the day, all three are on or before the split, and wait for tomorrow.
+    clock.moment = _new_york(31, 9, 30)
+    assert await provider.get_dividends("ZZZT") == []
 
 
 # ---------------------------------------------------------------------------------------

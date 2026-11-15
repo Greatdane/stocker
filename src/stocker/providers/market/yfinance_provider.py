@@ -1242,12 +1242,18 @@ class YFinanceProvider:
         the day it goes ex-dividend, Yahoo gives a fifth of what was paid on a
         five-for-one.) Each dividend is multiplied back by exactly those splits.
 
-        That holds once a split's day is over. Yahoo can list a split before it
-        divides the dividends by it, and on the day itself nobody can tell which it
-        has done. An amount out by the ratio of a split must never leave here, so
-        while a listed split's ex-date is today at the exchange or later, the
-        dividends up to and on that day are withheld: they are in a later answer,
-        as paid. The split itself is listed all the same.
+        That holds once a split's day is over, and an amount out by the ratio of a
+        split must never leave here. So, by a split's ex-date and today at the
+        exchange (by the clock as it stands):
+
+        - before today: Yahoo has divided by it, and it is undone;
+        - after today (a split announced, or one listed a few minutes early): Yahoo
+          has divided nothing by it yet, and it is left out of the sum altogether;
+        - today: nobody can tell whether Yahoo has divided yet. The dividends up to
+          and on that day are withheld from this answer, and are in tomorrow's, as
+          paid.
+
+        The split itself is listed by its own rule in all three.
         """
         if answer.currency is None:
             await self._no_chart_came(symbol)
@@ -1255,15 +1261,13 @@ class YFinanceProvider:
         if quoted_currency is None:
             raise SymbolNotSupported(symbol)
         happened: list[tuple[date, object, object, object]] = []
-        # The day of the latest split Yahoo lists that is not yet a whole day behind us.
-        pending_through: date | None = None
+        # Today at the exchange by our clock as it stands, with nothing allowed for a
+        # clock that is slow: this is not about believing a time, but about whether
+        # Yahoo has had a split's whole day to work it in.
+        today: date | None = None
         for when, amount, own_currency, ratio in answer.rows:
             day, zone = _exchange_day(symbol, when)
-            # Today at the exchange by our clock as it stands, with nothing allowed for
-            # a clock that is slow: this is not about believing a time, but about
-            # whether Yahoo has had the split's whole day to work it in.
-            if _is_a_split(ratio) and day >= now.astimezone(zone).date():
-                pending_through = day if pending_through is None else max(pending_through, day)
+            today = now.astimezone(zone).date()
             if day > self._today_at(zone, now):
                 # Announced, and not yet happened: nothing is adjusted for it.
                 continue
@@ -1272,7 +1276,11 @@ class YFinanceProvider:
         splits: list[Split] = []
         # The day of the latest split whose ratio could not be trusted.
         unknown_through: date | None = None
+        # Today, if a split is listed for today: the one day nobody can tell.
+        pending_through: date | None = None
         for day, _amount, _own_currency, value in happened:
+            if day == today and _is_a_split(value):
+                pending_through = day
             ratio = split_ratio(value)
             if ratio is not None:
                 splits.append(
@@ -1286,7 +1294,8 @@ class YFinanceProvider:
                     day,
                     value,
                 )
-                unknown_through = day if unknown_through is None else max(unknown_through, day)
+                if today is not None and day < today:
+                    unknown_through = day if unknown_through is None else max(unknown_through, day)
 
         dividends: list[Dividend] = []
         not_restored = 0
@@ -1303,7 +1312,7 @@ class YFinanceProvider:
                 continue
             splits_since = Fraction(1)
             for split in splits:
-                if split.ex_date >= day:
+                if today is not None and day <= split.ex_date < today:
                     splits_since *= Fraction(split.ratio_to, split.ratio_from)
             paid = self._dividend(
                 symbol,
@@ -1315,8 +1324,8 @@ class YFinanceProvider:
                 dividends.append(paid)
         if withheld:
             logger.debug(
-                "%d dividends of %s up to %s are withheld for now: a split on that day is "
-                "listed, and Yahoo may or may not have divided them by it yet.",
+                "%d dividends of %s up to %s are withheld for today: a split is listed for "
+                "today, and Yahoo may or may not have divided them by it yet.",
                 withheld,
                 symbol,
                 pending_through,
