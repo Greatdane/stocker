@@ -20,7 +20,7 @@ from stocker.domain.types import Capability
 from stocker.providers.fake import FakeProvider
 from stocker.providers.health import HealthBoard
 from stocker.providers.ratelimit import Limits, RateLimiter
-from stocker.providers.registry import ProviderSpec, Registry
+from stocker.providers.registry import ProviderSpec, Registry, load_registry
 from stocker.providers.router import InstrumentRef, ProviderRouter
 from stocker.services.provider_config import Chains
 from stocker.services.quotes import QuoteService
@@ -496,3 +496,69 @@ async def test_providers_for_names_who_can_be_asked_in_order(quotes: QuoteServic
     assert quotes.providers_for(both) == (MAIN, SLOW)
     assert quotes.providers_for(InstrumentRef(2, "share", None, {"made_up_stranger": "ZZZ"})) == ()
     assert quotes.providers_for(InstrumentRef(3, "share", None, {})) == ()
+
+
+# --- CoinGecko's terms, with its real spec ------------------------------------------
+
+COINGECKO = "coingecko"
+
+
+def over_coingecko(
+    session_factory: sessionmaker[Session], cache_settings: Settings, clock: ManualClock
+) -> tuple[QuoteService, FakeProvider]:
+    """A service whose registry is the real one, and a made-up provider standing where
+    CoinGecko's does: what is kept, and for how long, is decided by CoinGecko's own spec."""
+    registry = load_registry()
+    coins = named(COINGECKO, clock)
+    limiter = RateLimiter(
+        clock,
+        backoff_initial=timedelta(seconds=cache_settings.backoff_initial_seconds),
+        backoff_max=timedelta(seconds=cache_settings.backoff_max_seconds),
+        backoff_ceiling=timedelta(hours=cache_settings.backoff_ceiling_hours),
+    )
+    router = ProviderRouter(
+        {COINGECKO: coins},
+        registry,
+        Chains(default={"quote": (COINGECKO,)}, per_exchange={}, per_kind={}),
+        limiter,
+        HealthBoard(clock),
+        batch_size=cache_settings.quote_batch_size,
+    )
+    return QuoteService(router, session_factory, registry, cache_settings, clock), coins
+
+
+async def test_coingecko_quotes_are_gone_after_24_hours(
+    session_factory: sessionmaker[Session], cache_settings: Settings, clock: ManualClock
+) -> None:
+    quotes, coins = over_coingecko(session_factory, cache_settings, clock)
+    ref = stored_ref(session_factory, COINGECKO, "madeupcoin:eur")
+    coins.set_quote("madeupcoin:eur", Decimal("25000"), "EUR")
+    fetched = (await quotes.get([ref])).quotes[ref.instrument_id]
+    assert fetched.source == COINGECKO
+    assert [row.provider for row in cached(session_factory)] == [COINGECKO]
+
+    clock.advance(24 * 3600)
+    assert quotes.remembered(ref.instrument_id) is not None
+    assert await quotes.purge_expired() == 0
+
+    clock.advance(1)
+    assert quotes.remembered(ref.instrument_id) is None
+    assert await quotes.purge_expired() == 1
+    assert cached(session_factory) == []
+
+
+async def test_coingecko_is_asked_at_most_every_five_minutes(
+    session_factory: sessionmaker[Session], cache_settings: Settings, clock: ManualClock
+) -> None:
+    # The setting says a quote is stale after a minute. CoinGecko's spec says five, and
+    # whoever asks without an age of their own, as the alert job does, gets the spec's.
+    assert cache_settings.quote_cache_seconds == 60
+    quotes, coins = over_coingecko(session_factory, cache_settings, clock)
+    ref = stored_ref(session_factory, COINGECKO, "madeupcoin:eur")
+    coins.set_quote("madeupcoin:eur", Decimal("25000"), "EUR")
+    for _ in range(5):  # at 0, 60, ... 240 seconds
+        await quotes.get([ref])
+        clock.advance(60)
+    assert len(quote_calls(coins)) == 1
+    await quotes.get([ref])  # at 300 seconds
+    assert len(quote_calls(coins)) == 2

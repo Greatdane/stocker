@@ -27,6 +27,7 @@ from stored_data import (
     day,
     named,
     series,
+    spec,
     stored_ref,
     wired,
 )
@@ -41,6 +42,7 @@ from stocker.domain.errors import (
 )
 from stocker.domain.types import Bar, Interval
 from stocker.providers.fake import FakeProvider
+from stocker.providers.registry import Registry, load_registry
 from stocker.providers.router import InstrumentRef
 from stocker.services.history import DAILY_START, HistoryService, NotStorable
 
@@ -1120,4 +1122,27 @@ async def test_bars_go_when_their_instrument_goes(
     await history.refresh(ref, "1d")
     with session_factory.begin() as session:
         session.delete(session.get_one(Instrument, ref.instrument_id))
+    assert all_rows(session_factory) == ([], [])
+
+
+async def test_coingecko_bars_are_never_stored(
+    session_factory: sessionmaker[Session],
+    settings: Settings,
+    fake: Breakable,
+    clock: ManualClock,
+    ref: InstrumentRef,
+) -> None:
+    # With the real registry: CoinGecko's own spec is what says its data may not be kept.
+    registry = Registry([*load_registry().all(), spec(fake)])
+    assert not {"history_daily", "history_intraday"} & registry.get("coingecko").capabilities
+    router, _ = wired(settings, clock, [fake])
+    history = HistoryService(router, session_factory, registry, settings, clock)
+    # However bars of CoinGecko's came to be answered, they are refused.
+    fake.set_history(
+        SYMBOL, series([bar(day(11), "74.2")], adjusted_through=TODAY, source="coingecko")
+    )
+    with pytest.raises(NotStorable):
+        await history.refresh(ref, "1d")
+    with pytest.raises(NotStorable):
+        await history.get(ref, "1d", DAILY_START, NOON)
     assert all_rows(session_factory) == ([], [])

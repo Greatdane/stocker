@@ -32,6 +32,7 @@ PROVIDER_MODULES: tuple[str, ...] = (
     "stocker.providers.fx.fawazahmed0",
     "stocker.providers.fx.open_er_api",
     "stocker.providers.market.finnhub_provider",
+    "stocker.providers.market.coingecko_provider",
 )
 
 # An id is part of an environment variable's name and of a canonical id.

@@ -51,7 +51,8 @@ from stocker.providers.fake import FakeProvider
 from stocker.providers.fx.fawazahmed0 import Fawazahmed0Provider
 from stocker.providers.fx.frankfurter import FrankfurterProvider
 from stocker.providers.fx.open_er_api import OpenErApiProvider
-from stocker.providers.market import finnhub_provider
+from stocker.providers.market import coingecko_provider, finnhub_provider
+from stocker.providers.market.coingecko_provider import CoinGeckoProvider
 from stocker.providers.market.finnhub_provider import FinnhubProvider
 from stocker.providers.market.yfinance_provider import YFinanceProvider
 
@@ -435,6 +436,21 @@ def _build_finnhub(monkeypatch: pytest.MonkeyPatch) -> Provider:
     return provider
 
 
+def _build_coingecko(monkeypatch: pytest.MonkeyPatch) -> Provider:
+    served = Served()
+    updated = int((_FxClock().now() - timedelta(minutes=5)).timestamp())
+    served.answer("/simple/price", f'{{"madeupcoin":{{"usd":12.34,"last_updated_at":{updated}}}}}')
+    served.answer("/coins/madeupcoin", '{"id":"madeupcoin","symbol":"muc","name":"Made-up Coin"}')
+    served.answer(
+        "/search",
+        '{"coins":[{"id":"madeupcoin","name":"Made-up Coin","api_symbol":"madeupcoin",'
+        '"symbol":"MUC","market_cap_rank":7}],"exchanges":[],"icos":[],"categories":[],"nfts":[]}',
+    )
+    provider = CoinGeckoProvider(served.client("coingecko"), _FxClock())
+    _services[provider] = served
+    return provider
+
+
 def _refuse_http(provider: Provider) -> None:
     _services[provider].refuse()
 
@@ -518,6 +534,17 @@ CASES: list[ContractCase] = [
         # It refuses every market that quotes in a minor unit.
         minor_symbol=None,
         unknown_symbol="NOPE",
+        fx_pair=None,
+        refuse=_refuse_http,
+        break_=_break_http,
+    ),
+    ContractCase(
+        name="coingecko",
+        build=_build_coingecko,
+        capabilities=coingecko_provider.SPEC.capabilities,
+        symbol="madeupcoin:usd",
+        minor_symbol=None,
+        unknown_symbol="nosuchcoin:usd",
         fx_pair=None,
         refuse=_refuse_http,
         break_=_break_http,
