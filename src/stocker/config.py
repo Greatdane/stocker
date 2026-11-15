@@ -32,6 +32,14 @@ class Settings(BaseSettings):
     quote_cache_seconds: int = Field(default=60, ge=0)
     # A live exchange rate younger than this is not fetched again.
     fx_live_cache_seconds: int = Field(default=900, ge=0)
+    # An exchange rate dated more than this many days before the day it is wanted for is
+    # not used: neither an earlier day's rate for a trade date, nor a daily or stored
+    # rate in place of a current one.
+    fx_max_rate_age_days: int = Field(default=7, ge=0)
+    # The exchange rate for a past day is stored for good only once that day is at least
+    # this many days past, in UTC: by then the day is over everywhere and its rates
+    # have been published in full. Never less than 1, so today's rate is never stored so.
+    fx_final_after_days: int = Field(default=2, ge=1)
     # How long a provider is left alone after it refuses a request. The time doubles with
     # each refusal in a row, up to the maximum, and starts again after an answer.
     backoff_initial_seconds: int = Field(default=60, ge=1)

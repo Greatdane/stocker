@@ -147,6 +147,38 @@ async def test_fake_layer_knows_the_demo_stocks(
     await data.aclose()
 
 
+async def test_the_layer_gives_exchange_rates_that_carry_their_date(
+    settings: Settings, session_factory: sessionmaker[Session], clock: FixedClock
+) -> None:
+    data = build_data_layer(settings, clock, session_factory)
+    try:
+        live = await data.fx.live("EUR", "GBP")
+        assert (live.rate, live.rate_date, live.live, live.source) == (
+            Decimal("0.85"),
+            NOON.date(),
+            True,
+            "fake",
+        )
+        # The demo's rate for a day is dated the day before, and says so.
+        on = NOON.date() - timedelta(days=5)
+        past = await data.fx.historical("EUR", "GBP", on)
+        assert (past.rate, past.rate_date, past.live) == (
+            Decimal("0.85"),
+            on - timedelta(days=1),
+            False,
+        )
+        with session_factory() as session:
+            stored = session.execute(
+                text("SELECT kind, on_date, rate_date FROM fx_rates ORDER BY kind")
+            ).all()
+        assert [tuple(row) for row in stored] == [
+            ("daily", on.isoformat(), (on - timedelta(days=1)).isoformat()),
+            ("live", NOON.date().isoformat(), NOON.date().isoformat()),
+        ]
+    finally:
+        await data.aclose()
+
+
 async def test_the_layer_keeps_history_and_actions_for_a_stored_instrument(
     settings: Settings, session_factory: sessionmaker[Session], clock: FixedClock
 ) -> None:

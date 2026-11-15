@@ -50,6 +50,8 @@ def test_settings_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
     assert s.quote_batch_size == 50
     assert s.quote_cache_seconds == 60
     assert s.fx_live_cache_seconds == 900
+    assert s.fx_max_rate_age_days == 7
+    assert s.fx_final_after_days == 2
     assert s.backoff_initial_seconds == 60
     assert s.backoff_max_seconds == 3600
     assert s.backoff_ceiling_hours == 24
@@ -132,6 +134,8 @@ def test_settings_bounds(monkeypatch: pytest.MonkeyPatch) -> None:
         ("quote_batch_size", 201),
         ("quote_cache_seconds", -1),
         ("fx_live_cache_seconds", -1),
+        ("fx_max_rate_age_days", -1),
+        ("fx_final_after_days", 0),
         ("backoff_initial_seconds", 0),
         ("backoff_max_seconds", 0),
         ("backoff_ceiling_hours", 0),
@@ -152,6 +156,8 @@ def test_data_layer_setting_outside_its_bounds_is_refused(field: str, value: int
         ("quote_batch_size", 200),
         ("quote_cache_seconds", 0),
         ("fx_live_cache_seconds", 0),
+        ("fx_max_rate_age_days", 0),
+        ("fx_final_after_days", 1),
         ("backoff_initial_seconds", 1),
         ("backoff_max_seconds", 1),
         ("backoff_ceiling_hours", 1),
@@ -184,6 +190,13 @@ def test_data_layer_settings_from_the_environment(monkeypatch: pytest.MonkeyPatc
         s.history_intraday_days,
         s.history_recheck_minutes,
     ) == (20, 30, 600, 90, 7200, 3, 5, 15)
+
+
+def test_exchange_rate_day_settings_from_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("STOCKER_FX_MAX_RATE_AGE_DAYS", "10")
+    monkeypatch.setenv("STOCKER_FX_FINAL_AFTER_DAYS", "3")
+    s = Settings()
+    assert (s.fx_max_rate_age_days, s.fx_final_after_days) == (10, 3)
 
 
 def test_backoff_ceiling_from_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:

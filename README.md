@@ -132,6 +132,8 @@ stocker is set up with environment variables. All of them are optional.
 | `STOCKER_QUOTE_BATCH_SIZE` | `50` | The most symbols stocker asks a price source about in one request, from `1` to `200`. |
 | `STOCKER_QUOTE_CACHE_SECONDS` | `60` | A price younger than this many seconds is used again instead of being fetched. `0` fetches every time. |
 | `STOCKER_FX_LIVE_CACHE_SECONDS` | `900` | The same for a current exchange rate. |
+| `STOCKER_FX_MAX_RATE_AGE_DAYS` | `7` | An exchange rate dated more than this many days before the day it is wanted for is not used. This covers a weekend or holiday answered with an earlier day's rate, and a daily or stored rate shown in place of a current one while no source has a newer one. |
+| `STOCKER_FX_FINAL_AFTER_DAYS` | `2` | The exchange rate for a past day is stored for good once that day is at least this many days past (in UTC). Before that the rate may still change at its source, so it is fetched again when wanted. The least it can be is `1`: today's rate is never stored for good. |
 | `STOCKER_BACKOFF_INITIAL_SECONDS` | `60` | How long, in seconds, stocker leaves a source alone after it refuses a request for asking too often. The time doubles with each refusal in a row and starts again once the source answers. |
 | `STOCKER_BACKOFF_MAX_SECONDS` | `3600` | The longest stocker leaves a source alone after refusals in a row, unless the source itself asks for longer. |
 | `STOCKER_BACKOFF_CEILING_HOURS` | `24` | When a source says how long to stay away, stocker believes it, but never for longer than this many hours. The least it can be is `1`. |

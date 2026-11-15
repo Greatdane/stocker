@@ -11,7 +11,7 @@ throttle before every request it sends.
 
 import logging
 from collections import deque
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from itertools import batched
@@ -262,12 +262,18 @@ class ProviderRouter:
         config: _Config,
         capability: Capability,
         candidates: Iterable[tuple[str, tuple[object, ...]]],
+        *,
+        accept: Callable[[Any], bool] | None = None,
     ) -> tuple[str, Any]:
         """The first answer from ``candidates``, each a provider and what to call it with.
 
         Returns the provider's id with its answer. Raises the first error met. If none
         was met because every candidate is being left alone after a refusal, raises
         ``LocallyThrottled``; if there was no candidate at all, ``ProviderUnavailable``.
+
+        An answer that ``accept`` turns down is not returned, and the next candidate is
+        asked. It counts as ``SymbolNotSupported`` from that provider: the provider
+        answered, and is not blamed for an answer that is of no use to the caller.
         """
         first_error: ProviderError | None = None
         held_back: LocallyThrottled | None = None
@@ -277,10 +283,15 @@ class ProviderRouter:
                 held_back = held_back or blocked
                 continue
             try:
-                return provider_id, await self._ask(config, provider_id, capability, *args)
+                answer = await self._ask(config, provider_id, capability, *args)
             except ProviderError as error:
                 if first_error is None:
                     first_error = error
+                continue
+            if accept is None or accept(answer):
+                return provider_id, answer
+            if first_error is None:
+                first_error = SymbolNotSupported(f"{provider_id} has no answer that can be used")
         raise first_error or held_back or _no_provider()
 
     async def _first_for_ref(
@@ -489,11 +500,20 @@ class ProviderRouter:
         dividends: list[Dividend] = await self._first_for_ref(self._config, "dividends", ref, since)
         return dividends
 
-    async def fx_live(self, base: str, quotes: list[str]) -> dict[str, FxRate]:
+    async def fx_live(
+        self,
+        base: str,
+        quotes: list[str],
+        *,
+        accept: Callable[[FxRate], bool] | None = None,
+    ) -> dict[str, FxRate]:
         """The current rate from ``base`` to each of ``quotes`` that any provider has.
 
         Each provider down the chain is asked only for the quotes still missing. Returns
         what was found, by quote, which may be nothing. Never raises a ``ProviderError``.
+
+        A rate that ``accept`` turns down is left out, and its quote stays missing for
+        the next provider.
         """
         config = self._config
         missing = list(dict.fromkeys(quotes))
@@ -508,16 +528,29 @@ class ProviderRouter:
             except ProviderError:
                 continue
             for rate in rates:
-                if rate.base == base and rate.quote in missing:
+                if rate.base != base or rate.quote not in missing:
+                    continue
+                if accept is None or accept(rate):
                     found[rate.quote] = rate
                     missing.remove(rate.quote)
         return found
 
-    async def fx_historical(self, base: str, quote: str, on: date) -> FxRate:
-        """The rate from ``base`` to ``quote`` for the day ``on``. Raises as ``describe`` does."""
+    async def fx_historical(
+        self,
+        base: str,
+        quote: str,
+        on: date,
+        *,
+        accept: Callable[[FxRate], bool] | None = None,
+    ) -> FxRate:
+        """The rate from ``base`` to ``quote`` for the day ``on``. Raises as ``describe`` does.
+
+        A rate that ``accept`` turns down counts as ``SymbolNotSupported`` from the
+        provider that gave it, and the next one in the chain is asked.
+        """
         config = self._config
         candidates = [(p, (base, quote, on)) for p in self._usable(config, "fx_historical")]
-        _, answer = await self._first(config, "fx_historical", candidates)
+        _, answer = await self._first(config, "fx_historical", candidates, accept=accept)
         rate: FxRate = answer
         return rate
 

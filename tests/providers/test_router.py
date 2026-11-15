@@ -1336,6 +1336,58 @@ async def test_fx_historical_walks_the_chain(
         await router.fx_historical("GBP", "EUR", on)
 
 
+async def test_fx_historical_accept_callback_moves_on_to_the_next_provider(
+    router: ProviderRouter, a: FakeProvider, b: FakeProvider, c: FakeProvider, health: HealthBoard
+) -> None:
+    on = date(2026, 2, 28)
+    a.set_historical_rate("GBP", "USD", on, Decimal("1.20"), rate_date=date(2026, 2, 1))
+    b.set_historical_rate("GBP", "USD", on, Decimal("1.25"), rate_date=date(2026, 2, 27))
+    c.set_historical_rate("GBP", "USD", on, Decimal("1.30"))
+    seen: list[str] = []
+
+    def near_the_day(rate: FxRate) -> bool:
+        seen.append(rate.source)
+        return on - rate.rate_date <= timedelta(days=7)
+
+    rate = await router.fx_historical("GBP", "USD", on, accept=near_the_day)
+
+    assert (rate.rate, rate.rate_date, rate.source) == (Decimal("1.25"), date(2026, 2, 27), B)
+    assert seen == [A, B]
+    assert c.calls == []
+    # A answered: an answer that is of no use here is no failure of the provider.
+    assert health.get(A).state == "ok"
+    assert health.get(A).consecutive_failures == 0
+
+
+async def test_fx_historical_with_every_answer_turned_down_is_unsupported(
+    router: ProviderRouter, a: FakeProvider, b: FakeProvider
+) -> None:
+    on = date(2026, 2, 28)
+    a.set_historical_rate("GBP", "USD", on, Decimal("1.20"))
+    b.fail_all(ProviderUnavailable("down"))
+
+    with pytest.raises(SymbolNotSupported):
+        await router.fx_historical("GBP", "USD", on, accept=lambda _rate: False)
+
+
+async def test_fx_live_accept_callback_leaves_a_quote_for_the_next_provider(
+    router: ProviderRouter, a: FakeProvider, b: FakeProvider
+) -> None:
+    a.set_rate("GBP", "USD", Decimal("1.20"), rate_date=date(2026, 2, 1), live=False)
+    a.set_rate("GBP", "EUR", Decimal("1.15"))
+    b.set_rate("GBP", "USD", Decimal("1.25"))
+
+    rates = await router.fx_live(
+        "GBP", ["USD", "EUR"], accept=lambda rate: rate.rate_date >= date(2026, 3, 1)
+    )
+
+    assert b.calls == [("get_rates", ("GBP", "USD"))]
+    assert {quote: (rate.rate, rate.source) for quote, rate in rates.items()} == {
+        "USD": (Decimal("1.25"), B),
+        "EUR": (Decimal("1.15"), A),
+    }
+
+
 async def test_describe_names_its_source(
     router: ProviderRouter, a: FakeProvider, b: FakeProvider
 ) -> None:
