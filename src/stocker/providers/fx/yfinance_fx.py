@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, ClassVar
 from stocker.domain.errors import SymbolNotSupported
 from stocker.domain.types import FxRate, QuoteRequest
 from stocker.providers.fx import latest_believable_day, refuse_unless_currencies
+from stocker.providers.ratelimit import one_failure
 
 if TYPE_CHECKING:
     from stocker.clock import Clock
@@ -80,16 +81,20 @@ class YFinanceFx:
                     fetched_at=now,
                 )
             )
-        failures = list(batch.failures.values())
-        # When pairs are asked for one by one, an outage comes back as a failure for each
-        # of them. If no pair was priced and Yahoo said of none that it does not know
-        # it, that is an outage of this call too, not an empty answer.
-        if (
-            failures
-            and not batch.quotes
-            and not any(isinstance(failure, SymbolNotSupported) for failure in failures)
-        ):
-            raise failures[0]
+        # When pairs are asked for one by one, a refusal or an outage comes back as a
+        # failure for each of them. If no pair was priced, that is a refusal or an
+        # outage of this call too, not an empty answer: the one error that stands for
+        # them is raised, chosen as the router chooses it for quotes, so that a
+        # refusal by Yahoo is never hidden behind a pair our own limiter held back or
+        # one Yahoo does not know. Only when every failure is "no such pair" is the
+        # answer empty.
+        of_yahoo = [
+            failure
+            for failure in batch.failures.values()
+            if not isinstance(failure, SymbolNotSupported)
+        ]
+        if of_yahoo and not batch.quotes:
+            raise one_failure(of_yahoo)[0]
         return rates
 
     async def get_historical(self, base: str, quote: str, on: date) -> FxRate:

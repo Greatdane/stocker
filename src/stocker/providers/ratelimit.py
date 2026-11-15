@@ -23,7 +23,7 @@ from datetime import datetime, timedelta
 from functools import partial
 
 from stocker.clock import Clock
-from stocker.domain.errors import RateLimited
+from stocker.domain.errors import ProviderError, RateLimited
 
 SECONDS_PER_MINUTE = 60
 # Each refusal in a row multiplies the time to stay away by this.
@@ -36,6 +36,28 @@ class LocallyThrottled(RateLimited):
     Raised by ``RateLimiter.acquire`` only. A caller that sees it must not report a
     refusal (``RateLimiter.refused``) or a failure of the provider: nothing was sent.
     """
+
+
+def one_failure(errors: list[ProviderError]) -> tuple[ProviderError, timedelta | None]:
+    """The one error that stands for an answer in which every symbol failed with ``errors``,
+    and how long the provider said to stay away, if it is a refusal. ``errors`` is not empty.
+
+    A refusal by the provider outranks the rest, and the longest ``retry_after`` among
+    the refusals is the one to respect. Next comes any other failure of the provider.
+    Only when every request was held back by the limiter is that the error.
+    """
+    refusals = [
+        error
+        for error in errors
+        if isinstance(error, RateLimited) and not isinstance(error, LocallyThrottled)
+    ]
+    if refusals:
+        waits = [error.retry_after for error in refusals if error.retry_after is not None]
+        longest = max(waits, default=None)
+        named = next((error for error in refusals if error.retry_after == longest), refusals[0])
+        return named, longest
+    sent = [error for error in errors if not isinstance(error, LocallyThrottled)]
+    return (sent or errors)[0], None
 
 
 @dataclass(frozen=True)

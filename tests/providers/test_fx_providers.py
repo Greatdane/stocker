@@ -17,7 +17,7 @@ from yahoo_stubs import TRADED, Stub, StubYahoo, chart_time
 from yfinance.exceptions import YFRateLimitError
 
 from stocker.domain.errors import ProviderUnavailable, RateLimited, SymbolNotSupported
-from stocker.domain.types import FxRate
+from stocker.domain.types import FxRate, Quote, QuoteRequest
 from stocker.providers.base import FxHistoricalProvider, FxLiveProvider
 from stocker.providers.fx import fawazahmed0, frankfurter, open_er_api, usable_rate
 from stocker.providers.fx.fawazahmed0 import Fawazahmed0Provider
@@ -642,8 +642,9 @@ async def test_open_er_api_dates_rates_from_the_last_update(
 @pytest.mark.parametrize(
     "body",
     [
-        '{"result":"error","error-type":"unsupported-code"}',
         '{"result":"error","error-type":"made-up"}',
+        '{"result":"error","error-type":"malformed-request"}',
+        '{"result":"error"}',
         '{"base_code":"GBP","time_last_update_unix":1794441601,"rates":{"JPY":191.42}}',
         '{"result":"success","base_code":"EUR","time_last_update_unix":1794441601,'
         '"rates":{"JPY":191.42}}',
@@ -681,6 +682,16 @@ async def test_open_er_api_an_update_timed_after_tomorrow_is_not_believed(
     served.answer(OPEN_ER, body % 1794873599)
     (rate,) = await open_er_api_.get_rates("GBP", ["JPY"])
     assert rate.rate_date == date(2026, 11, 16)
+
+
+async def test_open_er_api_a_currency_it_does_not_carry_is_unsupported(
+    served: Served, open_er_api_: OpenErApiProvider
+) -> None:
+    # The service is up and says so: this must not count against it as an outage.
+    served.answer(OPEN_ER, '{"result":"error","error-type":"unsupported-code"}')
+    with pytest.raises(SymbolNotSupported) as raised:
+        await open_er_api_.get_rates("GBP", ["JPY"])
+    assert type(raised.value) is SymbolNotSupported
 
 
 async def test_open_er_api_refusal_blocks_for_twenty_minutes(
@@ -852,6 +863,91 @@ async def test_yahoo_an_outage_while_falling_back_is_not_an_empty_answer(
     yahoo.remove()
     with pytest.raises(ProviderUnavailable):
         await provider.get_rates("GBP", ["JPY", "USD"])
+
+
+def _chart_failures(
+    monkeypatch: pytest.MonkeyPatch, provider: YFinanceProvider, failures: dict[str, Exception]
+) -> None:
+    """Make the chart fallback fail for each pair with the error named for its quote."""
+
+    async def chart_quote(request: QuoteRequest) -> Quote:
+        raise failures[request.symbol[3:6]]
+
+    monkeypatch.setattr(provider, "_chart_quote", chart_quote)
+
+
+async def test_yahoo_a_refusal_is_not_hidden_behind_a_pair_held_back_here(
+    provider: YFinanceProvider, yahoo: StubYahoo, stub: Stub, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    yahoo.remove()
+    refusal = RateLimited("yfinance", retry_after=timedelta(seconds=90))
+    _chart_failures(
+        monkeypatch,
+        provider,
+        {
+            "JPY": LocallyThrottled("yfinance: not yet", retry_after=timedelta(seconds=5)),
+            "USD": RateLimited("yfinance", retry_after=timedelta(seconds=30)),
+            "CHF": refusal,
+        },
+    )
+    with pytest.raises(RateLimited) as raised:
+        await provider.get_rates("GBP", ["JPY", "USD", "CHF"])
+    # Yahoo's own refusal, and of those the one that says to stay away longest.
+    assert raised.value is refusal
+
+
+async def test_yahoo_a_refusal_is_not_hidden_behind_a_pair_it_does_not_know(
+    provider: YFinanceProvider, yahoo: StubYahoo, stub: Stub, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    yahoo.remove()
+    refusal = RateLimited("yfinance")
+    _chart_failures(monkeypatch, provider, {"JPY": SymbolNotSupported("GBPJPY=X"), "USD": refusal})
+    with pytest.raises(RateLimited) as raised:
+        await provider.get_rates("GBP", ["JPY", "USD"])
+    assert raised.value is refusal and not isinstance(raised.value, LocallyThrottled)
+
+
+async def test_yahoo_an_outage_outranks_a_pair_held_back_here(
+    provider: YFinanceProvider, yahoo: StubYahoo, stub: Stub, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    yahoo.remove()
+    _chart_failures(
+        monkeypatch,
+        provider,
+        {"JPY": LocallyThrottled("yfinance: not yet"), "USD": ProviderUnavailable("GBPUSD=X")},
+    )
+    with pytest.raises(ProviderUnavailable):
+        await provider.get_rates("GBP", ["JPY", "USD"])
+
+
+async def test_yahoo_pairs_all_held_back_here_stay_held_back(
+    provider: YFinanceProvider, yahoo: StubYahoo, stub: Stub, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    yahoo.remove()
+    held_back = LocallyThrottled("yfinance: not yet")
+    _chart_failures(monkeypatch, provider, {"JPY": held_back, "USD": held_back})
+    with pytest.raises(LocallyThrottled) as raised:
+        await provider.get_rates("GBP", ["JPY", "USD"])
+    assert raised.value is held_back
+
+
+async def test_yahoo_pairs_it_does_not_know_are_an_empty_answer_not_an_error(
+    provider: YFinanceProvider, yahoo: StubYahoo, stub: Stub, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    yahoo.remove()
+    unknown = SymbolNotSupported("made-up")
+    _chart_failures(monkeypatch, provider, {"JPY": unknown, "USD": unknown})
+    assert await provider.get_rates("GBP", ["JPY", "USD"]) == []
+
+
+async def test_yahoo_a_priced_pair_is_returned_whatever_became_of_the_others(
+    provider: YFinanceProvider, yahoo: StubYahoo, stub: Stub
+) -> None:
+    yahoo.remove()
+    stub.add("GBPJPY=X", last_price=float32(191.42), currency="JPY", market_price=191.42)
+    stub.fail("GBPUSD=X", YFRateLimitError())
+    rates = await provider.get_rates("GBP", ["JPY", "USD"])
+    assert [(rate.quote, rate.rate) for rate in rates] == [("JPY", Decimal("191.42"))]
 
 
 async def test_yahoo_historical_takes_the_last_bar_on_or_before_the_day(

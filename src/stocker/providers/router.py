@@ -41,7 +41,7 @@ from stocker.domain.types import (
 )
 from stocker.providers.base import METHOD_FOR, Provider
 from stocker.providers.health import HealthBoard
-from stocker.providers.ratelimit import LocallyThrottled, RateLimiter
+from stocker.providers.ratelimit import LocallyThrottled, RateLimiter, one_failure
 from stocker.providers.registry import Registry
 from stocker.services.provider_config import Chains
 
@@ -425,7 +425,7 @@ class ProviderRouter:
             return answers, None
         if any(isinstance(error, _ABOUT_THE_REQUEST) for error in errors):
             return answers, None
-        failure, retry_after = _one_failure(errors)
+        failure, retry_after = one_failure(errors)
         self._failed(provider_id, "quote", failure, retry_after)
         return answers, failure
 
@@ -569,25 +569,3 @@ def _distinct(refs: Iterable[InstrumentRef]) -> dict[int, InstrumentRef]:
                 f"instrument id {ref.instrument_id} was given for two different instruments"
             )
     return distinct
-
-
-def _one_failure(errors: list[ProviderError]) -> tuple[ProviderError, timedelta | None]:
-    """The one error that stands for an answer in which every symbol failed with ``errors``,
-    and how long the provider said to stay away, if it is a refusal.
-
-    A refusal by the provider outranks the rest, and the longest ``retry_after`` among
-    the refusals is the one to respect. Next comes any other failure of the provider.
-    Only when every request was held back by the limiter is that the error.
-    """
-    refusals = [
-        error
-        for error in errors
-        if isinstance(error, RateLimited) and not isinstance(error, LocallyThrottled)
-    ]
-    if refusals:
-        waits = [error.retry_after for error in refusals if error.retry_after is not None]
-        longest = max(waits, default=None)
-        named = next((error for error in refusals if error.retry_after == longest), refusals[0])
-        return named, longest
-    sent = [error for error in errors if not isinstance(error, LocallyThrottled)]
-    return (sent or errors)[0], None

@@ -16,7 +16,7 @@ from datetime import UTC, date, datetime, timedelta
 from typing import TYPE_CHECKING, ClassVar
 
 from stocker.clock import Clock
-from stocker.domain.errors import ProviderUnavailable, RateLimited
+from stocker.domain.errors import ProviderUnavailable, RateLimited, SymbolNotSupported
 from stocker.domain.types import FxRate
 from stocker.providers.fx import latest_believable_day, refuse_unless_currencies, usable_rate
 from stocker.providers.http import JsonClient
@@ -33,6 +33,8 @@ URL = "https://open.er-api.com/v6/latest/{base}"
 BLOCK = timedelta(minutes=20)
 
 _SUCCESS = "success"
+# The ``error-type`` of an answer about a currency the service does not carry.
+_NO_SUCH_CURRENCY = "unsupported-code"
 
 
 def _update_day(seconds: object) -> date | None:
@@ -58,8 +60,9 @@ class OpenErApiProvider:
         """The latest rate from ``base`` to each of ``quotes`` it has one for, dated by
         the day in UTC of its last update. One request.
 
-        Raises ``RateLimited`` with its twenty minutes when it refuses, and
-        ``ProviderUnavailable`` when its answer does not report success.
+        Raises ``RateLimited`` with its twenty minutes when it refuses,
+        ``SymbolNotSupported`` when it says it has not got ``base``, and
+        ``ProviderUnavailable`` when its answer does not report success otherwise.
         """
         refuse_unless_currencies(base, *quotes)
         wanted = list(dict.fromkeys(quotes))
@@ -72,6 +75,9 @@ class OpenErApiProvider:
             if refused.status is not None and refused.retry_after is None:
                 refused.retry_after = BLOCK
             raise
+        if isinstance(body, Mapping) and body.get("error-type") == _NO_SUCH_CURRENCY:
+            # The service is answering, and has no rates for this currency.
+            raise SymbolNotSupported(f"{self.id}: {base}")
         if not isinstance(body, Mapping) or body.get("result") != _SUCCESS:
             raise ProviderUnavailable(f"{self.id}: the answer does not report success")
         table = body.get("rates")
