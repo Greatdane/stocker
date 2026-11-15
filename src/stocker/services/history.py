@@ -27,7 +27,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from stocker.clock import Clock
 from stocker.config import Settings
 from stocker.db.models import PriceBar, PriceSeries
-from stocker.domain.errors import ProviderError
+from stocker.domain.errors import ProviderError, SymbolNotSupported
 from stocker.domain.types import Bar, BarSeries, Interval
 from stocker.providers.registry import Registry, UnknownProvider
 from stocker.providers.router import InstrumentRef, ProviderRouter
@@ -83,6 +83,10 @@ class HistoryService:
         self._answered_at: dict[tuple[int, Interval], datetime] = {}
         # The series whose last fetch failed, so that a long outage is logged once.
         self._failing: set[tuple[int, Interval]] = set()
+        # For a series of which nothing is stored: when it was last asked for and came
+        # to nothing that waiting a moment would change, and what came (None for an
+        # answer with no bars). Kept in memory only, like the times above.
+        self._nothing: dict[tuple[int, Interval], tuple[datetime, Exception | None]] = {}
 
     async def get(
         self, ref: InstrumentRef, interval: Interval, start: datetime, end: datetime
@@ -90,24 +94,30 @@ class HistoryService:
         """The stored bars of ``ref`` from ``start`` to ``end``, both included, oldest first.
 
         The series is brought up to date first when nothing is stored or what is stored
-        is due (see ``_due``). If that fails with a ``ProviderError`` and bars are
-        stored, the stored bars are the answer and the failure is logged; with nothing
-        stored the error is raised. A failure is never recorded as "no history": the
-        next call asks again.
+        is due (see ``_due``).
 
-        Raises ``NotStorable`` if the bars came from a provider whose data may not be kept.
+        With bars stored, a fetch that fails with a ``ProviderError``, or whose answer
+        may not be kept (``NotStorable``), is logged and the stored bars are the answer.
+
+        With nothing stored, the error is raised. Nothing is written, so a failure is
+        never recorded as "no history". An outage or a refusal is asked about again at
+        the next call: the limiter and the health board pace those. The three outcomes
+        that waiting a moment does not change (an answer with no bars,
+        ``SymbolNotSupported`` and ``NotStorable``) are remembered, in memory, for
+        ``Settings.history_recheck_minutes``: within that time the same comes again
+        without a request.
         """
         instrument_id = _stored_id(ref)
         key = (instrument_id, interval)
         async with self._lock(instrument_id):
             now = self._clock.now()
             stored = await asyncio.to_thread(self._stored, instrument_id, interval)
-            if stored is None or self._due(key, stored, now):
+            if stored is None:
+                await self._first_fetch(ref, interval, now)
+            elif self._due(key, stored, now):
                 try:
                     await self._refresh(ref, interval, stored, now)
-                except ProviderError as error:
-                    if stored is None:
-                        raise
+                except (ProviderError, NotStorable) as error:
                     if key not in self._failing:
                         self._failing.add(key)
                         # Only the class: the message may repeat what the provider sent.
@@ -119,6 +129,27 @@ class HistoryService:
                             type(error).__name__,
                         )
             return await asyncio.to_thread(self._read, instrument_id, interval, start, end)
+
+    async def _first_fetch(self, ref: InstrumentRef, interval: Interval, now: datetime) -> None:
+        """Fetch a series of which nothing is stored, unless that just came to nothing."""
+        key = (ref.instrument_id, interval)
+        remembered = self._nothing.get(key)
+        if remembered is not None:
+            asked, outcome = remembered
+            # A negative time means the clock was set back: when it was asked is unknown.
+            if timedelta(0) <= now - asked < self._recheck():
+                if outcome is None:
+                    return
+                # A new one of its kind: the first has the traceback of its own raising.
+                raise type(outcome)(*outcome.args)
+            del self._nothing[key]
+        try:
+            count = await self._refresh(ref, interval, None, now)
+        except (SymbolNotSupported, NotStorable) as error:
+            self._nothing[key] = (now, error)
+            raise
+        if count == 0:
+            self._nothing[key] = (now, None)
 
     async def refresh(self, ref: InstrumentRef, interval: Interval) -> int:
         """Fetch what is new, or everything, and store it. Returns how many bars are now stored.
@@ -147,6 +178,8 @@ class HistoryService:
         """
         async with self._lock(instrument_id):
             await asyncio.to_thread(self._delete, instrument_id)
+            for key in [key for key in self._nothing if key[0] == instrument_id]:
+                del self._nothing[key]
 
     def adjusted_through(self, instrument_id: int, interval: Interval) -> date | None:
         """The day up to which splits are worked into the stored bars. None if none are stored.

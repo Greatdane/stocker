@@ -3,8 +3,12 @@
 A sync adds what a provider reports and is not yet stored. It deletes nothing. It never
 changes a row the user has decided about (``ignored`` or ``manual``), and it never
 changes a stored split: holdings and alerts are scaled by a split once, by the ratio
-stored then. The one thing it brings up to date is the amount of a dividend the user
-has not touched, which a provider restates after a split.
+stored then.
+
+The one thing it corrects is a dividend the user has not touched, and only from the
+provider that reported it: on the day a split takes effect a provider may list the
+split before its dividends take account of it, and the next answer from that provider
+must be able to put that right. Another provider's idea of the amount changes nothing.
 
 A provider that cannot be asked is not a provider with nothing to report: a failed
 call stores nothing and marks nothing.
@@ -68,26 +72,34 @@ class CorporateActionsService:
         # The stored splits already reported as differing from the provider's, by
         # instrument and ex-date, so that each is said once and not at every sync.
         self._reported: set[tuple[int, date]] = set()
+        self._locks: dict[int, asyncio.Lock] = {}
 
     async def sync(self, ref: InstrumentRef) -> SyncResult:
         """Fetch the splits and dividends of ``ref`` and store those not yet stored.
 
         An action is new when no row has its instrument, type and ex-date. A new one is
         stored as ``applied``. A stored split is never changed, whatever the provider
-        says now. A stored dividend is brought into line with the provider only while
-        its status is ``applied``: a provider restates old dividends after a split, per
-        share as shares are counted since.
+        says now. A stored dividend is changed only when its status is ``applied``, the
+        answer comes from the provider the stored one came from, and the amount or the
+        currency differs; each such change is logged.
 
         When a split is new, the instrument's stored price history is discarded first,
         so that the next look at it fetches bars adjusted for the split.
 
         When one of the two calls fails, the other's answer is stored and the error is
         in the result. When both fail, the first error (that of the splits) is raised.
+
+        One sync at a time for an instrument: a second one waits, and then finds
+        nothing new.
         """
         if ref.instrument_id <= 0:
             raise ValueError(
                 "corporate actions are kept for stored instruments only: this one is not stored"
             )
+        async with self._locks.setdefault(ref.instrument_id, asyncio.Lock()):
+            return await self._sync(ref)
+
+    async def _sync(self, ref: InstrumentRef) -> SyncResult:
         instrument_id = ref.instrument_id
         splits, dividends = await asyncio.gather(
             _answer_or_error(self._router.splits(ref)),
@@ -244,13 +256,19 @@ class CorporateActionsService:
                         )
                     )
                     new_dividends += 1
-                elif row.status == "applied" and (row.amount, row.currency) != (
-                    dividend.amount,
-                    dividend.currency,
+                elif (
+                    row.status == "applied"
+                    and row.source == dividend.source
+                    and (row.amount, row.currency) != (dividend.amount, dividend.currency)
                 ):
                     row.amount = dividend.amount
                     row.currency = dividend.currency
-                    row.source = dividend.source
+                    logger.info(
+                        "The dividend of instrument %d on %s is corrected to what %s now reports",
+                        instrument_id,
+                        dividend.ex_date,
+                        dividend.source,
+                    )
         return tuple(new_splits), new_dividends
 
     def _report_if_different(self, row: CorporateAction, split: Split) -> None:

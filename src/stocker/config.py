@@ -39,7 +39,8 @@ class Settings(BaseSettings):
     # A provider that says how long to stay away is believed, beyond the maximum above, but
     # never for longer than this.
     backoff_ceiling_hours: int = Field(default=24, ge=1)
-    # A stored daily price series older than this is fetched whole again.
+    # A stored price series, daily or within the day, that was last fetched whole more
+    # than this many days ago is fetched whole again instead of being added to.
     history_refetch_days: int = Field(default=7, ge=1)
     # How many days of 30-minute and 5-minute prices are fetched and kept.
     history_intraday_days: int = Field(default=10, ge=1)

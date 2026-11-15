@@ -775,6 +775,36 @@ async def test_data_that_may_not_be_kept_is_not_added_to_what_is_stored(
     assert all_rows(session_factory) == before
 
 
+async def test_an_answer_that_may_not_be_kept_serves_what_is_stored(
+    session_factory: sessionmaker[Session],
+    settings: Settings,
+    fake: Breakable,
+    clock: ManualClock,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    short = named(SHORT, clock)
+    history = service(session_factory, settings, clock, fake, short)
+    ref = stored_ref(session_factory, providers=(MAIN, SHORT))
+    bars = [bar(day(11), "74.2"), bar(day(12), "75.0")]
+    fake.set_history(SYMBOL, series(bars, adjusted_through=TODAY))
+    await everything(history, ref, clock)
+    before = all_rows(session_factory)
+
+    fake.fail_all(ProviderUnavailable("made-up outage"))
+    short.set_history(
+        SYMBOL,
+        series([bar(day(12), "75.0"), bar(day(13), "76.0")], adjusted_through=TODAY, source=SHORT),
+    )
+    with caplog.at_level(logging.WARNING, logger="stocker.services.history"):
+        for _ in range(2):
+            clock.advance(days=1)
+            assert await everything(history, ref, clock) == bars
+    assert len(history_calls(short)) == 2
+    assert all_rows(session_factory) == before
+    assert len(caplog.records) == 1
+    assert "NotStorable" in caplog.records[0].getMessage()
+
+
 async def test_an_empty_answer_does_not_erase_stored_bars(
     history: HistoryService,
     fake: Breakable,
@@ -814,9 +844,134 @@ async def test_an_empty_answer_with_nothing_stored_stores_nothing(
     assert all_rows(session_factory) == ([], [])
     assert history.adjusted_through(ref.instrument_id, "1d") is None
 
-    # Nothing was learnt, so the next look asks again.
-    await everything(history, ref, clock)
+    assert len(history_calls(fake)) == 2
+
+
+# --- nothing stored, and nothing to be had by asking again at once ------------------------
+
+
+def nothing_to_be_had(outcome: str, clock: ManualClock) -> tuple[Breakable, type[Exception] | None]:
+    """A provider of which a first fetch comes to ``outcome``, and what ``get`` then raises."""
+    if outcome == "no bars":
+        provider = named(MAIN, clock)
+        provider.set_history(SYMBOL, series([], adjusted_through=TODAY))
+        return provider, None
+    if outcome == "unknown symbol":
+        return named(MAIN, clock), SymbolNotSupported
+    provider = named(SHORT, clock)
+    provider.set_history(
+        SYMBOL, series([bar(day(11), "74.2")], adjusted_through=TODAY, source=SHORT)
+    )
+    return provider, NotStorable
+
+
+async def look(history: HistoryService, ref: InstrumentRef, raised: type[Exception] | None) -> None:
+    if raised is None:
+        assert await history.get(ref, "1d", DAILY_START, NOON + timedelta(days=9)) == []
+    else:
+        with pytest.raises(raised):
+            await history.get(ref, "1d", DAILY_START, NOON + timedelta(days=9))
+
+
+@pytest.mark.parametrize("outcome", ["no bars", "unknown symbol", "may not be kept"])
+async def test_a_first_fetch_that_came_to_nothing_is_not_made_again_at_every_look(
+    session_factory: sessionmaker[Session],
+    settings: Settings,
+    clock: ManualClock,
+    outcome: str,
+) -> None:
+    provider, raised = nothing_to_be_had(outcome, clock)
+    settings = settings.model_copy(update={"history_recheck_minutes": 45})
+    history = service(session_factory, settings, clock, provider)
+    ref = stored_ref(session_factory, providers=(provider.id,))
+
+    await look(history, ref, raised)
+    assert len(history_calls(provider)) == 1
+    # Within the time the settings give, the same comes again and nobody is asked.
+    clock.advance(minutes=44)
+    await look(history, ref, raised)
+    await look(history, ref, raised)
+    assert len(history_calls(provider)) == 1
+
+    # Once that time has passed it is asked again.
+    clock.advance(minutes=1)
+    await look(history, ref, raised)
+    assert len(history_calls(provider)) == 2
+
+    # It was kept in memory only: after a restart it is asked again at once.
+    restarted = service(session_factory, settings, clock, provider)
+    await look(restarted, ref, raised)
+    assert len(history_calls(provider)) == 3
+    assert all_rows(session_factory) == ([], [])
+
+
+async def test_what_came_to_nothing_at_one_interval_says_nothing_of_another(
+    history: HistoryService, fake: Breakable, ref: InstrumentRef, clock: ManualClock
+) -> None:
+    fake.set_history(SYMBOL, series([], adjusted_through=TODAY))
+    assert await everything(history, ref, clock) == []
+
+    bars = [bar(NOON, "75.0")]
+    fake.set_history(SYMBOL, series(bars, adjusted_through=TODAY, interval="5m"))
+    assert await history.get(ref, "5m", DAILY_START, NOON) == bars
+
+
+async def test_what_came_to_nothing_is_forgotten_once_there_are_bars(
+    history: HistoryService, fake: Breakable, ref: InstrumentRef, clock: ManualClock
+) -> None:
+    fake.set_history(SYMBOL, series([], adjusted_through=TODAY))
+    assert await everything(history, ref, clock) == []
+
+    # Asked for outright, and this time there is an answer.
+    bars = [bar(day(11), "74.2"), bar(day(12), "75.0")]
+    fake.set_history(SYMBOL, series(bars, adjusted_through=TODAY))
+    assert await history.refresh(ref, "1d") == 2
+    assert await everything(history, ref, clock) == bars
+
+
+async def test_a_discard_forgets_that_a_fetch_came_to_nothing(
+    history: HistoryService, fake: Breakable, ref: InstrumentRef, clock: ManualClock
+) -> None:
+    fake.set_history(SYMBOL, series([], adjusted_through=TODAY))
+    assert await everything(history, ref, clock) == []
+
+    await history.discard(ref.instrument_id)
+    bars = [bar(day(12), "75.0")]
+    fake.set_history(SYMBOL, series(bars, adjusted_through=TODAY))
+    assert await everything(history, ref, clock) == bars
+
+
+async def test_an_outage_with_nothing_stored_is_asked_about_again_at_the_next_look(
+    history: HistoryService, fake: Breakable, ref: InstrumentRef, clock: ManualClock
+) -> None:
+    fake.set_history(SYMBOL, series([bar(day(12), "75.0")], adjusted_through=TODAY))
+    fake.fail_all(ProviderUnavailable("made-up outage"))
+    for _ in range(3):
+        with pytest.raises(ProviderUnavailable):
+            await everything(history, ref, clock)
     assert len(history_calls(fake)) == 3
+
+    fake.fail_all(None)
+    assert len(await everything(history, ref, clock)) == 1
+
+
+async def test_a_refusal_with_nothing_stored_is_paced_by_the_limiter_alone(
+    history: HistoryService, fake: Breakable, ref: InstrumentRef, clock: ManualClock
+) -> None:
+    fake.set_history(SYMBOL, series([bar(day(12), "75.0")], adjusted_through=TODAY))
+    fake.fail_all(RateLimited("made-up refusal"))
+    with pytest.raises(RateLimited):
+        await everything(history, ref, clock)
+    # While the provider is left alone the request is held back, and nobody is asked.
+    with pytest.raises(RateLimited):
+        await everything(history, ref, clock)
+    assert len(history_calls(fake)) == 1
+
+    # The limiter lets it through again long before the recheck time has passed.
+    fake.fail_all(None)
+    clock.advance(minutes=2)
+    assert len(await everything(history, ref, clock)) == 1
+    assert len(history_calls(fake)) == 2
 
 
 # --- bars within the day ----------------------------------------------------------------

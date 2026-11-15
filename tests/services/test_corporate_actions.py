@@ -4,6 +4,7 @@ Every provider here is a ``FakeProvider`` under a made-up id, and every symbol, 
 and dividend is made up.
 """
 
+import asyncio
 import logging
 from datetime import date
 from decimal import Decimal
@@ -15,6 +16,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from stored_data import (
     MAIN,
     NOON,
+    SECOND,
     SYMBOL,
     Breakable,
     ManualClock,
@@ -464,28 +466,146 @@ async def test_a_dividend_the_user_decided_about_is_not_changed(
     assert [d.amount for d in listed] == ([] if status == "ignored" else [Decimal("0.30")])
 
 
-async def test_a_dividend_the_provider_restates_follows_the_provider(
+async def test_a_dividend_its_own_provider_corrects_is_corrected_and_said(
     actions: CorporateActionsService,
     fake: Breakable,
     ref: InstrumentRef,
     session_factory: sessionmaker[Session],
     clock: ManualClock,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """After a split a provider states its old dividends per share as shares are counted now."""
+    """On the day of a split a provider may be a fetch late in taking it into account."""
     fake.set_splits(SYMBOL, [])
     fake.set_dividends(SYMBOL, [DIVIDEND])
     await actions.sync(ref)
 
     clock.advance(days=1)
-    restated = DIVIDEND.model_copy(update={"amount": Decimal("0.08")})
-    fake.set_dividends(SYMBOL, [restated])
-    # Restated, not new.
-    assert await actions.sync(ref) == SyncResult(new_splits=(), new_dividends=0)
+    corrected = DIVIDEND.model_copy(update={"amount": Decimal("0.08")})
+    fake.set_dividends(SYMBOL, [corrected])
+    with caplog.at_level(logging.INFO, logger="stocker.services.corporate_actions"):
+        # Corrected, not new.
+        assert await actions.sync(ref) == SyncResult(new_splits=(), new_dividends=0)
 
-    assert actions.dividends(ref.instrument_id) == [restated]
+    assert actions.dividends(ref.instrument_id) == [corrected]
     (row,) = rows(session_factory)
     # Still the one row, found when it was first found.
-    assert (row.amount, row.status, row.detected_at) == (Decimal("0.08"), "applied", NOON)
+    assert (row.amount, row.source, row.status, row.detected_at) == (
+        Decimal("0.08"),
+        MAIN,
+        "applied",
+        NOON,
+    )
+    (record,) = caplog.records
+    line = record.getMessage()
+    assert record.levelno == logging.INFO
+    assert str(ref.instrument_id) in line and str(DIVIDEND.ex_date) in line and MAIN in line
+    assert "0.08" not in line and "0.24" not in line
+
+    # The same answer again: nothing is written and nothing is said.
+    caplog.clear()
+    stored = rows(session_factory)
+    with caplog.at_level(logging.INFO, logger="stocker.services.corporate_actions"):
+        assert await actions.sync(ref) == SyncResult(new_splits=(), new_dividends=0)
+    assert rows(session_factory) == stored
+    assert caplog.records == []
+
+
+async def test_a_dividend_in_another_currency_from_its_own_provider_is_corrected(
+    actions: CorporateActionsService, fake: Breakable, ref: InstrumentRef
+) -> None:
+    fake.set_splits(SYMBOL, [])
+    fake.set_dividends(SYMBOL, [DIVIDEND])
+    await actions.sync(ref)
+
+    corrected = DIVIDEND.model_copy(update={"currency": "CHF"})
+    fake.set_dividends(SYMBOL, [corrected])
+    await actions.sync(ref)
+    assert actions.dividends(ref.instrument_id) == [corrected]
+
+
+async def test_another_providers_idea_of_a_dividend_changes_nothing(
+    session_factory: sessionmaker[Session],
+    settings: Settings,
+    clock: ManualClock,
+    fake: Breakable,
+    history: HistoryService,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    second = named(SECOND, clock)
+    router, _registry = wired(settings, clock, [fake, second])
+    actions = CorporateActionsService(router, session_factory, history, clock)
+    ref = stored_ref(session_factory, providers=(MAIN, SECOND))
+    fake.set_splits(SYMBOL, [])
+    fake.set_dividends(SYMBOL, [DIVIDEND])
+    await actions.sync(ref)
+    stored = rows(session_factory)
+
+    # The first provider is down, and the second rounds and counts in its own way.
+    fake.broken["get_dividends"] = ProviderUnavailable("made-up outage")
+    second.set_dividends(
+        SYMBOL,
+        [Dividend(ex_date=DIVIDEND.ex_date, amount=Decimal("0.08"), currency="CHF", source=SECOND)],
+    )
+    with caplog.at_level(logging.INFO, logger="stocker.services.corporate_actions"):
+        assert await actions.sync(ref) == SyncResult(new_splits=(), new_dividends=0)
+    assert rows(session_factory) == stored
+    assert actions.dividends(ref.instrument_id) == [DIVIDEND]
+    assert caplog.records == []
+
+
+# --- two syncs at once ---------------------------------------------------------------------
+
+
+async def test_two_syncs_at_once_store_a_split_once(
+    actions: CorporateActionsService,
+    fake: Breakable,
+    ref: InstrumentRef,
+    session_factory: sessionmaker[Session],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake.set_splits(SYMBOL, [SPLIT])
+    fake.set_dividends(SYMBOL, [])
+    stored_when_asked: list[int] = []
+    get_splits = fake.get_splits
+
+    async def counting(symbol: str, since: date | None = None) -> list[Split]:
+        stored_when_asked.append(len(rows(session_factory)))
+        return await get_splits(symbol, since)
+
+    monkeypatch.setattr(fake, "get_splits", counting)
+
+    first, second = await asyncio.gather(actions.sync(ref), actions.sync(ref))
+
+    assert first == SyncResult(new_splits=(SPLIT,), new_dividends=0)
+    assert second == SyncResult(new_splits=(), new_dividends=0)
+    assert len(rows(session_factory)) == 1
+    # The second did not so much as ask until the first had stored what it found.
+    assert stored_when_asked == [0, 1]
+
+
+async def test_syncs_of_two_instruments_do_not_wait_for_each_other(
+    actions: CorporateActionsService,
+    fake: Breakable,
+    ref: InstrumentRef,
+    session_factory: sessionmaker[Session],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    other = stored_ref(session_factory, symbol="ZZZU")
+    fake.set_splits(SYMBOL, [SPLIT])
+    fake.set_splits("ZZZU", [SPLIT])
+    stored_when_asked: list[int] = []
+    get_splits = fake.get_splits
+
+    async def counting(symbol: str, since: date | None = None) -> list[Split]:
+        stored_when_asked.append(len(rows(session_factory)))
+        return await get_splits(symbol, since)
+
+    monkeypatch.setattr(fake, "get_splits", counting)
+
+    first, second = await asyncio.gather(actions.sync(ref), actions.sync(other))
+    assert first.new_splits == second.new_splits == (SPLIT,)
+    # Both had asked before either had stored anything.
+    assert stored_when_asked == [0, 0]
 
 
 # --- a provider that cannot answer -------------------------------------------------------
