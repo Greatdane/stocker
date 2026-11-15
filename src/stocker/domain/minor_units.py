@@ -40,6 +40,15 @@ def is_currency(code: str) -> bool:
     return code in MINOR_UNITS or code in _iso_codes()
 
 
+def major_currency_or_none(code: str) -> str | None:
+    """``code`` if it is a currency in its major unit, written exactly, else None.
+
+    An exchange rate is between major units. A minor unit is refused rather than
+    converted: a rate for pence that was read as one for pounds is a hundred times out.
+    """
+    return code if is_currency(code) and code not in MINOR_UNITS else None
+
+
 def to_major(currency: str, amount: Decimal) -> tuple[str, Decimal, int]:
     """Convert ``amount`` to the major unit.
 

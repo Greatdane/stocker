@@ -26,7 +26,9 @@ from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
+import httpx
 import pytest
+from fx_stubs import Served
 from pydantic import BaseModel
 from yahoo_stubs import Stub, StubSearch, StubYahoo, chart_time
 from yfinance.exceptions import YFRateLimitError
@@ -46,6 +48,9 @@ from stocker.domain.types import (
 )
 from stocker.providers.base import Provider
 from stocker.providers.fake import FakeProvider
+from stocker.providers.fx.fawazahmed0 import Fawazahmed0Provider
+from stocker.providers.fx.frankfurter import FrankfurterProvider
+from stocker.providers.fx.open_er_api import OpenErApiProvider
 from stocker.providers.market.yfinance_provider import YFinanceProvider
 
 PRICE = Decimal("12.34")
@@ -309,6 +314,22 @@ def _build_yfinance(monkeypatch: pytest.MonkeyPatch) -> Provider:
         dividends=[("2025-09-15", 0.24)],
         splits=[("2025-06-02", 3.0)],
     )
+    # A currency pair is a symbol like any other: its quote is the rate now, and the
+    # close of its daily bar the rate of a day.
+    yahoo.add(
+        "GBPJPY=X",
+        regularMarketPrice=191.42,
+        regularMarketTime=_YAHOO_TRADED,
+        currency="JPY",
+        quoteType="CURRENCY",
+        exchange="CCY",
+    )
+    ticker.add_history(
+        "GBPJPY=X",
+        currency="JPY",
+        price_hint=3,
+        rows=[(f"2026-01-0{8 + i}", 190.0, 191.0, 189.0, 190.1 + i, 0) for i in range(2)],
+    )
     provider = YFinanceProvider(_Clock(), batch_size=50)
     _yahoo_stubs[provider] = (yahoo, ticker, search)
     return provider
@@ -319,7 +340,8 @@ def _refuse_yfinance(provider: Provider) -> None:
     yahoo.error = YFRateLimitError()
     search.error = YFRateLimitError()
     # History and actions are downloads of their own, and yfinance passes a refusal on.
-    ticker.fail("ZZZT", YFRateLimitError())
+    for symbol in ("ZZZT", "GBPJPY=X"):
+        ticker.fail(symbol, YFRateLimitError())
 
 
 def _break_yfinance(provider: Provider) -> None:
@@ -334,6 +356,60 @@ def _break_yfinance(provider: Provider) -> None:
         # Its history and actions do not arrive either. yfinance hides that, handing back
         # what it does for a symbol Yahoo does not know, so the provider has to find out.
         ticker.lose_chart(symbol)
+    ticker.lose_chart("GBPJPY=X")
+
+
+# The clock of the providers that speak HTTP: the day after the one the rules ask a rate for.
+class _FxClock:
+    def now(self) -> datetime:
+        return datetime(FX_DAY.year, FX_DAY.month, FX_DAY.day, 12, tzinfo=UTC) + timedelta(days=1)
+
+
+# The made-up service each of them built here asks, for ``refuse`` and ``break_``.
+_services: weakref.WeakKeyDictionary[Provider, Served] = weakref.WeakKeyDictionary()
+
+
+def _build_frankfurter(monkeypatch: pytest.MonkeyPatch) -> Provider:
+    served = Served()
+    # Asked for a day, it answers with the nearest earlier day it has a rate for.
+    served.answer(
+        "api.frankfurter.dev/v2/rates",
+        '[{"date":"2026-01-10","base":"GBP","quote":"JPY","rate":191.42}]',
+    )
+    served.answer("date=", '[{"date":"2026-01-08","base":"GBP","quote":"JPY","rate":190.1}]')
+    provider = FrankfurterProvider(served.client("frankfurter"), _FxClock())
+    _services[provider] = served
+    return provider
+
+
+def _build_fawazahmed0(monkeypatch: pytest.MonkeyPatch) -> Provider:
+    served = Served()
+    served.answer("@latest/", '{"date":"2026-01-10","gbp":{"jpy":191.42,"usd":1.31}}')
+    served.answer(f"@{FX_DAY.isoformat()}/", '{"date":"2026-01-09","gbp":{"jpy":190.1}}')
+    provider = Fawazahmed0Provider(served.client("fawazahmed0"), _FxClock())
+    _services[provider] = served
+    return provider
+
+
+def _build_open_er_api(monkeypatch: pytest.MonkeyPatch) -> Provider:
+    served = Served()
+    updated = int(datetime(2026, 1, 10, 0, 0, 1, tzinfo=UTC).timestamp())
+    served.answer(
+        "open.er-api.com/v6/latest/GBP",
+        f'{{"result":"success","base_code":"GBP","time_last_update_unix":{updated},'
+        '"rates":{"GBP":1,"JPY":191.42}}',
+    )
+    provider = OpenErApiProvider(served.client("open_er_api"), _FxClock())
+    _services[provider] = served
+    return provider
+
+
+def _refuse_http(provider: Provider) -> None:
+    _services[provider].refuse()
+
+
+def _break_http(provider: Provider) -> None:
+    _services[provider].error = httpx.ConnectError("no route to the made-up host")
 
 
 # Each provider task appends its case.
@@ -373,13 +449,34 @@ CASES: list[ContractCase] = [
                 "history_intraday",
                 "splits",
                 "dividends",
+                "fx_live",
+                "fx_historical",
             }
         ),
         symbol="ZZZT",
         minor_symbol="ZZZP.L",
         unknown_symbol="NOPE",
-        fx_pair=None,
+        fx_pair=("GBP", "JPY"),
         refuse=_refuse_yfinance,
         break_=_break_yfinance,
+    ),
+    *(
+        ContractCase(
+            name=name,
+            build=build,
+            capabilities=capabilities,
+            # Unused: these provide exchange rates only.
+            symbol="ZZZT",
+            minor_symbol=None,
+            unknown_symbol="NOPE",
+            fx_pair=("GBP", "JPY"),
+            refuse=_refuse_http,
+            break_=_break_http,
+        )
+        for name, build, capabilities in (
+            ("frankfurter", _build_frankfurter, frozenset({"fx_live", "fx_historical"})),
+            ("fawazahmed0", _build_fawazahmed0, frozenset({"fx_live", "fx_historical"})),
+            ("open_er_api", _build_open_er_api, frozenset({"fx_live"})),
+        )
     ),
 ]

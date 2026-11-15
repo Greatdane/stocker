@@ -1,5 +1,5 @@
-"""Quotes, symbol descriptions, search, price history, splits and dividends from Yahoo,
-through the yfinance library.
+"""Quotes, symbol descriptions, search, price history, splits, dividends and exchange
+rates from Yahoo, through the yfinance library.
 
 yfinance is imported only when a request is made: it is slow to load, and
 nothing that merely imports this module should pay for it.
@@ -32,6 +32,10 @@ to that says which of the two it was (``_no_chart_came``).
 Yahoo divides a dividend by every split since, as of the day it is asked. A
 dividend leaves here as it was paid: the same download holds every split, and
 the division is undone (``_actions_in``).
+
+An exchange rate is the price of a currency pair, which Yahoo lists as a symbol
+like any other: ``stocker.providers.fx.yfinance_fx`` reads it through the quotes
+and the history here.
 """
 
 import asyncio
@@ -71,6 +75,7 @@ from stocker.domain.types import (
     Split,
     SymbolInfo,
 )
+from stocker.providers.fx.yfinance_fx import YFinanceFx
 from stocker.providers.market.yahoo_numbers import (
     amount_before_splits,
     currency_code,
@@ -87,6 +92,8 @@ from stocker.providers.registry import ProviderSpec
 if TYPE_CHECKING:
     from stocker.providers.base import (
         DividendsProvider,
+        FxHistoricalProvider,
+        FxLiveProvider,
         HistoryProvider,
         MarketDataProvider,
         SearchProvider,
@@ -741,7 +748,7 @@ def _unavailable(what: str, error: Exception) -> ProviderUnavailable:
     return ProviderUnavailable(what)
 
 
-class YFinanceProvider:
+class YFinanceProvider(YFinanceFx):
     id: ClassVar[str] = "yfinance"
     display_name: ClassVar[str] = "Yahoo"
     requires_api_key: ClassVar[bool] = False
@@ -780,6 +787,10 @@ class YFinanceProvider:
             quotes.update(batch.quotes)
             failures.update(batch.failures)
         return QuoteBatch(quotes=quotes, failures=failures)
+
+    def _fx_symbol(self, base: str, quote: str) -> str:
+        """How Yahoo writes the pair that prices one ``base`` in ``quote``."""
+        return f"{base}{quote}{_FX_MARK}"
 
     async def _wait_my_turn(self) -> None:
         if self._throttle is not None:
@@ -1373,6 +1384,8 @@ SPEC = ProviderSpec(
             "history_intraday",
             "splits",
             "dividends",
+            "fx_live",
+            "fx_historical",
         }
     ),
     factory=lambda context: YFinanceProvider(
@@ -1398,3 +1411,5 @@ if TYPE_CHECKING:
     _history: HistoryProvider = YFinanceProvider(SystemClock(), batch_size=1)
     _splits: SplitsProvider = YFinanceProvider(SystemClock(), batch_size=1)
     _dividends: DividendsProvider = YFinanceProvider(SystemClock(), batch_size=1)
+    _fx_live: FxLiveProvider = YFinanceProvider(SystemClock(), batch_size=1)
+    _fx_historical: FxHistoricalProvider = YFinanceProvider(SystemClock(), batch_size=1)

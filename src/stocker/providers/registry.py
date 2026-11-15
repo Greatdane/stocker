@@ -26,7 +26,12 @@ if TYPE_CHECKING:
     from stocker.providers.fake import FakeProvider
 
 # Each module defines ``SPEC``. This list is the only place a provider is named.
-PROVIDER_MODULES: tuple[str, ...] = ("stocker.providers.market.yfinance_provider",)
+PROVIDER_MODULES: tuple[str, ...] = (
+    "stocker.providers.market.yfinance_provider",
+    "stocker.providers.fx.frankfurter",
+    "stocker.providers.fx.fawazahmed0",
+    "stocker.providers.fx.open_er_api",
+)
 
 # An id is part of an environment variable's name and of a canonical id.
 _ID = re.compile(r"[a-z][a-z0-9_]*", re.ASCII)

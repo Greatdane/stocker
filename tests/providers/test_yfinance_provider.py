@@ -183,6 +183,8 @@ def test_provider_identity() -> None:
             "history_intraday",
             "splits",
             "dividends",
+            "fx_live",
+            "fx_historical",
         }
     )
     assert (provider.id, provider.display_name, provider.requires_api_key) == (

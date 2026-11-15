@@ -5,10 +5,17 @@ to them without importing the providers package.
 """
 
 from datetime import timedelta
+from typing import Any
 
 
 class ProviderError(Exception):
     """A market data provider could not do what was asked."""
+
+    # What the provider answered over HTTP, when the error is that answer: the status,
+    # and the body if it was JSON. Set by ``stocker.providers.http``, for a provider that
+    # has to tell one refusal from another. Neither is ever part of the message.
+    status: int | None = None
+    body: Any | None = None
 
 
 class ProviderUnavailable(ProviderError):

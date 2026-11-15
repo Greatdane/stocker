@@ -6,6 +6,7 @@ from stocker.domain.minor_units import (
     MAJORS_WITH_MINOR_UNITS,
     MINOR_UNITS,
     is_currency,
+    major_currency_or_none,
     to_major,
 )
 
@@ -54,3 +55,17 @@ def test_a_code_must_be_written_exactly(code: str) -> None:
 def test_the_majors_that_have_a_minor_unit_follow_the_table() -> None:
     assert frozenset({"GBP", "ZAR", "ILS", "KWD"}) == MAJORS_WITH_MINOR_UNITS
     assert {major for major, _scale in MINOR_UNITS.values()} == MAJORS_WITH_MINOR_UNITS
+
+
+def test_a_major_currency_is_itself_and_nothing_else_is_one() -> None:
+    assert [major_currency_or_none(code) for code in ("GBP", "JPY", "KWD", "USD")] == [
+        "GBP",
+        "JPY",
+        "KWD",
+        "USD",
+    ]
+    # A minor unit is a currency Stocker can price in, and not a major one.
+    for code in MINOR_UNITS:
+        assert is_currency(code) and major_currency_or_none(code) is None
+    for code in ("XQZ", "gbp", "Gbp", "GBPX", " GBP", "GB", ""):
+        assert major_currency_or_none(code) is None
