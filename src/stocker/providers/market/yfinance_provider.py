@@ -117,6 +117,10 @@ ACTIONS_KEPT = timedelta(minutes=5)
 
 _DAILY: Interval = "1d"
 _ONE_DAY = timedelta(days=1)
+# The range yfinance asks Yahoo for when it is asked for metadata and has none: a
+# request it makes of its own accord. The one ``fast_info`` makes for a price names
+# another, a year.
+_RANGE_YFINANCE_ASKS_FOR_ITSELF = "5d"
 # yfinance takes a start or an end at the first second of 1970 for none at all.
 _DAY_YFINANCE_MISREADS = date(1970, 1, 1)
 
@@ -259,12 +263,18 @@ def _fetch_quote_fields(symbol: str) -> _QuoteFields:
     if Yahoo refuses or does not know the symbol, and the metadata then read
     is what came with that same answer. The previous close is not read: it
     costs a second download.
+
+    If that download left no metadata, reading it makes yfinance send a request
+    of its own (see ``_taken_apart``). What that brings is not an answer to what
+    was asked here, and nothing is built from it: no field is filled.
     """
     import yfinance
 
     ticker = yfinance.Ticker(symbol)
     last_price = ticker.fast_info.last_price
     metadata: Mapping[str, Any] = ticker.get_history_metadata() or {}
+    if _text(metadata.get("range")) == _RANGE_YFINANCE_ASKS_FOR_ITSELF:
+        last_price, metadata = None, {}
     return _QuoteFields(
         last_price=last_price,
         market_price=metadata.get("regularMarketPrice"),
@@ -1231,6 +1241,13 @@ class YFinanceProvider:
         dividend's own day or later. (On the same day too: where a share splits on
         the day it goes ex-dividend, Yahoo gives a fifth of what was paid on a
         five-for-one.) Each dividend is multiplied back by exactly those splits.
+
+        That holds once a split's day is over. Yahoo can list a split before it
+        divides the dividends by it, and on the day itself nobody can tell which it
+        has done. An amount out by the ratio of a split must never leave here, so
+        while a listed split's ex-date is today at the exchange or later, the
+        dividends up to and on that day are withheld: they are in a later answer,
+        as paid. The split itself is listed all the same.
         """
         if answer.currency is None:
             await self._no_chart_came(symbol)
@@ -1238,8 +1255,15 @@ class YFinanceProvider:
         if quoted_currency is None:
             raise SymbolNotSupported(symbol)
         happened: list[tuple[date, object, object, object]] = []
+        # The day of the latest split Yahoo lists that is not yet a whole day behind us.
+        pending_through: date | None = None
         for when, amount, own_currency, ratio in answer.rows:
             day, zone = _exchange_day(symbol, when)
+            # Today at the exchange by our clock as it stands, with nothing allowed for
+            # a clock that is slow: this is not about believing a time, but about
+            # whether Yahoo has had the split's whole day to work it in.
+            if _is_a_split(ratio) and day >= now.astimezone(zone).date():
+                pending_through = day if pending_through is None else max(pending_through, day)
             if day > self._today_at(zone, now):
                 # Announced, and not yet happened: nothing is adjusted for it.
                 continue
@@ -1266,9 +1290,13 @@ class YFinanceProvider:
 
         dividends: list[Dividend] = []
         not_restored = 0
+        withheld = 0
         for day, value, own_currency, _ratio in happened:
             stated = stated_amount(value)
             if stated is None:
+                continue
+            if pending_through is not None and day <= pending_through:
+                withheld += 1
                 continue
             if unknown_through is not None and day <= unknown_through:
                 not_restored += 1
@@ -1285,6 +1313,14 @@ class YFinanceProvider:
             )
             if paid is not None:
                 dividends.append(paid)
+        if withheld:
+            logger.debug(
+                "%d dividends of %s up to %s are withheld for now: a split on that day is "
+                "listed, and Yahoo may or may not have divided them by it yet.",
+                withheld,
+                symbol,
+                pending_through,
+            )
         if not_restored:
             logger.warning(
                 "%d dividends of %s up to %s are left out: Yahoo states them divided by a "

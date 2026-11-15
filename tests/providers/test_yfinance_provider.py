@@ -1416,6 +1416,32 @@ async def test_an_outage_while_falling_back_is_unavailable_for_every_symbol(
     assert not any(isinstance(error, _ABOUT_THE_REQUEST) for error in batch.failures.values())
 
 
+def _only_yfinances_own_request_came(chart: Stub, symbol: str) -> None:
+    """Leave of ``symbol`` what yfinance would if the download asked of it left no
+    metadata: reading the metadata then makes it ask Yahoo for the last five days by
+    itself, and what that brings has a price, a currency and a time in it."""
+    chart.add(symbol, last_price=99.0, currency="USD", market_price=99.0)
+    chart.metadata[symbol]["range"] = "5d"
+
+
+async def test_what_yfinance_asked_for_by_itself_is_no_quote_in_fallback(
+    provider: YFinanceProvider, chart: Stub
+) -> None:
+    for symbol in ("ZZ1", "ZZ2"):
+        _only_yfinances_own_request_came(chart, symbol)
+    # Nothing came of what was asked, for either: an outage, and no price of 99.
+    batch = await provider.get_quotes(ask("ZZ1", "ZZ2"))
+    assert batch.quotes == {}
+    assert all(type(error) is ProviderUnavailable for error in batch.failures.values())
+
+    # Beside a symbol that was priced it is the fallback's "nothing came": unknown.
+    chart.add("GOOD", last_price=10.0, currency="USD")
+    chart.metadata["GOOD"]["range"] = "1y"
+    batch = await provider.get_quotes(ask("ZZ1", "GOOD"))
+    assert set(batch.quotes) == {2} and batch.quotes[2].price == Decimal("10")
+    assert type(batch.failures[1]) is SymbolNotSupported
+
+
 @pytest.mark.parametrize("as_yfinance_leaves_it", [True, False])
 async def test_an_unknown_symbol_among_known_ones_is_still_unsupported_in_fallback(
     provider: YFinanceProvider, chart: Stub, as_yfinance_leaves_it: bool

@@ -22,7 +22,7 @@ from yahoo_stubs import TRADED, Stub, StubYahoo, from_the_session
 from yfinance.data import YfData
 from yfinance.exceptions import YFRateLimitError
 
-from stocker.domain.types import Bar, Dividend, Interval, Split
+from stocker.domain.types import Bar, Dividend, Interval, QuoteRequest, Split
 from stocker.providers.base import (
     DividendsProvider,
     HistoryProvider,
@@ -963,13 +963,135 @@ async def test_a_split_or_dividend_that_has_not_happened_yet_is_left_out(
             splits=[(f"2026-11-{day}", 2.0) for day in (15, 16, 17)],
         )
     assert [s.ex_date.day for s in await provider.get_splits("ZZZP.L")] == [15]
-    assert [d.ex_date.day for d in await provider.get_dividends("ZZZP.L")] == [15]
     assert [s.ex_date.day for s in await provider.get_splits("ZZZ.NZ")] == [15, 16]
-    assert [d.ex_date.day for d in await provider.get_dividends("ZZZ.NZ")] == [15, 16]
+    # No dividend up to a split that is listed and not yet a day behind us.
+    assert await provider.get_dividends("ZZZP.L") == []
+    assert await provider.get_dividends("ZZZ.NZ") == []
 
     # Its day comes, and what is kept is not kept past it.
     clock.moment = NOW + timedelta(days=2)
     assert [s.ex_date.day for s in await provider.get_splits("ZZZP.L")] == [15, 16, 17]
+    clock.moment = NOW + timedelta(days=3)
+    assert [d.ex_date.day for d in await provider.get_dividends("ZZZP.L")] == [15, 16, 17]
+
+
+async def test_a_dividend_dated_ahead_of_today_is_left_out(
+    provider: YFinanceProvider, stub: Stub
+) -> None:
+    stub.add_actions(
+        "ZZZP.L",
+        currency="USD",
+        dividends=[(f"2026-11-{day}", 0.5) for day in (13, 15, 16)],
+        splits=[],
+    )
+    assert [d.ex_date.day for d in await provider.get_dividends("ZZZP.L")] == [13, 15]
+
+
+def _new_york(day: int, hour: int, minute: int, month: int = 8) -> datetime:
+    """A moment in 2020 as New York's clocks showed it, four hours behind UTC."""
+    return datetime(2020, month, day, hour, minute, tzinfo=UTC) + timedelta(hours=4)
+
+
+@pytest.mark.parametrize(
+    ("ratio", "stated", "paid", "kind"),
+    [
+        # Four for one: Yahoo states a quarter of what was paid, once it has divided.
+        (4.0, (0.205, 0.205), ("0.82", "0.82"), (1, 4)),
+        # One for ten: ten times what was paid.
+        (0.1, (8.2, 8.2), ("0.82", "0.82"), (10, 1)),
+    ],
+)
+async def test_no_dividend_is_given_out_by_a_split_until_its_day_is_over(
+    provider: YFinanceProvider,
+    stub: Stub,
+    clock: FixedClock,
+    caplog: pytest.LogCaptureFixture,
+    ratio: float,
+    stated: tuple[float, float],
+    paid: tuple[str, str],
+    kind: tuple[int, int],
+) -> None:
+    def yahoo_has(divided: bool) -> None:
+        # Before it divides them, Yahoo still states the two dividends as paid.
+        amounts = stated if divided else tuple(float(x) for x in paid)
+        stub.add_actions(
+            "ZZZT",
+            currency="USD",
+            tz="America/New_York",
+            dividends=[("2020-05-08", amounts[0]), ("2020-08-07", amounts[1])],
+            splits=[("2020-08-31", ratio)],
+        )
+
+    async def dividends() -> list[Decimal]:
+        return [d.amount for d in await provider.get_dividends("ZZZT")]
+
+    async def splits() -> list[tuple[int, int]]:
+        return [(s.ratio_from, s.ratio_to) for s in await provider.get_splits("ZZZT")]
+
+    caplog.set_level(logging.DEBUG, logger=LOGGER)
+    as_paid = [Decimal(x) for x in paid]
+
+    # Two days before: the split is listed, announced. Whatever Yahoo has done with
+    # the dividends, none is given, and so none can be out by the ratio.
+    for divided in (False, True):
+        yahoo_has(divided)
+        clock.moment = _new_york(29, 12, 0 + divided * 30)
+        assert await dividends() == [] and await splits() == []
+
+    # 23:57 the evening before: within what a slow clock is allowed, so the split is
+    # listed as happened. The dividends are still not given.
+    moments = [
+        _new_york(30, 23, 57),
+        # The morning and the evening of the day itself.
+        _new_york(31, 9, 30),
+        _new_york(31, 23, 50),
+    ]
+    for moment in moments:
+        for divided in (False, True):
+            yahoo_has(divided)
+            clock.moment = moment + timedelta(minutes=6 * divided)
+            assert await dividends() == [], moment
+            assert await splits() == [kind], moment
+    assert warnings_in(caplog) == []
+    assert any("withheld" in r.getMessage() for r in caplog.records if r.levelno == logging.DEBUG)
+
+    # The day after: Yahoo has divided them, and they are back as they were paid.
+    yahoo_has(divided=True)
+    clock.moment = _new_york(1, 0, 1, month=9)
+    assert await dividends() == as_paid
+    assert await splits() == [kind]
+
+
+async def test_a_dividend_after_a_split_of_today_is_not_withheld_with_those_before_it(
+    provider: YFinanceProvider, stub: Stub, clock: FixedClock
+) -> None:
+    # 23:57 in New York on the 30th: the split of the 31st is listed, and so, by the
+    # same allowance for a slow clock, is a dividend of the 31st... which is on the
+    # split's day and withheld. Only what is dated after the split's day is given,
+    # and at this hour nothing can be.
+    stub.add_actions(
+        "ZZZT",
+        currency="USD",
+        tz="America/New_York",
+        dividends=[("2020-05-08", 0.205), ("2020-08-31", 0.1)],
+        splits=[("2014-06-09", 7.0), ("2020-08-31", 4.0)],
+    )
+    clock.moment = _new_york(30, 23, 57)
+    assert await provider.get_dividends("ZZZT") == []
+    assert [s.ex_date.year for s in await provider.get_splits("ZZZT")] == [2014, 2020]
+
+    # A split long over is undone as ever for a share with nothing pending.
+    stub.add_actions(
+        "ZZZP.L",
+        currency="USD",
+        tz="America/New_York",
+        dividends=[("2014-05-08", 0.47), ("2020-05-08", 0.82)],
+        splits=[("2014-06-09", 7.0)],
+    )
+    assert [d.amount for d in await provider.get_dividends("ZZZP.L")] == [
+        Decimal("3.29"),
+        Decimal("0.82"),
+    ]
 
 
 # ---------------------------------------------------------------------------------------
@@ -1580,6 +1702,44 @@ async def test_the_installed_yfinance_passes_a_refusal_on(
     with pytest.raises(RateLimited):
         await real.get_dividends("ZZZP.L")
     assert yahoo.requests == 0
+
+
+async def test_a_quote_in_fallback_is_built_from_the_request_made_for_it_and_no_other(
+    real: YFinanceProvider, made_up_yahoo: MadeUpYahoo, yahoo: StubYahoo
+) -> None:
+    # The batched call is gone, so prices are asked for symbol by symbol.
+    yahoo.remove()
+    asked = [QuoteRequest(instrument_id=1, symbol="ZZZP.L")]
+
+    # The time-zone lookup fails. The installed yfinance still asks for the year of
+    # prices the quote is read from, and the metadata is that request's.
+    made_up_yahoo.fail_next = 1
+    batch = await real.get_quotes(asked)
+    assert batch.quotes[1].price == Decimal("0.7525") and batch.quotes[1].currency == "GBP"
+    ranges = [request.get("range") for request in made_up_yahoo.requests]
+    own = yfinance_provider._RANGE_YFINANCE_ASKS_FOR_ITSELF
+    assert ranges[-1] == "1y" and own not in ranges
+
+    # The request for the prices fails: nothing came, and alone that is an outage.
+    made_up_yahoo.requests.clear()
+    made_up_yahoo.fail_next = 2
+    batch = await real.get_quotes(asked)
+    assert batch.quotes == {} and type(batch.failures[1]) is ProviderUnavailable
+
+
+async def test_the_range_yfinance_asks_for_by_itself_is_the_one_the_provider_knows(
+    made_up_yahoo: MadeUpYahoo,
+) -> None:
+    # Metadata asked of a ticker that has downloaded nothing: its own request.
+    metadata = yfinance.Ticker("ZZZP.L").get_history_metadata()
+    own = yfinance_provider._RANGE_YFINANCE_ASKS_FOR_ITSELF
+    assert made_up_yahoo.requests[-1]["range"] == own and metadata.get("range") == own
+
+    # And the request a quote is read from names another range, or the fallback
+    # would take every quote for one of those.
+    made_up_yahoo.requests.clear()
+    assert yfinance.Ticker("ZZZP.L").fast_info.last_price == 75.25
+    assert own not in [request.get("range") for request in made_up_yahoo.requests]
 
 
 async def test_the_installed_yfinance_misreads_the_first_second_of_1970_and_is_not_sent_it(
