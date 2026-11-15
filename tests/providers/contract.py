@@ -51,6 +51,8 @@ from stocker.providers.fake import FakeProvider
 from stocker.providers.fx.fawazahmed0 import Fawazahmed0Provider
 from stocker.providers.fx.frankfurter import FrankfurterProvider
 from stocker.providers.fx.open_er_api import OpenErApiProvider
+from stocker.providers.market import finnhub_provider
+from stocker.providers.market.finnhub_provider import FinnhubProvider
 from stocker.providers.market.yfinance_provider import YFinanceProvider
 
 PRICE = Decimal("12.34")
@@ -404,6 +406,35 @@ def _build_open_er_api(monkeypatch: pytest.MonkeyPatch) -> Provider:
     return provider
 
 
+def _build_finnhub(monkeypatch: pytest.MonkeyPatch) -> Provider:
+    served = Served()
+    traded = int((_FxClock().now() - timedelta(days=1)).timestamp())
+    # Midnight in New York on the three days after the first the rules ask history for.
+    days = [int((HISTORY_START + timedelta(days=1 + i, hours=5)).timestamp()) for i in range(3)]
+    served.answer(
+        "/stock/symbol",
+        '[{"currency":"USD","description":"MADE-UP COMPANY","displaySymbol":"ZZZT",'
+        '"mic":"XMAD","symbol":"ZZZT","type":"Common Stock"}]',
+    )
+    served.answer("/quote", f'{{"c":12.34,"h":12.5,"l":12.0,"o":12.1,"pc":12.0,"t":{traded}}}')
+    served.answer(
+        "/search",
+        '{"count":1,"result":[{"description":"MADE-UP COMPANY","displaySymbol":"ZZZT",'
+        '"symbol":"ZZZT","type":"Common Stock"}]}',
+    )
+    served.answer(
+        "/stock/split", '[{"symbol":"ZZZT","date":"2025-06-02","fromFactor":1,"toFactor":3}]'
+    )
+    served.answer(
+        "/stock/candle",
+        f'{{"s":"ok","t":{days},"o":[12.1,13.1,14.1],"h":[12.5,13.5,14.5],'
+        '"l":[12.0,13.0,14.0],"c":[12.34,13.34,14.34],"v":[1000,2000,3000]}',
+    )
+    provider = FinnhubProvider(served.client("finnhub"), _FxClock())
+    _services[provider] = served
+    return provider
+
+
 def _refuse_http(provider: Provider) -> None:
     _services[provider].refuse()
 
@@ -478,5 +509,17 @@ CASES: list[ContractCase] = [
             ("fawazahmed0", _build_fawazahmed0, frozenset({"fx_live", "fx_historical"})),
             ("open_er_api", _build_open_er_api, frozenset({"fx_live"})),
         )
+    ),
+    ContractCase(
+        name="finnhub",
+        build=_build_finnhub,
+        capabilities=finnhub_provider.SPEC.capabilities,
+        symbol="ZZZT",
+        # It refuses every market that quotes in a minor unit.
+        minor_symbol=None,
+        unknown_symbol="NOPE",
+        fx_pair=None,
+        refuse=_refuse_http,
+        break_=_break_http,
     ),
 ]
