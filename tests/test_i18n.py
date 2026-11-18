@@ -13,6 +13,7 @@ from stocker.i18n import (
     PriceError,
     _,
     currency_places,
+    format_compact,
     format_compact_money,
     format_countdown,
     format_date,
@@ -68,6 +69,37 @@ def test_compact_money_too_small_to_shorten_is_written_as_money_is() -> None:
     assert format_compact_money(Decimal("12.346"), "GBP", "en_GB") == "£12.35"
     assert format_compact_money(Decimal("0"), "GBP", "en_GB") == "£0.00"
     assert format_compact_money(Decimal("845"), "JPY", "en_GB") == "JP¥845"
+
+
+def test_compact_money_never_writes_a_thousand_of_a_unit() -> None:
+    # Rounded to two places these reach the next unit, and are written in it.
+    assert [
+        format_compact_money(Decimal(v), "GBP", "en_GB")
+        for v in ("999994", "999995", "999999", "999999999", "999995000000", "-999999")
+    ] == ["£999.99K", "£1M", "£1M", "£1B", "£1T", "-£1M"]
+    # Japanese counts in ten-thousands: a thousand of those is how it is said.
+    assert format_compact_money(Decimal("10000000"), "EUR", "ja_JP") == "€1000万"
+    assert format_compact_money(Decimal("99999999"), "EUR", "ja_JP") == "€1億"
+
+
+def test_compact_money_with_no_short_form_for_its_size_is_written_as_money_is() -> None:
+    # German has no short form for thousands of a currency.
+    assert format_compact_money(Decimal("950000"), "EUR", "de_DE") == f"950.000,00{NBSP}€"
+    assert format_compact_money(Decimal("999999"), "EUR", "de_DE") == f"999.999,00{NBSP}€"
+    assert format_compact_money(Decimal("999999999"), "EUR", "de_DE") == f"1{NBSP}Mrd.{NBSP}€"
+
+
+def test_a_compact_count() -> None:
+    assert [format_compact(v, "en_GB") for v in (1_240_000, 1_000, 950_500, 0, 845, 999_999)] == [
+        "1.24M",
+        "1K",
+        "950.5K",
+        "0",
+        "845",
+        "1M",
+    ]
+    assert format_compact(12_345_678, "de_DE") == f"12,35{NBSP}Mio."
+    assert format_compact(123_456, "de_DE") == "123.456"
 
 
 def test_compact_money_is_exact_arithmetic_and_refuses_what_is_not_a_number() -> None:

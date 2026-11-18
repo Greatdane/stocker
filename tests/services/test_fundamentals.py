@@ -251,7 +251,7 @@ async def test_a_failure_with_nothing_stored_is_nothing_and_is_never_raised(
     assert count(fake) == 1
     assert rows(session_factory) == []
     assert not service.due(ref, None)
-    assert service.refresh_soon(ref) is False
+    assert service.refresh_soon(ref, None) is False
     await service.settle()
 
     clock.advance(minutes=settings.history_recheck_minutes + 1)
@@ -282,7 +282,7 @@ async def test_an_index_and_a_currency_pair_are_never_asked_about(
 
     assert not service.due(other, None)
     assert await service.refresh(other) is None
-    assert service.refresh_soon(other) is False
+    assert service.refresh_soon(other, None) is False
     await service.settle()
     assert fake.calls == []
 
@@ -307,7 +307,7 @@ async def test_with_no_provider_for_it_nothing_is_due_and_nothing_raises(
     nobody = build(session_factory, settings, clock)
     assert not nobody.due(ref, None)
     assert await nobody.refresh(ref) is None
-    assert nobody.refresh_soon(ref) is False
+    assert nobody.refresh_soon(ref, None) is False
     await nobody.settle()
 
     # A provider is in use, but it has no symbol for this instrument.
@@ -315,7 +315,7 @@ async def test_with_no_provider_for_it_nothing_is_due_and_nothing_raises(
     unknown = InstrumentRef(ref.instrument_id, "share", None, {SECOND: SYMBOL})
     assert not somebody.due(unknown, None)
     assert await somebody.refresh(unknown) is None
-    assert somebody.refresh_soon(unknown) is False
+    assert somebody.refresh_soon(unknown, None) is False
     await somebody.settle()
     assert fake.calls == []
 
@@ -410,46 +410,46 @@ async def test_refresh_soon_starts_one_task_and_says_whether_it_did(
 ) -> None:
     assert service.pending(ref.instrument_id) is False
 
-    assert service.refresh_soon(ref) is True
+    assert service.refresh_soon(ref, None) is True
     # Nothing was waited for: the source has not been asked yet.
     assert fake.calls == [] and service.pending(ref.instrument_id) is True
-    assert service.refresh_soon(ref) is False
+    assert service.refresh_soon(ref, None) is False
     await service.settle()
 
     assert service.pending(ref.instrument_id) is False
     got = service.stored(ref.instrument_id)
     assert got is not None and got.market_cap == CAP and count(fake) == 1
-    assert service.refresh_soon(ref) is False
+    assert service.refresh_soon(ref, got) is False
     await service.settle()
     assert count(fake) == 1
 
     clock.advance(hours=25)
-    assert service.stored(ref.instrument_id) == got
-    assert service.refresh_soon(ref) is True
+    assert service.refresh_soon(ref, got) is True
     await service.settle()
     assert count(fake) == 2
 
 
-async def test_refresh_soon_after_a_restart_looks_before_it_asks(
+async def test_refresh_soon_goes_by_what_it_is_handed_and_by_nothing_it_remembers(
     session_factory: sessionmaker[Session],
     settings: Settings,
     clock: ManualClock,
     fake: Breakable,
     ref: InstrumentRef,
 ) -> None:
-    await build(session_factory, settings, clock, fake).refresh(ref)
+    first = build(session_factory, settings, clock, fake)
+    got = await first.refresh(ref)
+    assert got is not None
+
+    # A service that has read nothing itself, handed what a caller read: nothing starts.
     restarted = build(session_factory, settings, clock, fake)
+    assert restarted.refresh_soon(ref, got) is False
+    assert restarted.pending(ref.instrument_id) is False
 
-    # It has not read the table: the task it starts does, and asks nobody.
-    assert restarted.refresh_soon(ref) is True
-    await restarted.settle()
-    assert count(fake) == 1
-
-    # A page reads what is stored first, and then nothing is started.
-    again = build(session_factory, settings, clock, fake)
-    assert again.stored(ref.instrument_id) is not None
-    assert again.refresh_soon(ref) is False
-    await again.settle()
+    # Reading the table tells it nothing either: only what it is handed counts.
+    assert first.stored(ref.instrument_id) == got
+    assert first.refresh_soon(ref, None) is True
+    # Handed nothing where something is stored, the task looks before it asks.
+    await first.settle()
     assert count(fake) == 1
 
 
@@ -458,14 +458,13 @@ async def test_a_failure_in_the_background_is_remembered_and_goes_no_further(
 ) -> None:
     fake.broken["get_fundamentals"] = ProviderUnavailable("made-up outage")
 
-    assert service.refresh_soon(ref) is True
+    assert service.refresh_soon(ref, None) is True
     await service.settle()
     assert service.pending(ref.instrument_id) is False
 
     # Page view after page view within the window: the source is left alone.
     for _ in range(3):
-        assert service.stored(ref.instrument_id) is None
-        assert service.refresh_soon(ref) is False
+        assert service.refresh_soon(ref, service.stored(ref.instrument_id)) is False
     await service.settle()
     assert count(fake) == 1
 
@@ -479,13 +478,13 @@ async def test_a_mistake_in_the_background_is_logged_and_not_left_lying(
     fake.broken["get_fundamentals"] = TypeError("madeupmadeup1234")  # type: ignore[assignment]
 
     with caplog.at_level(logging.WARNING, logger="stocker.services.fundamentals"):
-        assert service.refresh_soon(ref) is True
+        assert service.refresh_soon(ref, None) is True
         await service.settle()
 
     (said,) = [r.getMessage() for r in caplog.records]
     assert "TypeError" in said and "madeupmadeup1234" not in said
     # Nor is it tried again at once.
-    assert service.refresh_soon(ref) is False
+    assert service.refresh_soon(ref, None) is False
     await service.settle()
     assert count(fake) == 1
 
@@ -503,8 +502,7 @@ async def test_an_answer_that_cannot_be_stored_is_not_asked_for_again_at_once(
         with pytest.raises(OSError):
             await service.refresh(ref)
         # Page view after page view: the source has answered, and is left alone.
-        assert service.stored(ref.instrument_id) is None
-        assert service.refresh_soon(ref) is False
+        assert service.refresh_soon(ref, service.stored(ref.instrument_id)) is False
         await service.settle()
         assert count(fake) == 1 and rows(session_factory) == []
 
@@ -542,3 +540,7 @@ def test_stored_never_asks_a_provider(
     assert service.stored(ref.instrument_id) is None
     assert service.stored(999) is None
     assert fake.calls == []
+
+
+def test_the_service_remembers_nothing_of_what_it_read(service: FundamentalsService) -> None:
+    assert not hasattr(service, "_seen")

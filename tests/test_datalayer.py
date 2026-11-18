@@ -304,7 +304,7 @@ async def test_closing_the_layer_lets_a_fetch_begun_for_a_page_finish(
     ref = _demo_ref(session_factory)
     assert data.fake is not None
 
-    assert data.fundamentals.refresh_soon(ref) is True
+    assert data.fundamentals.refresh_soon(ref, None) is True
     # Nothing was waited for.
     assert data.fake.calls == [] and data.fundamentals.pending(ref.instrument_id)
 

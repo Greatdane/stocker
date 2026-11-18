@@ -3,8 +3,8 @@
 The figures are shown on a stock's own page and nowhere else, so they are fetched
 when that page is looked at and never by a job: a stock nobody opens costs nothing,
 and one opened fifty times a day costs one request. The page never waits for a
-source. It reads what is stored (``stored``), has a fetch started if one is due
-(``refresh_soon``), and shows the answer when it is there.
+source. It reads what is stored (``stored``), hands that to ``refresh_soon``, which
+has a fetch started if one is due, and shows the answer when it is there.
 
 One row is kept for an instrument, replaced whole by each answer. An answer with no
 figure in it is kept too, so that the stock is not asked about again for a day. A
@@ -68,9 +68,6 @@ class FundamentalsService:
         # When the last fetch for an instrument failed or was refused. Kept in memory
         # only: after a restart each is simply asked about once more.
         self._failed_at: dict[int, datetime] = {}
-        # What ``stored`` last answered for an instrument, so that ``refresh_soon`` can
-        # tell whether a fetch is due without reading the database on the event loop.
-        self._seen: dict[int, Fundamentals | None] = {}
         # The fetches ``refresh_soon`` started that are still under way.
         self._tasks: dict[int, asyncio.Task[Fundamentals | None]] = {}
 
@@ -82,17 +79,15 @@ class FundamentalsService:
         """
         with self._session_factory() as session:
             row = session.get(FundamentalsRow, instrument_id)
-            found = None
-            if row is not None and not self._expired(row.provider, row.fetched_at):
-                found = Fundamentals(
-                    market_cap=row.market_cap,
-                    market_cap_currency=row.market_cap_currency,
-                    trailing_pe=row.trailing_pe,
-                    as_of=row.as_of,
-                    source=row.provider,
-                )
-        self._seen[instrument_id] = found
-        return found
+            if row is None or self._expired(row.provider, row.fetched_at):
+                return None
+            return Fundamentals(
+                market_cap=row.market_cap,
+                market_cap_currency=row.market_cap_currency,
+                trailing_pe=row.trailing_pe,
+                as_of=row.as_of,
+                source=row.provider,
+            )
 
     def due(self, ref: InstrumentRef, stored: Fundamentals | None) -> bool:
         """Whether a source should be asked about ``ref`` now, ``stored`` being what is kept.
@@ -157,7 +152,6 @@ class FundamentalsService:
                 return stored
             except IntegrityError:
                 # The instrument was deleted while its source was being asked.
-                self._seen.pop(instrument_id, None)
                 return None
             except Exception:
                 # A mistake, or an answer that could not be written: not an outage, and
@@ -167,19 +161,20 @@ class FundamentalsService:
             self._failed_at.pop(instrument_id, None)
             return await asyncio.to_thread(self.stored, instrument_id)
 
-    def refresh_soon(self, ref: InstrumentRef) -> bool:
+    def refresh_soon(self, ref: InstrumentRef, stored: Fundamentals | None) -> bool:
         """Start ``refresh`` in the background if a fetch is due. True if it started one.
 
-        For a page, which never waits for a source. Call it on the event loop, after
-        ``stored``: whether a fetch is due is judged by what ``stored`` last answered
-        for the instrument. With nothing read yet (after a restart) a task is started,
-        and it is the task that looks in the table before anybody is asked.
+        For a page, which never waits for a source. ``stored`` is what the caller has
+        just read with ``stored()``, as ``due`` takes it: this reads no database, so it
+        is called on the event loop. The task it starts reads the table itself before
+        anybody is asked, so being handed something older than what is kept costs no
+        request.
 
         False while a fetch of the instrument is under way. ``settle`` waits for what
         was started; a task that fails is logged and goes no further.
         """
         instrument_id = ref.instrument_id
-        if instrument_id in self._tasks or not self.due(ref, self._seen.get(instrument_id)):
+        if instrument_id in self._tasks or not self.due(ref, stored):
             return False
         task = asyncio.get_running_loop().create_task(self.refresh(ref))
         self._tasks[instrument_id] = task

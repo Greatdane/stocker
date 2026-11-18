@@ -6,7 +6,7 @@ template), and every number, money amount, percentage and date through the
 """
 
 import unicodedata
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta
 from decimal import Decimal, localcontext
@@ -63,6 +63,8 @@ class PriceError(ValueError):
 
 # No locale has a short form for an amount under a thousand.
 _SHORTENED_FROM = 1000
+# How many decimals of a shortened figure are kept.
+_COMPACT_PLACES = 2
 
 
 @contextmanager
@@ -99,18 +101,66 @@ def format_money(amount: Decimal, currency: str, locale: str) -> str:
         )
 
 
+def _to_its_unit(
+    amount: Decimal, formats: Mapping[str, Mapping[str, str | numbers.NumberPattern]]
+) -> Decimal | None:
+    """``amount`` rounded to the two decimals of the unit the locale shortens it to.
+
+    ``formats`` is the locale's short forms, by plural form and then by size. Rounded
+    here, before it is written, 999,999 is a million and is written as one: left to
+    the formatter it would be a thousand thousands. None when the locale has no short
+    form for an amount of this size.
+    """
+    patterns = formats["other"]
+    for size in sorted((int(key) for key in patterns), reverse=True):
+        if abs(amount) < size:
+            continue
+        pattern = numbers.parse_pattern(patterns[str(size)]).pattern
+        if pattern == "0":
+            return None
+        # A pattern with three zeros is of hundreds of its unit: the unit is a
+        # hundredth of the size it is listed under.
+        unit: int = size // 10 ** (pattern.count("0") - 1)
+        return round(amount / unit, _COMPACT_PLACES) * unit
+    return None
+
+
 def format_compact_money(amount: Decimal, currency: str, locale: str) -> str:
     """Format a large ``amount`` shortly, as the locale does: ``€38.19B``, ``£20B``, ``£950K``.
 
     At most two decimals of the shortened figure are kept, and none that are zero. For
-    a company's market value, where the last pound does not matter. An amount too
-    small to shorten (under a thousand) is written as ``format_money`` writes it.
+    a company's market value, where the last pound does not matter. A figure that
+    rounds up to the next unit is written in that unit: ``£1M``, never ``£1000K``. An
+    amount too small to shorten (under a thousand), and one of a size the locale has
+    no short form for, is written as ``format_money`` writes it.
     Raises ``ValueError`` if ``amount`` is not finite.
     """
     with _room_for(amount):
         if abs(amount) < _SHORTENED_FROM:
             return format_money(amount, currency, locale)
-        return numbers.format_compact_currency(amount, currency, locale=locale, fraction_digits=2)
+        rounded = _to_its_unit(amount, Locale.parse(locale).compact_currency_formats["short"])
+        if rounded is None:
+            return format_money(amount, currency, locale)
+        return numbers.format_compact_currency(
+            rounded, currency, locale=locale, fraction_digits=_COMPACT_PLACES
+        )
+
+
+def format_compact(value: int, locale: str) -> str:
+    """Format a large count shortly, as the locale does: ``1.24M``, ``950.5K``.
+
+    At most two decimals of the shortened figure are kept, and none that are zero. For
+    how many shares changed hands in a day. A count the locale has no short form for
+    is written out whole.
+    """
+    count = Decimal(value)
+    with _room_for(count):
+        rounded = _to_its_unit(count, Locale.parse(locale).compact_decimal_formats["short"])
+        if rounded is None:
+            return numbers.format_decimal(value, locale=locale)
+        return numbers.format_compact_decimal(
+            rounded, locale=locale, fraction_digits=_COMPACT_PLACES
+        )
 
 
 def currency_places(currency: str) -> int:
