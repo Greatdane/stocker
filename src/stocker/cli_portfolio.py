@@ -1,5 +1,6 @@
 """The commands that keep the portfolios and their trades, and show what they come to:
-``portfolio``, ``trade``, ``holdings``, ``settings``, ``split`` and ``dividend``.
+``portfolio``, ``trade``, ``holdings``, ``settings``, ``split`` and ``dividend``. And
+``watchlist``, which keeps the named lists of what is watched.
 
 Each ``run_<command>`` takes the data layer, the parsed arguments and where to print,
 and returns the exit code. A command that changes something commits it before it
@@ -49,11 +50,26 @@ from typing import TextIO
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from stocker.cli_data import FAILED, OK, fail, print_credits, problem, source_name
+from stocker.cli_data import (
+    FAILED,
+    OK,
+    fail,
+    print_credits,
+    problem,
+    quote_line,
+    source_name,
+)
 from stocker.datalayer import DataLayer
-from stocker.db.models import DividendEntry, Instrument, Portfolio, Transaction
+from stocker.db.models import (
+    DividendEntry,
+    Instrument,
+    Portfolio,
+    Transaction,
+    Watchlist,
+    WatchlistItem,
+)
 from stocker.domain.dividend_maths import with_dividends
-from stocker.domain.errors import ProviderError, SymbolNotSupported
+from stocker.domain.errors import ProviderError, ProviderUnavailable, SymbolNotSupported
 from stocker.domain.exact import MAX_PLACES, divide, exact, from_fraction, maths
 from stocker.domain.gains import Amount, Gain, Realised, display_parts, real_rate
 from stocker.domain.lots import Side, split_factor
@@ -108,6 +124,17 @@ from stocker.services.trades import (
     as_trade,
     delete_trade,
     trades_of,
+)
+from stocker.services.watchlists import (
+    WatchlistError,
+    add_item,
+    create_watchlist,
+    delete_watchlist,
+    find_watchlist,
+    items_of,
+    list_watchlists,
+    remove_item,
+    rename_watchlist,
 )
 
 _COLUMNS = "  "
@@ -1306,3 +1333,222 @@ def _set_count_dividends(data: DataLayer, args: argparse.Namespace) -> list[str]
     if on:
         return [_("Dividends are now counted in gains.")]
     return [_("Dividends are no longer counted in gains.")]
+
+
+# --- watchlist ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class _Watched:
+    """One instrument a watchlist shows."""
+
+    canonical: str
+    name: str
+    # The zone its times are shown in.
+    zone: str
+    ref: InstrumentRef
+    # What follows its price: the note beside it, or the lists it is on. Empty for neither.
+    more: str
+
+
+async def run_watchlist(data: DataLayer, args: argparse.Namespace, out: TextIO) -> int:
+    try:
+        if args.action == "show":
+            return await _show_watchlist(data, args, out)
+        if args.action == "put":
+            # Before the instrument is looked for: a slip in the list's name stores
+            # nothing.
+            watchlist_id = await asyncio.to_thread(_watchlist_id, data, args.name)
+            # Stored only once a provider has described it: what nobody knows is not
+            # stored, and not put on a list.
+            instrument = await stored_instrument(data, args.instrument)
+            if instrument is None:
+                return FAILED
+            lines = await asyncio.to_thread(
+                _put_on_watchlist, data, watchlist_id, instrument.id, args.note
+            )
+        else:
+            action = {
+                None: _list_watchlists,
+                "list": _list_watchlists,
+                "add": _add_watchlist,
+                "rename": _rename_watchlist,
+                "delete": _delete_watchlist,
+                "drop": _drop_from_watchlist,
+            }[args.action]
+            lines = await asyncio.to_thread(action, data, args)
+    except WatchlistError as error:
+        fail(error.message)
+        return FAILED
+    for line in lines:
+        print(line, file=out)
+    return OK
+
+
+def _watchlist(session: Session, name: str) -> Watchlist:
+    found = find_watchlist(session, name)
+    if found is None:
+        raise WatchlistError(
+            _(
+                "There is no watchlist called {name}. `stocker watchlist list` shows "
+                "the ones there are."
+            ).format(name=name)
+        )
+    return found
+
+
+def _watchlist_id(data: DataLayer, name: str) -> int:
+    with data.session_factory() as session:
+        return _watchlist(session, name).id
+
+
+def _no_watchlists() -> str:
+    return _("There are no watchlists yet. Add one with `stocker watchlist add NAME`.")
+
+
+def _list_watchlists(data: DataLayer, args: argparse.Namespace) -> list[str]:
+    with data.session_factory() as session:
+        lines = [
+            _("{name}  instruments: {count}").format(
+                name=watchlist.name, count=_whole(len(items_of(session, watchlist.id)), data)
+            )
+            for watchlist in list_watchlists(session)
+        ]
+    return lines or [_no_watchlists()]
+
+
+def _add_watchlist(data: DataLayer, args: argparse.Namespace) -> list[str]:
+    with _writing(data) as session:
+        name = create_watchlist(session, args.name, now=data.clock.now()).name
+    return [_("{name} is added.").format(name=name)]
+
+
+def _rename_watchlist(data: DataLayer, args: argparse.Namespace) -> list[str]:
+    with _writing(data) as session:
+        watchlist = _watchlist(session, args.name)
+        old = watchlist.name
+        new = rename_watchlist(session, watchlist.id, args.new_name).name
+    return [_("{old} is now called {new}.").format(old=old, new=new)]
+
+
+def _delete_watchlist(data: DataLayer, args: argparse.Namespace) -> list[str]:
+    with _writing(data) as session:
+        watchlist = _watchlist(session, args.name)
+        name = watchlist.name
+        on_it = len(items_of(session, watchlist.id))
+        delete_watchlist(session, watchlist.id)
+    if not on_it:
+        return [_("{name} is deleted.").format(name=name)]
+    return [
+        _("{name} is deleted. Instruments that were on it: {count}. They are still stored.").format(
+            name=name, count=_whole(on_it, data)
+        )
+    ]
+
+
+def _put_on_watchlist(
+    data: DataLayer, watchlist_id: int, instrument_id: int, note: str
+) -> list[str]:
+    with _writing(data) as session:
+        already = session.get(WatchlistItem, (watchlist_id, instrument_id)) is not None
+        add_item(session, watchlist_id, instrument_id, note, now=data.clock.now())
+        watchlist = session.get(Watchlist, watchlist_id)
+        instrument = session.get(Instrument, instrument_id)
+        # The item was put there without a refusal, so both are.
+        assert watchlist is not None and instrument is not None
+        where = {"id": instrument.canonical_id or instrument.ticker, "name": watchlist.name}
+    if already:
+        return [_("{id} is already on {name}. Nothing is changed.").format(**where)]
+    return [_("{id} is on {name}.").format(**where)]
+
+
+def _drop_from_watchlist(data: DataLayer, args: argparse.Namespace) -> list[str]:
+    with _writing(data) as session:
+        watchlist = _watchlist(session, args.name)
+        where = {"id": args.instrument, "name": watchlist.name}
+        instrument = find_instrument(session, args.instrument)
+        if instrument is None:
+            # What is not stored is on no list, and dropping it stores nothing.
+            raise WatchlistError(_("{id} is not on {name}.").format(**where))
+        remove_item(session, watchlist.id, instrument.id)
+    return [_("{id} is no longer on {name}.").format(**where)]
+
+
+async def _show_watchlist(data: DataLayer, args: argparse.Namespace, out: TextIO) -> int:
+    """Print what is on one watchlist, or on any of them, each with its price now.
+
+    A price is shown as it was received. What has no price just now is still listed,
+    and why it has none goes to standard error: the list is what was asked for.
+    """
+    watched, nothing = await asyncio.to_thread(_watched, data, args.name)
+    if not watched:
+        print(nothing, file=out)
+        return OK
+    batch = await data.quotes.get([each.ref for each in watched])
+    priced: list[str] = []
+    for each in watched:
+        quote = batch.quotes.get(each.ref.instrument_id)
+        if quote is None:
+            error = batch.failures.get(each.ref.instrument_id) or ProviderUnavailable()
+            fail(problem(each.canonical, error))
+            line = _("{id}  {name}  no price just now").format(id=each.canonical, name=each.name)
+        else:
+            line = quote_line(data, each.canonical, each.zone, quote, each.name)
+            priced.append(quote.source)
+        print(line + _COLUMNS + each.more if each.more else line, file=out)
+    print_credits(data, priced, out)
+    return OK
+
+
+def _watched(data: DataLayer, name: str | None) -> tuple[list[_Watched], str]:
+    """What to show for the watchlist ``name``, or for all of them, and what to say if nothing.
+
+    For all of them each instrument comes once, where it first comes in the order of
+    the lists, with every list it is on beside it. For one list its note is beside it.
+    """
+    with data.session_factory() as session:
+        if name is None:
+            lists = list_watchlists(session)
+            nothing = (
+                _(
+                    "There is nothing on any watchlist yet. Put something on one with "
+                    "`stocker watchlist put NAME CANONICAL`."
+                )
+                if lists
+                else _no_watchlists()
+            )
+        else:
+            lists = [_watchlist(session, name)]
+            nothing = _(
+                "There is nothing on {name} yet. Put something on it with "
+                "`stocker watchlist put NAME CANONICAL`."
+            ).format(name=lists[0].name)
+        notes: dict[int, str] = {}
+        on: dict[int, list[str]] = {}
+        for watchlist in lists:
+            for item in items_of(session, watchlist.id):
+                notes.setdefault(item.instrument_id, item.note)
+                on.setdefault(item.instrument_id, []).append(watchlist.name)
+        refs = instrument_refs(session, list(on))
+        watched = []
+        for instrument_id, names in on.items():
+            instrument = session.get(Instrument, instrument_id)
+            # The table keeps it there as long as it is on a list.
+            assert instrument is not None
+            exchange = None if instrument.mic is None else data.exchanges.get(instrument.mic)
+            if name is None:
+                more = _("on: {lists}").format(lists=", ".join(names))
+            elif notes[instrument_id]:
+                more = _("note: {note}").format(note=notes[instrument_id])
+            else:
+                more = ""
+            watched.append(
+                _Watched(
+                    canonical=instrument.canonical_id or instrument.ticker,
+                    name=instrument.name,
+                    zone=_NO_EXCHANGE_ZONE if exchange is None else exchange.timezone,
+                    ref=refs[instrument_id],
+                    more=more,
+                )
+            )
+    return watched, nothing

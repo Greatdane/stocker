@@ -4,7 +4,7 @@
 does one thing with the data layer and exits: those of ``stocker.cli_data`` show
 market data, those of ``stocker.cli_admin`` show and change settings, and those of
 ``stocker.cli_portfolio`` keep the portfolios and their trades and show what they
-come to.
+come to, and keep the watchlists.
 """
 
 import argparse
@@ -326,6 +326,7 @@ def _parser() -> _Parser:
     _holdings_commands(commands)
     _split_commands(commands, instrument)
     _dividend_commands(commands, instrument)
+    _watchlist_commands(commands, instrument)
     return parser
 
 
@@ -588,6 +589,63 @@ def _portfolio_commands(commands: "argparse._SubParsersAction[_Parser]") -> None
         "--with-trades",
         action="store_true",
         help=_("Delete its trades and dividend entries with it. Without this, they stop it."),
+    )
+
+
+def _watchlist_commands(
+    commands: "argparse._SubParsersAction[_Parser]",
+    instrument: Callable[[argparse.ArgumentParser], None],
+) -> None:
+    watchlist = commands.add_parser(
+        "watchlist",
+        help=_("List the watchlists, add, rename or delete one, and say what is on it."),
+        description=_(
+            "A watchlist is a named list of instruments to keep an eye on: shares, funds, "
+            "crypto, indices and currency pairs. One instrument can be on several lists, "
+            "and is on each list once."
+        ),
+    )
+    watchlist.set_defaults(run=cli_portfolio.run_watchlist)
+    actions = watchlist.add_subparsers(dest="action")
+
+    def name(command: argparse.ArgumentParser) -> None:
+        command.add_argument(
+            "name", metavar="NAME", help=_("The watchlist's name, in any capitals.")
+        )
+
+    actions.add_parser("list", help=_("List the watchlists. This is what `watchlist` alone does."))
+    add = actions.add_parser("add", help=_("Add a watchlist, with nothing on it yet."))
+    add.add_argument("name", metavar="NAME", help=_("What to call it."))
+    rename = actions.add_parser("rename", help=_("Give a watchlist another name."))
+    rename.add_argument("name", metavar="OLD", help=_("Its name now, in any capitals."))
+    rename.add_argument("new_name", metavar="NEW", help=_("Its new name."))
+    delete = actions.add_parser(
+        "delete", help=_("Delete a watchlist and what is on it. No instrument is deleted.")
+    )
+    name(delete)
+    put = actions.add_parser(
+        "put",
+        help=_("Put an instrument at the end of a watchlist, storing it if it is new."),
+        description=_(
+            "An instrument that is already on the watchlist stays as it is, and its note as well."
+        ),
+    )
+    name(put)
+    instrument(put)
+    put.add_argument("--note", default="", metavar="TEXT", help=_("A note to keep beside it."))
+    drop = actions.add_parser(
+        "drop", help=_("Take an instrument off a watchlist. It stays stored.")
+    )
+    name(drop)
+    instrument(drop)
+    show = actions.add_parser(
+        "show", help=_("Show what is on a watchlist, each instrument with its price now.")
+    )
+    show.add_argument(
+        "name",
+        nargs="?",
+        metavar="NAME",
+        help=_("Only this watchlist. Without it, what is on any of them, each instrument once."),
     )
 
 

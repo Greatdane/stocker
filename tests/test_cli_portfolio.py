@@ -1,6 +1,7 @@
-"""``stocker portfolio``, ``trade``, ``holdings`` and ``settings``, run against the fake
-provider's made-up stocks."""
+"""``stocker portfolio``, ``trade``, ``holdings``, ``settings`` and ``watchlist``, run
+against the fake provider's made-up stocks."""
 
+import dataclasses
 import re
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -25,6 +26,8 @@ from stocker.db.models import (
     Instrument,
     Portfolio,
     Transaction,
+    Watchlist,
+    WatchlistItem,
 )
 from stocker.db.session import ensure_local_user, make_engine, make_session_factory
 from stocker.domain.errors import (
@@ -34,6 +37,8 @@ from stocker.domain.errors import (
     SymbolNotSupported,
 )
 from stocker.domain.types import Bar, BarSeries, Dividend, SymbolInfo
+from stocker.providers import fake as fake_module
+from stocker.providers.registry import Credit, ProviderSpec
 
 ROOT = Path(__file__).parent.parent
 # Stands for anything a provider's error might carry that must never be shown.
@@ -1236,3 +1241,249 @@ def test_a_change_to_the_splits_moves_the_dividend_estimates(
     code, out, err = broker(["split", "ignore", "FAKE:DEMO.A", SPLIT_DAY])
     assert code == 0 and out.splitlines()[-1] == note
     assert "check this amount" in broker(["dividend", "list"])[1]
+
+
+# --- watchlist ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def tech(run: CliRunner) -> CliRunner:
+    """The runner, with a watchlist called Tech already there."""
+    assert run(["watchlist", "add", "Tech"])[0] == 0
+    return run
+
+
+def items_stored(tmp_path: Path) -> list[tuple[str, str | None, int, str]]:
+    """Each item as (list, instrument, place, note), in the order of the lists."""
+    with database(tmp_path) as session:
+        rows = session.execute(
+            select(
+                Watchlist.name,
+                Instrument.canonical_id,
+                WatchlistItem.sort_order,
+                WatchlistItem.note,
+            )
+            .join(WatchlistItem, WatchlistItem.watchlist_id == Watchlist.id)
+            .join(Instrument, Instrument.id == WatchlistItem.instrument_id)
+            .order_by(Watchlist.name, WatchlistItem.sort_order)
+        )
+        return [tuple(row) for row in rows]
+
+
+def test_watchlist_commands_round_trip(run: CliRunner, tmp_path: Path) -> None:
+    code, out, err = run(["watchlist", "add", "Tech"])
+    assert code == 0 and err == "" and out.splitlines() == ["Tech is added."]
+    code, out, err = run(["watchlist", "put", "tech", "FAKE:DEMO.B"])
+    assert code == 0 and err == "" and out.splitlines() == ["FAKE:DEMO.B is on Tech."]
+    assert items_stored(tmp_path) == [("Tech", "FAKE:DEMO.B", 0, "")]
+    code, out, err = run(["watchlist", "list"])
+    assert code == 0 and err == "" and out.splitlines() == ["Tech  instruments: 1"]
+    code, out, err = run(["watchlist", "show", "TECH"])
+    assert code == 0 and err == ""
+    (line,) = out.splitlines()
+    for shown in ("FAKE:DEMO.B", "Made-up Company B", "£2.50", "from Fake"):
+        assert shown in line
+    code, out, err = run(["watchlist", "drop", "Tech", "FAKE:DEMO.B"])
+    assert code == 0 and err == "" and out.splitlines() == ["FAKE:DEMO.B is no longer on Tech."]
+    assert count(tmp_path, WatchlistItem) == 0
+    code, out, err = run(["watchlist", "delete", "Tech"])
+    assert code == 0 and err == "" and out.splitlines() == ["Tech is deleted."]
+    assert count(tmp_path, Watchlist) == 0
+    # What was watched is still stored: it is not the list's.
+    assert count(tmp_path, Instrument) == 1
+
+
+def test_watchlist_alone_lists_them_and_says_when_there_are_none(run: CliRunner) -> None:
+    for command in (["watchlist"], ["watchlist", "list"], ["watchlist", "show"]):
+        code, out, err = run(command)
+        assert code == 0 and err == "" and len(out.splitlines()) == 1
+        assert "no watchlists" in out and "stocker watchlist add" in out
+    run(["watchlist", "add", "Later"])
+    run(["watchlist", "add", "coins"])
+    code, out, _ = run(["watchlist"])
+    assert out.splitlines() == ["coins  instruments: 0", "Later  instruments: 0"]
+
+
+def test_a_watchlist_name_already_taken_is_refused_whatever_the_capitals(
+    tech: CliRunner, tmp_path: Path
+) -> None:
+    code, out, err = tech(["watchlist", "add", "TECH"])
+    assert code == 1 and out == "" and "already a watchlist called Tech" in err
+    tech(["watchlist", "add", "Coins"])
+    code, out, err = tech(["watchlist", "rename", "Coins", "tech"])
+    assert code == 1 and out == "" and "already a watchlist called Tech" in err
+    code, out, err = tech(["watchlist", "add", "x" * 81])
+    assert code == 1 and out == "" and "80" in err
+    assert count(tmp_path, Watchlist) == 2
+
+
+def test_a_watchlist_is_renamed_and_found_whatever_the_capitals(tech: CliRunner) -> None:
+    code, out, err = tech(["watchlist", "rename", "TECH", "Chips"])
+    assert code == 0 and err == "" and out.splitlines() == ["Tech is now called Chips."]
+    assert tech(["watchlist", "list"])[1].splitlines() == ["Chips  instruments: 0"]
+    for command in (
+        ["watchlist", "rename", "Tech", "Other"],
+        ["watchlist", "delete", "Tech"],
+        ["watchlist", "show", "Tech"],
+        ["watchlist", "put", "Tech", "FAKE:DEMO.B"],
+        ["watchlist", "drop", "Tech", "FAKE:DEMO.B"],
+    ):
+        code, out, err = tech(command)
+        assert code == 1 and out == ""
+        assert "no watchlist called Tech" in err and "stocker watchlist list" in err
+
+
+def test_a_slip_in_the_lists_name_stores_no_instrument(tech: CliRunner, tmp_path: Path) -> None:
+    assert tech(["watchlist", "put", "Tehc", "FAKE:DEMO.B"])[0] == 1
+    assert count(tmp_path, Instrument) == 0
+
+
+def test_what_no_provider_can_describe_is_not_put_on_a_list(
+    tech: CliRunner, tmp_path: Path
+) -> None:
+    code, out, err = tech(["watchlist", "put", "Tech", "FAKE:NOSUCH"])
+    assert code == 1 and out == "" and "FAKE:NOSUCH" in err and len(err.splitlines()) == 1
+    code, out, err = tech(["watchlist", "put", "Tech", "XQQQ:ABC"])
+    assert code == 1 and out == "" and "doesn't know the exchange XQQQ" in err
+    code, out, err = tech(["watchlist", "put", "Tech", "DEMO"])
+    assert code == 2 and out == "" and "XLON:VOD" in err
+    assert count(tmp_path, Instrument) == 0 and count(tmp_path, WatchlistItem) == 0
+
+
+def test_a_stock_is_on_several_lists_once_each_and_a_new_one_goes_last(
+    tech: CliRunner, tmp_path: Path
+) -> None:
+    tech(["watchlist", "add", "Coins"])
+    assert tech(["watchlist", "put", "Tech", "FAKE:DEMO.B", "--note", " wait for 2 "])[0] == 0
+    assert tech(["watchlist", "put", "Tech", "FAKE:DEMO.A"])[0] == 0
+    assert tech(["watchlist", "put", "Coins", "CRYPTO:DEMO-USD"])[0] == 0
+    assert tech(["watchlist", "put", "Coins", "FAKE:DEMO.B"])[0] == 0
+    # Again, with another note: nothing is changed, and that is said.
+    code, out, err = tech(["watchlist", "put", "Tech", "FAKE:DEMO.B", "--note", "other"])
+    assert code == 0 and err == ""
+    assert out.splitlines() == ["FAKE:DEMO.B is already on Tech. Nothing is changed."]
+    assert items_stored(tmp_path) == [
+        ("Coins", "CRYPTO:DEMO-USD", 0, ""),
+        ("Coins", "FAKE:DEMO.B", 1, ""),
+        ("Tech", "FAKE:DEMO.B", 0, "wait for 2"),
+        ("Tech", "FAKE:DEMO.A", 1, ""),
+    ]
+    assert count(tmp_path, Instrument) == 3
+
+    code, out, err = tech(["watchlist", "show", "Tech"])
+    first, second = out.splitlines()
+    assert code == 0 and err == ""
+    assert first.startswith("FAKE:DEMO.B  Made-up Company B  £2.50  at ")
+    assert first.endswith("  note: wait for 2")
+    assert second.startswith("FAKE:DEMO.A  Made-up Company A  €100.00  at ")
+    assert "note" not in second
+
+    # Every list: each instrument once, in the order of the lists, with the lists it is on.
+    code, out, err = tech(["watchlist", "show"])
+    first, second, third = out.splitlines()
+    assert code == 0 and err == ""
+    assert first.startswith("CRYPTO:DEMO-USD  Made-up Coin  ") and "$25,000.00  at " in first
+    assert first.endswith("  on: Coins")
+    assert second.startswith("FAKE:DEMO.B  ") and second.endswith("  on: Coins, Tech")
+    assert third.startswith("FAKE:DEMO.A  ") and third.endswith("  on: Tech")
+    assert "note" not in out
+
+    # Deleting a list takes what was on it off it, and off no other list.
+    code, out, err = tech(["watchlist", "delete", "tech"])
+    assert code == 0 and err == ""
+    assert out.splitlines() == [
+        "Tech is deleted. Instruments that were on it: 2. They are still stored."
+    ]
+    assert [row[:2] for row in items_stored(tmp_path)] == [
+        ("Coins", "CRYPTO:DEMO-USD"),
+        ("Coins", "FAKE:DEMO.B"),
+    ]
+    assert count(tmp_path, Instrument) == 3
+
+
+def test_dropping_what_is_not_on_the_list_is_refused_and_stores_nothing(
+    tech: CliRunner, tmp_path: Path
+) -> None:
+    code, out, err = tech(["watchlist", "drop", "Tech", "FAKE:DEMO.B"])
+    assert code == 1 and out == "" and err.splitlines() == ["FAKE:DEMO.B is not on Tech."]
+    assert count(tmp_path, Instrument) == 0
+    tech(["watchlist", "add", "Coins"])
+    tech(["watchlist", "put", "Coins", "FAKE:DEMO.B"])
+    code, out, err = tech(["watchlist", "drop", "Tech", "FAKE:DEMO.B"])
+    assert code == 1 and out == "" and err.splitlines() == ["FAKE:DEMO.B is not on Tech."]
+    assert count(tmp_path, WatchlistItem) == 1
+
+
+def test_show_says_when_a_list_has_nothing_on_it(tech: CliRunner) -> None:
+    for command in (["watchlist", "show", "Tech"], ["watchlist", "show"]):
+        code, out, err = tech(command)
+        assert code == 0 and err == "" and len(out.splitlines()) == 1
+        assert "nothing on" in out and "stocker watchlist put" in out
+
+
+def test_show_keeps_the_digits_of_a_price_under_a_cent(tech: CliRunner) -> None:
+    def prepare(data: DataLayer) -> None:
+        assert data.fake is not None
+        data.fake.set_quote("DEMO-USD", Decimal("0.00001234"), "USD")
+
+    tech(["watchlist", "put", "Tech", "CRYPTO:DEMO-USD"])
+    tech.on_build.append(prepare)
+    code, out, _ = tech(["watchlist", "show", "Tech"])
+    assert code == 0 and "$0.00001234" in out
+
+
+def test_show_lists_what_has_no_price_and_says_why_apart(tech: CliRunner) -> None:
+    tech(["watchlist", "put", "Tech", "FAKE:DEMO.B", "--note", "keep an eye"])
+    tech(["watchlist", "put", "Tech", "FAKE:DEMO.A"])
+
+    def prepare(data: DataLayer) -> None:
+        assert data.fake is not None
+        data.fake.fail("DEMO.B", RateLimited(SECRET))
+
+    tech.on_build.append(prepare)
+    code, out, err = tech(["watchlist", "show", "Tech"])
+    first, second = out.splitlines()
+    assert code == 0
+    assert first == "FAKE:DEMO.B  Made-up Company B  no price just now  note: keep an eye"
+    assert "€100.00" in second
+    assert len(err.splitlines()) == 1 and "FAKE:DEMO.B" in err and "Try again later" in err
+    assert SECRET not in out + err
+
+
+def test_show_credits_each_source_whose_price_it_printed_and_no_other(
+    tech: CliRunner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spec_of = fake_module.fake_spec
+
+    def with_credit(fake: fake_module.FakeProvider) -> ProviderSpec:
+        credit = Credit("Prices by Nobody", "https://example.invalid", "beside_prices")
+        return dataclasses.replace(spec_of(fake), credit=credit)
+
+    monkeypatch.setattr(fake_module, "fake_spec", with_credit)
+    tech(["watchlist", "put", "Tech", "FAKE:DEMO.B"])
+    tech(["watchlist", "put", "Tech", "CRYPTO:DEMO-USD"])
+    code, out, _ = tech(["watchlist", "show", "Tech"])
+    assert code == 0 and out.count("Prices by Nobody") == 1
+    assert out.splitlines()[-1] == "Prices by Nobody (https://example.invalid)"
+    # No price was shown, so nobody is credited for one.
+    fail_everything(tech, ProviderUnavailable(SECRET))
+    code, out, err = tech(["watchlist", "show", "Tech"])
+    assert code == 0 and len(out.splitlines()) == 2 and "Prices by Nobody" not in out
+    assert len(err.splitlines()) == 2 and SECRET not in out + err
+
+
+def test_a_count_on_a_watchlist_line_is_written_for_the_locale(
+    tech: CliRunner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    written: list[int] = []
+    whole = cli_portfolio._whole
+
+    def spy(count: int, data: DataLayer) -> str:
+        written.append(count)
+        return whole(count, data)
+
+    monkeypatch.setattr(cli_portfolio, "_whole", spy)
+    tech(["watchlist", "put", "Tech", "FAKE:DEMO.B"])
+    tech(["watchlist", "list"])
+    tech(["watchlist", "delete", "Tech"])
+    assert written == [1, 1]

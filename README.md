@@ -225,6 +225,13 @@ exactly as one provider writes it goes under that provider's name in capitals:
 | `stocker dividend restore ID` | Make an ignored entry count again | `stocker dividend restore 3` |
 | `stocker dividend add PORTFOLIO CANONICAL EX-DATE PER-SHARE SHARES TOTAL [--currency CCY] [--received-currency CCY] [--tax N] [--paid YYYY-MM-DD]` | Add a dividend no provider reported | `stocker dividend add "Broker A" XLON:VOD 2026-06-04 0.0225 1000 22.50` |
 | `stocker dividend delete ID` | Delete a dividend entry you added | `stocker dividend delete 4` |
+| `stocker watchlist [list]` | Every watchlist, and how many instruments are on it | `stocker watchlist` |
+| `stocker watchlist add NAME` | Add a watchlist, with nothing on it yet | `stocker watchlist add Tech` |
+| `stocker watchlist rename OLD NEW` | Give a watchlist another name | `stocker watchlist rename Tech Chips` |
+| `stocker watchlist delete NAME` | Delete a watchlist and what is on it; no instrument is deleted | `stocker watchlist delete Chips` |
+| `stocker watchlist put NAME CANONICAL [--note TEXT]` | Put an instrument at the end of a watchlist, storing it if it is new; one already on it stays as it is | `stocker watchlist put Tech XNAS:AAPL --note "wait for 180"` |
+| `stocker watchlist drop NAME CANONICAL` | Take an instrument off a watchlist; it stays stored | `stocker watchlist drop Tech XNAS:AAPL` |
+| `stocker watchlist show [NAME]` | What is on one watchlist, or on any of them (each instrument once), each with its price now | `stocker watchlist show Tech` |
 
 A quantity, a price or an amount given to `stocker trade add` is written with a
 full stop and no grouping (`1234.56`), whatever the locale, and is stored as

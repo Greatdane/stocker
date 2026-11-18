@@ -177,18 +177,23 @@ async def run_quote(data: DataLayer, args: argparse.Namespace, out: TextIO) -> i
             failed = True
             continue
         name = target.name or await _name_from(data, target.ref, quote.source)
-        print(_quote_line(data, target, quote, name), file=out)
+        print(quote_line(data, target.canonical, target.zone, quote, name), file=out)
         shown.append(quote.source)
     print_credits(data, shown, out)
     return FAILED if failed else OK
 
 
-def _quote_line(data: DataLayer, target: _Target, quote: Quote, name: str | None) -> str:
+def quote_line(data: DataLayer, canonical: str, zone: str, quote: Quote, name: str | None) -> str:
+    """One instrument's price as received, when it was so and who said so.
+
+    ``zone`` is the zone its times are shown in. An instrument with no ``name`` is
+    shown without one.
+    """
     locale = data.settings.locale
     parts = {
-        "id": target.canonical,
+        "id": canonical,
         "price": format_money(quote.price, quote.currency, locale),
-        "time": format_when(quote.as_of, locale, target.zone),
+        "time": format_when(quote.as_of, locale, zone),
         "source": source_name(data, quote.source),
     }
     if name is None:
@@ -199,7 +204,7 @@ def _quote_line(data: DataLayer, target: _Target, quote: Quote, name: str | None
         return line
     extended = {
         "price": format_money(quote.extended_price, quote.currency, locale),
-        "time": format_when(quote.extended_as_of, locale, target.zone),
+        "time": format_when(quote.extended_as_of, locale, zone),
     }
     if quote.extended_session == "pre":
         return line + _COLUMNS + _("(before the open: {price} at {time})").format(**extended)

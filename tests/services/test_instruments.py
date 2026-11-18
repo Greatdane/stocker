@@ -10,6 +10,7 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
 
+import money_data
 import pytest
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session, sessionmaker
@@ -31,6 +32,7 @@ from stocker.services.instruments import (
     display_symbol,
     ensure_instrument,
     find_instrument,
+    followed_instrument_ids,
     instrument_for_symbol,
     instrument_refs,
     instrument_to_join,
@@ -40,6 +42,7 @@ from stocker.services.instruments import (
     repair_identities,
     resolve_identity,
 )
+from stocker.services.watchlists import add_item, create_watchlist
 
 NOW = datetime(2026, 3, 2, 9, 30, tzinfo=UTC)
 EXCHANGES = load_exchange_table()
@@ -771,3 +774,42 @@ def test_a_ref_is_refused_with_words_for_the_user(session: Session) -> None:
         ref_for_canonical(session, "7203", load_registry(), EXCHANGES)
     with pytest.raises(ValueError, match="unsaved"):
         ref_for_canonical(session, "XLON:VOD", load_registry(), EXCHANGES, unsaved_id=1)
+
+
+# --- the instruments somebody follows ----------------------------------------------------
+
+
+def test_followed_is_held_or_watched_or_alerted(session: Session) -> None:
+    assert followed_instrument_ids(session) == set()
+    held = money_data.instrument(session, ticker="ZZZH")
+    watched = money_data.instrument(session, kind="index", ticker="ZZZW")
+    alerted = money_data.instrument(session, ticker="ZZZA")
+    money_data.instrument(session, ticker="ZZZN")
+    portfolio = money_data.portfolio(session)
+    # Sold out of since: it is still one somebody follows.
+    money_data.trade(session, portfolio, held, "buy", money_data.TODAY, 1, 20)
+    money_data.trade(session, portfolio, held, "sell", money_data.TODAY, 1, 25)
+    watchlist = create_watchlist(session, "Made-up list", now=NOW)
+    add_item(session, watchlist.id, watched.id, now=NOW)
+    session.add(
+        Alert(
+            user_id=1,
+            instrument_id=alerted.id,
+            direction="rises_to",
+            threshold=Decimal("10"),
+            original_threshold=Decimal("10"),
+            # Whatever its state: an alert that has fired is still an alert.
+            status="fired",
+            created_at=NOW,
+        )
+    )
+    session.flush()
+    assert followed_instrument_ids(session) == {held.id, watched.id, alerted.id}
+
+
+def test_an_instrument_followed_three_ways_is_followed_once(session: Session) -> None:
+    share = money_data.instrument(session)
+    money_data.trade(session, money_data.portfolio(session), share, "buy", money_data.TODAY, 1, 20)
+    watchlist = create_watchlist(session, "Made-up list", now=NOW)
+    add_item(session, watchlist.id, share.id, now=NOW)
+    assert followed_instrument_ids(session) == {share.id}
