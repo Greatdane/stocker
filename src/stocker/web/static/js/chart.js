@@ -320,6 +320,11 @@
       }
     }
     if (!el.isConnected) return;
+    // Something that is not a chart's numbers at all is a chart that failed.
+    if (!Array.isArray(payload.points)) {
+      instead(el, '[data-chart-failed]');
+      return;
+    }
     if (payload.points.length === 0) {
       instead(el, '[data-chart-empty]', payload.empty);
       return;

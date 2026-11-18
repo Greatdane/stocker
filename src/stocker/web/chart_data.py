@@ -12,7 +12,8 @@ The stored bars have the splits up to their series' ``adjusted_through`` worked 
 Until they are fetched again after a split, they are on the share basis of before it,
 while the cost per share, an alert's target and every other figure a page shows are as
 shares are counted today. So the chart is drawn on today's basis throughout: bars that
-a split is not worked into yet are divided by it (and their volume multiplied), a
+a split is not worked into yet are divided by it (and their volume multiplied), the
+previous close is the live quote's and is on today's basis as it comes, a
 trade is put at its price over every split since its day, and the cost and the alerts
 are the user's own numbers, unchanged. Known limit: a split typed by hand that the
 source of the bars does not know is taken to be in them once its day is past the day
@@ -250,10 +251,8 @@ async def chart_data(
         ]
     rate = await _rate(data, currency, display, mine)
     quote = await _quote(data, asked.ref, mine, currency) if range_ == "1D" else None
-    previous_close = None
-    if quote is not None and quote.prev_close is not None:
-        # With the bars it is set beside: on today's basis.
-        previous_close = from_fraction(Fraction(quote.prev_close) / behind)
+    # A quote is as shares are counted today already: only stored bars can lag a split.
+    previous_close = None if quote is None else quote.prev_close
 
     points = tuple(
         Point(

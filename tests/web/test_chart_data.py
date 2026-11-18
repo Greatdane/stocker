@@ -502,11 +502,12 @@ async def test_bars_a_split_is_not_worked_into_yet_are_drawn_as_shares_count_tod
     assert target == Line("alert", "30", "Sell €30.00")
 
 
-async def test_the_previous_close_is_on_todays_basis_with_the_bars(
+async def test_the_previous_close_of_a_quote_is_already_on_todays_basis(
     data: DataLayer, db: sessionmaker[Session], add_stock: AddStock, fake_provider: FakeProvider
 ) -> None:
     vow = add_stock("ZZZV.DE")
-    fake_provider.set_quote("ZZZV.DE", D("69.36"), "EUR", prev_close=D("60"))
+    # After a 3-for-1 the quote is as shares count today; the bars still lag behind it.
+    fake_provider.set_quote("ZZZV.DE", D("23.12"), "EUR", prev_close=D("20"))
     serve(
         fake_provider,
         "ZZZV.DE",
@@ -516,9 +517,23 @@ async def test_the_previous_close_is_on_todays_basis_with_the_bars(
     )
     split(db, vow, date(2025, 12, 30), 3)
     d = await chart_data(data, vow, "1D", "EUR", locale="en_GB")
+    # Only what is stored is brought onto today's basis: 69.36 over three.
     assert d.points[-1].c == "23.12"
+    # The quote's previous close is drawn where it is, never divided a second time.
     assert d.lines == (Line("previous_close", "20", "Previous close €20.00"),)
     assert d.direction == "up"
+    # And it is that 20 the day is measured from: a last close under it is a fall.
+    await data.history.discard(vow.id)
+    serve(
+        fake_provider,
+        "ZZZV.DE",
+        minutes(TODAY, 8, 3, 5, "55"),
+        interval="5m",
+        adjusted_through=date(2025, 12, 29),
+    )
+    down = await chart_data(data, vow, "1D", "EUR", locale="en_GB")
+    assert down.points[-1].c == "19" and down.direction == "down"
+    assert down.lines == (Line("previous_close", "20", "Previous close €20.00"),)
 
 
 @pytest.mark.parametrize(
