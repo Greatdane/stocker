@@ -34,6 +34,7 @@ from yahoo_stubs import Stub, StubSearch, StubYahoo, chart_time
 from yfinance.exceptions import YFRateLimitError
 
 from stocker.domain.errors import ProviderUnavailable, RateLimited
+from stocker.domain.exchanges import load_exchange_table
 from stocker.domain.minor_units import is_currency
 from stocker.domain.types import (
     Bar,
@@ -431,7 +432,7 @@ def _build_finnhub(monkeypatch: pytest.MonkeyPatch) -> Provider:
         f'{{"s":"ok","t":{days},"o":[12.1,13.1,14.1],"h":[12.5,13.5,14.5],'
         '"l":[12.0,13.0,14.0],"c":[12.34,13.34,14.34],"v":[1000,2000,3000]}',
     )
-    provider = FinnhubProvider(served.client("finnhub"), _FxClock())
+    provider = FinnhubProvider(served.client("finnhub"), _FxClock(), load_exchange_table())
     _services[provider] = served
     return provider
 

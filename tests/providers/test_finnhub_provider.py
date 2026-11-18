@@ -494,6 +494,31 @@ async def test_daily_candles_become_bars(finnhub: Any, served: Served) -> None:
 
 
 @pytest.mark.parametrize(
+    "mic,moment,day",
+    [
+        # 21:00 in New York: the next day has begun in UTC, and not at the exchange.
+        ("XNYS", datetime(2026, 11, 16, 2, 0, tzinfo=UTC), date(2026, 11, 15)),
+        # 03:00 in New York: the same day there as in UTC.
+        ("XNYS", datetime(2026, 11, 16, 8, 0, tzinfo=UTC), date(2026, 11, 16)),
+        # An exchange the table does not have: the day that has begun everywhere.
+        ("ZZZZ", datetime(2026, 11, 16, 8, 0, tzinfo=UTC), date(2026, 11, 15)),
+        ("", datetime(2026, 11, 16, 8, 0, tzinfo=UTC), date(2026, 11, 15)),
+    ],
+)
+async def test_history_is_adjusted_through_the_day_at_the_exchange(
+    finnhub: Any, served: Served, clock: MovingClock, mic: str, moment: datetime, day: date
+) -> None:
+    served.answer("/stock/symbol", json.dumps([{**listing("ZZZT"), "mic": mic}]))
+    served.answer("/stock/candle", candles())
+    clock.moment = moment
+    start, end = datetime(2026, 11, 10, tzinfo=UTC), datetime(2026, 11, 12, tzinfo=UTC)
+
+    series = await finnhub.get_history("ZZZT", "1d", start, end)
+
+    assert series.adjusted_through == day
+
+
+@pytest.mark.parametrize(
     "body",
     [candles(s="error"), candles(v=[1000]), candles(t="soon"), candles(t=[1.5, 2, 3]), "[]"],
 )

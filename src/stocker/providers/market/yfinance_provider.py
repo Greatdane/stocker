@@ -43,7 +43,7 @@ import inspect
 import logging
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import UTC, date, datetime, timedelta, timezone, tzinfo
+from datetime import UTC, date, datetime, timedelta, tzinfo
 from decimal import Decimal, InvalidOperation
 from fractions import Fraction
 from functools import partial
@@ -76,6 +76,7 @@ from stocker.domain.types import (
     SymbolInfo,
 )
 from stocker.providers.fx.yfinance_fx import YFinanceFx
+from stocker.providers.market import MAX_AHEAD_OF_CLOCK, earliest_today, today_at
 from stocker.providers.market.yahoo_numbers import (
     amount_before_splits,
     currency_code,
@@ -104,10 +105,6 @@ logger = logging.getLogger(__name__)
 
 # How many symbols may be asked of Yahoo at the same time, when each is its own request.
 MAX_IN_FLIGHT = 4
-
-# A price timed further ahead of our clock than this is not believed: clocks differ by
-# seconds, not by more, and a time in the future would pass for a fresh price for ever.
-MAX_AHEAD_OF_CLOCK = timedelta(minutes=5)
 
 # When Yahoo answers the batched call this many times running with a client error (HTTP
 # 4xx, other than 429), it is not down: the request is wrong for it, so the call counts
@@ -537,15 +534,6 @@ def _exchange_zone(chart: _ChartRows) -> tzinfo | None:
     except (KeyError, ValueError, OSError):
         # No such zone here, or no name of one at all.
         return None
-
-
-# The zone in which a calendar day begins last of all.
-_LAST_ZONE = timezone(timedelta(hours=-12))
-
-
-def _earliest_today(now: datetime) -> date:
-    """Today's date where it is earliest: the day that has begun at every exchange."""
-    return now.astimezone(_LAST_ZONE).date()
 
 
 def _is_a_split(value: object) -> bool:
@@ -1102,10 +1090,6 @@ class YFinanceProvider(YFinanceFx):
         await self.describe(symbol)
         raise ProviderUnavailable(f"{symbol}: Yahoo knows it, and no chart of it came")
 
-    def _today_at(self, zone: tzinfo, now: datetime) -> date:
-        """The latest calendar day that can have begun at an exchange in ``zone``."""
-        return (now + MAX_AHEAD_OF_CLOCK).astimezone(zone).date()
-
     async def get_history(
         self, symbol: str, interval: Interval, start: datetime, end: datetime
     ) -> BarSeries:
@@ -1131,7 +1115,7 @@ class YFinanceProvider(YFinanceFx):
             # its currency, and that is asked: one request, which also tells whether
             # Yahoo knows the symbol.
             info = await self.describe(symbol)
-            return self._series(symbol, interval, info.currency, {}, _earliest_today(now))
+            return self._series(symbol, interval, info.currency, {}, earliest_today(now))
         asked: tuple[object, object] = (start, end)
         if interval == _DAILY:
             asked = _whole_days(start, end)
@@ -1152,7 +1136,7 @@ class YFinanceProvider(YFinanceFx):
                 bars[ts] = bar
         zone = _exchange_zone(chart)
         # The same day a split is counted as having happened by, in ``_actions_in``.
-        today = _earliest_today(now) if zone is None else self._today_at(zone, now)
+        today = earliest_today(now) if zone is None else today_at(zone, now)
         return self._series(symbol, interval, currency, bars, today)
 
     def _series(
@@ -1184,7 +1168,7 @@ class YFinanceProvider(YFinanceFx):
         """
         day, zone = _exchange_day(symbol, when)
         if interval == _DAILY:
-            if day > self._today_at(zone, now):
+            if day > today_at(zone, now):
                 return None
             return datetime(day.year, day.month, day.day, tzinfo=UTC)
         moment = utc_moment(when)
@@ -1279,7 +1263,7 @@ class YFinanceProvider(YFinanceFx):
         for when, amount, own_currency, ratio in answer.rows:
             day, zone = _exchange_day(symbol, when)
             today = now.astimezone(zone).date()
-            if day > self._today_at(zone, now):
+            if day > today_at(zone, now):
                 # Announced, and not yet happened: nothing is adjusted for it.
                 continue
             happened.append((day, amount, own_currency, ratio))

@@ -433,6 +433,59 @@ async def test_a_permanent_provider_is_kept(
     assert await quotes.purge_expired() == 0
 
 
+async def test_storing_any_quote_deletes_what_may_not_be_kept_any_longer(
+    quotes: QuoteService,
+    fake: FakeProvider,
+    short: FakeProvider,
+    clock: ManualClock,
+    session_factory: sessionmaker[Session],
+) -> None:
+    """No scheduler and no purge at start-up: as when only the command line is ever run."""
+    old_short = stored_ref(session_factory, SHORT, "ZZZ-EUR")
+    old_main = stored_ref(session_factory, MAIN, "ZZZT")
+    fresh_short = stored_ref(session_factory, SHORT, "ZZY-EUR")
+    later = stored_ref(session_factory, MAIN, "ZZZU")
+    short.set_quote("ZZZ-EUR", Decimal("25000"), "EUR")
+    short.set_quote("ZZY-EUR", Decimal("1800"), "EUR")
+    fake.set_quote("ZZZT", Decimal("12.50"), "EUR")
+    fake.set_quote("ZZZU", Decimal("7"), "EUR")
+    await quotes.get([old_short, old_main])
+    clock.advance(24 * 3600 - 60)
+    await quotes.get([fresh_short])
+    assert len(cached(session_factory)) == 3  # nothing is a day old yet
+
+    clock.advance(61)
+    await quotes.get([later])
+
+    # The short-lived provider's old row is gone. Its fresh one stays, and so does the
+    # row of the provider whose quotes may be kept, however old.
+    assert [row.instrument_id for row in cached(session_factory)] == [
+        old_main.instrument_id,
+        fresh_short.instrument_id,
+        later.instrument_id,
+    ]
+    assert await quotes.purge_expired() == 0
+
+
+async def test_a_short_lived_row_exactly_a_day_old_is_still_kept_when_another_is_stored(
+    quotes: QuoteService,
+    fake: FakeProvider,
+    short: FakeProvider,
+    clock: ManualClock,
+    session_factory: sessionmaker[Session],
+) -> None:
+    old = stored_ref(session_factory, SHORT, "ZZZ-EUR")
+    later = stored_ref(session_factory, MAIN, "ZZZT")
+    short.set_quote("ZZZ-EUR", Decimal("25000"), "EUR")
+    fake.set_quote("ZZZT", Decimal("12.50"), "EUR")
+    await quotes.get([old])
+
+    clock.advance(24 * 3600)
+    await quotes.get([later])
+
+    assert len(cached(session_factory)) == 2
+
+
 async def test_provider_cache_age_outranks_the_setting(
     quotes: QuoteService,
     slow: FakeProvider,

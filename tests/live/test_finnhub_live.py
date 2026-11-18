@@ -13,6 +13,7 @@ import httpx
 import pytest
 
 from stocker.clock import SystemClock
+from stocker.domain.exchanges import load_exchange_table
 from stocker.domain.types import QuoteRequest
 from stocker.providers.http import JsonClient
 from stocker.providers.market.finnhub_provider import KEY_HEADER, FinnhubProvider
@@ -35,7 +36,7 @@ async def test_real_finnhub_answers_have_the_expected_shape() -> None:
     clock = SystemClock()
     async with httpx.AsyncClient() as http:
         client = JsonClient("finnhub", http, _no_wait, headers={KEY_HEADER: key})
-        provider = FinnhubProvider(client, clock)
+        provider = FinnhubProvider(client, clock, load_exchange_table())
         assert "quote" in await provider.probe()
         batch = await provider.get_quotes([QuoteRequest(instrument_id=1, symbol=SYMBOL)])
     # Never the batch itself: a failure's text is the provider's, the quote is real data.

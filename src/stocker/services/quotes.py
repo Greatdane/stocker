@@ -6,7 +6,10 @@ from memory without a request.
 
 A provider whose terms allow its data to be kept for a day at most (``storage`` is
 ``cache_24h`` on its spec) is held to that here: its quotes are never handed out,
-and do not stay in the table, once they were fetched more than 24 hours ago.
+and do not stay in the table, once they were fetched more than 24 hours ago. Every
+write to the table deletes the rows whose time is up, so whatever writes it (the
+server, with or without its scheduler, or one run of the command line) also clears it;
+``purge_expired`` does the same for a table nobody is writing to.
 """
 
 import asyncio
@@ -14,7 +17,7 @@ import logging
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
-from sqlalchemy import delete
+from sqlalchemy import Delete, delete
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -136,10 +139,9 @@ class QuoteService:
         for instrument_id, kept in list(self._memory.items()):
             if self._short_lived(kept.quote.source) and kept.fetched_at < cutoff:
                 del self._memory[instrument_id]
-        short_lived = [spec.id for spec in self._registry.all() if spec.storage == "cache_24h"]
-        if not short_lived:
+        if not self._short_lived_ids():
             return 0
-        return await asyncio.to_thread(self._delete_fetched_before, short_lived, cutoff)
+        return await asyncio.to_thread(self._delete_fetched_before, cutoff)
 
     # --- memory ----------------------------------------------------------------------
 
@@ -174,6 +176,9 @@ class QuoteService:
         spec = self._spec(provider_id)
         return spec is not None and spec.storage == "cache_24h"
 
+    def _short_lived_ids(self) -> list[str]:
+        return [spec.id for spec in self._registry.all() if spec.storage == "cache_24h"]
+
     def _spec(self, provider_id: str) -> ProviderSpec | None:
         try:
             return self._registry.get(provider_id)
@@ -183,7 +188,8 @@ class QuoteService:
     # --- the table (on a worker thread) ----------------------------------------------
 
     def _store(self, quotes: dict[int, Quote], fetched_at: datetime) -> None:
-        """Write ``quotes`` over what the table holds for their instruments.
+        """Write ``quotes`` over what the table holds for their instruments, and delete
+        the rows that may not be kept any longer as of ``fetched_at``.
 
         One transaction. A failure is logged and goes no further: the quotes were
         fetched and are remembered, whether or not the table has them.
@@ -212,17 +218,23 @@ class QuoteService:
         try:
             with self._session_factory.begin() as session:
                 session.execute(statement)
+                # Here and not only in the hourly purge: that runs in the server alone,
+                # and the command line writes this table too.
+                if self._short_lived_ids():
+                    session.execute(self._expired(fetched_at - SHORT_STORAGE))
         except Exception as error:
             # Only the class: a database error's text repeats the statement it could not run.
             logger.warning(
                 "%d fetched quotes could not be saved (%s)", len(rows), type(error).__name__
             )
 
-    def _delete_fetched_before(self, provider_ids: list[str], cutoff: datetime) -> int:
+    def _expired(self, cutoff: datetime) -> Delete:
+        """The delete of every short-lived provider's rows fetched before ``cutoff``."""
+        return delete(QuoteCache).where(
+            QuoteCache.provider.in_(self._short_lived_ids()), QuoteCache.fetched_at < cutoff
+        )
+
+    def _delete_fetched_before(self, cutoff: datetime) -> int:
         with self._session_factory.begin() as session:
-            deleted = session.scalars(
-                delete(QuoteCache)
-                .where(QuoteCache.provider.in_(provider_ids), QuoteCache.fetched_at < cutoff)
-                .returning(QuoteCache.instrument_id)
-            )
+            deleted = session.scalars(self._expired(cutoff).returning(QuoteCache.instrument_id))
             return len(deleted.all())

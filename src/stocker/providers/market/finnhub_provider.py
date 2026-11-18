@@ -35,6 +35,7 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any, ClassVar
+from zoneinfo import ZoneInfo
 
 from stocker.clock import Clock
 from stocker.domain.actions import split_ratio
@@ -46,6 +47,7 @@ from stocker.domain.errors import (
     RateLimited,
     SymbolNotSupported,
 )
+from stocker.domain.exchanges import ExchangeTable
 from stocker.domain.minor_units import MAJORS_WITH_MINOR_UNITS, major_currency_or_none
 from stocker.domain.types import (
     Bar,
@@ -64,6 +66,7 @@ from stocker.domain.types import (
 from stocker.providers.base import KeyCheck, ProbeOutcome
 from stocker.providers.fx import day_in, usable_rate
 from stocker.providers.http import JsonClient
+from stocker.providers.market import earliest_today, today_at
 from stocker.providers.ratelimit import Limits, LocallyThrottled
 from stocker.providers.registry import ProviderContext, ProviderSpec
 
@@ -140,9 +143,11 @@ class FinnhubProvider:
     display_name: ClassVar[str] = "Finnhub"
     requires_api_key: ClassVar[bool] = True
 
-    def __init__(self, client: JsonClient, clock: Clock) -> None:
+    def __init__(self, client: JsonClient, clock: Clock, exchanges: ExchangeTable) -> None:
         self._client = client
         self._clock = clock
+        # Where a listing's exchange keeps its time zone.
+        self._exchanges = exchanges
         self._listings: dict[str, _Listing] = {}
         self._listed_at: datetime | None = None
         # When the last attempt to fetch the list again failed; None once one succeeds.
@@ -380,11 +385,12 @@ class FinnhubProvider:
         self, symbol: str, interval: Interval, start: datetime, end: datetime
     ) -> BarSeries:
         """The daily bars of ``symbol`` from ``start`` to ``end``, adjusted for splits
-        by Finnhub as of today. Raises ``CapabilityNotSupported`` for any other
+        by Finnhub as of today: today's date at the symbol's exchange, which is what
+        ``adjusted_through`` says. Raises ``CapabilityNotSupported`` for any other
         interval: Finnhub's intraday candles are not adjusted."""
         if interval != "1d":
             raise CapabilityNotSupported(f"{self.id}: no {interval} history")
-        _, currency = await self._known(symbol)
+        listing, currency = await self._known(symbol)
         body = await self._get(
             "/stock/candle",
             {
@@ -399,9 +405,22 @@ class FinnhubProvider:
             interval=interval,
             currency=currency,
             bars=tuple(bar for bar in self._bars(body) if start <= bar.ts <= end),
-            adjusted_through=self._clock.now().astimezone(UTC).date(),
+            adjusted_through=self._today_where_listed(listing),
             source=self.id,
         )
+
+    def _today_where_listed(self, listing: _Listing) -> date:
+        """Today's date at the exchange of ``listing``: a split happens on its day there.
+
+        When the list names no exchange, or one the exchange table does not have, it is
+        the day that has begun everywhere, so a day is never claimed before it starts.
+        """
+        now = self._clock.now()
+        exchange = None if listing.mic is None else self._exchanges.get(listing.mic)
+        if exchange is None:
+            return earliest_today(now)
+        # The table refuses an exchange whose zone is not known here.
+        return today_at(ZoneInfo(exchange.timezone), now)
 
     def _bars(self, body: object) -> list[Bar]:
         """The candles as bars, oldest first, each day once. A candle without a usable
@@ -517,7 +536,7 @@ def _priced(listings: Mapping[str, _Listing], symbol: str) -> tuple[_Listing, st
 def _build(context: ProviderContext) -> FinnhubProvider:
     headers = {} if context.api_key is None else {KEY_HEADER: context.api_key}
     client = JsonClient(FinnhubProvider.id, context.http, context.throttle, headers=headers)
-    return FinnhubProvider(client, context.clock)
+    return FinnhubProvider(client, context.clock, context.exchanges)
 
 
 SPEC = ProviderSpec(
