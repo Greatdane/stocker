@@ -33,7 +33,7 @@ from stocker.domain.errors import (
     RateLimited,
     SymbolNotSupported,
 )
-from stocker.domain.types import SymbolInfo
+from stocker.domain.types import Bar, BarSeries, Dividend, SymbolInfo
 
 ROOT = Path(__file__).parent.parent
 # Stands for anything a provider's error might carry that must never be shown.
@@ -1176,3 +1176,63 @@ def test_every_dividend_sentence_is_extractable() -> None:
     assert "Dividends received: {amount}" in found
     assert "from dividends: {amount}" in found
     assert "Dividend {id} is not there." in found
+
+
+def test_a_change_to_the_splits_moves_the_dividend_estimates(
+    broker: CliRunner, tmp_path: Path
+) -> None:
+    paying: list[Dividend] = []
+
+    def dividends(data: DataLayer) -> None:
+        assert data.fake is not None
+        data.fake.set_dividends("DEMO.A", paying)
+        # The one close there is: 100 euros on the ex-date.
+        at = datetime(DIVIDEND_DAY.year, DIVIDEND_DAY.month, DIVIDEND_DAY.day, tzinfo=UTC)
+        price = Decimal("100")
+        data.fake.set_history(
+            "DEMO.A",
+            BarSeries(
+                symbol="DEMO.A",
+                interval="1d",
+                currency="EUR",
+                bars=(Bar(ts=at, open=price, high=price, low=price, close=price, volume=1),),
+                adjusted_through=datetime.now(UTC).date(),
+                source="fake",
+            ),
+        )
+
+    broker.on_build.append(dividends)
+    # Twenty bought, with no dividend known yet.
+    buy = ["trade", "add", "Broker A", "FAKE:DEMO.A", "buy", AFTER_THE_SPLIT, "20", "50"]
+    assert broker(buy)[0] == 0 and dividend_rows(tmp_path) == []
+
+    # A sync finds one of 0.10 a share, and makes its estimate there and then.
+    paying.append(
+        Dividend(ex_date=DIVIDEND_DAY, amount=Decimal("0.10"), currency="EUR", source="fake")
+    )
+    code, out, err = broker(["split", "sync", "FAKE:DEMO.A"])
+    assert code == 0 and err == "" and "New dividends: 1" in out
+    assert dividend_rows(tmp_path) == [
+        (DIVIDEND_DAY, Decimal("20"), Decimal("2.00"), "estimated", "auto")
+    ]
+
+    # Five for one before the ex-date: a hundred shares were held on it.
+    code, out, err = broker(["split", "add", "FAKE:DEMO.A", SPLIT_DAY, "5-for-1"])
+    assert code == 0 and err == "" and len(out.splitlines()) == 2
+    assert dividend_rows(tmp_path)[0][1:3] == (Decimal("100"), Decimal("10.00"))
+    assert broker(["split", "correct", "FAKE:DEMO.A", SPLIT_DAY, "2-for-1"])[0] == 0
+    assert dividend_rows(tmp_path)[0][1:3] == (Decimal("40"), Decimal("4.00"))
+    assert broker(["split", "ignore", "FAKE:DEMO.A", SPLIT_DAY])[0] == 0
+    assert dividend_rows(tmp_path)[0][1:3] == (Decimal("20"), Decimal("2.00"))
+    assert broker(["split", "restore", "FAKE:DEMO.A", SPLIT_DAY])[0] == 0
+    assert dividend_rows(tmp_path)[0][1:3] == (Decimal("40"), Decimal("4.00"))
+
+    # Restated at sixty euros a share, beside a close of a hundred: an amount to check,
+    # which is pointed at as a trade points at one.
+    paying[0] = paying[0].model_copy(update={"amount": Decimal("60")})
+    note = "Dividend estimates with an amount to check: 1. `stocker dividend list` shows which."
+    code, out, err = broker(["split", "sync", "FAKE:DEMO.A"])
+    assert code == 0 and err == "" and note in out.splitlines()
+    code, out, err = broker(["split", "ignore", "FAKE:DEMO.A", SPLIT_DAY])
+    assert code == 0 and out.splitlines()[-1] == note
+    assert "check this amount" in broker(["dividend", "list"])[1]

@@ -13,8 +13,10 @@ never shown as if it had been typed.
 ``trade add`` stores the instrument it names if it is not stored yet, as the alert
 page does, and fetches the splits of a share or a fund before it checks the trade: a
 sell of shares that a split made is only covered once the split is stored. ``split
-sync`` fetches them for the asking. ``holdings`` asks for the prices and the exchange
-rates its figures need, and stores no figure. Nothing else here asks a provider anything.
+sync`` fetches them for the asking, and like every change to the splits it has the
+dividend estimates of the instrument worked out again. ``holdings`` asks for the prices
+and the exchange rates its figures need, and stores no figure. Nothing else here asks
+a provider anything, but for the closing prices and rates a dividend is checked against.
 
 ``split`` works on stored instruments only, and stores none. A split that is added,
 corrected, ignored or restored changes what every holding of the instrument comes to
@@ -352,8 +354,12 @@ async def _splits_synced(data: DataLayer, instrument_id: int) -> bool:
     return synced.result.splits_error is None
 
 
-async def _dividends_follow(data: DataLayer, portfolio_id: int, instrument_id: int) -> list[str]:
-    """Bring the portfolio's dividend estimates for the instrument into line with its trades.
+async def _dividends_follow(
+    data: DataLayer, portfolio_id: int | None, instrument_id: int
+) -> list[str]:
+    """Bring the dividend estimates for the instrument into line with its trades and splits.
+
+    Those of the portfolio named, or of every portfolio when none is.
 
     What is said of it: nothing, unless an estimate has an amount to check.
     """
@@ -745,7 +751,12 @@ def _holding_lines(
             provisional=holding.dividends_provisional,
         )
     in_the_gain = counted and holding.quantity > 0 and not holding.problems
-    in_the_sold = counted and not holding.quantity > 0 and holding.realised is not None
+    in_the_sold = (
+        counted
+        and not holding.quantity > 0
+        and not holding.problems
+        and holding.realised is not None
+    )
     if holding.quantity > 0:
         cost = holding.cost_in_quote
         if cost is None or holding.cost_price is None:
@@ -1187,6 +1198,8 @@ async def run_split(data: DataLayer, args: argparse.Namespace, out: TextIO) -> i
     except SplitError as error:
         fail(error.message)
         return FAILED
+    # The shares held on every later ex-date have changed with the split.
+    lines += await _dividends_follow(data, None, instrument_id)
     for line in lines:
         print(line, file=out)
     return OK
@@ -1237,6 +1250,9 @@ async def _sync_splits(data: DataLayer, canonical: str, instrument_id: int, out:
             _("Its stored price history is discarded, and is fetched again when next needed."),
             file=out,
         )
+    # A dividend that is new has no estimate yet, and a split that is new moves the others.
+    for line in await _dividends_follow(data, None, instrument_id):
+        print(line, file=out)
     code = OK
     if result.splits_error is not None:
         fail(_("The splits could not be fetched.") + " " + problem(canonical, result.splits_error))

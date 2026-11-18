@@ -250,7 +250,7 @@ def build_data_layer(
     fx = FxService(router, session_factory, settings, clock)
     actions = CorporateActionsService(router, session_factory, history, clock)
     splits = SplitsService(session_factory, actions, history, exchanges, settings, clock)
-    dividends = DividendService(session_factory, actions, history, fx, clock)
+    dividends = DividendService(session_factory, actions, history, fx, clock, exchanges=exchanges)
     return DataLayer(
         registry=registry,
         exchanges=exchanges,

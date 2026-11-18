@@ -18,6 +18,7 @@ from stored_data import MAIN, SHORT, Breakable, ManualClock, bar, named, series,
 from stocker.config import Settings
 from stocker.db.models import CorporateAction, DividendEntry, Instrument, Portfolio
 from stocker.domain.errors import ProviderUnavailable
+from stocker.domain.exchanges import load_exchange_table
 from stocker.providers.router import InstrumentRef
 from stocker.services.corporate_actions import CorporateActionsService
 from stocker.services.dividends import (
@@ -63,17 +64,31 @@ def dividends(
     history = HistoryService(router, session_factory, registry, settings, clock)
     actions = CorporateActionsService(router, session_factory, history, clock)
     fx = FxService(router, session_factory, settings, clock)
-    return DividendService(session_factory, actions, history, fx, clock)
+    return DividendService(
+        session_factory,
+        actions,
+        history,
+        fx,
+        clock,
+        exchanges=load_exchange_table(settings.data_dir),
+    )
 
 
 class Stored:
     """A share, and the portfolio that trades it."""
 
-    def __init__(self, session_factory: sessionmaker[Session], currency: str = "USD") -> None:
+    def __init__(
+        self,
+        session_factory: sessionmaker[Session],
+        currency: str = "USD",
+        mic: str | None = None,
+        name: str = "Broker A",
+        ticker: str = "ZZZT",
+    ) -> None:
         self.session_factory = session_factory
         with session_factory.begin() as session:
-            self.portfolio_id = money_data.portfolio(session).id
-            share = money_data.instrument(session, currency=currency)
+            self.portfolio_id = money_data.portfolio(session, name).id
+            share = money_data.instrument(session, currency=currency, mic=mic, ticker=ticker)
             self.instrument_id = share.id
             self.ref: InstrumentRef = instrument_refs(session, [share.id])[share.id]
 
@@ -392,6 +407,85 @@ async def test_a_restored_entry_is_an_estimate_again_and_follows_the_trades(
         assert restore(session, entry_id, now=NOW).status == "estimated"
     assert (await dividends.refresh(stored.ref)).updated == 1
     assert stored.entry().received_total == D("1.00")
+
+
+async def test_a_dividend_whose_ex_date_has_not_begun_has_no_entry_until_it_has(
+    dividends: DividendService, stored: Stored, clock: ManualClock
+) -> None:
+    # The clock stands at noon, UTC, on 12 March 2026, and the share has no exchange.
+    tomorrow = date(2026, 3, 13)
+    stored.trade("buy", date(2026, 1, 5), 10)
+    stored.dividend(tomorrow, "0.10")
+    stored.dividend(date(2026, 3, 12), "0.20")
+    # Today's has begun. Tomorrow's has not: the shares may yet be sold.
+    assert await dividends.refresh(stored.ref) == RefreshResult(1, 0, 0, 0)
+    assert [entry.ex_date for entry in stored.entries()] == [date(2026, 3, 12)]
+    total = await dividends.received("USD")
+    assert (total.amount, total.unconfirmed, total.left_out) == (D("2.00"), 1, ())
+    # In another currency it is not left out for want of a rate either: it is not there.
+    assert (await dividends.received("GBP")).left_out == ((stored.entry().id, "no_rate"),)
+
+    clock.advance(days=0.5)
+    assert await dividends.refresh(stored.ref) == RefreshResult(1, 0, 0, 0)
+    assert [entry.ex_date for entry in stored.entries()] == [date(2026, 3, 12), tomorrow]
+    assert (await dividends.received("USD")).amount == D("3.00")
+
+
+async def test_an_estimate_for_an_ex_date_that_has_not_begun_is_removed(
+    dividends: DividendService, stored: Stored
+) -> None:
+    stored.trade("buy", date(2026, 1, 5), 10)
+    other = stored.another_portfolio()
+    stored.trade("buy", date(2026, 1, 5), 10, portfolio_id=other)
+    third = stored.another_portfolio("Broker C")
+    stored.trade("buy", date(2026, 1, 5), 10, portfolio_id=third)
+    tomorrow = date(2026, 3, 13)
+    stored.dividend(tomorrow, "0.10")
+    with stored.session_factory.begin() as session:
+        for portfolio_id, status in (
+            (stored.portfolio_id, "estimated"),
+            (other, "confirmed"),
+            (third, "ignored"),
+        ):
+            session.add(
+                DividendEntry(
+                    portfolio_id=portfolio_id,
+                    instrument_id=stored.instrument_id,
+                    ex_date=tomorrow,
+                    currency="USD",
+                    per_share=D("0.10"),
+                    shares_held=D("10"),
+                    gross_total=D("1"),
+                    received_currency="USD",
+                    received_total=D("1"),
+                    source="auto",
+                    status=status,
+                    created_at=NOW,
+                    updated_at=NOW,
+                )
+            )
+    # What the user has said of one stands, whatever its date.
+    assert await dividends.refresh(stored.ref) == RefreshResult(0, 0, 1, 0)
+    assert [(entry.portfolio_id, entry.status) for entry in stored.entries()] == [
+        (other, "confirmed"),
+        (third, "ignored"),
+    ]
+
+
+async def test_an_ex_date_begins_when_it_begins_at_the_shares_exchange(
+    dividends: DividendService, session_factory: sessionmaker[Session]
+) -> None:
+    # At noon UTC on 12 March it is one in the morning of the 13th in Auckland, and
+    # eight in the morning of the 12th in New York.
+    tomorrow = date(2026, 3, 13)
+    auckland = Stored(session_factory, mic="XNZE")
+    new_york = Stored(session_factory, mic="XNYS", name="Broker B", ticker="ZZZU")
+    for stored in (auckland, new_york):
+        stored.trade("buy", date(2026, 1, 5), 10)
+        stored.dividend(tomorrow, "0.10")
+    assert (await dividends.refresh(auckland.ref)).created == 1
+    assert (await dividends.refresh(new_york.ref)).created == 0
+    assert [entry.instrument_id for entry in auckland.entries()] == [auckland.instrument_id]
 
 
 async def test_an_instrument_that_is_not_stored_is_refused(dividends: DividendService) -> None:

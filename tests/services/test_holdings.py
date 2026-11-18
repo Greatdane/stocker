@@ -721,6 +721,29 @@ async def test_a_holding_left_out_of_the_gain_keeps_its_dividends_out_of_it_too(
     assert on.holdings[1].dividends == D("5.50")
 
 
+async def test_dividends_of_a_sold_holding_that_is_left_out_stay_out_of_the_sold_figure(
+    holdings: HoldingsService, session_factory: sessionmaker[Session], fake: NoRates
+) -> None:
+    with session_factory.begin() as session:
+        p, _held = b1(session, fake)
+        # Sold, in dollars, and nobody has the rates of its days: no gain is worked out.
+        gone = money_data.instrument(session, currency="USD", ticker="ZZZU")
+        money_data.trade(session, p, gone, "buy", date(2024, 2, 1), 10, 10)
+        money_data.trade(session, p, gone, "sell", date(2024, 7, 1), 10, 12)
+        a_dividend(session, p, gone, "5.50")
+        # A dividend of something there is no trade in has no holding to be left out.
+        never = money_data.instrument(session, currency="GBP", ticker="ZZZN")
+        a_dividend(session, p, never, "1.00")
+    on = await holdings.summary("GBP", count_dividends=True)
+    sold = on.holdings[1]
+    assert sold.quantity == 0 and sold.realised is None and sold.problems == ("no_rate",)
+    assert sold.dividends == D("5.50")
+    # Its dividends are received, and are in neither gain.
+    assert on.dividends.amount == D("6.50")
+    assert (on.realised.gain, on.realised_with_dividends) == (D("0"), D("1.00"))
+    assert on.parts.dividends == 0 and on.parts.total == on.gain.total
+
+
 async def test_dividends_never_change_what_a_holding_is_worth(
     holdings: HoldingsService, session_factory: sessionmaker[Session], fake: NoRates
 ) -> None:

@@ -31,6 +31,7 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from typing import Literal
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session, sessionmaker
@@ -46,6 +47,7 @@ from stocker.domain.dividend_maths import (
 )
 from stocker.domain.errors import ProviderError
 from stocker.domain.exact import MAX_PLACES, exact, maths, places
+from stocker.domain.exchanges import ExchangeTable
 from stocker.domain.gains import Amount, NoRate
 from stocker.domain.lots import Trade
 from stocker.domain.minor_units import major_currency_or_none
@@ -201,19 +203,26 @@ class DividendService:
         history: HistoryService,
         fx: FxService,
         clock: Clock,
+        *,
+        exchanges: ExchangeTable | None = None,
     ) -> None:
         self._session_factory = session_factory
         self._actions = actions
         self._history = history
         self._fx = fx
         self._clock = clock
+        # Where each exchange's day begins. Without it every day begins in UTC.
+        self._exchanges = exchanges
         self._locks: dict[int, asyncio.Lock] = {}
 
     async def refresh(self, ref: InstrumentRef, portfolio_id: int | None = None) -> RefreshResult:
         """Bring the entries of ``ref`` into line with its stored dividends and the trades.
 
         In the portfolio named, or in every portfolio that has a trade in the
-        instrument or an entry for it. For each stored dividend that applies, a
+        instrument or an entry for it. A dividend whose ex-date has not begun at the
+        instrument's exchange (in UTC when it has none) is not one yet: the shares may
+        still be sold, so it has no estimate until the day comes, and one it was given
+        is deleted. For each other stored dividend that applies, a
         portfolio that held shares when the ex-date began gets an estimated entry, and
         an entry that is still an estimate is worked out again, or deleted when no
         shares were held after all or the dividend is no longer stored. An entry the
@@ -365,12 +374,25 @@ class DividendService:
 
     # --- the tables (on a worker thread) ----------------------------------------------------
 
+    def _begun(self, instrument: Instrument) -> list[Dividend]:
+        """The stored dividends that apply and whose ex-date has begun at the exchange."""
+        exchange = None
+        if self._exchanges is not None and instrument.mic is not None:
+            exchange = self._exchanges.get(instrument.mic)
+        zone = UTC if exchange is None else ZoneInfo(exchange.timezone)
+        today = self._clock.now().astimezone(zone).date()
+        return [
+            dividend
+            for dividend in self._actions.dividends(instrument.id)
+            if dividend.ex_date <= today
+        ]
+
     def _to_check(self, instrument_id: int, portfolio_id: int | None) -> _ToCheck:
-        dividends = self._actions.dividends(instrument_id)
         with self._session_factory() as session:
             instrument = session.get(Instrument, instrument_id)
             if instrument is None:
                 return _ToCheck((), "", (), ())
+            dividends = self._begun(instrument)
             splits = applying_splits(session, instrument_id)
             existing = _existing(session, instrument_id, portfolio_id)
             estimated: set[date] = set()
@@ -403,14 +425,13 @@ class DividendService:
     def _write(
         self, instrument_id: int, portfolio_id: int | None, checks: Mapping[_Key, _Check]
     ) -> RefreshResult:
-        dividends = {
-            dividend.ex_date: dividend for dividend in self._actions.dividends(instrument_id)
-        }
         now = self._clock.now()
         created = updated = removed = flagged = 0
         with _writing(self._session_factory) as session:
-            if session.get(Instrument, instrument_id) is None:
+            instrument = session.get(Instrument, instrument_id)
+            if instrument is None:
                 return RefreshResult(0, 0, 0, 0)
+            dividends = {dividend.ex_date: dividend for dividend in self._begun(instrument)}
             splits = applying_splits(session, instrument_id)
             existing = _existing(session, instrument_id, portfolio_id)
             for scope_id, trades in _scope(session, instrument_id, portfolio_id).items():
@@ -452,7 +473,8 @@ class DividendService:
                         flagged += 1
             for (_scope_id, ex_date), entry in existing.items():
                 if _is_estimate(entry) and ex_date not in dividends:
-                    # The dividend it was worked out from is no longer one that applies.
+                    # The dividend it was worked out from is no longer one that applies,
+                    # or its ex-date has not begun after all.
                     session.delete(entry)
                     removed += 1
         return RefreshResult(created=created, updated=updated, removed=removed, flagged=flagged)

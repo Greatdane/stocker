@@ -256,8 +256,10 @@ them, and correcting one puts the corrected ratio in.
 For each dividend of a share or a fund, each portfolio that held it when the
 ex-date began has an entry: an estimate, the amount per share as it was paid
 times the shares held that day, counted as they were counted then. The
-estimates follow the trades: `stocker trade add` and `stocker trade delete`
-work them out again. With `stocker dividend confirm` you say what you really
+estimates follow the trades and the splits: `stocker trade add`,
+`stocker trade delete` and every `stocker split` command work them out again.
+A dividend whose ex-date has not yet begun at the share's exchange has no entry
+until it has. With `stocker dividend confirm` you say what you really
 received, which is often less than the estimate because your broker withheld
 some of it; with `stocker dividend ignore` an entry is left out; and
 `stocker dividend add` stores one no provider reported. What you said of an

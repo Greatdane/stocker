@@ -16,7 +16,8 @@ is, and the totals say which holdings they do not cover.
 Dividends are never part of what a holding is worth. What was received is shown beside
 the gains, and is part of them only when the user has asked for dividends to be
 counted. Then the dividends of what is still held join the gain on what is held, and
-those of what is all sold join the gain on what was sold: each is counted once.
+those of what is all sold join the gain on what was sold: each is counted once. The
+dividends of a holding that is left out of its gain stay beside it, in neither.
 """
 
 import asyncio
@@ -127,7 +128,7 @@ class Summary:
     # with something held and no problem. They are in its total only when counted.
     parts: GainParts
     # ``realised.gain``, and with it, when dividends are counted, the dividends of
-    # what is no longer held.
+    # what is no longer held and has no problem, and of what was never traded.
     realised_with_dividends: Decimal
 
 
@@ -224,7 +225,11 @@ class HoldingsService:
             )
             for one, position in zip(stored, positions, strict=True)
         )
-        still_held = {(h.portfolio_id, h.instrument_id) for h in holdings if h.quantity > 0}
+        # What is still held, and what is left out of a gain: the dividends of neither
+        # belong with what was sold.
+        not_sold = {
+            (h.portfolio_id, h.instrument_id) for h in holdings if h.quantity > 0 or h.problems
+        }
         with maths():
             gain = sum((h.gain for h in holdings if h.gain is not None), Gain.zero(display))
             realised = sum(
@@ -235,12 +240,13 @@ class HoldingsService:
             of_held = sum(
                 (h.dividends for h in holdings if h.quantity > 0 and not h.problems), Decimal(0)
             )
-            # Of what is no longer held, and of what there never was a trade in.
+            # Of what is no longer held and has its gain worked out, and of what there
+            # never was a trade in.
             of_sold = sum(
                 (
                     amount.value
                     for pair, amount in received.by_holding.items()
-                    if pair not in still_held
+                    if pair not in not_sold
                 ),
                 Decimal(0),
             )
