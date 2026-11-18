@@ -15,9 +15,11 @@
     {% for alert in near %}
     <div><span><a href="{{ alert.url }}">{{ alert.name }}</a><span class="tick">{{ alert.ticker }}</span></span>
       <span>{% trans label=alert.label, target=alert.target %}<b>{{ label }}</b> {{ target }}{% endtrans %}</span>
-      <span class="end">{{ alert.away }} <small>{{ alert.percent }}</small></span></div>
+      <span class="end">{{ alert.away }}{% if alert.percent %} <small>{{ alert.percent }}</small>{% endif %}</span></div>
     {% endfor %}
   </div>
+  {% elif alerts_waiting %}
+  <div class="list">{{ m.empty(_("No price could be had for your alerts just now.")) }}</div>
   {% elif alert_count %}
   <div class="list">{{ m.empty(_("No alert is waiting for a price.")) }}</div>
   {% else %}

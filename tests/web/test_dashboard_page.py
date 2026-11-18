@@ -269,6 +269,9 @@ async def test_the_movers_are_the_biggest_moves_either_way_each_stock_once(
     assert said.index("Made-up ZZDN") < said.index("Made-up ZZUP") < said.index("Made-up ZZST")
     assert said.count("Made-up ZZDN") == 1
     assert "▼ down 3%" in said and "▲ up 2%" in said
+    # Where each price came from and when is there to be read, not only to hover over.
+    assert said.count("at 15:00 UTC, from Fake") == 3
+    assert '<small class="age">' in movers and "title=" not in movers
     assert f'href="/watchlists?list={tech}"' in movers and "Tech (2)" in said
     assert f'href="/watchlists?list={other}"' in movers and "Other (2)" in said
 
@@ -373,3 +376,36 @@ async def test_a_name_a_source_gave_is_escaped(
     for raw in ("<script>alert(1)</script>", "<b>Broker</b>", "<i>list</i>"):
         assert raw not in r.text
     assert "&lt;script&gt;alert(1)&lt;/script&gt;" in r.text
+
+
+async def test_with_the_portfolios_hidden_no_portfolio_is_worked_out_on_its_own(
+    client: AsyncClient,
+    db: sessionmaker[Session],
+    data: DataLayer,
+    fake_provider: FakeProvider,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    golden(db, fake_provider)
+    hide(db, "portfolios")
+    asked: list[int | None] = []
+    summary = data.holdings.summary
+
+    async def counted(display: str, portfolio_id: int | None = None, **more: object) -> object:
+        asked.append(portfolio_id)
+        return await summary(display, portfolio_id, **more)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(data.holdings, "summary", counted)
+    r = await client.get("/")
+    assert "£3,280.00" in text_of(section(r.text, "totals")) and 'id="portfolios"' not in r.text
+    assert asked == [None]
+
+
+async def test_alerts_with_no_price_to_measure_from_say_so(
+    client: AsyncClient, db: sessionmaker[Session], fake_provider: FakeProvider
+) -> None:
+    gone = stock(db, fake_provider, "ZZZG", "10")
+    alert_on(db, gone, "11")
+    fake_provider.fail("ZZZG", ProviderUnavailable("down"))
+    said = text_of(section((await client.get("/")).text, "alerts"))
+    assert "No price could be had for your alerts just now." in said
+    assert "No alert is waiting for a price." not in said and "No alerts yet." not in said

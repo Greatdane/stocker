@@ -127,13 +127,18 @@ async def dashboard(request: Request) -> HTMLResponse:
     holdings: DashboardHoldings | None = None
     if "totals" not in hidden or "portfolios" not in hidden:
         holdings = await dashboard_holdings(
-            data, asked.display, show_sold=not asked.hide_sold, locale=locale
+            data,
+            asked.display,
+            show_sold=not asked.hide_sold,
+            with_rows="portfolios" not in hidden,
+            locale=locale,
         )
     near: list[AlertNear] = []
     alert_count = 0
+    alerts_waiting = 0
     fired: list[FiredLine] = []
     if "alerts" not in hidden:
-        near, alert_count = await alerts_near(
+        near, alert_count, alerts_waiting = await alerts_near(
             data, held=None if holdings is None else holdings.held, locale=locale
         )
         fired = await asyncio.to_thread(_fired, request)
@@ -158,6 +163,7 @@ async def dashboard(request: Request) -> HTMLResponse:
         "rows": () if holdings is None else holdings.rows,
         "near": near,
         "alert_count": alert_count,
+        "alerts_waiting": alerts_waiting,
         "alert_credits": credits_of(row.credit for row in near),
         "fired": fired,
         "movers": moved,

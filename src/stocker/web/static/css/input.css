@@ -532,6 +532,11 @@
     text-decoration: underline;
     text-underline-offset: 3px;
   }
+  /* Where a mover's price came from and when: its own line, under the price. */
+  .list .age {
+    flex-basis: 100%;
+    text-align: end;
+  }
   /* The place kept for the pinned stocks takes no room until they have loaded. */
   #pins:empty {
     display: none;

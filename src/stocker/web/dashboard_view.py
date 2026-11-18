@@ -17,6 +17,7 @@ from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from decimal import Decimal
+from typing import NamedTuple
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -373,9 +374,16 @@ def _portfolios_and_names(
 
 
 async def dashboard_holdings(
-    data: DataLayer, display: str, *, show_sold: bool = True, locale: str
+    data: DataLayer,
+    display: str,
+    *,
+    show_sold: bool = True,
+    with_rows: bool = True,
+    locale: str,
 ) -> DashboardHoldings:
     """The totals of every portfolio together, and a row for each and for all of them.
+
+    Without ``with_rows`` there are no rows, and no portfolio is worked out on its own.
 
     The "All portfolios" row is built from the very ``Totals`` the top of the page
     shows. Without ``show_sold`` neither says what was made on shares sold. A
@@ -385,7 +393,7 @@ async def dashboard_holdings(
     portfolios, names = await asyncio.to_thread(_portfolios_and_names, data, summary)
     totals = _totals_of(data, summary, names, show_sold, locale)
     rows: list[PortfolioRow] = []
-    for portfolio_id, name, method in portfolios:
+    for portfolio_id, name, method in portfolios if with_rows else []:
         try:
             # One after another, after the summary of all: each price is remembered.
             own = await data.holdings.summary(display, portfolio_id)
@@ -461,11 +469,23 @@ class AlertNear:
     label: str
     target: str
     # How far the price is from the target, and what part of the price that is:
-    # "$9.16 away", "2.34%". In pence for a share quoted in pence.
+    # "$9.16 away", "2.34%". In pence for a share quoted in pence. A price already at
+    # or past the target, the way the alert looks, is "Target reached", with no part.
     away: str
-    percent: str
+    percent: str | None
     # The credit the source of the price asks to have shown, when it asks for one.
     credit: Credit | None
+
+
+class NearAlerts(NamedTuple):
+    """What the section of alerts shows."""
+
+    # The nearest to firing, nearest first.
+    near: list[AlertNear]
+    # How many alerts there are, whatever their state.
+    total: int
+    # How many are waiting for a price: active price alerts, with a price now or not.
+    waiting: int
 
 
 @dataclass(frozen=True)
@@ -517,12 +537,14 @@ async def alerts_near(
     limit: int = 5,
     held: Collection[int] | None = None,
     locale: str,
-) -> tuple[list[AlertNear], int]:
-    """The active price alerts nearest to firing, and how many alerts there are in all.
+) -> NearAlerts:
+    """The active price alerts nearest to firing, how many alerts there are in all, and
+    how many are waiting for a price.
 
     Nearest is by the distance as a part of the price now, the nearest first; of two
-    as near, the one made first. An alert whose stock has no price now, or a price of
-    nothing, is not near anything and is left out.
+    as near, the one made first. A price already at or past its target, the way the
+    alert looks, has reached it and comes first. An alert whose stock has no price
+    now, or a price of nothing, is not near anything and is left out.
 
     ``held`` is the instruments something is held of, which says what an alert is for
     ("Sell" or "Watch"). When it is not given, it is worked out for the stocks with a
@@ -530,7 +552,7 @@ async def alerts_near(
     """
     waiting = await asyncio.to_thread(_read_waiting, data)
     if not waiting.alerts:
-        return [], waiting.count
+        return NearAlerts([], waiting.count, 0)
     quotes = (await data.quotes.get(list(waiting.refs.values()))).quotes
     if held is None:
         held = await _held_of(data, waiting.traded, waiting.display)
@@ -549,6 +571,7 @@ async def alerts_near(
         with maths():
             distance = alert.threshold - quote.price
         scale = instrument.quote_unit_scale
+        reached = distance <= 0 if alert.direction == "rises_to" else distance >= 0
         change = figures.price_change(
             distance, quote.currency, scale, of=quote.price, locale=locale
         )
@@ -557,7 +580,7 @@ async def alerts_near(
         )[0]
         found.append(
             (
-                divide(abs(distance), quote.price),
+                Decimal(0) if reached else divide(abs(distance), quote.price),
                 alert.id,
                 AlertNear(
                     alert_id=alert.id,
@@ -567,14 +590,20 @@ async def alerts_near(
                     url=stock_url(instrument.id),
                     label=alert_label(alert.direction, alert.instrument_id in held),
                     target=_("at {target}").format(target=target),
-                    away=_("{amount} away").format(amount=change.money.text),
-                    percent=change.percent or "",
+                    away=(
+                        _("Target reached")
+                        if reached
+                        else _("{amount} away").format(amount=change.money.text)
+                    ),
+                    percent=None if reached else change.percent,
                     credit=data.quotes.price_credit(quote.source),
                 ),
             )
         )
     found.sort(key=lambda near: (near[0], near[1]))
-    return [near for _fraction, _id, near in found[:limit]], waiting.count
+    return NearAlerts(
+        [near for _fraction, _id, near in found[:limit]], waiting.count, len(waiting.alerts)
+    )
 
 
 async def _held_of(data: DataLayer, traded: frozenset[int], display: str) -> frozenset[int]:

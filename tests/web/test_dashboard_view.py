@@ -328,7 +328,7 @@ async def test_alerts_are_sorted_by_how_close_they_are(
     tesla, toyo, vw = mockup_alerts(db, fake_provider)
     # Paused: not waiting for anything, and counted among all the alerts all the same.
     stored_alert(db, tesla, "rises_to", "391", "paused")
-    near, count = await alerts_near(data, locale="en_GB")
+    near, count, _waiting = await alerts_near(data, locale="en_GB")
     assert count == 4
     assert [(a.name, a.label, a.target, a.away, a.percent) for a in near] == [
         ("Made-up Electric", "Watch", "at US$400.00", "US$9.16 away", "2.34%"),
@@ -337,7 +337,7 @@ async def test_alerts_are_sorted_by_how_close_they_are(
     ]
     assert [a.url for a in near] == [f"/stocks/{tesla}", f"/stocks/{toyo}", f"/stocks/{vw}"]
     assert [a.ticker for a in near] == ["ZZZT", "ZZZY", "ZZZV"]
-    two, _count = await alerts_near(data, limit=2, locale="en_GB")
+    two, _count, _waiting = await alerts_near(data, limit=2, locale="en_GB")
     assert [a.name for a in two] == ["Made-up Electric", "Made-up Cars"]
 
 
@@ -350,11 +350,13 @@ async def test_an_alert_on_a_stock_held_is_to_sell_and_one_with_no_price_is_not_
     gone = stock(db, fake_provider, "ZZZN", "USD", "10")
     stored_alert(db, gone, "rises_to", "11")
     fake_provider.fail("ZZZN", ProviderUnavailable("down"))
-    near, count = await alerts_near(data, locale="en_GB")
+    near, count, _waiting = await alerts_near(data, locale="en_GB")
     assert count == 2
     assert [(a.name, a.label, a.target, a.away, a.percent) for a in near] == [
         ("Made-up Dollar Co", "Sell", "at US$125.00", "US$5.00 away", "4.17%")
     ]
+    # Both are waiting for a price, though only one could be had.
+    assert (await alerts_near(data, locale="en_GB")).waiting == 2
 
 
 @pytest.mark.usefixtures("frozen")
@@ -367,7 +369,7 @@ async def test_a_pence_share_is_near_its_alert_in_pence(
         pence = stored.id
     fake_provider.set_quote("ZZZP", D("74.2"), "GBp")
     stored_alert(db, pence, "rises_to", "0.80")
-    near, _count = await alerts_near(data, locale="en_GB")
+    near, _count, _waiting = await alerts_near(data, locale="en_GB")
     assert [(a.target, a.away, a.percent) for a in near] == [("at 80p", "5.8p away", "7.82%")]
 
 
@@ -385,7 +387,7 @@ async def test_a_fired_alert_is_listed_under_fired_recently_and_not_among_the_ne
     logged(db, None, "Made-up Cars split", NOW, cause="split_applied")
     # An older firing, with no price kept: never shown as a nought.
     logged(db, fired, "Made-up Cars fell to ¥2,900", datetime(2025, 12, 30, 9, 5, tzinfo=UTC))
-    near, count = await alerts_near(data, locale="en_GB")
+    near, count, _waiting = await alerts_near(data, locale="en_GB")
     assert count == 4 and fired not in [a.alert_id for a in near]
     with db() as session:
         lines = fired_recently(session, locale="en_GB")
@@ -441,3 +443,23 @@ async def test_the_movers_are_the_biggest_moves_either_way_each_stock_once(
 
 async def test_with_no_list_there_are_no_movers(data: DataLayer) -> None:
     assert await movers(data, "USD", locale="en_GB") == []
+
+
+@pytest.mark.usefixtures("frozen")
+async def test_a_price_past_its_target_has_reached_it_and_is_not_away(
+    data: DataLayer, db: sessionmaker[Session], fake_provider: FakeProvider
+) -> None:
+    up = stock(db, fake_provider, "ZZZR", "USD", "102", name="Made-up Risen")
+    down = stock(db, fake_provider, "ZZZF", "USD", "48", name="Made-up Fallen")
+    near = stock(db, fake_provider, "ZZZQ", "USD", "99", name="Made-up Near")
+    # Not yet fired: the price passed the target since the alerts were last looked at.
+    stored_alert(db, up, "rises_to", "100")
+    stored_alert(db, down, "falls_to", "50")
+    # Below a rises-to target: still on its way, however near.
+    stored_alert(db, near, "rises_to", "99.5")
+    found = await alerts_near(data, locale="en_GB")
+    assert [(a.name, a.away, a.percent) for a in found.near] == [
+        ("Made-up Risen", "Target reached", None),
+        ("Made-up Fallen", "Target reached", None),
+        ("Made-up Near", "US$0.50 away", "0.51%"),
+    ]
