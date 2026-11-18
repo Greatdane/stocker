@@ -180,21 +180,33 @@ def upgrade() -> None:
 def downgrade() -> None:
     """Back to revision 0003's tables. Everything stored before this revision is kept.
 
-    What is lost is everything in the five tables, and for each alert the split its
-    target was last adjusted to. None of it can be fetched again: portfolios and
-    watchlists are the user's own.
+    What is lost: portfolios and watchlists with nothing in them.
 
-    Refused, changing nothing, while a trade or a dividend entry is stored.
+    Refused, changing nothing, while any of these is stored, because none of it can
+    be fetched again: a trade, a dividend entry, an item on a watchlist (it may carry
+    a note), or an alert whose target a split has been worked into. That last one is
+    more than a loss: without ``split_adjusted_through``, the next upgrade would
+    leave the column empty and the same split would be worked into the target again.
     """
     bind = op.get_bind()
-    trades = bind.execute(sa.text("SELECT count(*) FROM transactions")).scalar_one()
-    dividends = bind.execute(sa.text("SELECT count(*) FROM dividends")).scalar_one()
-    if trades or dividends:
+
+    def count(statement: str) -> int:
+        found: int = bind.execute(sa.text(statement)).scalar_one()
+        return found
+
+    trades = count("SELECT count(*) FROM transactions")
+    dividends = count("SELECT count(*) FROM dividends")
+    items = count("SELECT count(*) FROM watchlist_items")
+    alerts = count("SELECT count(*) FROM alerts WHERE split_adjusted_through IS NOT NULL")
+    if trades or dividends or items or alerts:
         raise RuntimeError(
-            "Revision 0003 has no table for trades or dividend entries, and downgrading "
-            f"would delete them: {trades} trade(s) and {dividends} dividend entry(ies) are "
-            "stored. Delete them (or their portfolios) before downgrading, or stay on "
-            "this revision."
+            "Revision 0003 cannot hold trades, dividend entries, watchlist items or the "
+            "split an alert's target was last adjusted to, and downgrading would delete "
+            f"them: {trades} trade(s), {dividends} dividend entry(ies), {items} watchlist "
+            f"item(s) and {alerts} alert(s) adjusted for a split are stored. An alert "
+            "that lost its record would be adjusted for the same split again after the "
+            "next upgrade. Delete the trades, dividend entries and watchlist items, and "
+            "delete those alerts, before downgrading, or stay on this revision."
         )
 
     op.drop_table("watchlist_items")

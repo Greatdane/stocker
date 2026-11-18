@@ -110,10 +110,9 @@ def at_0003(engine: Engine) -> Engine:
 
 
 def fill_portfolio_and_watchlist(engine: Engine) -> None:
-    """A portfolio and a watchlist with one instrument on it: no trade and no dividend."""
+    """A portfolio and a watchlist with nothing in either."""
     write(engine, "INSERT INTO portfolios VALUES (?)", PORTFOLIO)
     write(engine, "INSERT INTO watchlists VALUES (?)", (6, 1, "Made-up list", 0, MOMENT))
-    write(engine, "INSERT INTO watchlist_items VALUES (?)", (6, 8, 0, "", MOMENT))
 
 
 def test_upgrade_adds_five_tables_and_one_column_and_changes_no_stored_row(
@@ -312,9 +311,8 @@ def test_downgrade_restores_0003_when_no_trade_is_stored(
 ) -> None:
     stored = old_rows(at_0003)
     run_migrations(at_0003, REVISION)
-    # A portfolio with nothing in it and a watchlist do not hold the downgrade back.
+    # A portfolio and a watchlist with nothing in them do not hold the downgrade back.
     fill_portfolio_and_watchlist(at_0003)
-    write(at_0003, "UPDATE alerts SET split_adjusted_through = '2026-01-01'")
 
     downgrade(at_0003, "0003")
 
@@ -341,18 +339,41 @@ def test_downgrade_restores_0003_when_no_trade_is_stored(
         assert rows(at_0003, table) == []
 
 
+WATCHLIST_ITEM = (6, 8, 0, "Watch the results", MOMENT)
+
+
 @pytest.mark.parametrize(
-    ("table", "row", "named"),
-    [("transactions", TRADE, "1 trade"), ("dividends", DIVIDEND, "1 dividend")],
+    ("statement", "values", "table", "named"),
+    [
+        ("INSERT INTO transactions VALUES (?)", TRADE, "transactions", "1 trade"),
+        ("INSERT INTO dividends VALUES (?)", DIVIDEND, "dividends", "1 dividend"),
+        (
+            "INSERT INTO watchlist_items VALUES (?)",
+            WATCHLIST_ITEM,
+            "watchlist_items",
+            "1 watchlist item",
+        ),
+        (
+            "UPDATE alerts SET split_adjusted_through = '2026-01-01'",
+            (),
+            "alerts",
+            "1 alert",
+        ),
+    ],
 )
 def test_downgrade_is_refused_while_a_trade_is_stored(
-    at_0003: Engine, table: str, row: tuple[Any, ...], named: str
+    at_0003: Engine, statement: str, values: tuple[Any, ...], table: str, named: str
 ) -> None:
-    stored = old_rows(at_0003)
+    """And while anything else is stored that the user could not get back.
+
+    An alert whose target a split has been worked into: without the column, the
+    next upgrade would work the same split in again.
+    """
     run_migrations(at_0003, REVISION)
     fill_portfolio_and_watchlist(at_0003)
-    write(at_0003, f"INSERT INTO {table} VALUES (?)", row)
+    write(at_0003, statement, values)
     before = table_sql(at_0003)
+    stored = old_rows(at_0003)
     held = {name: rows(at_0003, name) for name in NEW_TABLES}
 
     with pytest.raises(RuntimeError, match=named):
@@ -360,9 +381,27 @@ def test_downgrade_is_refused_while_a_trade_is_stored(
 
     assert version(at_0003) == REVISION
     assert table_sql(at_0003) == before
-    assert old_rows(at_0003) == with_the_new_column(stored)
+    assert old_rows(at_0003) == stored
     assert {name: rows(at_0003, name) for name in NEW_TABLES} == held
-    assert len(held[table]) == 1
+    assert len(rows(at_0003, table)) == 1
+    if table == "alerts":
+        assert stored["alerts"][0][-1] == "2026-01-01"
+
+
+def test_a_refused_downgrade_names_everything_that_holds_it_back(at_0003: Engine) -> None:
+    run_migrations(at_0003, REVISION)
+    fill_portfolio_and_watchlist(at_0003)
+    write(at_0003, "INSERT INTO transactions VALUES (?)", TRADE)
+    write(at_0003, "INSERT INTO dividends VALUES (?)", DIVIDEND)
+    write(at_0003, "INSERT INTO watchlist_items VALUES (?)", WATCHLIST_ITEM)
+    write(at_0003, "UPDATE alerts SET split_adjusted_through = '2026-01-01'")
+
+    with pytest.raises(RuntimeError) as refused:
+        downgrade(at_0003, "0003")
+
+    for named in ("1 trade", "1 dividend", "1 watchlist item", "1 alert"):
+        assert named in str(refused.value)
+    assert version(at_0003) == REVISION
 
 
 def test_downgrade_all_the_way_to_0001_once_the_trades_are_gone(at_0003: Engine) -> None:
