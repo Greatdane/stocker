@@ -12,6 +12,7 @@ from stocker.i18n import (
     _,
     format_date,
     format_money,
+    format_money_in_full,
     format_number,
     format_percent,
     format_when,
@@ -41,6 +42,24 @@ def test_money_keeps_small_crypto_prices() -> None:
     assert format_money(Decimal("0.00000433"), "USD", "en_US") == "$0.00000433"
     assert format_money(Decimal("0.00000433"), "USD", "en_GB") == "US$0.00000433"
     assert format_money(Decimal("-0.00000433"), "USD", "en_US") == "-$0.00000433"
+
+
+def test_money_in_full_keeps_every_decimal_typed() -> None:
+    assert format_money_in_full(Decimal("123.4567"), "USD", "en_US") == "$123.4567"
+    assert format_money_in_full(Decimal("1234.5"), "GBP", "en_GB") == "£1,234.50"
+    assert format_money_in_full(Decimal("200"), "EUR", "en_GB") == "€200.00"
+    assert format_money_in_full(Decimal("200.00000"), "EUR", "en_GB") == "€200.00"
+    assert format_money_in_full(Decimal("2845.5"), "JPY", "en_GB") == "JP¥2,845.5"
+    assert format_money_in_full(Decimal("2845"), "JPY", "en_GB") == "JP¥2,845"
+    assert format_money_in_full(Decimal("-0.00000433"), "USD", "en_US") == "-$0.00000433"
+    assert format_money_in_full(Decimal("1234.5678"), "EUR", "de_DE") == f"1.234,5678{NBSP}€"
+    eighteen = Decimal("123456789012345678.123456789012345678")
+    assert (
+        format_money_in_full(eighteen, "USD", "en_US")
+        == "$123,456,789,012,345,678.123456789012345678"
+    )
+    with pytest.raises(ValueError):
+        format_money_in_full(Decimal("NaN"), "USD", "en_US")
 
 
 def test_number_drops_trailing_zeros_beyond_two_places() -> None:

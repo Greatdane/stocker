@@ -173,7 +173,7 @@ again.
 ## Command line
 
 Besides `stocker serve`, the `stocker` command can show what the data providers
-say and set them up. Each command does one thing and exits: with 0 when it
+say, set them up, and keep your portfolios and their trades. Each command does one thing and exits: with 0 when it
 worked, with 1 when something could not be had (the reason is one sentence on
 standard error), with 2 when it was mistyped. It can run beside a running
 stocker. In the container, put `docker compose exec stocker` in front.
@@ -201,6 +201,19 @@ exactly as one provider writes it goes under that provider's name in capitals:
 | `stocker instruments repair [--all]` | Work out the exchange and ticker of stored instruments that lack them | `stocker instruments repair` |
 | `stocker instruments link CANONICAL PROVIDER SYMBOL` | Tell stocker what a provider calls a stored instrument | `stocker instruments link XNAS:AAPL finnhub AAPL` |
 | `stocker exchanges` | The exchanges stocker knows | `stocker exchanges` |
+| `stocker portfolio [list]` | Every portfolio, how it works out cost, and how many trades it has | `stocker portfolio` |
+| `stocker portfolio add NAME [--method fifo\|average]` | Add a portfolio (first in, first out unless told) | `stocker portfolio add "Broker A"` |
+| `stocker portfolio method NAME fifo\|average` | Change how a portfolio works out the cost of shares you sold | `stocker portfolio method "Broker A" average` |
+| `stocker portfolio rename OLD NEW` | Give a portfolio another name | `stocker portfolio rename "Broker A" Pension` |
+| `stocker portfolio delete NAME [--with-trades]` | Delete a portfolio; one with trades only when told | `stocker portfolio delete Pension --with-trades` |
+| `stocker trade add PORTFOLIO CANONICAL buy\|sell\|received YYYY-MM-DD QUANTITY PRICE [--fees N] [--fee-currency CCY] [--paid-currency CCY] [--paid-total N \| --fx-rate N] [--note TEXT]` | Add a trade, storing the instrument if it is new | `stocker trade add "Broker A" XLON:VOD buy 2026-11-06 100 0.7256 --fees 5` |
+| `stocker trade list [PORTFOLIO] [CANONICAL]` | Trades as they were traded, with what each is now after any split | `stocker trade list "Broker A"` |
+| `stocker trade delete ID` | Delete a trade, unless a sell needs the shares it bought | `stocker trade delete 12` |
+
+A quantity, a price or an amount given to `stocker trade add` is written with a
+full stop and no grouping (`1234.56`), whatever the locale, and is stored as
+typed: up to 18 decimal places, never rounded. A price is in the major unit of
+the instrument's currency: pounds, never pence.
 
 An API key is never given as an argument, where the shell's history and other
 users of the machine could read it. `stocker providers key` asks for it without

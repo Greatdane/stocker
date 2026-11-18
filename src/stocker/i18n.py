@@ -77,6 +77,19 @@ def format_money(amount: Decimal, currency: str, locale: str) -> str:
         )
 
 
+def format_money_in_full(amount: Decimal, currency: str, locale: str) -> str:
+    """Format ``amount`` with every decimal it has, and the currency's standard number at least.
+
+    For money shown as it was typed, a price of 123.4567 a share say, which
+    ``format_money`` would round. Zeros at the end beyond the standard number are
+    dropped. Raises ``ValueError`` if ``amount`` is not finite.
+    """
+    with _room_for(amount):
+        return numbers.format_currency(
+            amount, currency, locale=locale, currency_digits=True, decimal_quantization=False
+        )
+
+
 def format_number(value: Decimal, locale: str, max_places: int = 8) -> str:
     """Format ``value`` with at most ``max_places`` decimals.
 

@@ -140,17 +140,8 @@ class CorporateActionsService:
 
         Reads the database: call it from a worker thread, not from the event loop.
         """
-        return [
-            Split(
-                ex_date=row.ex_date,
-                ratio_from=row.ratio_from,
-                ratio_to=row.ratio_to,
-                source=row.source,
-            )
-            for row in self._applying(instrument_id, "split")
-            # The table's CHECK keeps both present on a split.
-            if row.ratio_from is not None and row.ratio_to is not None
-        ]
+        with self._session_factory() as session:
+            return applying_splits(session, instrument_id)
 
     def dividends(self, instrument_id: int) -> list[Dividend]:
         """The stored dividends that apply (``applied`` or ``manual``), oldest first.
@@ -191,17 +182,7 @@ class CorporateActionsService:
 
     def _applying(self, instrument_id: int, type_: str) -> list[CorporateAction]:
         with self._session_factory() as session:
-            return list(
-                session.scalars(
-                    select(CorporateAction)
-                    .where(
-                        CorporateAction.instrument_id == instrument_id,
-                        CorporateAction.type == type_,
-                        CorporateAction.status.in_(("applied", "manual")),
-                    )
-                    .order_by(CorporateAction.ex_date)
-                )
-            )
+            return _applying(session, instrument_id, type_)
 
     def _any_new(self, instrument_id: int, splits: list[Split]) -> bool:
         if not splits:
@@ -289,6 +270,38 @@ class CorporateActionsService:
             split.ratio_to,
             split.ratio_from,
         )
+
+
+def applying_splits(session: Session, instrument_id: int) -> list[Split]:
+    """The stored splits of the instrument that apply (``applied`` or ``manual``), oldest first.
+
+    One the user has said to ignore is left out. Reads the database on the calling thread.
+    """
+    return [
+        Split(
+            ex_date=row.ex_date,
+            ratio_from=row.ratio_from,
+            ratio_to=row.ratio_to,
+            source=row.source,
+        )
+        for row in _applying(session, instrument_id, "split")
+        # The table's CHECK keeps both present on a split.
+        if row.ratio_from is not None and row.ratio_to is not None
+    ]
+
+
+def _applying(session: Session, instrument_id: int, type_: str) -> list[CorporateAction]:
+    return list(
+        session.scalars(
+            select(CorporateAction)
+            .where(
+                CorporateAction.instrument_id == instrument_id,
+                CorporateAction.type == type_,
+                CorporateAction.status.in_(("applied", "manual")),
+            )
+            .order_by(CorporateAction.ex_date)
+        )
+    )
 
 
 async def _answer_or_error[T](call: Awaitable[list[T]]) -> list[T] | ProviderError:

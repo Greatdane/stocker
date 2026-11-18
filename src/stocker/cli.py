@@ -2,25 +2,29 @@
 
 ``stocker serve`` and ``stocker dev`` run the web application. Every other command
 does one thing with the data layer and exits: those of ``stocker.cli_data`` show
-market data, those of ``stocker.cli_admin`` show and change settings.
+market data, those of ``stocker.cli_admin`` show and change settings, and those of
+``stocker.cli_portfolio`` keep the portfolios and their trades.
 """
 
 import argparse
 import asyncio
+import re
 import subprocess
 import sys
 from collections.abc import Awaitable, Callable, Sequence
 from datetime import date
+from decimal import Decimal
 from pathlib import Path
 from typing import NoReturn, TextIO, get_args
 
 import uvicorn
 
-from stocker import cli_admin, cli_data
+from stocker import cli_admin, cli_data, cli_portfolio
 from stocker.clock import SystemClock
 from stocker.config import Settings
 from stocker.datalayer import DataLayer
 from stocker.db.session import make_engine, make_session_factory, run_migrations
+from stocker.domain.lots import CostMethod, Side
 from stocker.domain.types import Capability, InstrumentKind, Interval
 from stocker.i18n import _
 from stocker.services.instruments import parse_canonical
@@ -36,6 +40,8 @@ STYLESHEET = STATIC_DIR / "css" / "app.css"
 Command = Callable[[DataLayer, argparse.Namespace, TextIO], Awaitable[int]]
 
 DEFAULT_HISTORY_DAYS = 30
+# A number as the command line takes it: digits, and a full stop before any decimals.
+_NUMBER = re.compile(r"[0-9]+(\.[0-9]+)?")
 DEFAULT_SEARCH_LIMIT = 10
 
 
@@ -88,6 +94,17 @@ def _at_least_one(text: str) -> int:
             _("{text} is not a whole number of at least 1.").format(text=text)
         )
     return number
+
+
+def _number(text: str) -> Decimal:
+    """A quantity, a price or an amount of money, written one way whatever the locale."""
+    if _NUMBER.fullmatch(text) is None:
+        raise argparse.ArgumentTypeError(
+            _(
+                "{text} is not a number: write it with a full stop and no grouping, like 1234.56."
+            ).format(text=text)
+        )
+    return Decimal(text)
 
 
 class _Parser(argparse.ArgumentParser):
@@ -270,7 +287,142 @@ def _parser() -> _Parser:
 
     exchanges = commands.add_parser("exchanges", help=_("List the exchanges stocker knows."))
     exchanges.set_defaults(run=cli_admin.run_exchanges)
+
+    _portfolio_commands(commands)
+    _trade_commands(commands, instrument)
     return parser
+
+
+def _portfolio_commands(commands: "argparse._SubParsersAction[_Parser]") -> None:
+    portfolio = commands.add_parser(
+        "portfolio",
+        help=_("List the portfolios, and add, rename or delete one."),
+        description=_(
+            "A portfolio holds the trades of one account. It works out the cost of the "
+            "shares you sold in one of two ways. First in, first out: the shares bought "
+            "first are the ones sold first. Average cost: every share sold cost the "
+            "average of all those held."
+        ),
+    )
+    portfolio.set_defaults(run=cli_portfolio.run_portfolio)
+    actions = portfolio.add_subparsers(dest="action")
+
+    def name(command: argparse.ArgumentParser) -> None:
+        command.add_argument(
+            "name", metavar="NAME", help=_("The portfolio's name, in any capitals.")
+        )
+
+    how = _(
+        "How the cost of shares you sold is worked out: fifo for First in, first out, "
+        "average for Average cost."
+    )
+
+    actions.add_parser("list", help=_("List the portfolios. This is what `portfolio` alone does."))
+    add = actions.add_parser("add", help=_("Add a portfolio."))
+    add.add_argument("name", metavar="NAME", help=_("What to call it."))
+    add.add_argument("--method", choices=get_args(CostMethod), default="fifo", help=how)
+    change = actions.add_parser(
+        "method", help=_("Change how a portfolio works out the cost of shares you sold.")
+    )
+    name(change)
+    change.add_argument("method", choices=get_args(CostMethod), help=how)
+    rename = actions.add_parser("rename", help=_("Give a portfolio another name."))
+    rename.add_argument("name", metavar="OLD", help=_("Its name now, in any capitals."))
+    rename.add_argument("new_name", metavar="NEW", help=_("Its new name."))
+    delete = actions.add_parser("delete", help=_("Delete a portfolio."))
+    name(delete)
+    delete.add_argument(
+        "--with-trades",
+        action="store_true",
+        help=_("Delete its trades and dividend entries with it. Without this, they stop it."),
+    )
+
+
+def _trade_commands(
+    commands: "argparse._SubParsersAction[_Parser]",
+    instrument: Callable[[argparse.ArgumentParser], None],
+) -> None:
+    numbers = _("Numbers are written with a full stop and no grouping: 1234.56.")
+    trade = commands.add_parser(
+        "trade", help=_("Add, list or delete the trades of a portfolio."), description=numbers
+    )
+    trade.set_defaults(run=cli_portfolio.run_trade)
+    actions = trade.add_subparsers(dest="action", required=True)
+
+    add = actions.add_parser(
+        "add",
+        help=_("Add a trade: a buy, a sell, or shares received some other way."),
+        description=numbers,
+    )
+    add.add_argument("portfolio", metavar="PORTFOLIO", help=_("The portfolio's name."))
+    instrument(add)
+    add.add_argument(
+        "side",
+        choices=get_args(Side),
+        help=_("Whether it was bought, sold, or received without being bought."),
+    )
+    add.add_argument("date", type=_day, metavar="YYYY-MM-DD", help=_("The day of the trade."))
+    add.add_argument(
+        "quantity", type=_number, metavar="QUANTITY", help=_("How many, as traded that day.")
+    )
+    add.add_argument(
+        "price",
+        type=_number,
+        metavar="PRICE",
+        help=_("The price of one, in the instrument's currency: pounds, never pence."),
+    )
+    add.add_argument(
+        "--fees", type=_number, default=Decimal(0), metavar="N", help=_("The fees charged.")
+    )
+    add.add_argument(
+        "--fee-currency",
+        metavar="CCY",
+        help=_(
+            "The currency of the fees: the instrument's or the one paid in. "
+            "The instrument's unless told."
+        ),
+    )
+    add.add_argument(
+        "--paid-currency",
+        metavar="CCY",
+        help=_(
+            "The currency that was paid in, or for a sell received in, when it is not "
+            "the instrument's."
+        ),
+    )
+    paid = add.add_mutually_exclusive_group()
+    paid.add_argument(
+        "--paid-total",
+        type=_number,
+        metavar="N",
+        help=_(
+            "All that was paid, in the paid currency, fees included; for a sell, all "
+            "that came in after fees."
+        ),
+    )
+    paid.add_argument(
+        "--fx-rate",
+        type=_number,
+        metavar="N",
+        help=_("Or the rate you got: how much of the paid currency one of the instrument's cost."),
+    )
+    add.add_argument("--note", default="", metavar="TEXT", help=_("A note to keep with it."))
+
+    listing = actions.add_parser("list", help=_("List trades, each as it was traded."))
+    listing.add_argument(
+        "portfolio", nargs="?", metavar="PORTFOLIO", help=_("Only this portfolio's.")
+    )
+    listing.add_argument(
+        "instrument",
+        nargs="?",
+        type=_instrument,
+        metavar="CANONICAL",
+        help=_("Only those in this instrument: XLON:VOD, CRYPTO:BTC-USD."),
+    )
+    delete = actions.add_parser("delete", help=_("Delete a trade."))
+    delete.add_argument(
+        "id", type=_at_least_one, metavar="ID", help=_("Its number, as `trade list` shows it.")
+    )
 
 
 async def _with_data_layer(
