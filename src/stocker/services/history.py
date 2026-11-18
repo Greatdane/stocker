@@ -216,6 +216,16 @@ class HistoryService:
         """
         return self._read(instrument_id, interval, start, end)
 
+    def answered_at(self, instrument_id: int, interval: Interval) -> datetime | None:
+        """When a source last answered for the stored series, and its newest bar was
+        written as the source then had it.
+
+        Kept in memory only: None for a series never fetched, and after a restart
+        until it is fetched again. So a newest bar may be older than this says, and
+        is never newer.
+        """
+        return self._answered_at.get((instrument_id, interval))
+
     def adjusted_through(self, instrument_id: int, interval: Interval) -> date | None:
         """The day up to which splits are worked into the stored bars. None if none are stored.
 

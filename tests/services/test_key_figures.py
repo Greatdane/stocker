@@ -6,8 +6,9 @@ and dividend is made up.
 """
 
 from collections.abc import AsyncIterator
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal as D
+from typing import Any
 
 import pytest
 from sqlalchemy.orm import Session, sessionmaker
@@ -23,6 +24,8 @@ from stocker.services.key_figures import KeyFigures, key_figures
 
 NOW = datetime(2026, 1, 2, 15, 0, tzinfo=UTC)
 TODAY = NOW.date()
+# When the made-up market closed today: before the bars here are fetched.
+CLOSE = NOW - timedelta(minutes=25)
 NOTHING = KeyFigures(
     open=None,
     previous_close=None,
@@ -44,10 +47,15 @@ class FixedClock:
 
 
 @pytest.fixture
+def clock() -> FixedClock:
+    return FixedClock()
+
+
+@pytest.fixture
 async def data(
-    settings: Settings, session_factory: sessionmaker[Session]
+    settings: Settings, session_factory: sessionmaker[Session], clock: FixedClock
 ) -> AsyncIterator[DataLayer]:
-    layer = build_data_layer(settings, FixedClock(), session_factory)
+    layer = build_data_layer(settings, clock, session_factory)
     yield layer
     await layer.aclose()
 
@@ -123,7 +131,7 @@ async def keep(
             source="fake",
         ),
     )
-    await data.history.get(ref_of(instrument), "1d", DAILY_START, NOW)
+    await data.history.get(ref_of(instrument), "1d", DAILY_START, data.clock.now())
 
 
 def quote(
@@ -131,8 +139,9 @@ def quote(
     price: str,
     *,
     prev_close: str | None = None,
-    as_of: datetime = NOW,
+    as_of: datetime = CLOSE,
     currency: str | None = None,
+    state: Any = "closed",
 ) -> Quote:
     return Quote(
         instrument_id=instrument.id,
@@ -140,7 +149,7 @@ def quote(
         currency=currency or instrument.quote_currency,
         prev_close=None if prev_close is None else D(prev_close),
         as_of=as_of,
-        market_state=None,
+        market_state=state,
         source="fake",
     )
 
@@ -193,10 +202,10 @@ async def test_figures_come_from_the_quote_and_the_stored_bars(
         fake,
         zzzk,
         [
-            # A day too long ago to count: 366 days before today.
-            bar(date(2025, 1, 1), "1", "500"),
-            # 365 days before today: the first that counts.
-            bar(date(2025, 1, 2), "40", "45"),
+            # A day too long ago to count: 365 days before today.
+            bar(date(2025, 1, 2), "1", "500"),
+            # 364 days before today: the first of the 365 that count, today included.
+            bar(date(2025, 1, 3), "40", "45"),
             bar(date(2025, 6, 10), "70", "75"),
             bar(TODAY, "59", "61", open_="59.5", volume=1_240_000),
         ],
@@ -214,6 +223,8 @@ async def test_figures_come_from_the_quote_and_the_stored_bars(
         year_high=D("75"),
         volume=1_240_000,
         dividend_yield=None,
+        day=TODAY,
+        day_is_today=True,
     )
     # Only what is stored was read: no source was asked for the bars again.
     assert history_calls(fake) == asked
@@ -259,6 +270,7 @@ async def test_bars_a_split_is_not_worked_into_yet_are_as_shares_count_today(
 
     assert (got.open, got.day_low, got.day_high) == (D("60"), D("59"), D("61"))
     assert (got.year_low, got.year_high, got.volume) == (D("50"), D("65"), 1000)
+    assert (got.day, got.day_is_today) == (TODAY, True)
 
 
 async def test_a_trailing_yield_counts_a_year_of_dividends_as_shares_count_today(
@@ -274,10 +286,117 @@ async def test_a_trailing_yield_counts_a_year_of_dividends_as_shares_count_today
     dividend(session_factory, zzzs, date(2025, 9, 1), "0.30")
     assert (await key_figures(data, zzzs, quote(zzzs, "30"))).dividend_yield == D("0.03")
 
-    # Not one of more than a year ago, nor one whose ex-date is still to come.
-    dividend(session_factory, zzzs, date(2025, 1, 1), "9")
-    dividend(session_factory, zzzs, date(2026, 1, 3), "9")
+    # Not one of 365 days back, which is the 366th day, nor one whose ex-date is to come.
+    dividend(session_factory, zzzs, date(2025, 1, 2), "0.90")
+    dividend(session_factory, zzzs, date(2026, 1, 3), "0.90")
     assert (await key_figures(data, zzzs, quote(zzzs, "30"))).dividend_yield == D("0.03")
+
+
+async def test_the_year_of_dividends_is_365_days_with_today_in_it(
+    data: DataLayer, session_factory: sessionmaker[Session]
+) -> None:
+    # Exactly 365 days back: outside. This is no leap year, so it is the same date last year.
+    out = stock(session_factory, "ZZZO")
+    dividend(session_factory, out, date(2025, 1, 2), "0.60")
+    assert (await key_figures(data, out, quote(out, "30"))).dividend_yield is None
+
+    # 364 days back is the first of the 365, and today is the last.
+    first = stock(session_factory, "ZZZF")
+    dividend(session_factory, first, date(2025, 1, 3), "0.60")
+    dividend(session_factory, first, TODAY, "0.30")
+    assert (await key_figures(data, first, quote(first, "30"))).dividend_yield == D("0.03")
+
+
+async def test_a_dividend_a_hundred_times_out_gives_no_yield(
+    data: DataLayer, fake: FakeProvider, session_factory: sessionmaker[Session]
+) -> None:
+    # Pence stored as pounds: 60 a share on a share that closed at 30 that day.
+    wrong = stock(session_factory, "ZZZW")
+    await keep(data, fake, wrong, [bar(date(2025, 9, 1), "29", "30")])
+    dividend(session_factory, wrong, date(2025, 9, 1), "60")
+    dividend(session_factory, wrong, date(2025, 10, 1), "0.30")
+    assert (await key_figures(data, wrong, quote(wrong, "30"))).dividend_yield is None
+
+    # With no close for its day it is set beside the price of now.
+    bare = stock(session_factory, "ZZZX")
+    dividend(session_factory, bare, date(2025, 9, 1), "60")
+    assert (await key_figures(data, bare, quote(bare, "30"))).dividend_yield is None
+
+    # And one a hundred times too small is as wrong.
+    small = stock(session_factory, "ZZZY")
+    dividend(session_factory, small, date(2025, 9, 1), "0.002")
+    assert (await key_figures(data, small, quote(small, "30"))).dividend_yield is None
+
+
+async def test_a_dividend_is_checked_against_the_close_of_its_own_day_as_traded_then(
+    data: DataLayer, fake: FakeProvider, session_factory: sessionmaker[Session]
+) -> None:
+    # 40 a share when the share stood at 100, before a 10-for-1. Beside the price of
+    # now, 12, even a tenth of it would not be believed; beside its own day it is.
+    zzzs = stock(session_factory, "ZZZS")
+    await keep(data, fake, zzzs, [bar(date(2025, 3, 3), "9.9", "10")])
+    dividend(session_factory, zzzs, date(2025, 3, 3), "40")
+    split(session_factory, zzzs, date(2025, 6, 2), 10)
+
+    got = await key_figures(data, zzzs, quote(zzzs, "5"))
+
+    # 4 a share of today, over 5.
+    assert got.dividend_yield == D("0.8")
+
+
+async def test_a_bar_from_the_middle_of_the_day_is_widened_by_a_later_price(
+    data: DataLayer,
+    fake: FakeProvider,
+    session_factory: sessionmaker[Session],
+    clock: FixedClock,
+) -> None:
+    zzzk = stock(session_factory)
+    # Fetched at 10:00: the day so far.
+    clock.moment = datetime(2026, 1, 2, 10, 0, tzinfo=UTC)
+    await keep(data, fake, zzzk, [bar(TODAY, "59", "61", open_="59.5", volume=400)])
+    clock.moment = NOW
+
+    # The market is open and the price has gone above that morning's high.
+    above = await key_figures(data, zzzk, quote(zzzk, "62", as_of=NOW, state="regular"))
+    assert (above.open, above.day_low, above.day_high) == (D("59.5"), D("59"), D("62"))
+    # How many changed hands by ten is not how many did today.
+    assert above.volume is None
+    below = await key_figures(data, zzzk, quote(zzzk, "58.5", as_of=NOW, state="regular"))
+    assert (below.day_low, below.day_high, below.volume) == (D("58.5"), D("61"), None)
+    # A source that does not say where the market is in its day: the same.
+    unsaid = await key_figures(data, zzzk, quote(zzzk, "62", as_of=NOW, state=None))
+    assert (unsaid.day_high, unsaid.volume) == (D("62"), None)
+
+    # Closed since, and the bar is still the morning's: it is not the whole day's.
+    closed = await key_figures(data, zzzk, quote(zzzk, "62", as_of=CLOSE))
+    assert (closed.day_low, closed.day_high, closed.volume) == (D("59"), D("62"), None)
+
+
+async def test_a_bar_answered_after_the_close_is_the_days_own(
+    data: DataLayer, fake: FakeProvider, session_factory: sessionmaker[Session]
+) -> None:
+    zzzk = stock(session_factory)
+    await keep(data, fake, zzzk, [bar(TODAY, "59", "61", volume=400)])
+
+    # The closing price is within it, and nothing is widened by anything.
+    got = await key_figures(data, zzzk, quote(zzzk, "60"))
+    assert (got.day_low, got.day_high, got.volume) == (D("59"), D("61"), 400)
+
+
+async def test_on_a_saturday_the_days_figures_are_fridays_and_say_so(
+    data: DataLayer,
+    fake: FakeProvider,
+    session_factory: sessionmaker[Session],
+    clock: FixedClock,
+) -> None:
+    zzzk = stock(session_factory)
+    clock.moment = datetime(2026, 1, 3, 12, 0, tzinfo=UTC)
+    await keep(data, fake, zzzk, [bar(TODAY, "59", "61", volume=400)])
+
+    got = await key_figures(data, zzzk, quote(zzzk, "60"))
+
+    assert (got.day, got.day_is_today) == (TODAY, False)
+    assert (got.day_low, got.day_high, got.volume) == (D("59"), D("61"), 400)
 
 
 async def test_the_demo_shares_yield(

@@ -38,7 +38,7 @@ from stocker.services.trades import held_instrument_ids
 from stocker.web import stock_view
 from stocker.web.chart_data import DEFAULT_RANGE, ChartData, Kind, Range, chart_data, chart_view
 from stocker.web.pages import data_of, is_htmx, locale_of, render
-from stocker.web.prices import price_view, quote_and_rate
+from stocker.web.prices import price_view, quote_and_rate, remembered_quote_and_rate
 from stocker.web.stock_view import (
     AlertLine,
     KeyFiguresView,
@@ -298,10 +298,12 @@ async def stock_key_figures(request: Request, instrument_id: int, try_: _Tries =
     market value and the price to earnings are being fetched.
 
     It starts no fetch and waits for none. What it answers asks once more only while
-    one is under way, and not after ``KEY_FIGURES_TRIES`` times.
+    one is under way, and not after ``KEY_FIGURES_TRIES`` times. The price is the one
+    the page asked for, as it is remembered: asking for this part asks no source for
+    a price.
     """
     asked = await _asked(request, instrument_id, None)
-    quote, rate = await quote_and_rate(data_of(request), asked.instrument, asked.display)
+    quote, rate = await remembered_quote_and_rate(data_of(request), asked.instrument, asked.display)
     figures = await _key_figures(request, asked, quote, rate, tries=try_, start=False)
     return render(request, "_key_figures.html", key_figures=figures)
 

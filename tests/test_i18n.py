@@ -26,6 +26,7 @@ from stocker.i18n import (
     format_quoted,
     format_time,
     format_weekday,
+    format_weekday_and_day,
     format_when,
     format_zone,
     make_jinja_env,
@@ -463,3 +464,8 @@ def test_a_day_without_its_year_and_a_month_with_it_are_written_as_the_locale_ha
     assert (format_day(day, "en_GB"), format_month(day, "en_GB")) == ("2 Jan", "Jan 2026")
     assert (format_day(day, "en_US"), format_month(day, "en_US")) == ("Jan 2", "Jan 2026")
     assert format_day(day, "de_DE") == "2. Jan."
+
+
+def test_a_day_named_by_its_weekday() -> None:
+    assert format_weekday_and_day(date(2025, 11, 14), "en_GB") == "Friday 14 November"
+    assert format_weekday_and_day(date(2025, 11, 14), "de_DE") == "Freitag, 14. November"

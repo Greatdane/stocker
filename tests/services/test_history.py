@@ -202,6 +202,22 @@ async def test_what_is_stored_can_be_read_without_asking_anybody(
     assert len(history_calls(fake)) == asked
 
 
+async def test_when_a_series_was_last_answered_is_known_until_a_restart(
+    history: HistoryService, fake: Breakable, ref: InstrumentRef, clock: ManualClock
+) -> None:
+    assert history.answered_at(ref.instrument_id, "1d") is None
+    fake.set_history(SYMBOL, series([bar(day(11), "75.0")], adjusted_through=TODAY))
+
+    await everything(history, ref, clock)
+
+    assert history.answered_at(ref.instrument_id, "1d") == NOON
+    assert history.answered_at(ref.instrument_id, "5m") is None
+    # Asked again within the recheck time: nobody is, and the time stands.
+    clock.advance(minutes=5)
+    await everything(history, ref, clock)
+    assert history.answered_at(ref.instrument_id, "1d") == NOON
+
+
 async def test_nothing_stored_means_no_adjusted_through(
     history: HistoryService, ref: InstrumentRef
 ) -> None:

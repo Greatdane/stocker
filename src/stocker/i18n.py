@@ -5,6 +5,7 @@ template), and every number, money amount, percentage and date through the
 ``format_*`` helpers here.
 """
 
+import re
 import unicodedata
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
@@ -326,6 +327,20 @@ def format_date(day: date, locale: str) -> str:
 def format_day(day: date, locale: str) -> str:
     """A calendar day without its year ("2 Jan"), for where the year is said nearby."""
     return dates.format_skeleton("MMMd", day, locale=locale)
+
+
+def format_weekday_and_day(day: date, locale: str) -> str:
+    """A calendar day by its weekday, without its year: "Friday 14 November".
+
+    For a day near enough to today that the weekday says which. It is the locale's
+    own order and punctuation, with the weekday written out.
+    """
+    # Every locale has this one, with the weekday and the month short: both are
+    # written out here, where they stand.
+    pattern = str(Locale.parse(locale).datetime_skeletons["MMMEd"])
+    pattern = re.sub(r"E+|c+", "EEEE", pattern)
+    pattern = re.sub(r"M{3,}|L{3,}", "MMMM", pattern)
+    return dates.format_date(day, format=pattern, locale=locale)
 
 
 def format_month(day: date, locale: str) -> str:

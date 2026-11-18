@@ -37,6 +37,7 @@ from stocker.i18n import (
     format_percent,
     format_time,
     format_weekday,
+    format_weekday_and_day,
     format_when,
     ngettext,
 )
@@ -612,7 +613,7 @@ def key_figure_rows(
             _("Previous close"),
             None if figures.previous_close is None else price(figures.previous_close),
         ),
-        (_("Today's range"), between(figures.day_low, figures.day_high)),
+        (_day_range(figures, locale), between(figures.day_low, figures.day_high)),
         (_("52-week range"), between(figures.year_low, figures.year_high)),
         (_("Volume"), None if figures.volume is None else format_compact(figures.volume, locale)),
         (_("Market value"), _market_value(fundamentals, q, display, rate, locale)),
@@ -629,7 +630,19 @@ def key_figure_rows(
             else format_percent(_as_percent(figures.dividend_yield), locale),
         ),
     ]
-    return [(label, value) for label, value in found if value is not None]
+    return [(label, value) for label, value in found if label and value is not None]
+
+
+def _day_range(figures: KeyFigures, locale: str) -> str:
+    """What the day's range is called: today's only when its day is today where the
+    stock trades, and otherwise by its day, as on a Saturday or before the open."""
+    if figures.day_is_today:
+        return _("Today's range")
+    if figures.day is None:
+        # Never met: a range has a bar it is of. Nothing is shown under a name that
+        # would say more than is known.
+        return ""
+    return _("Range on {day}").format(day=format_weekday_and_day(figures.day, locale))
 
 
 def _per_share(value: Decimal, currency: str, scale: int, locale: str) -> str:

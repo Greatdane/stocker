@@ -193,12 +193,33 @@ async def quote_and_rate(
     """
     refs = await asyncio.to_thread(_refs, data.session_factory, [instrument.id])
     quote = (await data.quotes.get(list(refs.values()))).quotes.get(instrument.id)
+    return quote, await _rate_for(data, instrument, display, quote)
+
+
+async def remembered_quote_and_rate(
+    data: DataLayer, instrument: Instrument, display: str
+) -> tuple[Quote | None, Rate | None]:
+    """What ``quote_and_rate`` says, with the price a page asked for last and no new one.
+
+    For a part of a page that is asked for again and again a moment after its page:
+    no source is asked for a price, however old the one remembered is. None when none
+    is remembered. The rate is the current one as it is kept, which is asked for anew
+    only once ``Settings.fx_live_cache_seconds`` have passed.
+    """
+    quote = data.quotes.remembered(instrument.id)
+    return quote, await _rate_for(data, instrument, display, quote)
+
+
+async def _rate_for(
+    data: DataLayer, instrument: Instrument, display: str, quote: Quote | None
+) -> Rate | None:
+    """The current rate to ``display`` for a price that will be shown, or None."""
     currency = instrument.quote_currency
     if quote is None or quote.currency != currency or currency == display:
-        return quote, None
+        return None
     book = RateBook(data.fx)
     await book.load([(currency, display, None)])
-    return quote, book.live(currency, display)
+    return book.live(currency, display)
 
 
 def _refs(

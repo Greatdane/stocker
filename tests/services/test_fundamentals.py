@@ -544,3 +544,26 @@ def test_stored_never_asks_a_provider(
 
 def test_the_service_remembers_nothing_of_what_it_read(service: FundamentalsService) -> None:
     assert not hasattr(service, "_seen")
+
+
+async def test_settling_returns_when_a_fetch_has_just_finished(
+    service: FundamentalsService, ref: InstrumentRef, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    finished = asyncio.Event()
+    real = service.refresh
+
+    async def refresh(asked: InstrumentRef) -> Fundamentals | None:
+        got = await real(asked)
+        # Whoever waits for this is woken before the task's own end is seen to.
+        finished.set()
+        return got
+
+    monkeypatch.setattr(service, "refresh", refresh)
+    assert service.refresh_soon(ref, None) is True
+    await finished.wait()
+    # The fetch is over, and the service has not yet been told so.
+    assert service.pending(ref.instrument_id) is True
+
+    await service.settle()
+
+    assert service.pending(ref.instrument_id) is False

@@ -132,6 +132,9 @@ class _HealthRecorder:
         """Wait for the writes under way to finish."""
         while self._pending:
             await asyncio.gather(*self._pending)
+            # Waiting for what has finished already does not let anything else run,
+            # and it is something else that takes a finished write off the list.
+            await asyncio.sleep(0)
 
 
 @dataclass

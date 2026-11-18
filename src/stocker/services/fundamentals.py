@@ -189,6 +189,9 @@ class FundamentalsService:
         """Wait for the fetches ``refresh_soon`` started to finish."""
         while self._tasks:
             await asyncio.gather(*self._tasks.values(), return_exceptions=True)
+            # Waiting for what has finished already does not let anything else run,
+            # and it is something else that takes a finished fetch off the list.
+            await asyncio.sleep(0)
 
     async def purge_expired(self) -> int:
         """Delete the stored rows that may not be kept any longer. Returns how many.

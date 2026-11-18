@@ -10,7 +10,7 @@ import re
 import threading
 from collections.abc import Callable
 from dataclasses import replace
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal as D
 from html import unescape
 from typing import Any
@@ -1157,12 +1157,12 @@ async def test_the_key_figures_are_on_the_page_each_with_its_value(
 
     first = await client.get(f"/stocks/{ids.zzze}")
     # The golden price is 60 with a previous close of 59.40; the dividend is 2% of it.
+    # Nothing says the market has closed, so the day's volume so far is not shown.
     assert figures_of(first.text) == {
         "Open": "€59.50",
         "Previous close": "€59.40",
         "Today's range": "€59.00 to €61.00",
         "52-week range": "€40.00 to €75.125",
-        "Volume": "1.24M",
         "Dividend yield": "2%",
     }
     assert "worked out from the dividends stored here" in words(key_block(first.text))
@@ -1176,7 +1176,6 @@ async def test_the_key_figures_are_on_the_page_each_with_its_value(
         "Previous close",
         "Today's range",
         "52-week range",
-        "Volume",
         "Market value",
         "Price to earnings",
         "Dividend yield",
@@ -1336,7 +1335,15 @@ async def test_a_pence_share_has_its_key_prices_in_pence_and_its_market_value_in
     client: AsyncClient, app: Any, add_stock: AddStock, fake_provider: FakeProvider
 ) -> None:
     share = add_stock("ZZZP", currency="GBP", scale=100, mic="XLON")
-    fake_provider.set_quote("ZZZP", D("0.742"), "GBP", prev_close=D("0.738"))
+    # Closed, and the bars are fetched after that: they are the whole day's.
+    fake_provider.set_quote(
+        "ZZZP",
+        D("0.742"),
+        "GBP",
+        NOW - timedelta(minutes=25),
+        D("0.738"),
+        market_state="closed",
+    )
     fake_provider.set_fundamentals(
         "ZZZP", market_cap=D("20000000000"), currency="GBP", trailing_pe=None
     )
@@ -1407,3 +1414,52 @@ async def test_a_key_figure_cannot_break_out_of_the_page(
     await app.state.data.fundamentals.settle()
     part = (await client.get(f"/stocks/{charted.id}/key-figures")).text
     assert "<script>" not in part and "&lt;script&gt;" in part
+
+
+@time_machine.travel(NOW, tick=False)
+async def test_a_price_above_a_bar_from_earlier_in_the_day_widens_the_days_range(
+    client: AsyncClient, app: Any, charted: Instrument, fake_provider: FakeProvider
+) -> None:
+    days_bars(fake_provider, "ZZZV.DE", "EUR")
+    # The market is open, and the price is above the high the bar was fetched with.
+    fake_provider.set_quote("ZZZV.DE", D("62"), "EUR", market_state="regular")
+
+    rows = figures_of((await client.get(f"/stocks/{charted.id}")).text)
+
+    assert rows["Today's range"] == "€59.00 to €62.00"
+    assert "Volume" not in rows
+    await app.state.data.fundamentals.settle()
+
+
+async def test_on_a_saturday_the_range_is_named_as_fridays(
+    client: AsyncClient, app: Any, charted: Instrument, fake_provider: FakeProvider
+) -> None:
+    days_bars(fake_provider, "ZZZV.DE", "EUR")
+    friday_close = datetime(2026, 1, 2, 16, 35, tzinfo=UTC)
+    fake_provider.set_quote("ZZZV.DE", D("60"), "EUR", friday_close, market_state="closed")
+
+    with time_machine.travel(datetime(2026, 1, 3, 12, 0, tzinfo=UTC), tick=False):
+        rows = figures_of((await client.get(f"/stocks/{charted.id}")).text)
+        await app.state.data.fundamentals.settle()
+
+    assert "Today's range" not in rows
+    assert rows["Range on Friday 2 January"] == "€59.00 to €61.00"
+    # Fetched after the close: the day's own volume.
+    assert rows["Volume"] == "1.24M"
+
+
+async def test_the_key_figures_asked_for_again_ask_no_source_for_a_price(
+    client: AsyncClient, app: Any, charted: Instrument, fake_provider: FakeProvider
+) -> None:
+    fake_provider.set_quote("ZZZV.DE", D("69.36"), "EUR", prev_close=D("68"))
+    with time_machine.travel(NOW, tick=False) as clock:
+        await client.get(f"/stocks/{charted.id}")
+        await app.state.data.fundamentals.settle()
+        asked = count(fake_provider, "get_quotes")
+        # Long after the price would be asked for again by a page.
+        clock.shift(timedelta(minutes=10))
+
+        part = await client.get(f"/stocks/{charted.id}/key-figures?try=1")
+
+    assert figures_of(part.text)["Previous close"] == "€68.00"
+    assert count(fake_provider, "get_quotes") == asked

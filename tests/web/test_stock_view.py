@@ -5,6 +5,7 @@ figure here was worked out by hand there. Every symbol, name and price is made u
 """
 
 from collections.abc import Callable, Iterator
+from dataclasses import replace
 from datetime import UTC, date, datetime
 from decimal import Decimal as D
 from typing import Any
@@ -653,6 +654,8 @@ ALL_FIGURES = KeyFigures(
     year_high=D("75.125"),
     volume=1_240_000,
     dividend_yield=D("0.0213"),
+    day=TODAY,
+    day_is_today=True,
 )
 FETCHED = datetime(2026, 11, 17, 9, 0, tzinfo=UTC)
 ZZZE_WORTH = Fundamentals(
@@ -690,6 +693,20 @@ def test_every_key_figure_has_its_row_in_order() -> None:
         ("Price to earnings", "32.31"),
         ("Dividend yield", "2.13%"),
     ]
+
+
+def test_a_range_of_another_day_than_today_is_named_by_its_day() -> None:
+    # Looked at on a Saturday: the last day there are figures of was Friday.
+    friday = replace(ALL_FIGURES, day=date(2025, 11, 14), day_is_today=False)
+    rows = dict(key_figure_rows(friday, None, a_stock(), "GBP", None, locale="en_GB"))
+    assert "Today's range" not in rows
+    assert rows["Range on Friday 14 November"] == "€59.00 to €61.00"
+    # A range nobody can say the day of is not shown as today's.
+    undated = replace(ALL_FIGURES, day=None, day_is_today=False)
+    labels = [
+        label for label, _ in key_figure_rows(undated, None, a_stock(), "GBP", None, locale="en_GB")
+    ]
+    assert "Today's range" not in labels and not any("Range on" in label for label in labels)
 
 
 def test_key_figures_leave_out_what_is_missing() -> None:
@@ -772,6 +789,8 @@ def test_the_market_value_of_a_pence_share_is_in_pounds() -> None:
         year_high=D("0.8125"),
         volume=None,
         dividend_yield=None,
+        day=TODAY,
+        day_is_today=True,
     )
     worth = Fundamentals(
         market_cap=D("20000000000"),
