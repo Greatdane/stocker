@@ -1,5 +1,5 @@
-"""Quotes, symbol descriptions, search, price history, splits, dividends and exchange
-rates from Yahoo, through the yfinance library.
+"""Quotes, symbol descriptions, search, price history, splits, dividends, exchange
+rates, and market value and price to earnings from Yahoo, through the yfinance library.
 
 An exchange rate is the price of a currency pair, which Yahoo lists as a symbol
 like any other: ``stocker.providers.fx.yfinance_fx`` reads it through the quotes
@@ -38,6 +38,7 @@ from stocker.providers.registry import ProviderSpec
 if TYPE_CHECKING:
     from stocker.providers.base import (
         DividendsProvider,
+        FundamentalsProvider,
         FxHistoricalProvider,
         FxLiveProvider,
         HistoryProvider,
@@ -107,6 +108,7 @@ SPEC = ProviderSpec(
             "dividends",
             "fx_live",
             "fx_historical",
+            "fundamentals",
         }
     ),
     factory=lambda context: YFinanceProvider(
@@ -132,5 +134,6 @@ if TYPE_CHECKING:
     _history: HistoryProvider = YFinanceProvider(SystemClock(), batch_size=1)
     _splits: SplitsProvider = YFinanceProvider(SystemClock(), batch_size=1)
     _dividends: DividendsProvider = YFinanceProvider(SystemClock(), batch_size=1)
+    _fundamentals: FundamentalsProvider = YFinanceProvider(SystemClock(), batch_size=1)
     _fx_live: FxLiveProvider = YFinanceProvider(SystemClock(), batch_size=1)
     _fx_historical: FxHistoricalProvider = YFinanceProvider(SystemClock(), batch_size=1)

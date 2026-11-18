@@ -45,6 +45,7 @@ DEFAULT_CHAINS: dict[Capability, tuple[str, ...]] = {
     "dividends": ("yfinance",),
     "fx_live": ("yfinance", "frankfurter", "fawazahmed0"),
     "fx_historical": ("frankfurter", "fawazahmed0", "yfinance"),
+    "fundamentals": ("yfinance",),
 }
 
 _CAPABILITIES: frozenset[str] = frozenset(get_args(Capability))

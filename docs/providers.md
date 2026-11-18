@@ -1,7 +1,7 @@
 # Data providers: what ships, and how to write one
 
-A provider is a source of figures: prices, price history, splits, dividends
-or exchange rates. This page is for someone who wants to add one. It also
+A provider is a source of figures: prices, price history, splits, dividends,
+exchange rates, or a company's market value and price to earnings. This page is for someone who wants to add one. It also
 lists the providers that ship with stocker and the terms each one sets.
 
 For how often stocker asks them, and how to change that, see
@@ -38,6 +38,7 @@ to its method:
 | `dividends` | `get_dividends(symbol, since)` | A list of `Dividend`: the amount paid per share on the ex-date, not adjusted for later splits. |
 | `fx_live` | `get_rates(base, quotes)` | A list of `FxRate`. A pair it has no rate for is left out. |
 | `fx_historical` | `get_historical(base, quote, on)` | One `FxRate` for that day, or for the nearest earlier day it has, dated as the day it is really for. |
+| `fundamentals` | `get_fundamentals(symbol)` | A `Fundamentals`: the market value, in the major unit of the currency named beside it, and the trailing price to earnings. Either is `None` when the source has none, and an answer with both `None` is still an answer. It carries the time the source answered. |
 
 A provider does only the ones it declares. It never turns a rate round, and
 never works one out through a third currency: it answers for the pair it was
@@ -149,6 +150,13 @@ Send a key in a header, never in the address.
   with `SymbolNotSupported`: a price read in the wrong unit is a hundred
   times out, so never guess. For an exchange rate use
   `major_currency_or_none`, which refuses minor units too.
+- **Market value.** It is in the major unit too, with its currency beside
+  it. A source may quote a share in pence and still state the company's
+  value in pounds, so find out which it does before you declare
+  `fundamentals`: set the value beside the price times the number of shares.
+  For a unit you could not check, return no market value. A figure a hundred
+  times out is worse than none. Do not take a source's dividend yield:
+  stocker works one out from the dividends it has stored.
 - **Splits.** A split is two whole numbers. Use `split_ratio` from
   `src/stocker/domain/actions.py`, and leave out a row it refuses.
 
@@ -255,8 +263,9 @@ How stocker finds the provider's symbol for an instrument:
 `tests/providers/contract.py` holds the rules every provider keeps, written
 once: prices are `Decimal`, positive and in a major currency; nothing is a
 float; every value names its source; times are aware; an unknown symbol does
-not lose the rest of a batch; bars ascend; a rate carries its day; a refusal
-is `RateLimited`; a failed connection is `ProviderUnavailable`.
+not lose the rest of a batch; bars ascend; a rate carries its day; a market
+value comes with its currency or not at all; a refusal is `RateLimited`; a
+failed connection is `ProviderUnavailable`.
 `tests/providers/test_contract.py` runs each rule against every entry in
 `CASES`.
 
@@ -328,6 +337,9 @@ uv run pytest -q && uv run ruff check . && uv run ruff format --check . && uv ru
   - a source whose terms limit how long data may be kept declares
     `storage="cache_24h"`. stocker then deletes its prices after 24 hours
     and never writes them to price history;
+  - the same terms decide whether a source may declare `fundamentals` at
+    all: a market value is its data like a price, so one from a
+    `cache_24h` source may not be kept past 24 hours either;
   - a source whose terms ask for a credit declares `credit`. stocker then
     shows it in these places, and today in no others: on the command line,
     under the figures that source gave and in the `stocker providers`
@@ -350,7 +362,7 @@ uv run pytest -q && uv run ruff check . && uv run ruff format --check . && uv ru
 
 | Id | What it does | Key | Default state | Limits | Terms | Credit |
 |---|---|---|---|---|---|---|
-| `yfinance` | Yahoo Finance, through the yfinance library: prices, descriptions, search, daily and intraday history, splits, dividends, current and past exchange rates | None | On. First in every default chain but past exchange rates, where it is last | 30 a minute, bursts of 10 | <https://legal.yahoo.com/us/en/yahoo/terms/otos/index.html> | None. Every price is labelled with its source |
+| `yfinance` | Yahoo Finance, through the yfinance library: prices, descriptions, search, daily and intraday history, splits, dividends, current and past exchange rates, market value and price to earnings | None | On. First in every default chain but past exchange rates, where it is last | 30 a minute, bursts of 10 | <https://legal.yahoo.com/us/en/yahoo/terms/otos/index.html> | None. Every price is labelled with its source |
 | `frankfurter` | Frankfurter: daily exchange rates, current and past | None | On. First for past exchange rates, second for current ones | 30 a minute, bursts of 5 | <https://frankfurter.dev/> | None |
 | `fawazahmed0` | The Currency API by fawazahmed0: daily exchange rates, current and past | None | On. The backup after Frankfurter | 30 a minute, bursts of 5 | <https://github.com/fawazahmed0/exchange-api> (CC0-1.0) | None |
 | `open_er_api` | ExchangeRate-API's open endpoint: current daily exchange rates | None | **Off**, and in no default chain | 2 a minute, bursts of 1 | <https://www.exchangerate-api.com/docs/free> | "Rates By Exchange Rate API", linking to <https://www.exchangerate-api.com> |
@@ -372,8 +384,38 @@ uv run pytest -q && uv run ruff check . && uv run ruff format --check . && uv ru
 - History is adjusted for splits and **not** for dividends.
 - Dividends are returned and stored **as paid** per share on the ex-date.
   Yahoo states them divided by later splits; the provider undoes that.
+- **Market value and price to earnings** are read from the same batched
+  request as prices, asked about one symbol: one row of the batched quote
+  call per stock whose page is opened, at most once a day. (Nothing asks for
+  them yet: the stock page that will is not built. The provider answers each
+  time it is asked; the once-a-day rule belongs to the service that will
+  store the answer.) If the batched request stops working they are read from
+  the library's slower description of one symbol, as a description is.
+  Yahoo's own dividend yield is not taken.
+- **The unit of a market value, checked against the live service on
+  19 November 2026.** The check set the market value beside the price times
+  the number of shares, both from the same answer:
+  - a share quoted in dollars (`AAPL`): the two agree, so the value is in
+    dollars;
+  - a share quoted in pence (`VOD.L`, `BP.L`, `SHEL.L`): the value is a
+    hundredth of that product, so **Yahoo states it in pounds, not pence**;
+  - the same holds for the other minor units Yahoo quotes in: South African
+    cents (`ZAc`) and Israeli agorot (`ILA`) at a hundredth, Kuwaiti fils
+    (`KWF`) at a thousandth, one or two listings each.
+
+  So the provider takes a market value as Yahoo states it and never divides
+  it. For a share quoted in a minor unit that was not checked (today only
+  `GBX`, which Yahoo was not seen to use) it gives no market value. This
+  goes by the unit Yahoo names in its answer, not by what stocker has
+  stored. The opt-in check is `uv run pytest -m live -k fundamentals`; it
+  compares orders of magnitude and records nothing.
+- **Not known about these two figures:** whether every listing follows the
+  rule above, and how Yahoo works out the price to earnings of a company
+  that reports in another currency than its shares trade in. The ratio is
+  shown as Yahoo states it.
 - Verified against the live service: prices, search, history, splits and
-  dividends, and one real listing on each of the 69 exchanges in the table.
+  dividends, the unit of a market value as above, and one real listing on
+  each of the 69 exchanges in the table.
 
 ### Exchange rates (`yfinance`, `frankfurter`, `fawazahmed0`, `open_er_api`)
 
@@ -406,6 +448,8 @@ uv run pytest -q && uv run ruff check . && uv run ruff format --check . && uv ru
   guessed at: a symbol priced in GBP, ZAR, ILS or KWD is "not supported".
 - **Dividends are not offered.** Finnhub gives two amounts for a dividend
   and does not say what the second is adjusted for.
+- **Market value and price to earnings are not offered.** Nothing for them
+  is built.
 - **Splits and daily history** are offered only if the key's plan includes
   them. Finnhub marks both as paid features. Intraday history is never
   offered, because Finnhub does not adjust it for splits.
@@ -424,7 +468,9 @@ uv run pytest -q && uv run ruff check . && uv run ruff format --check . && uv ru
   (`stocker providers key coingecko`).
 - **The 24-hour rule.** Its terms allow its data to be kept for a day at
   most. stocker deletes its prices once they are 24 hours old and never
-  writes them to price history. It has no history, splits or dividends.
+  writes them to price history. It has no history, splits or dividends,
+  and offers no market value: nothing for it is built, and under this rule
+  one could not be kept past a day.
 - A price it gave is not fetched again for five minutes, by one running
   stocker and for each stored coin. One request prices every coin that is
   due. See [polling.md](polling.md) for what that means for the monthly

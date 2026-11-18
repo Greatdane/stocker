@@ -628,6 +628,8 @@ def test_finnhub_terms_are_on_its_spec() -> None:
     # Dividends are built but not offered: which basis they are on is not established.
     assert spec.capabilities == {"quote", "describe", "search", "splits", "history_daily"}
     assert callable(FinnhubProvider.get_dividends)
+    # Market value and price to earnings are neither built nor offered.
+    assert not hasattr(FinnhubProvider, "get_fundamentals")
 
 
 # --- a list that cannot be fetched again ---------------------------------------------

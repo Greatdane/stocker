@@ -42,8 +42,10 @@ from yfinance.data import YfData
 from yfinance.exceptions import YFDataException, YFRateLimitError
 
 from stocker.config import Settings
-from stocker.domain.types import QuoteRequest, SearchHit, SymbolInfo
+from stocker.domain.minor_units import MINOR_UNITS
+from stocker.domain.types import Fundamentals, QuoteRequest, SearchHit, SymbolInfo
 from stocker.providers.base import (
+    FundamentalsProvider,
     MarketDataProvider,
     ProviderUnavailable,
     RateLimited,
@@ -51,7 +53,7 @@ from stocker.providers.base import (
     SymbolNotSupported,
 )
 from stocker.providers.fake import FakeProvider
-from stocker.providers.market import yahoo_session, yfinance_provider
+from stocker.providers.market import yahoo_lookup, yahoo_session, yfinance_provider
 from stocker.providers.market.yfinance_provider import SPEC, YFinanceProvider
 from stocker.providers.ratelimit import LocallyThrottled
 from stocker.providers.registry import ProviderContext
@@ -185,6 +187,7 @@ def test_provider_identity() -> None:
             "dividends",
             "fx_live",
             "fx_historical",
+            "fundamentals",
         }
     )
     assert (provider.id, provider.display_name, provider.requires_api_key) == (
@@ -2438,6 +2441,261 @@ async def test_without_a_throttle_search_and_describe_still_answer(
     provider = YFinanceProvider(FixedClock(), batch_size=BATCH_SIZE)
     assert (await provider.describe("ZZZT")).kind == "share"
     assert [hit.symbol for hit in await provider.search("zzz")] == ["ZZZT"]
+
+
+# --- market value and price to earnings ----------------------------------------------
+#
+# Both are read from the batched call, one symbol in one request, and from
+# ``Ticker.info`` only when that call is broken. The two name these fields alike. Every
+# figure here is made up.
+
+
+class Figures:
+    """One of the two places the figures are read from, for a rule both must keep."""
+
+    def __init__(self, path: str, yahoo: StubYahoo, stub: Stub) -> None:
+        self.path = path
+        self._yahoo = yahoo
+        self._stub = stub
+        if path == "info":
+            yahoo.remove()
+
+    def add(self, symbol: str, **fields: Any) -> None:
+        if self.path == "info":
+            # ``Ticker.info`` has no ``symbol`` of the batched row's kind, and much else.
+            self._stub.add_info(symbol, trailingPegRatio=None, **fields)
+        else:
+            self._yahoo.add(symbol, regularMarketPrice=12.34, regularMarketTime=TRADED, **fields)
+
+
+@pytest.fixture(params=["batch", "info"])
+def figures(request: pytest.FixtureRequest, yahoo: StubYahoo, stub: Stub) -> Figures:
+    return Figures(request.param, yahoo, stub)
+
+
+def test_the_provider_fulfils_the_fundamentals_contract() -> None:
+    provider: FundamentalsProvider = YFinanceProvider(FixedClock(), batch_size=BATCH_SIZE)
+    assert callable(provider.get_fundamentals)
+
+
+async def test_market_value_and_pe_are_read_from_either_place(
+    provider: YFinanceProvider, figures: Figures
+) -> None:
+    figures.add("ZZZT", quoteType="EQUITY", currency="EUR", marketCap=38190000000, trailingPE=32.31)
+    f = await provider.get_fundamentals("ZZZT")
+    assert f == Fundamentals(
+        market_cap=Decimal("38190000000"),
+        market_cap_currency="EUR",
+        trailing_pe=Decimal("32.31"),
+        # When the source answered: the provider's clock, not a time in the answer.
+        as_of=NOW,
+        source="yfinance",
+    )
+    assert (f.market_cap, f.market_cap_currency, f.trailing_pe, f.source) == (
+        Decimal("38190000000"),
+        "EUR",
+        Decimal("32.31"),
+        provider.id,
+    )
+
+
+async def test_fundamentals_cost_one_row_of_the_batched_call_and_nothing_else(
+    provider: YFinanceProvider, yahoo: StubYahoo, stub: Stub, throttle_count: Callable[[], int]
+) -> None:
+    yahoo.add("ZZZT", quoteType="EQUITY", currency="EUR", marketCap=38190000000, trailingPE=32.31)
+    stub.add_info("ZZZT", quoteType="EQUITY", currency="EUR", marketCap=1, trailingPE=1.0)
+    await provider.get_fundamentals("ZZZT")
+    assert yahoo.requests == 1 and throttle_count() == 1
+    assert yahoo.asked() == [["ZZZT"]]
+    assert yahoo.urls[0].endswith("/v7/finance/quote?")
+    assert stub.info_reads == []
+
+
+async def test_with_the_batched_call_broken_fundamentals_come_from_info_and_it_is_said_once(
+    provider: YFinanceProvider, chart: Stub, caplog: pytest.LogCaptureFixture
+) -> None:
+    chart.add_info("ZZZT", quoteType="EQUITY", currency="EUR", marketCap=38190000000)
+    with caplog.at_level(logging.WARNING, logger=LOGGER):
+        first = await provider.get_fundamentals("ZZZT")
+        await provider.get_fundamentals("ZZZT")
+    assert (first.market_cap, first.trailing_pe) == (Decimal("38190000000"), None)
+    assert chart.info_reads == ["ZZZT", "ZZZT"]
+    assert len(_warnings(caplog)) == 1
+
+
+@pytest.mark.parametrize(
+    "unusable",
+    [None, float("nan"), float("inf"), 0, 0.0, -1, -32.31, True, "n/a", "", [], {}],
+    ids=repr,
+)
+async def test_a_figure_that_is_missing_nan_or_not_above_zero_is_none(
+    provider: YFinanceProvider, figures: Figures, unusable: Any
+) -> None:
+    fields: dict[str, Any] = {"quoteType": "EQUITY", "currency": "USD"}
+    if unusable is not None:
+        fields |= {"marketCap": unusable, "trailingPE": unusable}
+    figures.add("ZZZT", **fields)
+    f = await provider.get_fundamentals("ZZZT")
+    # Both None is still an answer: it has its source and its time.
+    assert (f.market_cap, f.market_cap_currency, f.trailing_pe) == (None, None, None)
+    assert (f.as_of, f.source) == (NOW, "yfinance")
+
+
+async def test_each_figure_stands_without_the_other(
+    provider: YFinanceProvider, figures: Figures
+) -> None:
+    figures.add("ZZZA", quoteType="EQUITY", currency="USD", marketCap=20000000000)
+    figures.add("ZZZB", quoteType="EQUITY", currency="USD", trailingPE=9.5)
+    a = await provider.get_fundamentals("ZZZA")
+    b = await provider.get_fundamentals("ZZZB")
+    assert (a.market_cap, a.market_cap_currency, a.trailing_pe) == (
+        Decimal("20000000000"),
+        "USD",
+        None,
+    )
+    assert (b.market_cap, b.market_cap_currency, b.trailing_pe) == (None, None, Decimal("9.5"))
+
+
+async def test_a_symbol_the_source_does_not_know_is_symbol_not_supported(
+    provider: YFinanceProvider, figures: Figures
+) -> None:
+    figures.add("ZZZT", quoteType="EQUITY", currency="USD", marketCap=1000)
+    with pytest.raises(SymbolNotSupported):
+        await provider.get_fundamentals("NOPE")
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"currency": "USD"},
+        {"quoteType": "FUTURE", "currency": "USD"},
+        {"quoteType": "EQUITY"},
+        {"quoteType": "EQUITY", "currency": "QQQ"},
+        {"quoteType": "EQUITY", "currency": "usd"},
+    ],
+    ids=["no kind", "a kind not handled", "no currency", "no such currency", "small letters"],
+)
+async def test_what_describe_refuses_has_no_fundamentals_either(
+    provider: YFinanceProvider, figures: Figures, fields: dict[str, Any]
+) -> None:
+    figures.add("ODD", marketCap=38190000000, trailingPE=32.31, **fields)
+    with pytest.raises(SymbolNotSupported):
+        await provider.describe("ODD")
+    with pytest.raises(SymbolNotSupported):
+        await provider.get_fundamentals("ODD")
+
+
+def test_the_minor_units_whose_market_value_was_checked_are_named() -> None:
+    # What the opt-in live check showed for each, on the day docs/providers.md gives.
+    checked = yahoo_lookup.MARKET_VALUE_IN_MAJOR_UNIT
+    assert checked == {"GBp", "ZAc", "ILA", "KWF"}
+    assert checked <= set(MINOR_UNITS)
+
+
+@pytest.mark.parametrize(
+    ("quoted", "major"), [("GBp", "GBP"), ("ZAc", "ZAR"), ("ILA", "ILS"), ("KWF", "KWD")]
+)
+async def test_a_share_quoted_in_a_checked_minor_unit_has_its_market_value_as_stated(
+    provider: YFinanceProvider, figures: Figures, quoted: str, major: str
+) -> None:
+    # The source states it in the major unit already: it is not divided again.
+    figures.add(
+        "ZZZP.L", quoteType="EQUITY", currency=quoted, marketCap=20000000000, trailingPE=11.5
+    )
+    f = await provider.get_fundamentals("ZZZP.L")
+    assert (f.market_cap, f.market_cap_currency, f.trailing_pe) == (
+        Decimal("20000000000"),
+        major,
+        Decimal("11.5"),
+    )
+
+
+@pytest.mark.parametrize("quoted", sorted(set(MINOR_UNITS) - {"GBp", "ZAc", "ILA", "KWF"}))
+async def test_a_share_quoted_in_a_minor_unit_nobody_checked_has_no_market_value(
+    provider: YFinanceProvider, figures: Figures, quoted: str
+) -> None:
+    # A figure a hundred times out is worse than none. The ratio has no unit and stays.
+    figures.add(
+        "ZZZP.L", quoteType="EQUITY", currency=quoted, marketCap=20000000000, trailingPE=11.5
+    )
+    f = await provider.get_fundamentals("ZZZP.L")
+    assert (f.market_cap, f.market_cap_currency, f.trailing_pe) == (None, None, Decimal("11.5"))
+
+
+async def test_the_fallback_goes_by_the_unit_the_source_quotes_in(
+    provider: YFinanceProvider, yahoo: StubYahoo, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Not by what is stored for the instrument: the provider is told nothing of that.
+    monkeypatch.setattr(yahoo_lookup, "MARKET_VALUE_IN_MAJOR_UNIT", frozenset({"ZAc"}))
+    yahoo.add("ZZZP.L", quoteType="EQUITY", currency="GBp", marketCap=20000000000)
+    yahoo.add("ZZZT.L", quoteType="EQUITY", currency="GBP", marketCap=20000000000)
+    pence = await provider.get_fundamentals("ZZZP.L")
+    pounds = await provider.get_fundamentals("ZZZT.L")
+    assert (pence.market_cap, pence.market_cap_currency) == (None, None)
+    assert (pounds.market_cap, pounds.market_cap_currency) == (Decimal("20000000000"), "GBP")
+
+
+async def test_fundamentals_never_leave_as_floats_or_with_float_noise(
+    provider: YFinanceProvider, figures: Figures
+) -> None:
+    figures.add(
+        "ZZZT",
+        quoteType="EQUITY",
+        currency="USD",
+        marketCap=3.819e10,
+        trailingPE=32.310001373291016,
+    )
+    f = await provider.get_fundamentals("ZZZT")
+    assert f.market_cap is not None and f.trailing_pe is not None
+    assert not isinstance(f.market_cap, float) and not isinstance(f.trailing_pe, float)
+    assert (digits(f.market_cap), digits(f.trailing_pe)) == ("38190000000", "32.31")
+
+
+async def test_a_coin_has_a_market_value_and_no_price_to_earnings(
+    provider: YFinanceProvider, yahoo: StubYahoo
+) -> None:
+    yahoo.add("ZZZ-USD", quoteType="CRYPTOCURRENCY", currency="USD", marketCap=1234567890123)
+    f = await provider.get_fundamentals("ZZZ-USD")
+    assert (f.market_cap, f.market_cap_currency, f.trailing_pe) == (
+        Decimal("1234567890123"),
+        "USD",
+        None,
+    )
+
+
+async def test_fundamentals_find_a_symbol_asked_for_in_small_letters(
+    provider: YFinanceProvider, yahoo: StubYahoo
+) -> None:
+    yahoo.add("ZZZT", quoteType="EQUITY", currency="USD", trailingPE=9.5)
+    assert (await provider.get_fundamentals("zzzt")).trailing_pe == Decimal("9.5")
+
+
+async def test_a_refusal_or_an_outage_for_fundamentals_is_not_met_by_asking_another_way(
+    provider: YFinanceProvider, yahoo: StubYahoo, stub: Stub
+) -> None:
+    yahoo.add("ZZZT", quoteType="EQUITY", currency="USD", trailingPE=9.5)
+    stub.add_info("ZZZT", quoteType="EQUITY", currency="USD", trailingPE=9.5)
+    yahoo.error = YFRateLimitError()
+    with pytest.raises(RateLimited):
+        await provider.get_fundamentals("ZZZT")
+    yahoo.error = ConnectionError("no route to the made-up host")
+    with pytest.raises(ProviderUnavailable):
+        await provider.get_fundamentals("ZZZT")
+    assert yahoo.requests == 2 and stub.info_reads == []
+
+
+async def test_fundamentals_count_towards_the_switch_and_follow_it(
+    provider: YFinanceProvider, yahoo: StubYahoo, stub: Stub
+) -> None:
+    yahoo.add("ZZZT", quoteType="EQUITY", currency="USD", trailingPE=9.5)
+    stub.add_info("ZZZT", quoteType="EQUITY", currency="USD", trailingPE=7.5)
+    yahoo.error = http_error(403)
+    for _ in range(2):
+        with pytest.raises(ProviderUnavailable):
+            await provider.get_fundamentals("ZZZT")
+    assert (await provider.get_fundamentals("ZZZT")).trailing_pe == Decimal("7.5")
+    assert (await provider.get_fundamentals("ZZZT")).trailing_pe == Decimal("7.5")
+    assert yahoo.requests == 3
 
 
 def test_a_fake_provider_made_directly_starts_empty() -> None:

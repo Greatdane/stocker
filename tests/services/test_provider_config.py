@@ -133,6 +133,7 @@ def test_the_default_chains_are_the_plans(
         "history_intraday",
         "splits",
         "dividends",
+        "fundamentals",
     )
     planned = {
         **{capability: ("yfinance",) for capability in yahoo_only},

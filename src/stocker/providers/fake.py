@@ -18,6 +18,7 @@ from stocker.domain.types import (
     Capability,
     Dividend,
     ExtendedSession,
+    Fundamentals,
     FxRate,
     InstrumentKind,
     Interval,
@@ -35,6 +36,7 @@ from stocker.providers.registry import ProviderSpec
 if TYPE_CHECKING:
     from stocker.providers.base import (
         DividendsProvider,
+        FundamentalsProvider,
         FxHistoricalProvider,
         FxLiveProvider,
         HistoryProvider,
@@ -80,6 +82,12 @@ DEMO_DIVIDENDS: tuple[tuple[str, date, Decimal], ...] = (
     ("DEMO.A", date(2025, 9, 15), Decimal("0.50")),
     ("DEMO.B", date(2025, 10, 13), Decimal("0.04")),
 )
+# (symbol, market value, its currency, price to earnings). The second company has no
+# price to earnings, and the coin, which is not listed here, has neither figure.
+DEMO_FUNDAMENTALS: tuple[tuple[str, Decimal, str, Decimal | None], ...] = (
+    ("DEMO.A", Decimal("38190000000"), "EUR", Decimal("32.31")),
+    ("DEMO.B", Decimal("20000000000"), "GBP", None),
+)
 # (base, quote, rate), served both live and for each of the last ``DEMO_RATE_DAYS`` days.
 DEMO_RATES: tuple[tuple[str, str, Decimal], ...] = (
     ("EUR", "GBP", Decimal("0.85")),
@@ -123,6 +131,8 @@ class FakeProvider:
         self._history: dict[tuple[str, Interval], BarSeries] = {}
         self._splits: dict[str, list[Split]] = {}
         self._dividends: dict[str, list[Dividend]] = {}
+        # (market value, its currency, price to earnings) by symbol.
+        self._fundamentals: dict[str, tuple[Decimal | None, str | None, Decimal | None]] = {}
         self._searches: dict[str, list[SearchHit]] = {}
         self._rates: dict[tuple[str, str], tuple[Decimal, date | None, bool]] = {}
         self._historical_rates: dict[tuple[str, str, date], tuple[Decimal, date]] = {}
@@ -224,6 +234,10 @@ class FakeProvider:
                 source=self.id,
             )
             self.set_dividends(symbol, [dividend])
+        for symbol, market_cap, currency, trailing_pe in DEMO_FUNDAMENTALS:
+            self.set_fundamentals(
+                symbol, market_cap=market_cap, currency=currency, trailing_pe=trailing_pe
+            )
         for base, quote, rate in DEMO_RATES:
             self.set_rate(base, quote, rate, rate_date=today)
             for days_ago in range(DEMO_RATE_DAYS + 1):
@@ -252,6 +266,23 @@ class FakeProvider:
     def set_dividends(self, symbol: str, dividends: list[Dividend]) -> None:
         """Make ``get_dividends(symbol)`` return ``dividends``."""
         self._dividends[symbol] = list(dividends)
+
+    def set_fundamentals(
+        self,
+        symbol: str,
+        *,
+        market_cap: Decimal | None,
+        currency: str | None,
+        trailing_pe: Decimal | None,
+    ) -> None:
+        """Make ``get_fundamentals(symbol)`` answer these, dated when it is asked.
+
+        ``market_cap`` is in the major unit of ``currency``, and each is None exactly
+        when the other is. Raises ``ValueError`` otherwise.
+        """
+        if (market_cap is None) != (currency is None):
+            raise ValueError("a market value and its currency come together or not at all")
+        self._fundamentals[symbol] = (market_cap, currency, trailing_pe)
 
     def set_search(self, query: str, hits: list[SearchHit]) -> None:
         """Make a search for ``query``, in any letter case, find ``hits``."""
@@ -303,6 +334,7 @@ class FakeProvider:
             or symbol in self._infos
             or symbol in self._splits
             or symbol in self._dividends
+            or symbol in self._fundamentals
             or any(stored == symbol for stored, _ in self._history)
         )
         if not known:
@@ -366,6 +398,19 @@ class FakeProvider:
         self._called("get_dividends", symbol, since)
         self._check_symbol(symbol)
         return [d for d in self._dividends.get(symbol, []) if since is None or d.ex_date >= since]
+
+    async def get_fundamentals(self, symbol: str) -> Fundamentals:
+        self._called("get_fundamentals", symbol)
+        self._check_symbol(symbol)
+        # A symbol known by anything else, and told no figures, answers with none.
+        market_cap, currency, trailing_pe = self._fundamentals.get(symbol, (None, None, None))
+        return Fundamentals(
+            market_cap=market_cap,
+            market_cap_currency=currency,
+            trailing_pe=trailing_pe,
+            as_of=self._now(),
+            source=self.id,
+        )
 
     async def get_rates(self, base: str, quotes: list[str]) -> list[FxRate]:
         self._called("get_rates", base, *quotes)
@@ -457,6 +502,7 @@ if TYPE_CHECKING:
     _history: HistoryProvider = FakeProvider()
     _splits: SplitsProvider = FakeProvider()
     _dividends: DividendsProvider = FakeProvider()
+    _fundamentals: FundamentalsProvider = FakeProvider()
     _fx_live: FxLiveProvider = FakeProvider()
     _fx_historical: FxHistoricalProvider = FakeProvider()
     _notifier: Notifier = FakeNotifier()

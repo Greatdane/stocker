@@ -2,9 +2,9 @@
 
 from datetime import date
 from decimal import Decimal
-from typing import Literal
+from typing import Literal, Self
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict
+from pydantic import AwareDatetime, BaseModel, ConfigDict, model_validator
 
 from stocker.domain.errors import ProviderError
 
@@ -23,6 +23,7 @@ Capability = Literal[
     "dividends",
     "fx_live",
     "fx_historical",
+    "fundamentals",
 ]
 # How long one bar of price history covers.
 Interval = Literal["1d", "30m", "5m"]
@@ -138,6 +139,30 @@ class Dividend(_Frozen):
     amount: Decimal
     currency: str
     source: str
+
+
+class Fundamentals(_Frozen):
+    """What a source says a company is worth and how its price stands to its earnings.
+
+    An answer with nothing in it is still an answer: the source was asked and had none.
+    """
+
+    # In the major unit of ``market_cap_currency``. None when the source has none.
+    market_cap: Decimal | None
+    # An ISO code in its major unit (GBP, never GBX). None exactly when ``market_cap`` is.
+    market_cap_currency: str | None
+    # The price over the last twelve months' earnings for a share. None when the source
+    # has none, as for a company with a loss.
+    trailing_pe: Decimal | None
+    # When the source answered.
+    as_of: AwareDatetime
+    source: str
+
+    @model_validator(mode="after")
+    def _a_market_value_has_its_currency(self) -> Self:
+        if (self.market_cap is None) != (self.market_cap_currency is None):
+            raise ValueError("a market value and its currency come together or not at all")
+        return self
 
 
 class FxRate(_Frozen):

@@ -1,0 +1,66 @@
+"""An opt-in check of market value and price to earnings against the real Yahoo
+service: ``pytest -m live -k fundamentals``.
+
+It asserts only the shape of an answer and how two figures of one answer stand to
+each other, never a value, and stores nothing. It sends three requests: one for each
+of two symbols, as the provider reads them, and one to read beside them the price and
+the number of shares the source states.
+
+What it settles is the unit of a market value. For a share quoted in pence the
+source could state it in pounds or in pence, and the two are a hundred times apart.
+The price times the number of shares says which, to the order of magnitude.
+"""
+
+from decimal import Decimal
+
+import pytest
+
+from stocker.clock import SystemClock
+from stocker.config import Settings
+from stocker.domain.minor_units import MINOR_UNITS
+from stocker.providers.market.yahoo_numbers import positive_decimal
+from stocker.providers.market.yfinance_provider import YFinanceProvider
+
+# One share quoted in a major unit and one quoted in pence.
+MAJOR_SYMBOL = "AAPL"
+PENCE_SYMBOL = "VOD.L"
+# How far a market value may stand from price times shares and still be in that unit.
+# The source counts the shares of every class and its price may be minutes newer, so
+# the two differ a little; a wrong unit differs a hundredfold.
+CLOSE_ENOUGH = Decimal(3)
+
+
+@pytest.mark.live
+async def test_real_fundamentals_are_in_the_major_unit_also_for_a_share_quoted_in_pence() -> None:
+    clock = SystemClock()
+    provider = YFinanceProvider(clock, batch_size=Settings().quote_batch_size)
+    before = clock.now()
+    answers = {
+        symbol: await provider.get_fundamentals(symbol) for symbol in (MAJOR_SYMBOL, PENCE_SYMBOL)
+    }
+    rows = await provider._batch_rows([MAJOR_SYMBOL, PENCE_SYMBOL])
+
+    for symbol, major in ((MAJOR_SYMBOL, "USD"), (PENCE_SYMBOL, "GBP")):
+        figures = answers[symbol]
+        assert figures.source == "yfinance"
+        assert before <= figures.as_of <= clock.now()
+        assert isinstance(figures.market_cap, Decimal) and figures.market_cap > 0
+        assert figures.market_cap_currency == major
+        # A company with a loss has no price to earnings: None is a good answer.
+        assert figures.trailing_pe is None or (
+            isinstance(figures.trailing_pe, Decimal) and figures.trailing_pe > 0
+        )
+
+        row = rows[symbol]
+        quoted = row["currency"]
+        scale = MINOR_UNITS[quoted][1] if quoted in MINOR_UNITS else 1
+        price = positive_decimal(row.get("regularMarketPrice"))
+        shares = positive_decimal(row.get("sharesOutstanding"))
+        assert price is not None and shares is not None
+        in_major = price / scale * shares
+        # Only how the two stand to each other is shown if this fails, never a figure.
+        ratio = figures.market_cap / in_major
+        assert 1 / CLOSE_ENOUGH < ratio < CLOSE_ENOUGH, f"{symbol}: off by about {ratio:.3g}"
+
+    assert rows[MAJOR_SYMBOL]["currency"] == "USD"
+    assert rows[PENCE_SYMBOL]["currency"] == "GBp"

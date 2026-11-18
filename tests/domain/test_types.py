@@ -13,6 +13,7 @@ from stocker.domain.types import (
     Capability,
     Dividend,
     ExtendedSession,
+    Fundamentals,
     FxRate,
     InstrumentKind,
     Interval,
@@ -198,6 +199,49 @@ def test_the_vocabularies_are_as_the_plan_fixed_them() -> None:
         "dividends",
         "fx_live",
         "fx_historical",
+        "fundamentals",
     )
     assert get_args(Interval) == ("1d", "30m", "5m")
     assert get_args(ExtendedSession) == ("pre", "post")
+
+
+def test_fundamentals_are_frozen_decimal_and_carry_their_source_and_time() -> None:
+    figures = Fundamentals(
+        market_cap=Decimal("38190000000"),
+        market_cap_currency="EUR",
+        trailing_pe=Decimal("32.31"),
+        as_of=AS_OF,
+        source="fake",
+    )
+    assert (figures.market_cap, figures.trailing_pe) == (Decimal("38190000000"), Decimal("32.31"))
+    with pytest.raises(ValidationError):
+        figures.source = "other"  # type: ignore[misc]
+    with pytest.raises(ValidationError):
+        Fundamentals.model_validate(figures.model_dump() | {"as_of": datetime(2026, 1, 2)})
+
+
+def test_fundamentals_with_nothing_in_them_are_still_an_answer() -> None:
+    nothing = Fundamentals(
+        market_cap=None, market_cap_currency=None, trailing_pe=None, as_of=AS_OF, source="fake"
+    )
+    assert (nothing.market_cap, nothing.market_cap_currency, nothing.trailing_pe) == (
+        None,
+        None,
+        None,
+    )
+
+
+@pytest.mark.parametrize(
+    ("market_cap", "currency"), [(Decimal("20000000000"), None), (None, "GBP")]
+)
+def test_a_market_value_and_its_currency_come_together_or_not_at_all(
+    market_cap: Decimal | None, currency: str | None
+) -> None:
+    with pytest.raises(ValidationError):
+        Fundamentals(
+            market_cap=market_cap,
+            market_cap_currency=currency,
+            trailing_pe=None,
+            as_of=AS_OF,
+            source="fake",
+        )

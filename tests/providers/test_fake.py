@@ -9,6 +9,7 @@ from stocker.domain.types import (
     BarSeries,
     Capability,
     Dividend,
+    Fundamentals,
     FxRate,
     Interval,
     QuoteRequest,
@@ -463,6 +464,7 @@ async def test_fake_records_every_kind_of_call_even_one_that_fails() -> None:
         p.get_history("AAA", "1d", start, end),
         p.get_splits("AAA"),
         p.get_dividends("AAA", since=date(2024, 1, 8)),
+        p.get_fundamentals("AAA"),
         p.get_rates("GBP", ["JPY", "USD"]),
         p.get_historical("GBP", "JPY", date(2026, 11, 7)),
     ):
@@ -475,6 +477,7 @@ async def test_fake_records_every_kind_of_call_even_one_that_fails() -> None:
         ("get_history", ("AAA", "1d", start, end)),
         ("get_splits", ("AAA", None)),
         ("get_dividends", ("AAA", date(2024, 1, 8))),
+        ("get_fundamentals", ("AAA",)),
         ("get_rates", ("GBP", "JPY", "USD")),
         ("get_historical", ("GBP", "JPY", date(2026, 11, 7))),
     ]
@@ -510,6 +513,7 @@ def test_method_for_names_the_method_behind_each_capability() -> None:
         "dividends": "get_dividends",
         "fx_live": "get_rates",
         "fx_historical": "get_historical",
+        "fundamentals": "get_fundamentals",
     }
 
 
@@ -548,6 +552,14 @@ async def test_demo_stocks_come_with_everything_a_command_can_ask_for() -> None:
     ]
     assert await p.get_dividends("DEMO-USD") == []
 
+    figures = [await p.get_fundamentals(symbol) for symbol, *_ in DEMO_STOCKS]
+    assert [(f.market_cap, f.market_cap_currency, f.trailing_pe) for f in figures] == [
+        (Decimal("38190000000"), "EUR", Decimal("32.31")),
+        (Decimal("20000000000"), "GBP", None),
+        (None, None, None),
+    ]
+    assert all((f.as_of, f.source) == (NOON, "fake") for f in figures)
+
     rates = await p.get_rates("EUR", ["GBP"]) + await p.get_rates("USD", ["GBP"])
     assert [(r.base, r.quote, r.rate, r.rate_date, r.live) for r in rates] == [
         ("EUR", "GBP", Decimal("0.85"), today, True),
@@ -571,3 +583,54 @@ async def test_demo_stocks_come_with_everything_a_command_can_ask_for() -> None:
         ("DEMO.B", "Made-up Company B", "share", "fake"),
         ("DEMO-USD", "Made-up Coin", "crypto", "fake"),
     ]
+
+
+# --- market value and price to earnings ----------------------------------------------
+
+
+async def test_fake_serves_the_fundamentals_it_was_told_dated_by_its_clock() -> None:
+    p = FakeProvider(FixedClock(NOON))
+    p.set_fundamentals(
+        "AAA", market_cap=Decimal("38190000000"), currency="EUR", trailing_pe=Decimal("32.31")
+    )
+    assert await p.get_fundamentals("AAA") == Fundamentals(
+        market_cap=Decimal("38190000000"),
+        market_cap_currency="EUR",
+        trailing_pe=Decimal("32.31"),
+        as_of=NOON,
+        source="fake",
+    )
+    assert p.calls == [("get_fundamentals", ("AAA",))]
+
+
+async def test_fake_fundamentals_may_have_nothing_in_them() -> None:
+    p = FakeProvider(FixedClock(NOON))
+    p.set_fundamentals("AAA", market_cap=None, currency=None, trailing_pe=None)
+    # A symbol it knows by anything else answers too, with nothing.
+    p.set_quote("BBB", Decimal("10"))
+    for symbol in ("AAA", "BBB"):
+        figures = await p.get_fundamentals(symbol)
+        assert (figures.market_cap, figures.market_cap_currency, figures.trailing_pe) == (
+            None,
+            None,
+            None,
+        )
+        assert (figures.as_of, figures.source) == (NOON, "fake")
+
+
+async def test_fake_fundamentals_of_an_unknown_or_failing_symbol() -> None:
+    p = FakeProvider()
+    with pytest.raises(SymbolNotSupported):
+        await p.get_fundamentals("NOPE")
+    p.set_fundamentals("AAA", market_cap=None, currency=None, trailing_pe=Decimal("9"))
+    p.fail("AAA", RateLimited("AAA"))
+    with pytest.raises(RateLimited):
+        await p.get_fundamentals("AAA")
+
+
+def test_fake_refuses_a_market_value_without_its_currency() -> None:
+    p = FakeProvider()
+    with pytest.raises(ValueError):
+        p.set_fundamentals("AAA", market_cap=Decimal("1"), currency=None, trailing_pe=None)
+    with pytest.raises(ValueError):
+        p.set_fundamentals("AAA", market_cap=None, currency="EUR", trailing_pe=None)

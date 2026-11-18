@@ -110,6 +110,7 @@ def test_yahoo_declares_what_it_can_do_and_how_often_it_may_be_asked() -> None:
             "dividends",
             "fx_live",
             "fx_historical",
+            "fundamentals",
         }
     )
     assert spec.limits == Limits(per_minute=30, burst=10)

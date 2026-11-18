@@ -14,6 +14,10 @@ What a case's provider must be able to answer, for the capabilities it declares:
 - ``history_daily`` / ``history_intraday``: at least one bar for ``symbol`` between
   ``HISTORY_START`` and ``HISTORY_END``, at ``"1d"`` and ``INTRADAY`` respectively.
 - ``splits`` / ``dividends``: at least one of each for ``symbol``.
+- ``fundamentals``: for ``symbol``, a market value of ``MARKET_CAP`` in a major
+  currency and a price to earnings of ``TRAILING_PE``; for ``minor_symbol`` (when
+  given), whose source states ``MINOR_MARKET_CAP``, that many pounds or no market
+  value at all; nothing for ``unknown_symbol``.
 - ``fx_live`` / ``fx_historical``: ``fx_pair``, the historical rate on ``FX_DAY``.
 """
 
@@ -64,6 +68,9 @@ HISTORY_START = datetime(2026, 1, 5, tzinfo=UTC)
 HISTORY_END = datetime(2026, 1, 10, tzinfo=UTC)
 INTRADAY: Interval = "5m"
 FX_DAY = date(2026, 1, 9)
+MARKET_CAP = Decimal("38190000000")
+TRAILING_PE = Decimal("32.31")
+MINOR_MARKET_CAP = Decimal("20000000000")
 SEARCH_LIMIT = 5
 
 
@@ -127,6 +134,8 @@ async def ask(provider: Any, capability: Capability, case: ContractCase) -> obje
         return await provider.get_splits(case.symbol)
     if capability == "dividends":
         return await provider.get_dividends(case.symbol)
+    if capability == "fundamentals":
+        return await provider.get_fundamentals(case.symbol)
     assert case.fx_pair is not None, f"{case.name} declares {capability} but names no fx_pair"
     base, quote = case.fx_pair
     if capability == "fx_live":
@@ -188,6 +197,8 @@ def _build_fake(monkeypatch: pytest.MonkeyPatch) -> Provider:
             )
         ],
     )
+    fake.set_fundamentals("ZZZT", market_cap=MARKET_CAP, currency="USD", trailing_pe=TRAILING_PE)
+    fake.set_fundamentals("ZZZP.L", market_cap=MINOR_MARKET_CAP, currency="GBP", trailing_pe=None)
     fake.set_search(
         "ZZZT",
         [
@@ -249,6 +260,8 @@ def _build_yfinance(monkeypatch: pytest.MonkeyPatch) -> Provider:
         longName="Made-up Company",
         quoteType="EQUITY",
         exchange="NMS",
+        marketCap=int(MARKET_CAP),
+        trailingPE=float(TRAILING_PE),
     )
     yahoo.add(
         "ZZZP.L",
@@ -262,6 +275,7 @@ def _build_yfinance(monkeypatch: pytest.MonkeyPatch) -> Provider:
         longName="Made-up Company",
         quoteType="EQUITY",
         exchange="LSE",
+        marketCap=int(MINOR_MARKET_CAP),
     )
     # What ``Ticker.info`` would say. It is read only when the batched call is broken,
     # which no rule here makes it: a description read from it during a refusal or an
@@ -476,6 +490,7 @@ CASES: list[ContractCase] = [
                 "dividends",
                 "fx_live",
                 "fx_historical",
+                "fundamentals",
             }
         ),
         symbol="ZZZT",
@@ -499,6 +514,7 @@ CASES: list[ContractCase] = [
                 "dividends",
                 "fx_live",
                 "fx_historical",
+                "fundamentals",
             }
         ),
         symbol="ZZZT",

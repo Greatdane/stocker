@@ -12,8 +12,11 @@ from contract import (
     HISTORY_START,
     INTRADAY,
     MAJOR_PRICE,
+    MARKET_CAP,
+    MINOR_MARKET_CAP,
     PRICE,
     SEARCH_LIMIT,
+    TRAILING_PE,
     ContractCase,
     ask,
     floats_in,
@@ -87,7 +90,9 @@ class TestContract:
     async def test_unknown_symbol_does_not_lose_the_batch(
         self, case: ContractCase, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        declared = _need(case, "quote", "describe", "history_daily", "splits", "dividends")
+        declared = _need(
+            case, "quote", "describe", "history_daily", "splits", "dividends", "fundamentals"
+        )
         provider: Any = case.build(monkeypatch)
         if "quote" in declared:
             batch = await provider.get_quotes(
@@ -111,6 +116,9 @@ class TestContract:
         if "dividends" in declared:
             with pytest.raises(SymbolNotSupported):
                 await provider.get_dividends(case.unknown_symbol)
+        if "fundamentals" in declared:
+            with pytest.raises(SymbolNotSupported):
+                await provider.get_fundamentals(case.unknown_symbol)
 
     async def test_no_float_leaves_the_provider(
         self, case: ContractCase, monkeypatch: pytest.MonkeyPatch
@@ -195,6 +203,33 @@ class TestContract:
                 assert isinstance(dividend.ex_date, date)
                 assert dividend.source == provider.id
             assert [d.ex_date for d in dividends] == sorted(d.ex_date for d in dividends)
+
+    async def test_fundamentals_are_decimal_in_a_major_currency_sourced_and_timed(
+        self, case: ContractCase, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _need(case, "fundamentals")
+        provider: Any = case.build(monkeypatch)
+        symbols = [case.symbol] + ([case.minor_symbol] if case.minor_symbol else [])
+        answers = {symbol: await provider.get_fundamentals(symbol) for symbol in symbols}
+        for figures in answers.values():
+            assert figures.source == provider.id
+            assert _is_aware(figures.as_of)
+            assert figures.market_cap is None or is_positive_decimal(figures.market_cap)
+            assert figures.trailing_pe is None or is_positive_decimal(figures.trailing_pe)
+            # A market value and its currency come together or not at all.
+            assert (figures.market_cap is None) == (figures.market_cap_currency is None)
+            if figures.market_cap_currency is not None:
+                assert is_currency_code(figures.market_cap_currency)
+        stated = answers[case.symbol]
+        assert (stated.market_cap, stated.trailing_pe) == (MARKET_CAP, TRAILING_PE)
+        if case.minor_symbol is not None:
+            # In pounds as the source states it, or left out: never a hundredth of it,
+            # and never in pence.
+            minor = answers[case.minor_symbol]
+            assert (minor.market_cap, minor.market_cap_currency) in (
+                (MINOR_MARKET_CAP, "GBP"),
+                (None, None),
+            )
 
     async def test_rates_carry_their_date(
         self, case: ContractCase, monkeypatch: pytest.MonkeyPatch

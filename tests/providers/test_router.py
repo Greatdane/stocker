@@ -24,6 +24,7 @@ from stocker.domain.types import (
     BarSeries,
     Capability,
     Dividend,
+    Fundamentals,
     FxRate,
     InstrumentKind,
     Interval,
@@ -1234,6 +1235,60 @@ async def test_splits_and_dividends_walk_the_chain(
     assert [method for method, _ in a.calls] == ["get_splits"]
     assert b.calls == [("get_splits", ("B1", None)), ("get_dividends", ("B1", date(2025, 1, 1)))]
     assert health.get(A).state == "backing_off"
+
+
+async def test_fundamentals_go_to_the_first_provider_in_the_chain_that_declares_them(
+    router: ProviderRouter, a: FakeProvider, b: FakeProvider, health: HealthBoard
+) -> None:
+    a.set_fundamentals(
+        "A1", market_cap=Decimal("38190000000"), currency="EUR", trailing_pe=Decimal("32.31")
+    )
+    b.set_fundamentals("B1", market_cap=None, currency=None, trailing_pe=Decimal("9"))
+    one = ref(1, a="A1", b="B1")
+
+    assert await router.fundamentals(one) == Fundamentals(
+        market_cap=Decimal("38190000000"),
+        market_cap_currency="EUR",
+        trailing_pe=Decimal("32.31"),
+        as_of=START,
+        source=A,
+    )
+    assert a.calls == [("get_fundamentals", ("A1",))] and b.calls == []
+    assert health.get(A).state == "ok"
+
+    # A refusal hands the question to the next, as it does for a split.
+    a.fail_all(RateLimited("a"))
+    assert (await router.fundamentals(one)).source == B
+    assert b.calls == [("get_fundamentals", ("B1",))]
+
+
+async def test_a_provider_that_does_not_declare_fundamentals_is_never_asked(
+    clock: ManualClock, limiter: RateLimiter, health: HealthBoard, a: FakeProvider, b: FakeProvider
+) -> None:
+    everything_else = ALL - {"fundamentals"}
+    a.set_fundamentals("A1", market_cap=None, currency=None, trailing_pe=Decimal("7"))
+    b.set_fundamentals("B1", market_cap=None, currency=None, trailing_pe=Decimal("9"))
+    registry = Registry([spec(a, everything_else), spec(b)])
+    router = ProviderRouter({A: a, B: b}, registry, chains(A, B), limiter, health, batch_size=BATCH)
+
+    assert (await router.fundamentals(ref(1, a="A1", b="B1"))).trailing_pe == Decimal("9")
+    assert a.calls == []
+
+    # With nobody left that declares them, nobody is asked and nothing is made up.
+    nobody = Registry([spec(a, everything_else), spec(b, everything_else)])
+    router = ProviderRouter({A: a, B: b}, nobody, chains(A, B), limiter, health, batch_size=BATCH)
+    with pytest.raises(ProviderUnavailable):
+        await router.fundamentals(ref(1, a="A1", b="B1"))
+    assert a.calls == [] and len(b.calls) == 1
+
+
+async def test_fundamentals_of_a_ref_nobody_has_a_symbol_for(
+    router: ProviderRouter, a: FakeProvider, b: FakeProvider
+) -> None:
+    for one in (ref(1), ref(2, c="C2")):
+        with pytest.raises(SymbolNotSupported):
+            await router.fundamentals(one)
+    assert a.calls == [] and b.calls == []
 
 
 async def test_a_capability_the_key_turns_out_not_to_have_moves_on_and_blames_nobody(

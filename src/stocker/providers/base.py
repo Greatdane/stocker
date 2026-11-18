@@ -23,6 +23,7 @@ from stocker.domain.types import (
     BarSeries,
     Capability,
     Dividend,
+    Fundamentals,
     FxRate,
     Interval,
     QuoteBatch,
@@ -40,6 +41,7 @@ __all__ = [
     "DeliveryError",
     "DescribeProvider",
     "DividendsProvider",
+    "FundamentalsProvider",
     "FxHistoricalProvider",
     "FxLiveProvider",
     "HistoryProvider",
@@ -118,6 +120,17 @@ class DividendsProvider(Provider, Protocol):
         ...
 
 
+class FundamentalsProvider(Provider, Protocol):
+    async def get_fundamentals(self, symbol: str) -> Fundamentals:
+        """Fetch the market value and the trailing price to earnings of ``symbol``.
+
+        The market value is in the major unit of its currency. A figure the source has
+        none of is None, and an answer with both None is still an answer. Raises
+        ``SymbolNotSupported`` if the symbol is unknown.
+        """
+        ...
+
+
 class FxLiveProvider(Provider, Protocol):
     async def get_rates(self, base: str, quotes: list[str]) -> list[FxRate]:
         """Fetch the current rate from ``base`` to each of ``quotes``.
@@ -181,6 +194,7 @@ METHOD_FOR: dict[Capability, str] = {
     "dividends": "get_dividends",
     "fx_live": "get_rates",
     "fx_historical": "get_historical",
+    "fundamentals": "get_fundamentals",
 }
 
 

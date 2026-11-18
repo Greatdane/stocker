@@ -318,14 +318,22 @@ def test_coingecko_terms_are_on_its_spec() -> None:
     assert spec.credit == Credit(
         "Price data by CoinGecko", "https://www.coingecko.com", "beside_prices"
     )
-    assert not {"history_daily", "history_intraday", "splits", "dividends"} & spec.capabilities
+    unoffered = {"history_daily", "history_intraday", "splits", "dividends", "fundamentals"}
+    assert not unoffered & spec.capabilities
     assert spec.capabilities == {"quote", "describe", "search"}
     assert spec.limits == Limits(per_minute=10, burst=5)
     assert spec.terms_url == "https://www.coingecko.com/en/api_terms"
     assert spec.display_name == "CoinGecko"
     assert spec.redistributable is False
     assert (CoinGeckoProvider.id, CoinGeckoProvider.requires_api_key) == ("coingecko", True)
-    for method in ("get_history", "get_splits", "get_dividends", "get_rates", "get_historical"):
+    for method in (
+        "get_history",
+        "get_splits",
+        "get_dividends",
+        "get_fundamentals",
+        "get_rates",
+        "get_historical",
+    ):
         assert not hasattr(CoinGeckoProvider, method)
 
 

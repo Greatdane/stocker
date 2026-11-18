@@ -2,17 +2,33 @@
 second way is ``Ticker.info``. A search is yfinance's own public ``Search``.
 What a search finds is text Yahoo wrote: it is passed on as plain strings,
 for whatever shows it to escape.
+
+Market value and trailing price to earnings (``get_fundamentals``) are read where a
+description is: one row of the batched call, and ``Ticker.info`` when that call is
+broken. Yahoo's own dividend yield is not taken: its unit has not been stable.
+
+The unit of a market value was checked against the live service on 19 November 2026,
+by setting it beside the price times the number of shares Yahoo states in the same
+row. For a share quoted in a major unit the two agree. For one quoted in a minor
+unit, the market value is in the major unit: a hundredth of that product for pence
+(GBp), South African cents (ZAc) and Israeli agorot (ILA), a thousandth for Kuwaiti
+fils (KWF). So it is taken as stated and never divided. ``Ticker.info`` gave the same
+two figures as the batched row for one share quoted in pence. Not known: whether
+that holds for every listing, and what Yahoo does where a company reports in
+another currency than its shares trade in (the price to earnings is Yahoo's own
+ratio, taken as it states it).
 """
 
 import asyncio
 from collections.abc import Mapping
+from datetime import datetime
 from decimal import Decimal
 from typing import Any
 
 from stocker.domain.errors import ProviderUnavailable, RateLimited, SymbolNotSupported
-from stocker.domain.minor_units import to_major
-from stocker.domain.types import InstrumentKind, SearchHit, SymbolInfo
-from stocker.providers.market.yahoo_numbers import currency_code
+from stocker.domain.minor_units import MINOR_UNITS, to_major
+from stocker.domain.types import Fundamentals, InstrumentKind, SearchHit, SymbolInfo
+from stocker.providers.market.yahoo_numbers import currency_code, stated_amount
 from stocker.providers.market.yahoo_session import (
     _CURRENCY_LENGTH,
     _FX_MARK,
@@ -36,6 +52,12 @@ KINDS: dict[str, InstrumentKind] = {
     "INDEX": "index",
     "CURRENCY": "fx",
 }
+
+
+# The minor units for which a real listing was seen to state its market value in the
+# major unit (the module's first lines say when and how). For a share quoted in any
+# other minor unit no market value is given: it might be a hundred times out.
+MARKET_VALUE_IN_MAJOR_UNIT: frozenset[str] = frozenset({"GBp", "ZAc", "ILA", "KWF"})
 
 
 def _fetch_info(symbol: str) -> Mapping[str, Any]:
@@ -112,14 +134,25 @@ def _base_asset(kind: InstrumentKind, symbol: str, info: Mapping[str, Any]) -> s
     return None
 
 
-def _described(symbol: str, info: Mapping[str, Any], source: str) -> SymbolInfo:
-    """What Yahoo's ``info`` says ``symbol`` is. The batched call and ``Ticker.info``
-    name these fields alike."""
+def _kind_and_quoted_currency(symbol: str, info: Mapping[str, Any]) -> tuple[InstrumentKind, str]:
+    """The kind of thing ``symbol`` is and the unit Yahoo quotes it in, minor or major.
+
+    Raises ``SymbolNotSupported`` if Yahoo does not say, or names a kind or a currency
+    Stocker does not handle. That is also how a symbol Yahoo does not know looks in
+    ``Ticker.info``.
+    """
     quote_type = info.get("quoteType")
     kind = KINDS.get(quote_type) if isinstance(quote_type, str) else None
     quoted_currency = currency_code(info.get("currency"))
     if kind is None or quoted_currency is None:
         raise SymbolNotSupported(symbol)
+    return kind, quoted_currency
+
+
+def _described(symbol: str, info: Mapping[str, Any], source: str) -> SymbolInfo:
+    """What Yahoo's ``info`` says ``symbol`` is. The batched call and ``Ticker.info``
+    name these fields alike."""
+    kind, quoted_currency = _kind_and_quoted_currency(symbol, info)
     currency, _one, scale = to_major(quoted_currency, Decimal(1))
     return SymbolInfo(
         symbol=symbol,
@@ -130,6 +163,32 @@ def _described(symbol: str, info: Mapping[str, Any], source: str) -> SymbolInfo:
         unit_scale=scale,
         exchange_code=_text(info.get("exchange")),
         base_asset=_base_asset(kind, symbol, info),
+        source=source,
+    )
+
+
+def _fundamentals(
+    symbol: str, info: Mapping[str, Any], source: str, answered: datetime
+) -> Fundamentals:
+    """The market value and price to earnings in Yahoo's ``info`` for ``symbol``. The
+    batched call and ``Ticker.info`` name these fields alike.
+
+    A figure that is missing, not a finite number, or not above zero is None. The
+    market value is taken as stated, in the major unit of the currency the symbol is
+    quoted in; it is None too for a symbol quoted in a minor unit that is not in
+    ``MARKET_VALUE_IN_MAJOR_UNIT``. Raises ``SymbolNotSupported`` for a symbol that
+    ``describe`` would refuse.
+    """
+    _kind, quoted_currency = _kind_and_quoted_currency(symbol, info)
+    market_cap = stated_amount(info.get("marketCap"))
+    if quoted_currency in MINOR_UNITS and quoted_currency not in MARKET_VALUE_IN_MAJOR_UNIT:
+        market_cap = None
+    currency, _one, _scale = to_major(quoted_currency, Decimal(1))
+    return Fundamentals(
+        market_cap=market_cap,
+        market_cap_currency=None if market_cap is None else currency,
+        trailing_pe=stated_amount(info.get("trailingPE")),
+        as_of=answered,
         source=source,
     )
 
@@ -173,6 +232,25 @@ class YahooLookup(YahooSession):
         if found is None:
             raise SymbolNotSupported(symbol)
         return _described(symbol, found, self.id)
+
+    async def get_fundamentals(self, symbol: str) -> Fundamentals:
+        """The market value and trailing price to earnings of ``symbol``, for one
+        request to Yahoo: one row of the batched call, as ``describe`` reads it.
+
+        Either figure is None when Yahoo has none, and an answer with both None is
+        still an answer. ``as_of`` is when Yahoo answered. Raises ``SymbolNotSupported``
+        if Yahoo does not know the symbol, or ``describe`` would refuse it.
+        """
+        try:
+            by_symbol = await self._batch_rows([symbol])
+        except _BatchCallChanged as changed:
+            _warn_of_fallback_once(changed)
+            info = await self._slow_info(symbol)
+            return _fundamentals(symbol, info, self.id, self._clock.now())
+        found = _row_for(by_symbol, symbol)
+        if found is None:
+            raise SymbolNotSupported(symbol)
+        return _fundamentals(symbol, found, self.id, self._clock.now())
 
     async def _slow_info(self, symbol: str) -> Mapping[str, Any]:
         """The same description by ``Ticker.info``: the way round the batched call."""

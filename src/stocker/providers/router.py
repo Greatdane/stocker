@@ -29,6 +29,7 @@ from stocker.domain.types import (
     BarSeries,
     Capability,
     Dividend,
+    Fundamentals,
     FxRate,
     InstrumentKind,
     Interval,
@@ -517,6 +518,12 @@ class ProviderRouter:
         """The dividends of ``ref`` from ``since`` on. Raises as ``history`` does."""
         dividends: list[Dividend] = await self._first_for_ref(self._config, "dividends", ref, since)
         return dividends
+
+    async def fundamentals(self, ref: InstrumentRef) -> Fundamentals:
+        """The market value and price to earnings of ``ref``, from the first provider in
+        its chain that declares them and answers. Raises as ``history`` does."""
+        fundamentals: Fundamentals = await self._first_for_ref(self._config, "fundamentals", ref)
+        return fundamentals
 
     async def fx_live(
         self,
