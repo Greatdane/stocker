@@ -274,7 +274,11 @@ class FxRateRow(Base):
 
 
 class QuoteCache(Base):
-    """The latest quote of an instrument, kept so a restart need not ask again."""
+    """The latest quote fetched for each stored instrument.
+
+    Written by the quote service for the pages that the next plans add. Nothing reads
+    it back yet: it is not read at start-up, and a restart asks the providers again.
+    """
 
     __tablename__ = "quotes_cache"
 

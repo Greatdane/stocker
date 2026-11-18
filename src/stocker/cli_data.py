@@ -6,8 +6,10 @@ wrong goes to standard error as one sentence, which names what was asked for and
 why by the class of the failure. A provider's own words are never repeated: they may
 hold a key.
 
-These commands store no market data. A quote of a stored instrument lands in the quote
-cache as it would for a page; history, splits and dividends go straight to the router.
+What these commands store: ``quote`` writes the quote of each stored instrument to the
+quote cache, as a page would, and ``fx`` goes through the exchange-rate service, which
+stores the live rate it fetched and a past day's rate once that day is final. History,
+splits, dividends and search go straight to the router and store nothing.
 """
 
 import argparse

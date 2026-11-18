@@ -11,8 +11,14 @@ For how often stocker asks them, and how to change that, see
 
 A provider is **one Python module** under `src/stocker/providers/` that
 holds a class and a value named `SPEC`, plus **one line** naming that module
-in `PROVIDER_MODULES` (in `src/stocker/providers/registry.py`). Nothing else
-in `src/stocker` names a provider. A test keeps it that way.
+in `PROVIDER_MODULES` (in `src/stocker/providers/registry.py`). Adding a
+provider needs nothing else. Outside `src/stocker/providers/`, a provider's
+id appears in only two places, both by design: the default of the
+`STOCKER_PROVIDER` setting in `src/stocker/config.py`, which is `yfinance`,
+and the default chains in `src/stocker/services/provider_config.py`. A new
+provider is put in neither: the user adds it to a chain. A test keeps it
+that way. (The alerts page still says "Yahoo symbol" in its wording. That
+is text for the reader, not an id.)
 
 ### What it can do
 
@@ -323,7 +329,14 @@ uv run pytest -q && uv run ruff check . && uv run ruff format --check . && uv ru
     `storage="cache_24h"`. stocker then deletes its prices after 24 hours
     and never writes them to price history;
   - a source whose terms ask for a credit declares `credit`. stocker then
-    shows it wherever that source's figures are shown;
+    shows it in these places, and today in no others: on the command line,
+    under the figures that source gave and in the `stocker providers`
+    list while the source is in use; and, for a credit declared
+    `"beside_prices"`, in every alert notification and in-app notification
+    whose price came from that source, and beside the alerts page's
+    question about a price that has already reached the target. The
+    dashboard and stock pages do not exist yet. Whoever builds them has to
+    show the credit there too;
   - a source whose terms forbid passing data on declares
     `redistributable=False`.
 - **Conservative limits.** stocker is one home user's program. Set `limits`
@@ -412,9 +425,15 @@ uv run pytest -q && uv run ruff check . && uv run ruff format --check . && uv ru
 - **The 24-hour rule.** Its terms allow its data to be kept for a day at
   most. stocker deletes its prices once they are 24 hours old and never
   writes them to price history. It has no history, splits or dividends.
-- It is asked for prices at most once every five minutes. One request
-  prices every coin.
-- "Price data by CoinGecko" is shown beside every price it gave.
+- A price it gave is not fetched again for five minutes, by one running
+  stocker and for each stored coin. One request prices every coin that is
+  due. See [polling.md](polling.md) for what that means for the monthly
+  allowance.
+- "Price data by CoinGecko", with the address of its site, is shown with
+  every price it gave, wherever stocker shows a price today: on the command
+  line, in alert notifications and the in-app list, and beside the alerts
+  page's question about a price that has already reached the target. The
+  dashboard and stock pages do not exist yet.
 - **The explicit link step.** A CoinGecko symbol is a coin's id and a
   currency, such as `bitcoin:usd`. Two coins can share a ticker, so stocker
   never works a coin out from a ticker. You attach it to a stored

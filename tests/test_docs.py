@@ -7,6 +7,8 @@ import tokenize
 from pathlib import Path
 
 from stocker.config import Settings
+from stocker.domain.exchanges import load_exchange_table
+from stocker.providers.market import finnhub_provider
 from stocker.providers.registry import ProviderSpec, load_registry
 
 ROOT = Path(__file__).parent.parent
@@ -196,3 +198,47 @@ def test_adding_a_provider_touches_nothing_but_the_module_list() -> None:
     assert scanned
     # The one exception is real, or it should not be one.
     assert "frankfurter" in MAY_NAME_PROVIDERS.read_text()
+
+
+# The id every default starts from. The guide says where it may appear.
+FIRST_PROVIDER = "yfinance"
+DEFAULT_PROVIDER_SETTING = SOURCE / "config.py"
+
+
+def test_the_first_provider_is_named_only_where_the_guide_says() -> None:
+    naming = {
+        path
+        for path in SOURCE.rglob("*.py")
+        if SOURCE / "providers" not in path.parents and FIRST_PROVIDER in path.read_text()
+    }
+    assert naming == {DEFAULT_PROVIDER_SETTING, MAY_NAME_PROVIDERS}
+    assert Settings.model_fields["provider"].default == FIRST_PROVIDER
+    guide = GUIDE.read_text()
+    for path in sorted(naming):
+        assert f"`{path.relative_to(ROOT)}`" in guide, path.name
+
+
+def test_readme_links_a_listing_finnhub_serves() -> None:
+    example = re.search(
+        r"`stocker instruments link ([A-Z]+):(\S+) ([a-z0-9_]+) (\S+)`", README.read_text()
+    )
+    assert example
+    mic, ticker, provider_id, symbol = example.groups()
+    assert provider_id == finnhub_provider.SPEC.id
+    exchanges = load_exchange_table()
+    exchange = exchanges.get(mic)
+    # Finnhub lists one market's symbols, and a symbol it does not list is not linked.
+    assert exchange is not None and exchange.country == finnhub_provider.MARKET
+    assert exchanges.to_symbol(provider_id, mic, ticker) == symbol
+
+
+def test_polling_doc_states_what_five_minutes_comes_to_in_a_month() -> None:
+    text = POLLING.read_text()
+    (spec,) = (spec for spec in load_registry().all() if spec.quote_cache_seconds is not None)
+    assert spec.quote_cache_seconds == 5 * 60
+    a_day = 24 * 3600 // spec.quote_cache_seconds
+    assert f"{a_day} requests a day" in text
+    assert f"{30 * a_day:,} in a 30-day month" in text
+    # The memory is one process's, and only a stored instrument's.
+    assert "new process with no memory" in text
+    assert "A coin that is not stored yet is never remembered." in text

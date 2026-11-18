@@ -107,8 +107,26 @@ change is saved in the database, not in an environment variable.
 
 Two things are fixed and cannot be changed here. A price more than an hour
 old never fires an alert, so an alert on a closed market waits for the open.
-CoinGecko is asked for prices at most once every five minutes, whatever
-`STOCKER_QUOTE_CACHE_SECONDS` says.
+A CoinGecko price that stocker has fetched is not fetched again for five
+minutes, whatever `STOCKER_QUOTE_CACHE_SECONDS` says.
+
+That five-minute memory is narrower than it sounds. It lives in one running
+stocker, and it is kept for each stored coin separately:
+
+- Every `stocker quote` on the command line is a new process with no memory,
+  so it asks CoinGecko again each time it is run.
+- A coin that is not stored yet is never remembered. Each time the alerts
+  page checks the price of one, it asks again.
+- Coins whose prices were first fetched at different moments come due at
+  different moments, and are then asked for in separate requests.
+
+What this means for the monthly allowance of your Demo key: one server
+whose coins are all fetched together sends 288 requests a day, which is
+8,640 in a 30-day month. Every command-line run, every price check of a
+coin that is not stored, and every coin that is out of step with the others
+comes on top of that, and a request that fails counts too. If you script
+`stocker quote` for a CoinGecko coin, count those runs yourself: nothing in
+stocker counts requests by the month.
 
 ## What to do for each result
 

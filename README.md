@@ -199,7 +199,7 @@ exactly as one provider writes it goes under that provider's name in capitals:
 | `stocker providers limits ID [--per-minute N] [--burst N]` | Show or set how often a provider may be asked | `stocker providers limits yfinance --per-minute 20` |
 | `stocker providers test ID [SYMBOL]` | Try a provider and say what works | `stocker providers test yfinance VOD.L` |
 | `stocker instruments repair [--all]` | Work out the exchange and ticker of stored instruments that lack them | `stocker instruments repair` |
-| `stocker instruments link CANONICAL PROVIDER SYMBOL` | Tell stocker what a provider calls a stored instrument | `stocker instruments link XLON:VOD finnhub VOD.L` |
+| `stocker instruments link CANONICAL PROVIDER SYMBOL` | Tell stocker what a provider calls a stored instrument | `stocker instruments link XNAS:AAPL finnhub AAPL` |
 | `stocker exchanges` | The exchanges stocker knows | `stocker exchanges` |
 
 An API key is never given as an argument, where the shell's history and other
