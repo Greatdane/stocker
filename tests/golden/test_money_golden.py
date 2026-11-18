@@ -55,7 +55,6 @@ from stocker.domain.lots import (
 from stocker.domain.types import Split
 
 # Each group fails until the task that writes its functions, and must pass after it.
-GAINS = pytest.mark.xfail(strict=True, raises=NotImplementedError, reason="Plan 3 Task 3")
 DIVIDENDS = pytest.mark.xfail(strict=True, raises=NotImplementedError, reason="Plan 3 Task 4")
 
 D = Decimal
@@ -428,7 +427,6 @@ def test_trades_given_in_any_order_give_the_same_position(method: CostMethod) ->
 # Group B: gains in a display currency.
 
 
-@GAINS
 def test_b1_in_the_currency_paid_the_cost_is_what_was_paid() -> None:
     gain = b1()
     assert gain == Gain("GBP", value=D("1080"), cost=D("860"), cost_at_live=D("900"))
@@ -436,7 +434,6 @@ def test_b1_in_the_currency_paid_the_cost_is_what_was_paid() -> None:
     assert gain.estimated is False
 
 
-@GAINS
 def test_b1_matches_the_designs_formulas_as_written() -> None:
     gain = b1()
     assert gain.price == (D("60") - D("50")) * 20 * D("0.90")
@@ -446,7 +443,6 @@ def test_b1_matches_the_designs_formulas_as_written() -> None:
     assert percent.quantize(D("0.0001")) == D("0.2558")
 
 
-@GAINS
 def test_your_real_rate_is_what_the_trade_itself_implies() -> None:
     assert (real_rate(B1), real_rate(B4), real_rate(B4B)) == (D("0.86"), D("0.8"), D("0.8"))
     # Fees in the quote currency are paid for at the same rate as the shares.
@@ -456,7 +452,6 @@ def test_your_real_rate_is_what_the_trade_itself_implies() -> None:
     assert real_rate(buy(1, date(2024, 1, 10), "20", "50", q="EUR")) is None
 
 
-@GAINS
 def test_b2_in_the_quote_currency_nothing_comes_from_exchange_rates() -> None:
     gain = gain_of(B2_EUR, NO_RATES)
     assert gain == Gain("EUR", value=D("1200"), cost=D("1000"), cost_at_live=D("1000"))
@@ -464,7 +459,6 @@ def test_b2_in_the_quote_currency_nothing_comes_from_exchange_rates() -> None:
     assert gain.estimated is False
 
 
-@GAINS
 def test_b3_in_any_other_currency_the_cost_is_estimated_at_the_trade_dates_rate() -> None:
     gain = b3()
     assert gain == Gain(
@@ -473,7 +467,6 @@ def test_b3_in_any_other_currency_the_cost_is_estimated_at_the_trade_dates_rate(
     assert (gain.total, gain.price, gain.fx) == (D("400"), D("250"), D("150"))
 
 
-@GAINS
 def test_b4_fees_in_the_paid_currency_join_the_cost_at_the_trades_own_rate() -> None:
     assert amount_in_quote(B4, "USD", NO_RATES) == Amount(D("1006.25"), "USD")
 
@@ -494,20 +487,17 @@ def test_b4_fees_in_the_paid_currency_join_the_cost_at_the_trades_own_rate() -> 
     )
 
 
-@GAINS
 def test_b4b_fees_use_the_rate_the_user_typed() -> None:
     assert amount_in_quote(B4B, "USD", NO_RATES) == Amount(D("1006.25"), "USD")
     assert amount_in(B4B, "USD", "GBP", NO_RATES) == Amount(D("805"), "GBP")
 
 
-@GAINS
 def test_b4c_fees_use_the_trade_dates_rate_when_nothing_else_says() -> None:
     rates = B4C_GBP.rates()
     assert amount_in_quote(B4C, "USD", rates) == Amount(D("1006.25"), "USD", estimated=True)
     assert amount_in(B4C, "USD", "GBP", rates) == Amount(D("794.9375"), "GBP", estimated=True)
 
 
-@GAINS
 def test_b5_three_currencies() -> None:
     in_dollars = b5("USD")
     assert in_dollars == Gain(
@@ -528,7 +518,6 @@ def test_b5_three_currencies() -> None:
     assert (in_yen.total, in_yen.price, in_yen.fx) == (D("49500"), D("49500"), D("0"))
 
 
-@GAINS
 def test_b6_shares_sold_first_in_first_out() -> None:
     position = position_of(B6_FIFO)
     first, second = position.disposals
@@ -544,7 +533,6 @@ def test_b6_shares_sold_first_in_first_out() -> None:
     assert open_gain(position.open, "USD", "USD", D("50"), NO_RATES).total == D("150")
 
 
-@GAINS
 def test_b6_shares_sold_at_average_cost() -> None:
     position = position_of(B6_AVERAGE)
     first, second = position.disposals
@@ -560,7 +548,6 @@ def test_b6_shares_sold_at_average_cost() -> None:
     assert open_gain(position.open, "USD", "USD", D("50"), NO_RATES).total == D("175")
 
 
-@GAINS
 def test_b7_shares_sold_across_currencies() -> None:
     in_pounds = realised_of(B7_GBP)
     assert in_pounds == Realised("GBP", proceeds=D("500"), cost=D("320"))
@@ -575,7 +562,6 @@ def test_b7_shares_sold_across_currencies() -> None:
     assert in_euros.gain == D("210")
 
 
-@GAINS
 def test_b8_a_split_changes_the_share_count_and_not_the_cost() -> None:
     position = position_of(B8_HELD)
     assert position.quantity == D("300")
@@ -593,7 +579,6 @@ def test_b8_a_split_changes_the_share_count_and_not_the_cost() -> None:
     assert cost_in_quote(part_sold.open, "USD", NO_RATES) == Amount(D("3000"), "USD")
 
 
-@GAINS
 def test_b9_eighteen_places_and_a_received_at_zero() -> None:
     # Forty digits, more than the default context holds: kept whole all the same.
     assert amount_in_quote(A9[1], "USD", NO_RATES).value == D(
@@ -631,7 +616,6 @@ def test_b9_eighteen_places_and_a_received_at_zero() -> None:
     assert ("USD", "EUR", date(2024, 5, 1)) not in rates.asked
 
 
-@GAINS
 def test_b10_a_cost_of_zero_has_no_exchange_rate_gain_and_asks_for_no_rate() -> None:
     rates = FixedRates(live={("USD", "GBP"): "0.8"})
     position = position_of(B10_GBP)
@@ -643,7 +627,6 @@ def test_b10_a_cost_of_zero_has_no_exchange_rate_gain_and_asks_for_no_rate() -> 
     assert rates.asked == [("USD", "GBP", None)]
 
 
-@GAINS
 def test_b11_rounded_parts_sum_to_the_rounded_total() -> None:
     # Half to even gives 10.00 and 5.00, a cent short: the largest part takes it.
     assert display_parts(D("15.01"), [D("10.005"), D("5.005")], 2) == (
@@ -652,7 +635,6 @@ def test_b11_rounded_parts_sum_to_the_rounded_total() -> None:
     )
 
 
-@GAINS
 @pytest.mark.parametrize("case", ALL_OPEN_CASES)
 def test_price_gain_plus_exchange_rate_gain_is_the_total_exactly(case: Case) -> None:
     gain = gain_of(case)
@@ -660,7 +642,6 @@ def test_price_gain_plus_exchange_rate_gain_is_the_total_exactly(case: Case) -> 
         assert gain.price + gain.fx == gain.total
 
 
-@GAINS
 def test_the_split_is_exact_for_awkward_numbers() -> None:
     # Average cost, lots sold in thirds, a seven-figure rate: nothing here divides evenly.
     trades = [
@@ -682,7 +663,6 @@ def test_the_split_is_exact_for_awkward_numbers() -> None:
     assert gain.value > 0
 
 
-@GAINS
 def test_figures_do_not_depend_on_the_callers_decimal_context() -> None:
     with localcontext() as ours:
         ours.prec = 5
@@ -690,7 +670,6 @@ def test_figures_do_not_depend_on_the_callers_decimal_context() -> None:
         assert gain_of(B9_USD).total == D("2000.000000000000000999")
 
 
-@GAINS
 def test_a_missing_rate_raises_and_names_the_pair() -> None:
     with pytest.raises(NoRate) as missing:
         b3(rates=FixedRates(live={("EUR", "USD"): "1.25"}))
@@ -705,7 +684,6 @@ def test_a_missing_rate_raises_and_names_the_pair() -> None:
     assert (missing.value.base, missing.value.quote, missing.value.on) == ("EUR", "USD", None)
 
 
-@GAINS
 def test_a_rate_for_a_day_not_yet_final_marks_the_figure_provisional() -> None:
     final = b3()
     assert final.provisional is False
@@ -713,7 +691,6 @@ def test_a_rate_for_a_day_not_yet_final_marks_the_figure_provisional() -> None:
     assert provisional == replace(final, provisional=True)
 
 
-@GAINS
 @pytest.mark.parametrize("case", ALL_CASES_WITH_TRADES)
 def test_rates_needed_names_exactly_the_rates_a_calculation_asks_for(case: Case) -> None:
     position = position_of(case)
