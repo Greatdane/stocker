@@ -11,8 +11,9 @@ The code lives at <https://github.com/Greatdane/stocker>.
 
 ## Status
 
-Early: price alerts only. Portfolios, charts, watchlists and the rest are
-planned and not built yet.
+Early: price alerts, and a data layer you can query from the command line
+(prices, price history, splits, dividends and exchange rates). Portfolios,
+charts, watchlists and the rest are planned and not built yet.
 
 ## Run it
 
@@ -213,9 +214,35 @@ sometimes come back empty. Try again, or another spelling.
 Where a source's terms ask for a credit, it is printed under the figures that
 source gave. A running stocker reads a changed setting when it next starts.
 
-## Where the prices come from
+## Data sources
 
 Prices come from Yahoo Finance through the unofficial yfinance library. They are for your personal use, may be delayed or wrong, and you are responsible for how you use them. stocker ships no market data.
+
+Everything stocker shows is fetched by your own copy, from your own machine,
+and every figure is labelled with the source it came from. Yahoo is also
+where price history, splits, dividends and current exchange rates come from.
+stocker asks it seldom, and stays away for a while when it refuses.
+
+Exchange rates for past dates come from Frankfurter. The Currency API by fawazahmed0 (CC0) is the backup. Neither needs a key or asks for a credit. If neither has a rate, Yahoo is asked last.
+
+ExchangeRate-API's open endpoint is an optional backup, off by default. When it is on, stocker shows the credit 'Rates By Exchange Rate API' and never passes its rates on. The credit links to <https://www.exchangerate-api.com>. Its terms require both.
+
+CoinGecko is an optional source for crypto prices that needs your own free key. When it is on, stocker shows 'Price data by CoinGecko' beside those prices, keeps them for at most 24 hours and never stores them as price history. The credit links to <https://www.coingecko.com>. Its terms require the credit and the 24-hour limit.
+
+Finnhub is an optional source that needs your own key. stocker offers only what your key can do. It covers shares listed in the United States. Its terms allow personal use only and forbid passing its data on.
+
+CoinGecko and Finnhub are built from their published documentation. This
+project had no key for either, so neither has been tried against the real
+service yet.
+
+The three optional sources are never asked for anything unless you switch
+them on or give them a key. You are responsible for keeping to the terms of
+each source you use.
+
+- [docs/providers.md](docs/providers.md): every source, its limits and
+  terms, the exchanges stocker knows, and how to add a source.
+- [docs/polling.md](docs/polling.md): how often stocker asks, and how to
+  change it.
 
 stocker is not financial or tax advice and never places trades.
 

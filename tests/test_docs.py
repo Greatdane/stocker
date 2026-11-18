@@ -1,16 +1,19 @@
 """The documents under ``docs/`` say what the code does, and go on saying it."""
 
+import dataclasses
 import io
 import re
 import tokenize
 from pathlib import Path
 
 from stocker.config import Settings
-from stocker.providers.registry import load_registry
+from stocker.providers.registry import ProviderSpec, load_registry
 
 ROOT = Path(__file__).parent.parent
 SOURCE = ROOT / "src" / "stocker"
 POLLING = ROOT / "docs" / "polling.md"
+GUIDE = ROOT / "docs" / "providers.md"
+README = ROOT / "README.md"
 
 # Every setting a result of the reliability test, or what the log shows afterwards, can
 # be a reason to change. The rest of ``Settings`` says where stocker runs, not how often
@@ -97,3 +100,99 @@ def test_no_number_the_soak_could_change_is_hard_coded() -> None:
             if token.type == tokenize.NUMBER
         }
         assert not numbers & SOAK_NUMBERS, name
+
+
+# The ids of the providers a contributor could add after Yahoo. None of them may be named
+# in code outside the providers package, bar the one file that holds the default chains.
+ADDED_PROVIDERS = ("finnhub", "coingecko", "frankfurter", "fawazahmed0", "open_er_api")
+MAY_NAME_PROVIDERS = SOURCE / "services" / "provider_config.py"
+
+
+def test_provider_guide_covers_every_shipped_provider_and_spec_field() -> None:
+    text = GUIDE.read_text()
+    for spec in load_registry().all():
+        assert f"`{spec.id}`" in text, spec.id
+        assert spec.terms_url in text, spec.id
+        if spec.credit is not None:
+            assert spec.credit.text in text, spec.id
+    for field in dataclasses.fields(ProviderSpec):
+        assert f"`{field.name}`" in text, field.name
+    for name in (
+        "PROVIDER_MODULES",
+        "ContractCase",
+        "exchanges.toml",
+        "Kraken",
+        "Coinbase",
+        "Binance",
+        "CoinCap",
+        "CryptoCompare",
+    ):
+        assert name in text, name
+
+
+def test_provider_guide_states_each_providers_limits_as_its_spec_has_them() -> None:
+    text = GUIDE.read_text()
+    for spec in load_registry().all():
+        row = re.search(rf"^\| `{spec.id}` \|.*$", text, flags=re.MULTILINE)
+        assert row, spec.id
+        limits = f"{spec.limits.per_minute} a minute, bursts of {spec.limits.burst}"
+        assert limits in row[0], spec.id
+
+
+def test_readme_states_each_sources_terms() -> None:
+    readme = README.read_text()
+    for sentence in (
+        "stocker ships no market data.",
+        "Rates By Exchange Rate API",
+        "Price data by CoinGecko",
+        "at most 24 hours",
+        "fawazahmed0 (CC0)",
+        "offers only what your key can do",
+        "(docs/providers.md)",
+        "(docs/polling.md)",
+    ):
+        assert sentence in readme, sentence
+
+
+# What the README calls each provider in its notices.
+SOURCE_NAMES = {
+    "yfinance": "Yahoo Finance",
+    "frankfurter": "Frankfurter",
+    "fawazahmed0": "Currency API by fawazahmed0",
+    "open_er_api": "ExchangeRate-API",
+    "finnhub": "Finnhub",
+    "coingecko": "CoinGecko",
+}
+
+
+def test_readme_names_every_source_that_can_supply_a_figure() -> None:
+    readme = README.read_text()
+    section = readme.split("## Data sources", 1)[1].split("\n## ", 1)[0]
+    for provider_id, name in SOURCE_NAMES.items():
+        assert name in section, provider_id
+    # A provider added later has to be given a name here, and so a notice there.
+    assert set(SOURCE_NAMES) == {spec.id for spec in load_registry().all()}
+
+
+def test_every_credit_in_the_registry_is_in_the_readme() -> None:
+    readme = README.read_text()
+    credits = [spec.credit for spec in load_registry().all() if spec.credit is not None]
+    assert credits
+    for credit in credits:
+        assert credit.text in readme
+        assert credit.url in readme
+
+
+def test_adding_a_provider_touches_nothing_but_the_module_list() -> None:
+    # Python files only: the exchange table is data, and holds each provider's symbols.
+    scanned = 0
+    for path in sorted(SOURCE.rglob("*.py")):
+        if SOURCE / "providers" in path.parents or path == MAY_NAME_PROVIDERS:
+            continue
+        scanned += 1
+        text = path.read_text().lower()
+        for provider_id in ADDED_PROVIDERS:
+            assert provider_id not in text, f"{path.relative_to(ROOT)} names {provider_id}"
+    assert scanned
+    # The one exception is real, or it should not be one.
+    assert "frankfurter" in MAY_NAME_PROVIDERS.read_text()
