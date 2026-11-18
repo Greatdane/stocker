@@ -56,7 +56,7 @@ from stocker.i18n import (
 )
 from stocker.providers.router import InstrumentRef
 from stocker.services.corporate_actions import applying_splits, exchange_day
-from stocker.services.history import DAILY_START, NotStorable
+from stocker.services.history import DAILY_START, NotStorable, as_counted_today
 from stocker.services.holdings import Holding
 from stocker.services.instruments import instrument_refs
 from stocker.services.portfolios import PortfolioError
@@ -208,7 +208,7 @@ async def chart_data(
         through = await asyncio.to_thread(data.history.adjusted_through, instrument.id, interval)
         # The splits that apply and are not worked into these bars yet.
         behind = Fraction(1) if through is None else split_factor(asked.splits, through)
-        bars = [_as_counted_today(bar, behind) for bar in bars]
+        bars = [as_counted_today(bar, behind) for bar in bars]
     if not bars:
         return ChartData(
             range=range_,
@@ -597,24 +597,6 @@ def _shaped(bars: list[Bar], range_: Range, zone: str) -> list[Bar]:
     if range_ in _THINNED:
         return thin(bars, _THINNED[range_])
     return bars
-
-
-def _as_counted_today(bar: Bar, behind: Fraction) -> Bar:
-    """``bar`` as it would be stored once the splits it is ``behind`` by are worked in.
-
-    Each price is divided by them and the volume multiplied, to the nearest share.
-    """
-    if behind == 1:
-        return bar
-    with maths():
-        return Bar(
-            ts=bar.ts,
-            open=from_fraction(Fraction(bar.open) / behind),
-            high=from_fraction(Fraction(bar.high) / behind),
-            low=from_fraction(Fraction(bar.low) / behind),
-            close=from_fraction(Fraction(bar.close) / behind),
-            volume=None if bar.volume is None else round(Fraction(bar.volume) * behind),
-        )
 
 
 def _week(day: date) -> tuple[int, int]:

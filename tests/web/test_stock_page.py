@@ -4,6 +4,7 @@ Every opening time here is a fact about the exchange it names, checked against t
 calendar library on 2026-11-19. Times are in UTC. Every symbol is made up.
 """
 
+import asyncio
 import json
 import re
 import threading
@@ -21,11 +22,11 @@ from httpx import AsyncClient
 from sqlalchemy.orm import Session, sessionmaker
 
 from stocker.datalayer import DataLayer
-from stocker.db.models import Alert, Instrument, Transaction
+from stocker.db.models import Alert, CorporateAction, Instrument, Transaction
 from stocker.domain.errors import ProviderUnavailable
 from stocker.domain.exchanges import load_exchange_table
 from stocker.domain.gains import Rate
-from stocker.domain.types import Bar, BarSeries, Quote
+from stocker.domain.types import Bar, BarSeries, Fundamentals, Quote
 from stocker.providers.fake import FakeProvider
 from stocker.providers.registry import Credit
 from stocker.services import portfolios, user_settings
@@ -1072,3 +1073,337 @@ async def test_the_position_is_read_off_the_event_loop(
     monkeypatch.setattr(stock_view, "trade_rows", watched)
     assert (await client.get(f"/stocks/{ids.zzze}")).status_code == 200
     assert seen == [False]
+
+
+# --- the key figures -----------------------------------------------------------------------
+
+
+def figures_of(html: str) -> dict[str, str]:
+    """The rows of the key figures in a page or a part of one: each name and its value."""
+    block = html[html.index('id="key-figures"') :]
+    block = block[: block.index("</section>")]
+    return {
+        unescape(label): unescape(value)
+        for label, value in re.findall(r"<dt>([^<]*)</dt>\s*<dd>([^<]*)</dd>", block)
+    }
+
+
+def key_block(html: str) -> str:
+    start = html.index('<section id="key-figures"')
+    return html[start : html.index("</section>", start)]
+
+
+def count(provider: FakeProvider, method: str) -> int:
+    return sum(1 for name, _ in provider.calls if name == method)
+
+
+def days_bars(provider: FakeProvider, symbol: str, currency: str) -> None:
+    """A year's low and high, and today's bar with an open, a range and a volume."""
+    provider.set_history(
+        symbol,
+        BarSeries(
+            symbol=symbol,
+            interval="1d",
+            currency=currency,
+            bars=(
+                Bar(
+                    ts=datetime(2025, 6, 10, tzinfo=UTC),
+                    open=D("41"),
+                    high=D("75.125"),
+                    low=D("40"),
+                    close=D("70"),
+                    volume=900,
+                ),
+                Bar(
+                    ts=datetime(2026, 1, 2, tzinfo=UTC),
+                    open=D("59.5"),
+                    high=D("61"),
+                    low=D("59"),
+                    close=D("60"),
+                    volume=1_240_000,
+                ),
+            ),
+            adjusted_through=NOW.date(),
+            source="fake",
+        ),
+    )
+
+
+@time_machine.travel(NOW, tick=False)
+async def test_the_key_figures_are_on_the_page_each_with_its_value(
+    client: AsyncClient,
+    app: Any,
+    db: sessionmaker[Session],
+    fake_provider: FakeProvider,
+) -> None:
+    ids = golden(db, fake_provider)
+    days_bars(fake_provider, "ZZZE", "EUR")
+    fake_provider.set_fundamentals(
+        "ZZZE", market_cap=D("38190000000"), currency="EUR", trailing_pe=D("32.31")
+    )
+    with db.begin() as session:
+        session.add(
+            CorporateAction(
+                instrument_id=ids.zzze,
+                type="dividend",
+                ex_date=date(2025, 9, 15),
+                amount=D("1.20"),
+                currency="EUR",
+                source="fake",
+                status="applied",
+                detected_at=NOW,
+            )
+        )
+
+    first = await client.get(f"/stocks/{ids.zzze}")
+    # The golden price is 60 with a previous close of 59.40; the dividend is 2% of it.
+    assert figures_of(first.text) == {
+        "Open": "€59.50",
+        "Previous close": "€59.40",
+        "Today's range": "€59.00 to €61.00",
+        "52-week range": "€40.00 to €75.125",
+        "Volume": "1.24M",
+        "Dividend yield": "2%",
+    }
+    assert "worked out from the dividends stored here" in words(key_block(first.text))
+    # The chart fetched the daily bars; the figures read them and asked nobody again.
+    assert count(fake_provider, "get_history") == 1
+
+    await app.state.data.fundamentals.settle()
+    again = figures_of((await client.get(f"/stocks/{ids.zzze}")).text)
+    assert list(again) == [
+        "Open",
+        "Previous close",
+        "Today's range",
+        "52-week range",
+        "Volume",
+        "Market value",
+        "Price to earnings",
+        "Dividend yield",
+    ]
+    # At the rate the position is valued at: one euro buys 0.90 pounds.
+    assert (again["Market value"], again["Price to earnings"]) == ("€38.19B ≈ £34.37B", "32.31")
+
+
+@time_machine.travel(NOW, tick=False)
+async def test_the_first_view_shows_no_market_value_starts_one_fetch_and_the_next_view_has_it(
+    client: AsyncClient,
+    app: Any,
+    charted: Instrument,
+    fake_provider: FakeProvider,
+) -> None:
+    fake_provider.set_quote("ZZZV.DE", D("69.36"), "EUR")
+    fake_provider.set_fundamentals(
+        "ZZZV.DE", market_cap=D("38190000000"), currency="EUR", trailing_pe=D("32.31")
+    )
+    i = charted.id
+
+    first = await client.get(f"/stocks/{i}")
+    assert "Market value" not in first.text and "Price to earnings" not in first.text
+    block = key_block(first.text)
+    assert f'hx-get="/stocks/{i}/key-figures?try=1"' in block
+    assert 'hx-trigger="load delay:3s"' in block and 'hx-swap="outerHTML"' in block
+
+    await app.state.data.fundamentals.settle()
+    again = await client.get(f"/stocks/{i}/key-figures?try=1")
+    assert again.status_code == 200
+    # The part alone, to be put in the place of the old one.
+    assert again.text.lstrip().startswith('<section id="key-figures"') and "<html" not in again.text
+    assert "€38.19B ≈ £32B" in words(again.text)
+    assert "32.31" in again.text and "hx-trigger" not in again.text and "hx-get" not in again.text
+    assert "Market value and price to earnings as of 2 Jan 2026, from Fake." in words(again.text)
+    assert count(fake_provider, "get_fundamentals") == 1
+
+    # A page looked at again within the day asks no source, and has nothing to wait for.
+    later = await client.get(f"/stocks/{i}")
+    assert "€38.19B" in later.text and "hx-trigger" not in key_block(later.text)
+    await app.state.data.fundamentals.settle()
+    assert count(fake_provider, "get_fundamentals") == 1
+
+
+@time_machine.travel(NOW, tick=False)
+async def test_the_key_figures_keep_asking_while_a_fetch_is_under_way_and_then_stop(
+    client: AsyncClient,
+    app: Any,
+    charted: Instrument,
+    fake_provider: FakeProvider,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_provider.set_quote("ZZZV.DE", D("69.36"), "EUR")
+    answer = asyncio.Event()
+
+    async def slow(symbol: str) -> Fundamentals:
+        fake_provider.calls.append(("get_fundamentals", (symbol,)))
+        await answer.wait()
+        return Fundamentals(
+            market_cap=D("38190000000"),
+            market_cap_currency="EUR",
+            trailing_pe=None,
+            as_of=NOW,
+            source="fake",
+        )
+
+    monkeypatch.setattr(fake_provider, "get_fundamentals", slow)
+    i = charted.id
+
+    first = await client.get(f"/stocks/{i}")
+    assert f'hx-get="/stocks/{i}/key-figures?try=1"' in first.text
+    # Still under way: each answer asks once more, one further on.
+    second = await client.get(f"/stocks/{i}/key-figures?try=1")
+    assert f'hx-get="/stocks/{i}/key-figures?try=2"' in second.text
+    assert 'hx-trigger="load delay:3s"' in second.text and "Market value" not in second.text
+    fourth = await client.get(f"/stocks/{i}/key-figures?try=4")
+    assert f'hx-get="/stocks/{i}/key-figures?try=5"' in fourth.text
+    # The fifth is the last: a source that never answers is not waited for for ever.
+    fifth = await client.get(f"/stocks/{i}/key-figures?try=5")
+    assert fifth.status_code == 200
+    assert "hx-get" not in fifth.text and "hx-trigger" not in fifth.text
+    # Nor does a page looked at meanwhile start a second fetch.
+    assert "key-figures?try=1" in (await client.get(f"/stocks/{i}")).text
+    assert count(fake_provider, "get_fundamentals") == 1
+
+    answer.set()
+    await app.state.data.fundamentals.settle()
+    settled = await client.get(f"/stocks/{i}/key-figures?try=2")
+    assert "€38.19B" in settled.text and "hx-trigger" not in settled.text
+    assert count(fake_provider, "get_fundamentals") == 1
+
+
+@time_machine.travel(NOW, tick=False)
+async def test_a_stock_the_source_has_nothing_for_does_not_go_on_asking(
+    client: AsyncClient, app: Any, charted: Instrument, fake_provider: FakeProvider
+) -> None:
+    fake_provider.set_quote("ZZZV.DE", D("69.36"), "EUR")
+    i = charted.id
+    # The fake has no market value and no price to earnings for it: an answer all the same.
+    first = await client.get(f"/stocks/{i}")
+    assert "key-figures?try=1" in first.text
+    await app.state.data.fundamentals.settle()
+
+    part = (await client.get(f"/stocks/{i}/key-figures?try=1")).text
+    assert "hx-trigger" not in part and "Market value" not in part
+    assert "Market value and price to earnings as of" not in part
+    assert "hx-trigger" not in key_block((await client.get(f"/stocks/{i}")).text)
+    await app.state.data.fundamentals.settle()
+    assert count(fake_provider, "get_fundamentals") == 1
+
+
+@time_machine.travel(NOW, tick=False)
+async def test_a_source_that_fails_for_fundamentals_leaves_the_page_whole(
+    client: AsyncClient,
+    app: Any,
+    db: sessionmaker[Session],
+    fake_provider: FakeProvider,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ids = golden(db, fake_provider)
+    days_bars(fake_provider, "ZZZE", "EUR")
+
+    async def down(symbol: str) -> Fundamentals:
+        fake_provider.calls.append(("get_fundamentals", (symbol,)))
+        raise ProviderUnavailable("made-up outage")
+
+    monkeypatch.setattr(fake_provider, "get_fundamentals", down)
+
+    first = await client.get(f"/stocks/{ids.zzze}")
+    await app.state.data.fundamentals.settle()
+    again = await client.get(f"/stocks/{ids.zzze}")
+    part = await client.get(f"/stocks/{ids.zzze}/key-figures?try=1")
+
+    for answer in (first, again, part):
+        assert answer.status_code == 200
+        assert "Market value" not in answer.text
+        assert figures_of(answer.text)["Previous close"] == "€59.40"
+    assert "20 shares, €1,200.00 ≈ £1,080.00" in words(again.text)
+    # Asked once, and left alone for a while: nothing is waited for either.
+    assert "hx-trigger" not in key_block(again.text) and "hx-trigger" not in part.text
+    assert count(fake_provider, "get_fundamentals") == 1
+
+
+@time_machine.travel(NOW, tick=False)
+async def test_a_stock_with_no_figures_at_all_says_so(
+    client: AsyncClient, app: Any, add_stock: AddStock, fake_provider: FakeProvider
+) -> None:
+    stock = add_stock("ZZZQ")
+    page = (await client.get(f"/stocks/{stock.id}")).text
+    await app.state.data.fundamentals.settle()
+    assert figures_of(page) == {}
+    assert "There are no key figures for this just now." in key_block(page)
+
+
+@time_machine.travel(NOW, tick=False)
+async def test_a_pence_share_has_its_key_prices_in_pence_and_its_market_value_in_pounds(
+    client: AsyncClient, app: Any, add_stock: AddStock, fake_provider: FakeProvider
+) -> None:
+    share = add_stock("ZZZP", currency="GBP", scale=100, mic="XLON")
+    fake_provider.set_quote("ZZZP", D("0.742"), "GBP", prev_close=D("0.738"))
+    fake_provider.set_fundamentals(
+        "ZZZP", market_cap=D("20000000000"), currency="GBP", trailing_pe=None
+    )
+    fake_provider.set_history(
+        "ZZZP",
+        BarSeries(
+            symbol="ZZZP",
+            interval="1d",
+            currency="GBP",
+            bars=(
+                Bar(
+                    ts=datetime(2026, 1, 2, tzinfo=UTC),
+                    open=D("0.74"),
+                    high=D("0.746"),
+                    low=D("0.739"),
+                    close=D("0.742"),
+                    volume=950_500,
+                ),
+            ),
+            adjusted_through=NOW.date(),
+            source="fake",
+        ),
+    )
+    await client.get(f"/stocks/{share.id}")
+    await app.state.data.fundamentals.settle()
+
+    assert figures_of((await client.get(f"/stocks/{share.id}/key-figures")).text) == {
+        "Open": "74p",
+        "Previous close": "73.8p",
+        "Today's range": "73.9p to 74.6p",
+        "52-week range": "73.9p to 74.6p",
+        "Volume": "950.5K",
+        "Market value": "£20B",
+    }
+
+
+async def test_the_key_figures_of_a_stock_that_is_not_stored_are_a_404(
+    client: AsyncClient,
+) -> None:
+    assert (await client.get("/stocks/999/key-figures")).status_code == 404
+    assert (await client.get("/stocks/999/key-figures?try=3")).status_code == 404
+
+
+async def test_a_number_of_tries_that_is_no_number_is_refused(
+    client: AsyncClient, add_stock: AddStock
+) -> None:
+    stock = add_stock("ZZZQ")
+    assert (await client.get(f"/stocks/{stock.id}/key-figures?try=many")).status_code == 422
+    assert (await client.get(f"/stocks/{stock.id}/key-figures?try=-1")).status_code == 422
+
+
+@time_machine.travel(NOW, tick=False)
+async def test_a_key_figure_cannot_break_out_of_the_page(
+    client: AsyncClient,
+    app: Any,
+    charted: Instrument,
+    fake_provider: FakeProvider,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_provider.set_quote("ZZZV.DE", D("69.36"), "EUR")
+    fake_provider.set_fundamentals(
+        "ZZZV.DE", market_cap=D("38190000000"), currency="EUR", trailing_pe=None
+    )
+    monkeypatch.setattr(
+        app.state.data.quotes, "source_name", lambda provider_id: "<script>alert(1)</script>"
+    )
+    await client.get(f"/stocks/{charted.id}")
+    await app.state.data.fundamentals.settle()
+    part = (await client.get(f"/stocks/{charted.id}/key-figures")).text
+    assert "<script>" not in part and "&lt;script&gt;" in part

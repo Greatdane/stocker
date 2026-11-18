@@ -177,6 +177,31 @@ async def test_first_get_fetches_stores_and_records_adjusted_through(
     assert history.adjusted_through(ref.instrument_id, "1d") == TODAY
 
 
+async def test_what_is_stored_can_be_read_without_asking_anybody(
+    history: HistoryService, fake: Breakable, ref: InstrumentRef, clock: ManualClock
+) -> None:
+    def kept(first: int, last: int) -> list[Bar]:
+        return history.stored_bars(ref.instrument_id, "1d", day(first), day(last))
+
+    bars = [bar(day(9), "73.1"), bar(day(10), "74.2"), bar(day(11), "75.0")]
+    fake.set_history(SYMBOL, series(bars, adjusted_through=TODAY))
+
+    # Nothing is stored yet, and nothing is fetched to change that.
+    assert kept(9, 11) == []
+    assert history_calls(fake) == []
+
+    await everything(history, ref, clock)
+    asked = len(history_calls(fake))
+    # Both ends are included, oldest first.
+    assert kept(10, 11) == bars[1:]
+    assert kept(9, 9) == bars[:1]
+    assert history.stored_bars(ref.instrument_id, "5m", day(9), day(11)) == []
+    # However old what is stored has grown, reading it asks nobody.
+    clock.advance(days=3)
+    assert kept(9, 11) == bars
+    assert len(history_calls(fake)) == asked
+
+
 async def test_nothing_stored_means_no_adjusted_through(
     history: HistoryService, ref: InstrumentRef
 ) -> None:

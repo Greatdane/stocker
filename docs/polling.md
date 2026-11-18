@@ -99,7 +99,9 @@ for each time the cache runs out.
 A stock's market value and price to earnings are asked for when its page is
 opened, and then kept for `STOCKER_FUNDAMENTALS_REFRESH_HOURS`: at most one
 request a day for each stock whose page is opened, and none for a stock nobody
-opens. The page does not wait for the answer. A request that fails is not
+opens. The page does not wait for the answer: while it is on its way, the
+page's key figures look again every 3 seconds, 5 times at most, and that asks
+stocker and no source. A request that fails is not
 made again for `STOCKER_HISTORY_RECHECK_MINUTES`, however often the page is
 opened, and the figures stored before go on being shown with their date.
 

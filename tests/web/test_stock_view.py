@@ -19,15 +19,21 @@ from sqlalchemy.orm import Session, sessionmaker
 from stocker.datalayer import DataLayer
 from stocker.db.models import Alert, CorporateAction, Instrument, Portfolio, Transaction
 from stocker.domain.errors import ProviderUnavailable
-from stocker.domain.types import Quote
+from stocker.domain.gains import Rate
+from stocker.domain.types import Fundamentals, Quote
 from stocker.providers.fake import FakeProvider
+from stocker.providers.registry import Credit
 from stocker.services import user_settings
 from stocker.services.dividends import add_manual
+from stocker.services.key_figures import KeyFigures
 from stocker.services.portfolios import PortfolioError
 from stocker.web.stock_view import (
     AlertLine,
     PositionView,
     alert_lines,
+    fundamentals_note,
+    key_figure_rows,
+    key_figures_view,
     position_view,
     trade_rows,
 )
@@ -624,3 +630,242 @@ async def test_a_pence_share_is_in_pence_a_share_and_in_pounds_in_all(
         "when it rises to 80p",
         "5.8p away (7.82%)",
     )
+
+
+# --- the key figures -----------------------------------------------------------------------
+
+NO_FIGURES = KeyFigures(
+    open=None,
+    previous_close=None,
+    day_low=None,
+    day_high=None,
+    year_low=None,
+    year_high=None,
+    volume=None,
+    dividend_yield=None,
+)
+ALL_FIGURES = KeyFigures(
+    open=D("59.5"),
+    previous_close=D("59.40"),
+    day_low=D("59"),
+    day_high=D("61"),
+    year_low=D("40"),
+    year_high=D("75.125"),
+    volume=1_240_000,
+    dividend_yield=D("0.0213"),
+)
+FETCHED = datetime(2026, 11, 17, 9, 0, tzinfo=UTC)
+ZZZE_WORTH = Fundamentals(
+    market_cap=D("38190000000"),
+    market_cap_currency="EUR",
+    trailing_pe=D("32.31"),
+    as_of=FETCHED,
+    source="fake",
+)
+TO_POUNDS = Rate(D("0.90"), TODAY)
+
+
+def a_stock(currency: str = "EUR", scale: int = 1, kind: str = "share") -> Instrument:
+    return Instrument(
+        id=7,
+        kind=kind,
+        mic=None,
+        ticker="ZZZE",
+        name="Made-up Euro Co",
+        quote_currency=currency,
+        quote_unit_scale=scale,
+        created_at=NOW,
+    )
+
+
+def test_every_key_figure_has_its_row_in_order() -> None:
+    rows = key_figure_rows(ALL_FIGURES, ZZZE_WORTH, a_stock(), "GBP", TO_POUNDS, locale="en_GB")
+    assert rows == [
+        ("Open", "€59.50"),
+        ("Previous close", "€59.40"),
+        ("Today's range", "€59.00 to €61.00"),
+        ("52-week range", "€40.00 to €75.125"),
+        ("Volume", "1.24M"),
+        ("Market value", "€38.19B ≈ £34.37B"),
+        ("Price to earnings", "32.31"),
+        ("Dividend yield", "2.13%"),
+    ]
+
+
+def test_key_figures_leave_out_what_is_missing() -> None:
+    assert key_figure_rows(NO_FIGURES, None, a_stock(), "GBP", TO_POUNDS, locale="en_GB") == []
+    # A range needs both of its ends.
+    some = KeyFigures(
+        open=None,
+        previous_close=D("59.40"),
+        day_low=D("59"),
+        day_high=None,
+        year_low=None,
+        year_high=D("75"),
+        volume=None,
+        dividend_yield=None,
+    )
+    nothing_said = Fundamentals(
+        market_cap=None, market_cap_currency=None, trailing_pe=None, as_of=FETCHED, source="fake"
+    )
+    rows = key_figure_rows(some, nothing_said, a_stock(), "GBP", None, locale="en_GB")
+    assert rows == [("Previous close", "€59.40")]
+    # Never a nought, and never a word for nothing.
+    assert not any(value in ("0", "n/a", "") for _label, value in rows)
+
+
+def test_market_value_is_compact_in_its_own_currency_with_the_display_currency_beside_it() -> None:
+    rows = dict(
+        key_figure_rows(NO_FIGURES, ZZZE_WORTH, a_stock(), "GBP", TO_POUNDS, locale="en_GB")
+    )
+    assert (rows["Market value"], rows["Price to earnings"]) == ("€38.19B ≈ £34.37B", "32.31")
+
+
+def test_market_value_in_its_own_currency_or_without_a_rate_stands_alone() -> None:
+    shown_in_euros = dict(
+        key_figure_rows(NO_FIGURES, ZZZE_WORTH, a_stock(), "EUR", None, locale="en_GB")
+    )
+    assert shown_in_euros["Market value"] == "€38.19B"
+    no_rate = dict(key_figure_rows(NO_FIGURES, ZZZE_WORTH, a_stock(), "GBP", None, locale="en_GB"))
+    assert no_rate["Market value"] == "€38.19B"
+
+
+def test_a_market_value_in_another_currency_than_the_stocks_stands_alone() -> None:
+    # The page's rate is from the stock's currency: it says nothing of dollars.
+    in_dollars = ZZZE_WORTH.model_copy(update={"market_cap_currency": "USD"})
+    rows = dict(
+        key_figure_rows(NO_FIGURES, in_dollars, a_stock(), "GBP", TO_POUNDS, locale="en_GB")
+    )
+    assert rows["Market value"] == "US$38.19B"
+    # Nor is it turned into the display currency when that is what it is in already.
+    in_pounds = ZZZE_WORTH.model_copy(update={"market_cap_currency": "GBP"})
+    rows = dict(key_figure_rows(NO_FIGURES, in_pounds, a_stock(), "GBP", TO_POUNDS, locale="en_GB"))
+    assert rows["Market value"] == "£38.19B"
+
+
+def test_a_missing_market_value_or_pe_is_no_row_at_all() -> None:
+    no_pe = ZZZE_WORTH.model_copy(update={"trailing_pe": None})
+    labels = [
+        label
+        for label, _value in key_figure_rows(
+            NO_FIGURES, no_pe, a_stock(), "GBP", TO_POUNDS, locale="en_GB"
+        )
+    ]
+    assert labels == ["Market value"]
+    no_cap = ZZZE_WORTH.model_copy(update={"market_cap": None, "market_cap_currency": None})
+    assert key_figure_rows(NO_FIGURES, no_cap, a_stock(), "GBP", TO_POUNDS, locale="en_GB") == [
+        ("Price to earnings", "32.31")
+    ]
+    # A value nobody named the currency of is no amount of money.
+    unnamed = ZZZE_WORTH.model_copy(update={"market_cap_currency": None, "trailing_pe": None})
+    assert key_figure_rows(NO_FIGURES, unnamed, a_stock(), "GBP", TO_POUNDS, locale="en_GB") == []
+
+
+def test_the_market_value_of_a_pence_share_is_in_pounds() -> None:
+    pence = a_stock("GBP", 100)
+    figures = KeyFigures(
+        open=D("0.74"),
+        previous_close=D("0.742"),
+        day_low=D("0.739"),
+        day_high=D("0.746"),
+        year_low=D("0.6"),
+        year_high=D("0.8125"),
+        volume=None,
+        dividend_yield=None,
+    )
+    worth = Fundamentals(
+        market_cap=D("20000000000"),
+        market_cap_currency="GBP",
+        trailing_pe=None,
+        as_of=FETCHED,
+        source="fake",
+    )
+    assert key_figure_rows(figures, worth, pence, "GBP", None, locale="en_GB") == [
+        ("Open", "74p"),
+        ("Previous close", "74.2p"),
+        ("Today's range", "73.9p to 74.6p"),
+        ("52-week range", "60p to 81.25p"),
+        ("Market value", "£20B"),
+    ]
+
+
+def test_a_price_in_the_key_figures_is_not_cut_to_the_currencys_decimals() -> None:
+    # A third of 40 dollars, as a split left it, and a coin of a fraction of a cent.
+    figures = KeyFigures(
+        open=D("13.333333333333333333333333333333"),
+        previous_close=D("0.0004"),
+        day_low=None,
+        day_high=None,
+        year_low=None,
+        year_high=None,
+        volume=None,
+        dividend_yield=None,
+    )
+    rows = dict(key_figure_rows(figures, None, a_stock("USD"), "GBP", None, locale="en_GB"))
+    assert (rows["Open"], rows["Previous close"]) == ("US$13.3333", "US$0.0004")
+
+
+def test_the_note_gives_the_date_the_source_and_its_credit() -> None:
+    credit = Credit(text="Made-up credit", url="https://example.com", where="beside_prices")
+    assert fundamentals_note(ZZZE_WORTH, "Fake", credit, locale="en_GB") == (
+        "Market value and price to earnings as of 17 Nov 2026, from Fake.",
+        credit,
+    )
+    assert fundamentals_note(ZZZE_WORTH, "Fake", None, locale="en_GB") == (
+        "Market value and price to earnings as of 17 Nov 2026, from Fake.",
+        None,
+    )
+    # With neither figure shown there is nothing to date.
+    nothing_said = ZZZE_WORTH.model_copy(
+        update={"market_cap": None, "market_cap_currency": None, "trailing_pe": None}
+    )
+    assert fundamentals_note(nothing_said, "Fake", credit, locale="en_GB") is None
+    assert fundamentals_note(None, "Fake", credit, locale="en_GB") is None
+
+
+def test_the_notes_date_is_the_readers_own_day() -> None:
+    late = ZZZE_WORTH.model_copy(update={"as_of": datetime(2026, 11, 17, 23, 30, tzinfo=UTC)})
+    said = fundamentals_note(late, "Fake", None, locale="en_GB", zone="Asia/Tokyo")
+    assert said is not None and "as of 18 Nov 2026" in said[0]
+
+
+def view(**changed: Any) -> Any:
+    given: dict[str, Any] = {
+        "source_name": "Fake",
+        "credit": None,
+        "pending": False,
+        "tries": 0,
+        "zone": "UTC",
+        "locale": "en_GB",
+    }
+    figures = changed.pop("figures", NO_FIGURES)
+    worth = changed.pop("worth", ZZZE_WORTH)
+    given.update(changed)
+    return key_figures_view(figures, worth, a_stock(), "GBP", TO_POUNDS, **given)
+
+
+def test_the_key_figures_ask_again_only_while_a_fetch_is_under_way() -> None:
+    assert view().poll is None
+    assert view(pending=True).poll == "/stocks/7/key-figures?try=1"
+    assert view(pending=True, tries=4).poll == "/stocks/7/key-figures?try=5"
+    # Five times asked and still nothing: it stops.
+    assert view(pending=True, tries=5).poll is None
+    assert view(pending=True, tries=99).poll is None
+
+
+def test_a_yield_says_where_it_comes_from() -> None:
+    with_yield = view(figures=ALL_FIGURES)
+    assert with_yield.yield_note == (
+        "The dividend yield is worked out from the dividends stored here: those of the"
+        " last 365 days, over the price."
+    )
+    assert view().yield_note is None
+
+
+def test_the_view_carries_the_rows_the_note_and_what_to_say_of_nothing() -> None:
+    whole = view(figures=ALL_FIGURES)
+    assert whole.instrument_id == 7 and len(whole.rows) == 8 and whole.empty is None
+    assert whole.note == "Market value and price to earnings as of 17 Nov 2026, from Fake."
+    bare = view(worth=None)
+    assert bare.rows == () and bare.note is None
+    assert bare.empty == "There are no key figures for this just now."

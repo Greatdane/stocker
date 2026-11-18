@@ -7,10 +7,8 @@
     {% include "_chart.html" %}
     <div class="side">
       {% include "_position.html" %}
-      {# The place of the key figures: between the position and the alerts, on a phone too. #}
-      <section id="key-figures">
-        <h2>{{ _("Key figures") }}</h2>
-      </section>
+      {# Between the position and the alerts, on a phone too. #}
+      {% include "_key_figures.html" %}
       {% include "_stock_alerts.html" %}
     </div>
     {% include "_trades_table.html" %}

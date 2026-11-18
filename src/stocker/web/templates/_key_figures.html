@@ -1,0 +1,28 @@
+{#
+  The key figures of the stock: only those there are, each written out already
+  (web/stock_view.py). A figure nobody has is no row, never a nought.
+
+  The market value and the price to earnings are fetched in the background. While that
+  is under way this part asks for itself again in a moment and is put in the place of
+  the old one; what comes back asks again only while the fetch still runs, and only a
+  few times. Without scripts the next look at the page has them.
+#}
+{% import "_macros.html" as m %}
+<section id="key-figures" class="key-figures"{% if key_figures.poll %} hx-get="{{ key_figures.poll }}" hx-trigger="load delay:3s" hx-swap="outerHTML"{% endif %}>
+  <h2>{{ _("Key figures") }}</h2>
+  {% if key_figures.rows %}
+  <dl>
+    {% for label, value in key_figures.rows %}
+    <dt>{{ label }}</dt> <dd>{{ value }}</dd>
+    {% endfor %}
+  </dl>
+  {% else %}
+  {{ m.empty(key_figures.empty) }}
+  {% endif %}
+  {% if key_figures.note %}
+  <p class="about">{{ key_figures.note }}{% if key_figures.credit %} <a class="credit" href="{{ key_figures.credit.url }}" rel="noopener noreferrer">{{ key_figures.credit.text }}</a>{% endif %}</p>
+  {% endif %}
+  {% if key_figures.yield_note %}
+  <p class="about">{{ key_figures.yield_note }}</p>
+  {% endif %}
+</section>

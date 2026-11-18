@@ -600,6 +600,18 @@
     font-size: var(--text-small);
   }
 
+  /* ---- Under the key figures: when two of them are of and who said so, and how the
+     yield was worked out. The names and the figures themselves are the dl's. ---- */
+  .key-figures .about {
+    margin-block-start: 0.5rem;
+    color: var(--color-soft);
+    font-size: var(--text-small);
+  }
+  .key-figures .credit {
+    text-decoration: underline;
+    text-underline-offset: 3px;
+  }
+
   /* ---- The alerts on a stock, to be read: one line each ---- */
   .targets li {
     display: flex;

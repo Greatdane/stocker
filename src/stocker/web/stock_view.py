@@ -1,5 +1,5 @@
 """What a stock's own page shows: its name, whether its exchange is open and its price,
-then your position in it, its alerts and your trades.
+then your position in it, its key figures, its alerts and your trades.
 
 No figure of a holding is worked out here: each is ``HoldingsService.summary``'s. A
 position over several portfolios is the sum of the holdings the service worked out one
@@ -26,22 +26,27 @@ from stocker.domain.exact import divide, exact, from_fraction, maths
 from stocker.domain.exchanges import Exchange
 from stocker.domain.gains import Amount, Gain, NoRate, Rate, Realised, amount_in_quote, real_rate
 from stocker.domain.lots import Side, Trade, split_factor
-from stocker.domain.types import Quote
+from stocker.domain.types import Fundamentals, Quote
 from stocker.i18n import (
     _,
+    format_compact,
+    format_compact_money,
     format_date,
     format_money_in_full,
     format_number,
+    format_percent,
     format_time,
     format_weekday,
     format_when,
     ngettext,
 )
+from stocker.providers.registry import Credit
 from stocker.services import user_settings
 from stocker.services.calendars import ExchangeStatus
 from stocker.services.corporate_actions import applying_splits
 from stocker.services.holdings import Holding, day_change_of
 from stocker.services.instruments import display_symbol
+from stocker.services.key_figures import KeyFigures
 from stocker.services.portfolios import PortfolioError, list_portfolios, method_name
 from stocker.services.splits import plural_of
 from stocker.services.trades import as_trade, trades_of
@@ -501,6 +506,192 @@ def _cost(
                 cost=gain.cost.text, own=own, each=each, method=method
             )
     return line, figures.marks(estimated=estimated, provisional=provisional)
+
+
+# --- the key figures -----------------------------------------------------------------------
+
+# How many times a page asks again for figures that are being fetched, before it stops.
+KEY_FIGURES_TRIES = 5
+_PE_PLACES = 2
+
+
+@dataclass(frozen=True)
+class KeyFiguresView:
+    """The key figures of a stock, written out: only those there are."""
+
+    instrument_id: int
+    # ("Open", "€59.50"), in the order they are read. A figure nobody has is no row.
+    rows: tuple[tuple[str, str], ...]
+    # "Market value and price to earnings as of 17 Nov 2026, from Yahoo." None when
+    # neither is shown.
+    note: str | None
+    # What the source of those two asks to have shown beside them, if anything.
+    credit: Credit | None
+    # Where the dividend yield comes from. None when no yield is shown.
+    yield_note: str | None
+    # What to say when there is no row at all.
+    empty: str | None
+    # Where to ask for these again in a moment: set only while the market value and
+    # the price to earnings are being fetched, and only so many times.
+    poll: str | None
+
+
+def key_figures_view(
+    figures: KeyFigures,
+    fundamentals: Fundamentals | None,
+    instrument: Instrument,
+    display: str,
+    rate: Rate | None,
+    *,
+    source_name: str,
+    credit: Credit | None,
+    pending: bool,
+    tries: int,
+    zone: str,
+    locale: str,
+) -> KeyFiguresView:
+    """The key figures as the page shows them.
+
+    ``rate`` is the current one from the instrument's currency to ``display``, the one
+    the page's price is converted at. ``source_name`` and ``credit`` are those of the
+    source ``fundamentals`` came from. ``pending`` is whether a fetch of them is under
+    way, and ``tries`` how many times this page has asked again already.
+    """
+    rows = key_figure_rows(figures, fundamentals, instrument, display, rate, locale=locale)
+    noted = fundamentals_note(fundamentals, source_name, credit, locale=locale, zone=zone)
+    again = pending and 0 <= tries < KEY_FIGURES_TRIES
+    return KeyFiguresView(
+        instrument_id=instrument.id,
+        rows=tuple(rows),
+        note=None if noted is None else noted[0],
+        credit=None if noted is None else noted[1],
+        yield_note=(
+            None
+            if figures.dividend_yield is None
+            else _(
+                "The dividend yield is worked out from the dividends stored here: those"
+                " of the last 365 days, over the price."
+            )
+        ),
+        empty=None if rows else _("There are no key figures for this just now."),
+        poll=f"{stock_url(instrument.id)}/key-figures?try={tries + 1}" if again else None,
+    )
+
+
+def key_figure_rows(
+    figures: KeyFigures,
+    fundamentals: Fundamentals | None,
+    instrument: Instrument,
+    display: str,
+    rate: Rate | None,
+    *,
+    locale: str,
+) -> list[tuple[str, str]]:
+    """Each key figure there is, as its name and its value. One that is missing has no row.
+
+    A price per share is written as the stock's market quotes it, in pence for a pence
+    share, and is not cut to the currency's decimals. The market value is in the
+    currency its source named, always the major unit, with ``display`` beside it at
+    ``rate`` when that rate is of the same currency: ``rate`` is the current one from
+    the instrument's currency to ``display``, None when there is none.
+    """
+    q = instrument.quote_currency
+    scale = instrument.quote_unit_scale
+
+    def price(value: Decimal) -> str:
+        return _per_share(value, q, scale, locale)
+
+    def between(low: Decimal | None, high: Decimal | None) -> str | None:
+        if low is None or high is None:
+            return None
+        return _("{low} to {high}").format(low=price(low), high=price(high))
+
+    found: list[tuple[str, str | None]] = [
+        (_("Open"), None if figures.open is None else price(figures.open)),
+        (
+            _("Previous close"),
+            None if figures.previous_close is None else price(figures.previous_close),
+        ),
+        (_("Today's range"), between(figures.day_low, figures.day_high)),
+        (_("52-week range"), between(figures.year_low, figures.year_high)),
+        (_("Volume"), None if figures.volume is None else format_compact(figures.volume, locale)),
+        (_("Market value"), _market_value(fundamentals, q, display, rate, locale)),
+        (
+            _("Price to earnings"),
+            None
+            if fundamentals is None or fundamentals.trailing_pe is None
+            else format_number(fundamentals.trailing_pe, locale, _PE_PLACES),
+        ),
+        (
+            _("Dividend yield"),
+            None
+            if figures.dividend_yield is None
+            else format_percent(_as_percent(figures.dividend_yield), locale),
+        ),
+    ]
+    return [(label, value) for label, value in found if value is not None]
+
+
+def _per_share(value: Decimal, currency: str, scale: int, locale: str) -> str:
+    """A price per share, as its market quotes it and cut for reading.
+
+    Here because ``key_figure_rows`` has figures of its own by the module's name.
+    """
+    return figures.per_share(value, currency, unit_scale=scale, locale=locale)[0]
+
+
+def _as_percent(fraction: Decimal) -> Decimal:
+    with maths():
+        return fraction * 100
+
+
+def _market_value(
+    fundamentals: Fundamentals | None, q: str, display: str, rate: Rate | None, locale: str
+) -> str | None:
+    """What the company is worth, shortened: "€38.19B ≈ £34.37B". None when nobody said.
+
+    The display currency stands beside it only when the value is in the stock's own
+    currency, which is the one ``rate`` is from, and that is not the display currency.
+    """
+    if fundamentals is None:
+        return None
+    worth, currency = fundamentals.market_cap, fundamentals.market_cap_currency
+    if worth is None or currency is None:
+        return None
+    own = format_compact_money(worth, currency, locale)
+    if currency != q or currency == display or rate is None:
+        return own
+    with maths():
+        converted = worth * rate.rate
+    return _("{own} ≈ {converted}").format(
+        own=own, converted=format_compact_money(converted, display, locale)
+    )
+
+
+def fundamentals_note(
+    fundamentals: Fundamentals | None,
+    source_name: str,
+    credit: Credit | None,
+    *,
+    locale: str,
+    zone: str = DEFAULT_TIME_ZONE,
+) -> tuple[str, Credit | None] | None:
+    """What stands under the market value and the price to earnings: the day they were
+    true on and who said so, with the credit that source asks for.
+
+    None when neither figure is shown. The day is the one it was in ``zone``, the
+    reader's time zone, when the source answered.
+    """
+    if fundamentals is None:
+        return None
+    no_value = fundamentals.market_cap is None or fundamentals.market_cap_currency is None
+    if no_value and fundamentals.trailing_pe is None:
+        return None
+    day = fundamentals.as_of.astimezone(ZoneInfo(zone)).date()
+    sentence = _("Market value and price to earnings as of {date}, from {source}.").format(
+        date=format_date(day, locale), source=source_name
+    )
+    return sentence, credit
 
 
 # --- your trades ---------------------------------------------------------------------------

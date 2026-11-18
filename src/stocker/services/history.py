@@ -18,6 +18,7 @@ import logging
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
+from fractions import Fraction
 from typing import Any
 
 from sqlalchemy import delete, func, select
@@ -28,6 +29,7 @@ from stocker.clock import Clock
 from stocker.config import Settings
 from stocker.db.models import PriceBar, PriceSeries
 from stocker.domain.errors import ProviderError, SymbolNotSupported
+from stocker.domain.exact import from_fraction, maths
 from stocker.domain.types import Bar, BarSeries, Capability, Interval
 from stocker.providers.registry import Registry, UnknownProvider
 from stocker.providers.router import InstrumentRef, ProviderRouter
@@ -200,6 +202,19 @@ class HistoryService:
         when the last fetch was answered, and for a series that was never fetched.
         """
         return self._failing.get((instrument_id, interval))
+
+    def stored_bars(
+        self, instrument_id: int, interval: Interval, start: datetime, end: datetime
+    ) -> list[Bar]:
+        """The stored bars from ``start`` to ``end``, both included, oldest first.
+
+        Nothing is fetched and nobody is asked, however old what is stored is, and
+        nothing stored is an empty list. For what is shown beside something that has
+        brought the series up to date already, and for what must never cost a request.
+
+        Reads the database: call it from a worker thread, not from the event loop.
+        """
+        return self._read(instrument_id, interval, start, end)
 
     def adjusted_through(self, instrument_id: int, interval: Interval) -> date | None:
         """The day up to which splits are worked into the stored bars. None if none are stored.
@@ -426,6 +441,26 @@ class HistoryService:
         with self._session_factory.begin() as session:
             session.execute(delete(PriceBar).where(PriceBar.instrument_id == instrument_id))
             session.execute(delete(PriceSeries).where(PriceSeries.instrument_id == instrument_id))
+
+
+def as_counted_today(bar: Bar, behind: Fraction) -> Bar:
+    """``bar`` as it would be stored once the splits it is ``behind`` by are worked in.
+
+    ``behind`` is ``split_factor`` of the splits that apply, after the day the stored
+    series is adjusted through. Each price is divided by it and the volume multiplied,
+    to the nearest share.
+    """
+    if behind == 1:
+        return bar
+    with maths():
+        return Bar(
+            ts=bar.ts,
+            open=from_fraction(Fraction(bar.open) / behind),
+            high=from_fraction(Fraction(bar.high) / behind),
+            low=from_fraction(Fraction(bar.low) / behind),
+            close=from_fraction(Fraction(bar.close) / behind),
+            volume=None if bar.volume is None else round(Fraction(bar.volume) * behind),
+        )
 
 
 def _stored_id(ref: InstrumentRef) -> int:
