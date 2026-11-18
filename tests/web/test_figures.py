@@ -292,6 +292,25 @@ def test_a_move_of_a_fraction_of_a_cent_is_not_rounded_away() -> None:
     assert c.money == Money("US$0.0004", D("0.0004"), "USD")
 
 
+def test_a_move_of_one_or_more_is_not_rounded_to_the_currency_either() -> None:
+    # Pre-flight ruling 65: cut as a per-share cost is, never to the currency's decimals.
+    yen = price_change(D("12.5"), "JPY", 1, of=D("2845"), locale="en_GB")
+    assert (yen.direction, yen.money.text, yen.money.amount) == ("up", "JP¥12.5", D("12.5"))
+    dollars = price_change(D("-1.2345"), "USD", 1, of=None, locale="en_GB")
+    assert (dollars.direction, dollars.money.text) == ("down", "US$1.2345")
+    # What a source's arithmetic left at the far end is cut off; the amount is kept whole.
+    noisy = price_change(D("1.2300000000000002"), "USD", 1, of=None, locale="en_GB")
+    assert (noisy.money.text, noisy.money.amount) == ("US$1.23", D("1.2300000000000002"))
+    # A unit with no way of writing it is in the major unit, and cut the same way.
+    assert price_change(D("5.12345"), "CHF", 100, of=None, locale="en_GB").money.text == (
+        "CHF5.1234"
+    )
+    # In its market's unit a move keeps every digit, as before.
+    assert price_change(D("1.23456"), "GBP", 100, of=None, locale="en_GB").money.text == (
+        "123.456p"
+    )
+
+
 def test_a_price_that_did_not_move_is_flat_and_only_then() -> None:
     still = price_change(D("0.000"), "GBP", 100, of=D("0.742"), locale="en_GB")
     assert (still.direction, still.money.text, still.percent) == ("flat", "0p", "0%")

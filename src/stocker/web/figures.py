@@ -175,17 +175,44 @@ def price_change(
 ) -> Change:
     """A change in a price per share: the day's move, how far a price is from a target.
 
-    Never rounded to the currency's decimals, where a move of 0.4p would be nothing:
-    the direction is of the exact figure and is flat only at exactly zero, the size is
-    written as its market quotes prices (``format_quoted``), and ``Change.money.amount``
-    is the exact size, in the major unit of ``currency``.
+    Never rounded to the currency's decimals, where a move of 0.4p would be nothing and
+    one of 12.5 yen would be 12. The direction is of the exact figure and is flat only
+    at exactly zero, and ``Change.money.amount`` is the exact size, in the major unit of
+    ``currency``. The size is written as its market quotes prices: in a smaller unit
+    with every digit it has (``format_quoted``), and otherwise in the major unit, cut as
+    a per-share cost is cut for reading.
     """
     size = abs(value)
-    return Change(
-        _direction(value),
-        Money(format_quoted(size, currency, unit_scale, locale), size, currency),
-        _percent(value, of, locale),
-    )
+    if _quoted_in_a_smaller_unit(currency, unit_scale):
+        text = format_quoted(size, currency, unit_scale, locale)
+    else:
+        # Not ``format_money``, which rounds to the currency's decimals.
+        text = format_money_in_full(_cut_for_reading(size, currency), currency, locale)
+    return Change(_direction(value), Money(text, size, currency), _percent(value, of, locale))
+
+
+def _quoted_in_a_smaller_unit(currency: str, unit_scale: int) -> bool:
+    """Whether a price is written in a unit smaller than ``currency``, as ``format_quoted`` can."""
+    return unit_scale != 1 and (currency, unit_scale) in QUOTED_PATTERNS
+
+
+def _cut_for_reading(value: Decimal, currency: str) -> Decimal:
+    """A price per share, or a difference of two, with as many decimals as are read.
+
+    Of 1 or more: the currency's decimals and two more, and never fewer than four. Of
+    less than 1: six digits that say something. Never past eighteen places.
+    """
+    with maths():
+        if abs(value) >= 1:
+            places = max(
+                currency_places(currency) + _PER_SHARE_EXTRA_PLACES, _PER_SHARE_LEAST_PLACES
+            )
+        elif value.is_zero():
+            places = currency_places(currency)
+        else:
+            # ``adjusted`` is where the first digit that is not zero stands: -5 in 0.0000123.
+            places = _PER_SHARE_DIGITS - 1 - value.adjusted()
+        return value.quantize(Decimal(1).scaleb(-min(places, MAX_PLACES)))
 
 
 def gain_view(
@@ -293,19 +320,10 @@ def per_share(
     smaller unit (``unit_scale`` above 1) both are rounded so and then written in that
     unit: 0.7664 pounds is ``76.64p``.
     """
+    cut = _cut_for_reading(value, currency)
     with maths():
-        if abs(value) >= 1:
-            places = max(
-                currency_places(currency) + _PER_SHARE_EXTRA_PLACES, _PER_SHARE_LEAST_PLACES
-            )
-        elif value.is_zero():
-            places = currency_places(currency)
-        else:
-            # ``adjusted`` is where the first digit that is not zero stands: -5 in 0.0000123.
-            places = _PER_SHARE_DIGITS - 1 - value.adjusted()
-        cut = value.quantize(Decimal(1).scaleb(-min(places, MAX_PLACES)))
         full = value.quantize(_SMALLEST_PLACE)
-    if unit_scale != 1 and (currency, unit_scale) in QUOTED_PATTERNS:
+    if _quoted_in_a_smaller_unit(currency, unit_scale):
         return (
             format_quoted(cut, currency, unit_scale, locale),
             format_quoted(full, currency, unit_scale, locale),
