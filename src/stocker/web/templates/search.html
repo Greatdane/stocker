@@ -3,7 +3,11 @@
 {% block content %}
 <div class="sheet">
   <div class="head">
+    {% if results.then == "pin" %}
+    <h1>{{ _("Pin a stock to the dashboard") }}</h1>
+    {% else %}
     <h1>{{ _("Find a stock") }}</h1>
+    {% endif %}
     <p class="lede">{{ _("By its name or its ticker. The stocks already here show as you type; press Enter to look further.") }}</p>
     {# Typing looks through what is stored. Sending the form asks a source too, once. #}
     <form class="search" action="/search" method="get">

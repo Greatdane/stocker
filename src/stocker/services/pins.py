@@ -8,6 +8,10 @@ keeps its stored prices up to date.
 Each function takes a session and reads or writes on the calling thread; the caller
 commits. What cannot be done is refused with ``PinError``, before anything is
 written. Removing a pin deletes no instrument.
+
+``MAX_PINS`` holds only when the caller holds the write lock from the count to the
+commit: every route that pins writes in ``pages.writing`` (``BEGIN IMMEDIATE``), on a
+worker thread.
 """
 
 from typing import Literal

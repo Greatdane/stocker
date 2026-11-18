@@ -4,9 +4,9 @@ While somebody types, only the stored instruments are looked through: no source 
 asked. A source is asked when the form is sent, once. What it finds that is not stored
 is stored when it is opened, since a stock's history can only be kept for a stored one.
 
-A search can be made for somewhere a pick is to go (``then``). For a watchlist, a pick
-changes what is stored: so a stored match is then a form and not a link, and a hit is
-stored and put on the list in one transaction.
+A search can be made for somewhere a pick is to go (``then``). For a watchlist or the
+dashboard's pins, a pick changes what is stored: so a stored match is then a form and
+not a link, and a hit is stored and put on the list, or pinned, in one transaction.
 """
 
 import asyncio
@@ -25,6 +25,7 @@ from stocker.domain.errors import ProviderError, SymbolNotSupported
 from stocker.domain.types import SearchHit, SymbolInfo
 from stocker.i18n import _
 from stocker.services.instruments import display_symbol, ensure_instrument, instrument_for_symbol
+from stocker.services.pins import PinError, add_pin
 from stocker.services.watchlists import WatchlistError, add_item
 from stocker.web.chart_data import compare_url
 from stocker.web.pages import (
@@ -45,6 +46,8 @@ MIN_LENGTH = 2
 # How many stored instruments are shown, and how many a source is asked for.
 STORED_LIMIT = 8
 SOURCE_LIMIT = 10
+# Where a stored instrument is sent to be pinned to the dashboard.
+PINS_URL = "/dashboard/pins"
 # Longer than any source's symbol.
 MAX_SYMBOL_LENGTH = 64
 # Where to go once a hit is opened, when not to its page: the dashboard's pins
@@ -109,8 +112,10 @@ def _watchlist(then: str) -> int | None:
 def _after(then: str, instrument_id: int) -> str:
     """Where the browser goes for a stored instrument that was picked: the chart it was
     picked to be compared on, with it laid over, the form that adds a trade in it when
-    it was picked for one, the watchlist it was put on, and otherwise its own page.
-    The task that adds pins sends it on from here."""
+    it was picked for one, the watchlist it was put on, the dashboard when it was
+    pinned, and otherwise its own page."""
+    if then == "pin":
+        return "/"
     on = _compared_on(then)
     if on is not None and on != instrument_id:
         return compare_url(on, instrument_id)
@@ -126,12 +131,15 @@ def _after(then: str, instrument_id: int) -> str:
 
 def _stored(instrument: Instrument, then: str = "") -> Stored:
     watchlist_id = _watchlist(then)
+    add_to = None if watchlist_id is None else items_url(watchlist_id)
+    if then == "pin":
+        add_to = PINS_URL
     return Stored(
         instrument_id=instrument.id,
         url=_after(then, instrument.id),
         name=instrument.name,
         ticker=display_symbol(instrument),
-        add_to=None if watchlist_id is None else items_url(watchlist_id),
+        add_to=add_to,
     )
 
 
@@ -211,11 +219,19 @@ def _stored_id(session_factory: sessionmaker[Session], provider_id: str, symbol:
         return None if instrument is None else instrument.id
 
 
-def _store(request: Request, info: SymbolInfo, provider_id: str, watchlist_id: int | None) -> int:
+def _store(
+    request: Request,
+    info: SymbolInfo,
+    provider_id: str,
+    watchlist_id: int | None,
+    *,
+    pin: bool = False,
+) -> int:
     """Store what was described, or find it stored, and put it on the watchlist when
-    one is named: in one transaction. For a worker thread.
+    one is named, or pin it when ``pin``: in one transaction. For a worker thread.
 
-    Raises ``WatchlistError`` for a watchlist that is not there: nothing is then stored.
+    Raises ``WatchlistError`` for a watchlist that is not there, and ``PinError`` when
+    no more can be pinned: nothing is then stored.
     """
     data = data_of(request)
     with writing(request) as session:
@@ -225,7 +241,16 @@ def _store(request: Request, info: SymbolInfo, provider_id: str, watchlist_id: i
         )
         if watchlist_id is not None:
             add_item(session, watchlist_id, instrument.id, now=data.clock.now())
+        if pin:
+            add_pin(session, instrument.id)
         return instrument.id
+
+
+def _pin(request: Request, instrument_id: int) -> None:
+    """Pin a stored instrument: one pinned already stays where it is. For a worker
+    thread. Raises ``PinError`` when no more can be pinned."""
+    with writing(request) as session:
+        add_pin(session, instrument_id)
 
 
 def _watch(request: Request, watchlist_id: int, instrument_id: int) -> None:
@@ -245,6 +270,8 @@ async def open_stock(
     """Store the instrument a source calls ``symbol``, if it is not stored, and go to it.
 
     Picked for a watchlist, it is put on that list too, and the list is where to go.
+    Picked to be pinned, it is pinned, and the dashboard is where to go; with no room
+    for another pin it is refused with 422 and the sentence saying why.
     """
     data = data_of(request)
     symbol = symbol.strip()
@@ -265,6 +292,11 @@ async def open_stock(
             await asyncio.to_thread(_watch, request, watchlist_id, instrument_id)
         except WatchlistError as error:
             return _page(request, Results(q=symbol, message=error.message), 404)
+    if instrument_id is not None and then == "pin":
+        try:
+            await asyncio.to_thread(_pin, request, instrument_id)
+        except PinError as error:
+            return _page(request, Results(q=symbol, then=then, message=error.message), 422)
     if instrument_id is None:
         # Asked first, then written in one go: nothing is awaited while the lock is held.
         try:
@@ -278,8 +310,13 @@ async def open_stock(
             later = _("It could not be opened just now. Try again in a minute.")
             return _page(request, Results(q=symbol, then=then, message=later), 503)
         try:
-            instrument_id = await asyncio.to_thread(_store, request, info, provider, watchlist_id)
+            instrument_id = await asyncio.to_thread(
+                _store, request, info, provider, watchlist_id, pin=then == "pin"
+            )
         except WatchlistError as error:
             # The list is gone: nothing was stored, and nothing is left to pick for.
             return _page(request, Results(q=symbol, message=error.message), 404)
+        except PinError as error:
+            # No room for another pin: nothing was stored.
+            return _page(request, Results(q=symbol, then=then, message=error.message), 422)
     return see_other(_after(then, instrument_id))

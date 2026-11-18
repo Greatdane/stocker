@@ -474,6 +474,101 @@
     border-block-end: 1px solid var(--color-rule);
     border-inline-end: 1px solid var(--color-rule);
   }
+  .pin .who {
+    display: flex;
+    justify-content: space-between;
+    gap: 0.625rem;
+    font-weight: 500;
+  }
+  .pin .who .tick {
+    color: var(--color-faint);
+    font-weight: 400;
+  }
+  .pin .where {
+    font-size: var(--text-tiny);
+    color: var(--color-soft);
+  }
+  /* The price on one side, the last closes drawn small on the other. */
+  .pin .mid {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-end;
+    gap: 0.75rem;
+    margin-block-start: 0.75rem;
+  }
+  .pin .px {
+    font-size: var(--text-title);
+    font-weight: 500;
+    letter-spacing: -0.01em;
+    line-height: 1.1;
+  }
+  .pin .conv,
+  .pin .age,
+  .pin .price.none {
+    display: block;
+    font-size: var(--text-small);
+    color: var(--color-soft);
+  }
+  .pin .spark {
+    flex: none;
+  }
+  /* What is held of it, and the alert nearest its price. */
+  .pin .foot {
+    display: grid;
+    gap: 0.125rem;
+    max-inline-size: none;
+    margin: 0.75rem 0 0;
+    padding: 0.625rem 0 0;
+    border-block-start: 1px solid var(--color-rule);
+    font-size: var(--text-small);
+    color: var(--color-soft);
+  }
+  .pin .foot b {
+    font-weight: 600;
+    color: var(--color-alert);
+  }
+  /* The card that pins another: an outlined invitation where the next card would be. */
+  .pin.add {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    min-block-size: 9.375rem;
+    color: var(--color-soft);
+    font-size: var(--text-row);
+    text-decoration: underline;
+    text-underline-offset: 3px;
+  }
+  .pin.add:hover {
+    color: var(--color-ink);
+  }
+
+  /* ---- "Edit dashboard": its button, the sections' list, and what moves a card ---- */
+  .dash-tools {
+    display: flex;
+    justify-content: flex-end;
+    margin-block-end: 0.5rem;
+  }
+  /* Only while the dashboard is being edited. Without scripts it never is. */
+  .dash:not(.editing) #dashboard-edit,
+  .dash:not(.editing) .pin-edit {
+    display: none;
+  }
+  .pin-edit {
+    margin-block-start: 0.625rem;
+  }
+  .sections-edit .lede {
+    padding-inline: var(--spacing-pad);
+  }
+  .sections-edit label {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    cursor: pointer;
+  }
+  /* The stock page's button that pins it, under its name. */
+  .pin-button {
+    margin-block-start: 0.375rem;
+  }
 
   /* ---- Portfolios: a table-like grid, one line each ---- */
   .ports > * {
@@ -538,7 +633,8 @@
     text-align: end;
   }
   /* The place kept for the pinned stocks takes no room until they have loaded. */
-  #pins:empty {
+  #pins:empty,
+  #pins:has(> :empty) {
     display: none;
   }
 

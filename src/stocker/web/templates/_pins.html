@@ -1,0 +1,26 @@
+{#
+  The pinned stocks: a card for each, in the order they were pinned or moved to, then
+  a card that pins another while there is room. Loaded by the dashboard into the place
+  kept for it, and answered to every change of the pins.
+
+  While a market one of them trades on is open, this part asks for itself again every
+  refresh seconds and is put in the place of the old one; the place itself is never
+  changed. The credits the sources of the prices ask for are said once, under the cards.
+#}
+{% import "_macros.html" as m %}
+<section id="{{ pins_id }}" class="sheet pinned"{% if refresh %} hx-get="/dashboard/pins" hx-trigger="every {{ refresh }}s" hx-swap="outerHTML"{% endif %}>
+  <div class="title"><h2>{{ _("Pinned stocks") }}</h2></div>
+  {% if problem %}<p class="said error" role="alert">{{ problem }}</p>{% endif %}
+  {% if not cards %}<div class="list">{{ m.empty(_("Pin a stock to keep its price in view here.")) }}</div>{% endif %}
+  <div class="pins">
+    {% for card in cards %}{% set first, last = loop.first, loop.last %}{% include "_pin_card.html" %}{% endfor %}
+    {% if room %}<a class="pin add" href="/search?then=pin">{{ _("Pin another stock") }}</a>{% endif %}
+  </div>
+  {% if credits %}
+  <div class="notes">
+    {% for credit in credits %}
+    <p class="left-out"><a class="credit" href="{{ credit.url }}" rel="noopener noreferrer">{{ credit.text }}</a></p>
+    {% endfor %}
+  </div>
+  {% endif %}
+</section>

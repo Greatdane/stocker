@@ -1,0 +1,53 @@
+{#
+  One pinned stock: its name and ticker, its exchange and whether it is trading, its
+  price in its own currency with the display currency and the day's change beside,
+  where the price came from and when, its last closes drawn small, what is held of it
+  and the alert nearest its price. Every figure comes worked out and written
+  (web/dashboard_view.py). What could not be had is left out, never shown as nought.
+
+  While the dashboard is being edited, the card can be moved one place or removed
+  (first and last say where it stands among the cards):
+  each a form the server answers with the pins' whole part.
+#}
+<article class="pin" id="pin-{{ card.instrument_id }}">
+  <div class="who"><a href="{{ card.url }}">{{ card.name }}</a> <span class="tick">{{ card.ticker }}</span></div>
+  {% if card.state %}<div class="where"><i class="dot{% if card.open %} open{% endif %}"></i>{{ card.state }}</div>{% endif %}
+  <div class="mid">
+    {% if card.price.sentence is defined -%}
+    <p class="price none">{{ card.price.sentence }}</p>
+    {%- else -%}
+    <div>
+      <div class="px">{{ card.price.own }}</div>
+      <div class="conv">
+        {%- if card.price.converted %}{% if card.price.same_money %}{{ card.price.converted }}{% else %}{% trans converted=card.price.converted %}≈ {{ converted }}{% endtrans %}{% endif %}{% endif %}
+        {%- if card.price.converted_note %} <span class="note">{{ card.price.converted_note }}</span>{% endif %}
+        {%- if card.price.change %} {{ m.chip(card.price.change) }}{% endif %}</div>
+      <small class="age">{{ card.price.source_line }}</small>
+      {%- if card.price.extended %}
+      <small class="age">{{ card.price.extended }}</small>
+      {%- endif %}
+    </div>
+    {%- endif %}
+    {% if card.spark %}<svg class="spark {{ card.direction }}" viewBox="0 0 {{ spark_width }} {{ spark_height }}" width="{{ spark_width }}" height="{{ spark_height }}" role="img" aria-label="{{ card.spark_says }}"><polyline points="{{ card.spark }}"/></svg>{% endif %}
+  </div>
+  <div class="foot">
+    <span>{{ m.marked(card.position, card.marks) }}</span>
+    <span>{% if card.alert %}<b>{% trans label=card.alert.label, target=card.alert.target %}{{ label }} {{ target }}{% endtrans %}</b> {{ card.alert.away }}{% else %}{{ _("No alert") }}{% endif %}</span>
+  </div>
+  {% set one = "/dashboard/pins/%d"|format(card.instrument_id) %}
+  <div class="acts pin-edit">
+    {% if not first %}
+    <form method="post" action="{{ one }}/move" hx-post="{{ one }}/move" hx-target="#{{ pins_id }}" hx-swap="outerHTML">
+      <input type="hidden" name="by" value="-1">
+      <button class="act" aria-label="{% trans name=card.name %}Move {{ name }} earlier{% endtrans %}">{{ _("Move earlier") }}</button>
+    </form>
+    {% endif %}
+    {% if not last %}
+    <form method="post" action="{{ one }}/move" hx-post="{{ one }}/move" hx-target="#{{ pins_id }}" hx-swap="outerHTML">
+      <input type="hidden" name="by" value="1">
+      <button class="act" aria-label="{% trans name=card.name %}Move {{ name }} later{% endtrans %}">{{ _("Move later") }}</button>
+    </form>
+    {% endif %}
+    <button type="button" class="act" hx-delete="{{ one }}" hx-target="#{{ pins_id }}" hx-swap="outerHTML" aria-label="{% trans name=card.name %}Remove {{ name }} from the dashboard{% endtrans %}">{{ _("Remove") }}</button>
+  </div>
+</article>

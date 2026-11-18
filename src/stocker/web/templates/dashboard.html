@@ -1,9 +1,23 @@
 {#
   The dashboard. All of it is one part (_dashboard.html), which is also what the page
   is answered with when it asks for itself again.
+
+  "Edit dashboard" puts the page in its editing state, which is kept here, outside the
+  part that is asked for again, so that a refresh does not end it. In that state each
+  pinned stock can be moved or removed, and each section shown or hidden: each of
+  those is a form the server answers. The button needs scripts, and is not shown
+  without them.
 #}
 {% extends "base.html" %}
 {% block title %}{{ _("Dashboard") }}{% endblock %}
 {% block content %}
+<div class="dash" x-data="{ editing: false }" :class="{ editing }">
+  <div class="dash-tools" x-cloak>
+    <button type="button" class="act" @click="editing = !editing" :aria-pressed="editing" aria-controls="dashboard-edit">
+      <span x-show="!editing">{{ _("Edit dashboard") }}</span>
+      <span x-show="editing">{{ _("Done editing") }}</span>
+    </button>
+  </div>
 {% include "_dashboard.html" %}
+</div>
 {% endblock %}

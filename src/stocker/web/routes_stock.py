@@ -51,6 +51,7 @@ from stocker.services.dividends import DividendError
 from stocker.services.holdings import Holding
 from stocker.services.instruments import instrument_refs
 from stocker.services.key_figures import key_figures
+from stocker.services.pins import pinned_instrument_ids
 from stocker.services.portfolios import PortfolioError
 from stocker.services.splits import SPLITTABLE, NearbySplit, SplitError
 from stocker.services.trades import as_trade, held_instrument_ids, trades_of
@@ -110,6 +111,8 @@ class _Asked:
     traded: bool
     # Whether what was asked to be compared with is stored. True when nothing was.
     comparable: bool
+    # Whether it is pinned to the dashboard.
+    pinned: bool = False
 
 
 def _read(request: Request, instrument_id: int, compare_id: int | None = None) -> _Asked | None:
@@ -125,6 +128,7 @@ def _read(request: Request, instrument_id: int, compare_id: int | None = None) -
             zone=user_settings.time_zone(session),
             traded=instrument_id in held_instrument_ids(session),
             comparable=compare_id is None or session.get(Instrument, compare_id) is not None,
+            pinned=instrument_id in pinned_instrument_ids(session),
         )
 
 
@@ -389,6 +393,7 @@ async def _page(
         "stock.html",
         status_code,
         stock=header,
+        pinned=asked.pinned,
         chart=chart,
         data=asdict(chart.data),
         position=position,

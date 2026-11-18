@@ -356,7 +356,10 @@ def _position(
         with maths():
             total = sum((h.gain for h in with_gain if h.gain is not None), Gain.zero(display))
         gain = figures.gain_view(
-            total, in_parts=q != display, dividends=_dividends(in_gain, display), locale=locale
+            total,
+            in_parts=q != display,
+            dividends=counted_dividends(in_gain, display),
+            locale=locale,
         )
     day = day_change_of(with_gain, display)
 
@@ -365,10 +368,12 @@ def _position(
     if realised and not known.hide_sold:
         with maths():
             sold = figures.sold_view(
-                sum(realised, Realised.zero(display)), _dividends(in_sold, display), locale=locale
+                sum(realised, Realised.zero(display)),
+                counted_dividends(in_sold, display),
+                locale=locale,
             )
 
-    received = _dividends(beside, display)
+    received = counted_dividends(beside, display)
     whole = bool(held) and len(with_gain) == len(held)
     cost_line, cost_marks = _cost(held, gain if whole else None, instrument, display, locale)
     return PositionView(
@@ -410,7 +415,7 @@ def _position(
     )
 
 
-def _dividends(holdings: Sequence[Holding], display: str) -> Amount | None:
+def counted_dividends(holdings: Sequence[Holding], display: str) -> Amount | None:
     """What ``holdings`` received together, as the service counted it. None for nothing."""
     with maths():
         value = sum((holding.dividends for holding in holdings), Decimal(0))

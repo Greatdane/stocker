@@ -1,0 +1,17 @@
+{#
+  Whether the stock is pinned to the dashboard, and the button that changes it: a form
+  the server answers with this button as it is then. Unpinning takes the pin away
+  only: the stock, its trades and its lists stay as they are.
+#}
+<div id="pin-button" class="pin-button">
+  {% if pinned %}
+  <button type="button" class="act" hx-delete="/dashboard/pins/{{ instrument_id }}" hx-target="#pin-button" hx-swap="outerHTML">{{ _("Unpin") }}</button>
+  {% else %}
+  <form method="post" action="/dashboard/pins" hx-post="/dashboard/pins" hx-target="#pin-button" hx-swap="outerHTML">
+    <input type="hidden" name="instrument_id" value="{{ instrument_id }}">
+    <input type="hidden" name="back" value="stock">
+    <button class="act">{{ _("Pin to dashboard") }}</button>
+  </form>
+  {% endif %}
+  {% if pin_problem %}<p class="error" role="alert">{{ pin_problem }}</p>{% endif %}
+</div>

@@ -25,15 +25,16 @@ from sqlalchemy.orm import Session
 from stocker.datalayer import DataLayer
 from stocker.db.models import Alert, Instrument, NotificationLog
 from stocker.domain.exact import divide, maths
+from stocker.domain.gains import Gain
 from stocker.domain.lots import CostMethod
 from stocker.domain.types import Quote
 from stocker.i18n import _, format_number, format_when, ngettext
 from stocker.providers.registry import Credit
 from stocker.providers.router import InstrumentRef
-from stocker.services import user_settings, watchlists
+from stocker.services import pins, user_settings, watchlists
 from stocker.services.alert_dispatch import IN_APP_CHANNEL
 from stocker.services.calendars import ExchangeStatus
-from stocker.services.holdings import Summary
+from stocker.services.holdings import Holding, Summary
 from stocker.services.instruments import display_symbol, instrument_refs
 from stocker.services.portfolios import PortfolioError, list_portfolios, method_name
 from stocker.services.trades import held_instrument_ids
@@ -44,7 +45,7 @@ from stocker.web.figures import Change, Direction, Marks, Money, SoldView
 from stocker.web.holdings_view import Names, Totals
 from stocker.web.pages import stock_url
 from stocker.web.prices import NoPrice, PriceView, quotes_and_views
-from stocker.web.stock_view import away
+from stocker.web.stock_view import away, counted_dividends
 
 # The room a small chart is drawn in, and how far its line stays from the top and bottom.
 SPARK_WIDTH = 110
@@ -208,17 +209,21 @@ def _read(data: DataLayer, instruments: Sequence[Instrument], now: datetime) -> 
     return _Known(statuses, closes, alerts, traded)
 
 
-async def _held(data: DataLayer, traded: frozenset[int], display: str) -> set[int]:
+async def _held(
+    data: DataLayer, traded: frozenset[int], display: str
+) -> tuple[set[int], Summary | None]:
     """Those of ``traded`` that are held now, as the stock's own page tells it: by what
-    the holdings come to. Nothing is asked for when none of them has a trade."""
+    the holdings come to, and the summary of every portfolio that says so. Nothing is
+    asked for when none of them has a trade: there is then no summary."""
     if not traded:
-        return set()
+        return set(), None
     summary = await data.holdings.summary(display)
-    return {
+    held = {
         holding.instrument_id
         for holding in summary.holdings
         if holding.instrument_id in traded and holding.quantity > 0
     }
+    return held, summary
 
 
 async def watch_rows(
@@ -237,10 +242,23 @@ async def watch_rows(
     price history. Never raises for a price, a rate or a history that cannot be had:
     the row leaves out what it cannot show.
     """
+    return (await _watch_rows(data, instruments, notes, display, locale=locale))[0]
+
+
+async def _watch_rows(
+    data: DataLayer,
+    instruments: Sequence[Instrument],
+    notes: Mapping[int, str],
+    display: str,
+    *,
+    locale: str,
+) -> tuple[list[WatchRow], Summary | None]:
+    """``watch_rows``, and the summary of every portfolio that said which of them are
+    held. None when none of them has a trade, and none was worked out."""
     if not instruments:
-        return []
+        return [], None
     known = await asyncio.to_thread(_read, data, instruments, data.clock.now())
-    held = await _held(data, known.traded, display)
+    held, summary = await _held(data, known.traded, display)
     quotes, views = await quotes_and_views(data, instruments, display, locale=locale)
     rows = []
     for instrument in instruments:
@@ -277,7 +295,7 @@ async def watch_rows(
                 day_move=_day_move(quote),
             )
         )
-    return rows
+    return rows, summary
 
 
 def _market(data: DataLayer, status: ExchangeStatus) -> str:
@@ -308,6 +326,117 @@ def _day_move(quote: Quote | None) -> Decimal | None:
     with maths():
         moved = quote.price - quote.prev_close
     return divide(moved, quote.prev_close)
+
+
+# --- the pinned stocks ---------------------------------------------------------------------
+#
+# A card is a watched stock's row (``watch_rows``) with what is held of it beside: the
+# same price, small chart, exchange and nearest alert, read the same way. What is held
+# is the summary of every portfolio, worked out once for all the cards.
+
+
+@dataclass(frozen=True)
+class PinCard:
+    instrument_id: int
+    name: str
+    ticker: str
+    url: str
+    # The exchange, as the row of markets calls it, and whether it is trading. None
+    # for a coin, and for what was stored with no exchange.
+    market: str | None
+    open: bool | None
+    # The exchange and its state in words: "Frankfurt (Xetra) closed".
+    state: str | None
+    price: PriceView | NoPrice
+    spark: str | None
+    direction: Direction
+    spark_says: str | None
+    # "You hold 12, up £410.20", "You hold 2,500, down £61.00", "You hold 12" when the
+    # gain of some of it cannot be worked out, and "Watching" when none is held.
+    position: str
+    # What the gain in ``position`` is marked with: "(estimated)". Empty without a gain.
+    marks: Marks
+    # None prints "No alert".
+    alert: NearAlert | None
+    # Whether its price can still change today.
+    moving: bool
+
+
+def _pinned(data: DataLayer) -> tuple[list[Instrument], bool]:
+    """For a worker thread: the pinned instruments in their order, and whether the
+    dividends received are counted in gains."""
+    with data.session_factory() as session:
+        return pins.pinned(session), user_settings.count_dividends_in_gains(session)
+
+
+def _position(
+    held: Sequence[Holding], display: str, counted: bool, locale: str
+) -> tuple[str, Marks]:
+    """What is held of one stock in every portfolio together, and the gain on it.
+
+    The gain is the stock's page's for all portfolios: the sum of the holdings' gains,
+    with the dividends counted in them, rounded as a gain is printed. With any holding
+    whose gain cannot be worked out, the quantity alone: a part would be a wrong figure.
+    """
+    unmarked = figures.marks(estimated=False, provisional=False)
+    if not held:
+        return _("Watching"), unmarked
+    with maths():
+        count = sum((holding.quantity for holding in held), Decimal(0))
+    quantity = figures.quantity(count, locale=locale)
+    gains = [holding.gain for holding in held]
+    if any(gain is None for gain in gains):
+        return _("You hold {quantity}").format(quantity=quantity), unmarked
+    with maths():
+        total = sum((gain for gain in gains if gain is not None), Gain.zero(display))
+    dividends = counted_dividends([h for h in held if counted and not h.problems], display)
+    gain = figures.gain_view(total, in_parts=False, dividends=dividends, locale=locale)
+    amount = gain.total.money.text
+    if gain.total.direction == "up":
+        said = _("You hold {quantity}, up {amount}").format(quantity=quantity, amount=amount)
+    elif gain.total.direction == "down":
+        said = _("You hold {quantity}, down {amount}").format(quantity=quantity, amount=amount)
+    else:
+        said = _("You hold {quantity}, neither up nor down").format(quantity=quantity)
+    return said, gain.marks
+
+
+async def pin_cards(data: DataLayer, display: str, *, locale: str) -> list[PinCard]:
+    """A card for each pinned stock, in the pins' order, with prices beside ``display``.
+
+    The quotes are asked for in one call, and what is held is worked out once, of
+    every portfolio, and only when a pinned stock has a trade. The closes, the alerts
+    and the exchanges' states are read on a worker thread, and no source is asked for a
+    price history. Never raises for a price, a rate or a history that cannot be had:
+    the card leaves out what it cannot show.
+    """
+    instruments, counted = await asyncio.to_thread(_pinned, data)
+    rows, summary = await _watch_rows(data, instruments, {}, display, locale=locale)
+    holdings = () if summary is None else summary.holdings
+    cards = []
+    for row in rows:
+        held = [h for h in holdings if h.instrument_id == row.instrument_id and h.quantity > 0]
+        position, marks = _position(held, display, counted, locale)
+        cards.append(
+            PinCard(
+                instrument_id=row.instrument_id,
+                name=row.name,
+                ticker=row.ticker,
+                url=row.url,
+                market=row.market,
+                open=row.open,
+                state=row.state,
+                price=row.price,
+                spark=row.spark,
+                direction=row.direction,
+                spark_says=row.spark_says,
+                position=position,
+                marks=marks,
+                alert=row.alert,
+                moving=row.moving,
+            )
+        )
+    return cards
 
 
 # --- the dashboard's sections --------------------------------------------------------------

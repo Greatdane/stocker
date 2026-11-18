@@ -397,7 +397,7 @@ larger part: it is shown as 15.01, from 10.01 and 5.00.
 ## The daily sync
 
 Once every 24 hours (`STOCKER_DAILY_SYNC_HOURS`) a running stocker fetches the
-splits and dividends of everything you hold, watch or have an alert on, works
+splits and dividends of everything you hold, watch, pin or have an alert on, works
 the alert targets and the dividend estimates out again, and brings the stored
 daily prices up to date. It records when it last started and last finished, so
 a restart does not make it run again before the time is up, and a run that was

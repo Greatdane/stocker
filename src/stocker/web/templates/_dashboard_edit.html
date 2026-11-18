@@ -1,0 +1,20 @@
+{#
+  "Edit dashboard": each of the five sections, in the dashboard's order, to be shown
+  or hidden. The order cannot be changed. Each is a form of its own, sent when its box
+  is ticked or cleared, and answered with the dashboard's part as it is stored then.
+  Shown only while the dashboard is being edited.
+#}
+<section id="dashboard-edit" class="sheet sections-edit" aria-labelledby="dashboard-edit-title">
+  <div class="title"><h2 id="dashboard-edit-title">{{ _("What the dashboard shows") }}</h2></div>
+  <p class="lede">{{ _("Show or hide each section. They stay in this order.") }}</p>
+  <ul class="list">
+    {% for choice in sections %}
+    <li>
+      <form method="post" action="/dashboard/sections" hx-post="/dashboard/sections" hx-trigger="change" hx-target="#dashboard" hx-swap="outerHTML">
+        <input type="hidden" name="section" value="{{ choice.name }}">
+        <label><input type="checkbox" name="shown" value="1"{% if choice.name not in hidden %} checked{% endif %}> {% trans section=choice.label %}Show “{{ section }}”{% endtrans %}</label>
+      </form>
+    </li>
+    {% endfor %}
+  </ul>
+</section>

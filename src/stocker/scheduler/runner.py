@@ -112,7 +112,7 @@ def start_scheduler(
     delays nothing, and the next start tries again. And, every hour, deletes the
     stored quotes whose provider allows them to be kept for a day at most. And, every
     ``Settings.daily_sync_hours``, fetches the splits and dividends of everything that
-    is held, watched or has an alert, and then brings its daily prices up to date.
+    is held, watched, pinned or has an alert, and then brings its daily prices up to date.
     ``daily_runs`` is what is stored of that job's last runs (``jobs.daily_runs``, read
     by the caller, off the event loop): it decides when the first one is, see
     ``first_daily_run``. Without it the first is ``DAILY_FIRST_RUN_DELAY`` after the start.

@@ -6,7 +6,7 @@ Every symbol and price is made up.
 
 from collections.abc import Iterator
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal as D
 from typing import Literal
 
@@ -18,12 +18,13 @@ from golden_dashboard import GoldenIds, store_golden_dashboard
 from sqlalchemy.orm import Session, sessionmaker
 
 from stocker.datalayer import DataLayer
-from stocker.db.models import Alert, NotificationLog
+from stocker.db.models import Alert, Instrument, NotificationLog, Portfolio
 from stocker.domain.errors import ProviderUnavailable
 from stocker.domain.exact import divide
 from stocker.domain.types import Quote
 from stocker.providers.fake import FakeProvider
 from stocker.providers.registry import Credit
+from stocker.services.pins import add_pin
 from stocker.services.watchlists import add_item, create_watchlist
 from stocker.web.dashboard_view import (
     FiredLine,
@@ -32,10 +33,11 @@ from stocker.web.dashboard_view import (
     fired_recently,
     movers,
     nearest_alert,
+    pin_cards,
     portfolio_rows,
     sparkline,
 )
-from stocker.web.prices import PriceView
+from stocker.web.prices import NoPrice, PriceView
 
 NOW = datetime(2026, 1, 2, 15, 0, tzinfo=UTC)
 
@@ -463,3 +465,117 @@ async def test_a_price_past_its_target_has_reached_it_and_is_not_away(
         ("Made-up Fallen", "Target reached", None),
         ("Made-up Near", "US$0.50 away", "0.51%"),
     ]
+
+
+# --- the pinned stocks ---------------------------------------------------------------------
+
+
+def pin(db: sessionmaker[Session], *instrument_ids: int) -> None:
+    with db.begin() as session:
+        for instrument_id in instrument_ids:
+            add_pin(session, instrument_id)
+
+
+@pytest.mark.usefixtures("frozen")
+async def test_a_card_for_a_held_stock_and_one_only_watched(
+    data: DataLayer, db: sessionmaker[Session], fake_provider: FakeProvider
+) -> None:
+    ids = golden(db, fake_provider)
+    watched = stock(db, fake_provider, "ZZZW", "USD", "10", "9", name="Made-up Watched")
+    stored_alert(db, watched, "rises_to", "11")
+    pin(db, ids.zzze, watched)
+    cards = await pin_cards(data, "GBP", locale="en_GB")
+    assert [card.instrument_id for card in cards] == [ids.zzze, watched]
+    held, only_watched = cards
+    assert (held.name, held.ticker, held.url) == ("Made-up Euro Co", "ZZZE", f"/stocks/{ids.zzze}")
+    assert held.position == "You hold 20, up £220.00" and held.marks.text == ""
+    assert isinstance(held.price, PriceView) and held.price.own == "€60.00"
+    assert held.price.converted == "£54.00"
+    assert held.market is not None and held.open is not None and held.state is not None
+    assert held.alert is None
+    assert only_watched.position == "Watching"
+    assert only_watched.alert is not None
+    assert (only_watched.alert.label, only_watched.alert.target) == ("Watch", "US$11.00")
+    # Nothing is stored of its closes: no chart, and nothing was asked for to draw one.
+    assert only_watched.spark is None and only_watched.direction == "flat"
+    assert only_watched.market is None and only_watched.open is None
+    assert not any("history" in call[0] for call in fake_provider.calls)
+
+
+@pytest.mark.usefixtures("frozen")
+async def test_a_card_sums_the_holdings_of_every_portfolio(
+    data: DataLayer, db: sessionmaker[Session], fake_provider: FakeProvider
+) -> None:
+    ids = golden(db, fake_provider)
+    with db.begin() as session:
+        money_data.trade(
+            session,
+            session.get_one(Portfolio, ids.b),
+            session.get_one(Instrument, ids.zzze),
+            "buy",
+            date(2024, 1, 10),
+            5,
+            50,
+            paid_currency="GBP",
+            paid_total=D("215.00"),
+        )
+    pin(db, ids.zzze)
+    (card,) = await pin_cards(data, "GBP", locale="en_GB")
+    # 25 at 60 euros, at 0.90: 1,350.00 pounds, for 1,075.00.
+    assert card.position == "You hold 25, up £275.00"
+
+
+@pytest.mark.usefixtures("frozen")
+async def test_a_loss_is_worded_as_down(
+    data: DataLayer, db: sessionmaker[Session], fake_provider: FakeProvider
+) -> None:
+    ids = golden(db, fake_provider)
+    fake_provider.set_quote("ZZZE", D("40"), "EUR", prev_close=D("41"))
+    pin(db, ids.zzze)
+    (card,) = await pin_cards(data, "GBP", locale="en_GB")
+    # 20 at 40 euros, at 0.90: 720.00 pounds, for 860.00.
+    assert card.position == "You hold 20, down £140.00"
+
+
+@pytest.mark.usefixtures("frozen")
+async def test_a_gain_of_a_rate_of_the_past_is_marked(
+    data: DataLayer, db: sessionmaker[Session], fake_provider: FakeProvider
+) -> None:
+    ids = golden(db, fake_provider, usd=True)
+    pin(db, ids.zzze)
+    (card,) = await pin_cards(data, "USD", locale="en_GB")
+    assert card.position.startswith("You hold 20, up US$") and card.marks.text == "estimated"
+
+
+@pytest.mark.usefixtures("frozen")
+async def test_a_card_with_no_price_still_shows_and_says_so(
+    data: DataLayer, db: sessionmaker[Session], fake_provider: FakeProvider
+) -> None:
+    ids = golden(db, fake_provider)
+    fake_provider.fail("ZZZE", ProviderUnavailable("down"))
+    stored_alert(db, ids.zzze, "rises_to", "65")
+    pin(db, ids.zzze)
+    (card,) = await pin_cards(data, "GBP", locale="en_GB")
+    assert isinstance(card.price, NoPrice) and card.price.sentence
+    # No gain can be had: the quantity alone, and no alert is near a price there isn't.
+    assert card.position == "You hold 20"
+    assert card.alert is None
+
+
+@pytest.mark.usefixtures("frozen")
+async def test_a_coin_card_has_no_exchange(
+    data: DataLayer, db: sessionmaker[Session], fake_provider: FakeProvider
+) -> None:
+    with db.begin() as session:
+        coin = money_data.instrument(session, "crypto", "USD", "ZZC-USD", provider="fake")
+        coin.name = "Made-up Coin"
+        coin_id = coin.id
+    fake_provider.set_quote("ZZC-USD", D("0.000123456789"), "USD")
+    pin(db, coin_id)
+    (card,) = await pin_cards(data, "USD", locale="en_GB")
+    assert (card.market, card.open, card.state) == (None, None, None)
+    assert card.moving
+
+
+async def test_with_nothing_pinned_there_are_no_cards(data: DataLayer) -> None:
+    assert await pin_cards(data, "USD", locale="en_GB") == []

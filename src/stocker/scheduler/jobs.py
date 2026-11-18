@@ -467,7 +467,7 @@ async def sync_actions_once(
 ) -> ActionsResult:
     """Fetch the splits and dividends of every share and fund somebody follows, once.
 
-    Followed is held, watched or with an alert. Crypto, indices and currency pairs
+    Followed is held, watched, pinned or with an alert. Crypto, indices and currency pairs
     have no splits or dividends and are not asked about. One instrument at a time,
     through the router and its rate limiter: first ``splits.sync``, which stores what
     is new, scales the alert targets and discards a price history that a new or a

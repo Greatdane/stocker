@@ -5,11 +5,16 @@
   day's biggest moves on the watchlists, and (5) each portfolio.
 
   While a market a stock shown trades on is open, this part asks for itself again
-  every refresh seconds. The place of the pinned stocks is kept as it is then.
+  every refresh seconds. The place of the pinned stocks is kept as it is then: what
+  is in it (_pins.html) loads itself, and asks for itself again on its own.
+
+  Above the sections, shown only while the dashboard is being edited, is the list of
+  them, each to be shown or hidden.
 #}
 <div id="{{ page_id }}" class="parts"{% if refresh %} hx-get="/" hx-trigger="every {{ refresh }}s" hx-swap="outerHTML"{% endif %}>
+{% include "_dashboard_edit.html" %}
 {% if "totals" not in hidden %}{% include "_dashboard_totals.html" %}{% endif %}
-{% if "pins" not in hidden %}<div id="pins" hx-preserve="true"></div>{% endif %}
+{% if "pins" not in hidden %}<div id="pins" hx-preserve="true"><div id="pin-cards" hx-get="/dashboard/pins" hx-trigger="load" hx-swap="outerHTML"></div></div>{% endif %}
 {% if "alerts" not in hidden or "watchlists" not in hidden %}
 <div class="two">
   {% if "alerts" not in hidden %}{% include "_dashboard_alerts.html" %}{% endif %}
