@@ -43,6 +43,7 @@ from stocker.domain.exchanges import load_exchange_table
 from stocker.domain.types import Quote, Split
 from stocker.providers.router import InstrumentRef
 from stocker.services.corporate_actions import CorporateActionsService
+from stocker.services.dividends import DividendService
 from stocker.services.fx import FxService
 from stocker.services.history import HistoryService
 from stocker.services.holdings import HoldingsService
@@ -202,12 +203,18 @@ def splits(
 
 @pytest.fixture
 def holdings(
-    session_factory: sessionmaker[Session], settings: Settings, clock: ManualClock, fake: Breakable
+    session_factory: sessionmaker[Session],
+    settings: Settings,
+    clock: ManualClock,
+    fake: Breakable,
+    history: HistoryService,
 ) -> HoldingsService:
     router, registry = wired(settings, clock, [fake])
     quotes = QuoteService(router, session_factory, registry, settings, clock)
     fx = FxService(router, session_factory, settings, clock)
-    return HoldingsService(session_factory, quotes, fx, clock)
+    actions = CorporateActionsService(router, session_factory, history, clock)
+    dividends = DividendService(session_factory, actions, history, fx, clock)
+    return HoldingsService(session_factory, quotes, fx, dividends, clock)
 
 
 @pytest.fixture

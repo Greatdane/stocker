@@ -5,8 +5,8 @@ keys, limits and chains), builds each provider that can be used, and wires the r
 limiter, the health board, the router and the services that keep what was fetched
 (quotes, price history, splits and dividends, exchange rates) around them, the one
 that applies splits to alerts and stored history, the guard that has a stock's splits
-fetched before an alert on it fires, and the one that works holdings and gains out
-from those.
+fetched before an alert on it fires, the one that keeps each portfolio's dividend
+entries, and the one that works holdings and gains out from those.
 """
 
 import asyncio
@@ -37,6 +37,7 @@ from stocker.providers.registry import (
 )
 from stocker.providers.router import ProviderRouter
 from stocker.services.corporate_actions import CorporateActionsService
+from stocker.services.dividends import DividendService
 from stocker.services.fx import FxService
 from stocker.services.history import HistoryService
 from stocker.services.holdings import HoldingsService
@@ -143,6 +144,8 @@ class DataLayer:
     # Asked by the alert check before an alert fires: have the stock's splits been fetched?
     split_guard: SplitGuard
     fx: FxService
+    # Keeps each portfolio's dividend entries, and adds up what was received.
+    dividends: DividendService
     holdings: HoldingsService
     # Set only when ``Settings.provider`` is ``fake``.
     fake: FakeProvider | None
@@ -247,6 +250,7 @@ def build_data_layer(
     fx = FxService(router, session_factory, settings, clock)
     actions = CorporateActionsService(router, session_factory, history, clock)
     splits = SplitsService(session_factory, actions, history, exchanges, settings, clock)
+    dividends = DividendService(session_factory, actions, history, fx, clock)
     return DataLayer(
         registry=registry,
         exchanges=exchanges,
@@ -259,7 +263,8 @@ def build_data_layer(
         splits=splits,
         split_guard=SplitGuard(splits, exchanges, settings, clock),
         fx=fx,
-        holdings=HoldingsService(session_factory, quotes, fx, clock),
+        dividends=dividends,
+        holdings=HoldingsService(session_factory, quotes, fx, dividends, clock),
         fake=fake,
         _settings=settings,
         _clock=clock,

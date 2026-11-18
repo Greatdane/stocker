@@ -10,7 +10,7 @@ from decimal import Decimal
 
 import money_data
 import pytest
-from money_data import TODAY
+from money_data import NOW, TODAY
 from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 from stored_data import MAIN, Breakable, ManualClock, wired
@@ -24,11 +24,16 @@ from stocker.db.models import (
     Setting,
     Transaction,
 )
+from stocker.domain.dividend_maths import GainParts
 from stocker.domain.errors import ProviderUnavailable
 from stocker.domain.exact import maths
 from stocker.domain.gains import Gain, Rate, Realised
 from stocker.domain.types import FxRate
+from stocker.services import user_settings
+from stocker.services.corporate_actions import CorporateActionsService
+from stocker.services.dividends import DividendService, DividendTotal, add_manual, ignore
 from stocker.services.fx import FxService
+from stocker.services.history import HistoryService
 from stocker.services.holdings import Holding, HoldingsService, MissingRate, Summary
 from stocker.services.portfolios import PortfolioError, set_cost_method
 from stocker.services.quotes import QuoteService
@@ -73,7 +78,10 @@ def holdings(
     router, registry = wired(settings, clock, [fake])
     quotes = QuoteService(router, session_factory, registry, settings, clock)
     fx = FxService(router, session_factory, settings, clock)
-    return HoldingsService(session_factory, quotes, fx, clock)
+    history = HistoryService(router, session_factory, registry, settings, clock)
+    actions = CorporateActionsService(router, session_factory, history, clock)
+    dividends = DividendService(session_factory, actions, history, fx, clock)
+    return HoldingsService(session_factory, quotes, fx, dividends, clock)
 
 
 def a5(session: Session, portfolio: Portfolio, share: Instrument) -> None:
@@ -240,7 +248,14 @@ async def test_with_no_trades_there_is_nothing_and_nobody_is_asked(
         money_data.portfolio(session)
         money_data.instrument(session)
     assert await holdings.summary("GBP") == Summary(
-        "GBP", (), Gain.zero("GBP"), Realised.zero("GBP"), ()
+        "GBP",
+        (),
+        Gain.zero("GBP"),
+        Realised.zero("GBP"),
+        (),
+        dividends=DividendTotal("GBP", D(0), False, False, 0, ()),
+        parts=GainParts(D(0), D(0), D(0), D(0), False),
+        realised_with_dividends=D(0),
     )
     assert fake.calls == []
 
@@ -558,6 +573,203 @@ async def test_prices_are_asked_for_once_for_all_holdings(
     assert [h.quote.price for h in summary.holdings if h.quote is not None] == [D("150")] * 6
     asked = [args for name, args in fake.calls if name == "get_quotes"]
     assert len(asked) == 1 and sorted(asked[0]) == ["ZZZA", "ZZZB", "ZZZC"]  # type: ignore[type-var]
+
+
+# --- dividends ---------------------------------------------------------------------------
+
+
+def a_dividend(
+    session: Session,
+    portfolio: Portfolio,
+    share: Instrument,
+    received: str,
+    ex_date: date = date(2024, 5, 20),
+    currency: str = "GBP",
+) -> int:
+    """A dividend the user typed: ``received`` of ``currency``, for twenty shares."""
+    return add_manual(
+        session,
+        portfolio_id=portfolio.id,
+        instrument_id=share.id,
+        ex_date=ex_date,
+        currency=currency,
+        per_share=D(received) / 20,
+        shares_held=D("20"),
+        received_total=D(received),
+        now=NOW,
+    ).id
+
+
+def b1(session: Session, fake: NoRates) -> tuple[Portfolio, Instrument]:
+    """Golden case B1: twenty at 50 euros for 860 pounds, now 60 euros at 0.90."""
+    p = money_data.portfolio(session)
+    share = money_data.instrument(session, currency="EUR")
+    money_data.trade(
+        session,
+        p,
+        share,
+        "buy",
+        date(2024, 1, 10),
+        20,
+        50,
+        paid_currency="GBP",
+        paid_total=D("860.00"),
+    )
+    fake.set_quote("ZZZT", D("60"), "EUR")
+    fake.set_rate("EUR", "GBP", D("0.90"))
+    return p, share
+
+
+async def test_dividends_are_beside_the_gain_until_the_setting_counts_them(
+    holdings: HoldingsService, session_factory: sessionmaker[Session], fake: NoRates
+) -> None:
+    # Golden case C4 on B1: a gain of 220, of which 180 from the price and 40 from the
+    # rate, and 21.93 of dividends.
+    with session_factory.begin() as session:
+        a_dividend(session, *b1(session, fake), "21.93")
+    off = await holdings.summary("GBP")
+    assert (off.parts.total, off.parts.dividends, off.parts.counted) == (
+        D("220"),
+        D("21.93"),
+        False,
+    )
+    assert off.parts.total == off.gain.total
+    assert off.dividends == DividendTotal("GBP", D("21.93"), False, False, 0, ())
+    assert off.realised_with_dividends == 0
+    (held,) = off.holdings
+    assert (held.dividends, held.dividends_estimated, held.dividends_provisional) == (
+        D("21.93"),
+        False,
+        False,
+    )
+
+    on = await holdings.summary("GBP", count_dividends=True)
+    with maths():
+        assert on.parts.total == D("241.93") == on.parts.price + on.parts.fx + on.parts.dividends
+    assert (on.parts.price, on.parts.fx, on.parts.dividends, on.parts.counted) == (
+        D("180"),
+        D("40"),
+        D("21.93"),
+        True,
+    )
+    # The gain itself is the same either way.
+    assert on.gain == off.gain and on.dividends == off.dividends and on.holdings == off.holdings
+
+
+async def test_the_setting_is_off_until_it_is_switched_on(
+    holdings: HoldingsService, session_factory: sessionmaker[Session], fake: NoRates
+) -> None:
+    with session_factory.begin() as session:
+        a_dividend(session, *b1(session, fake), "21.93")
+    assert not (await holdings.summary("GBP")).parts.counted
+    with session_factory.begin() as session:
+        user_settings.set_count_dividends_in_gains(session, True)
+    counted = await holdings.summary("GBP")
+    assert counted.parts.counted and counted.parts.total == D("241.93")
+    # Asked for one way or the other, the setting is not consulted.
+    assert (await holdings.summary("GBP", count_dividends=False)).parts.total == D("220")
+    with session_factory.begin() as session:
+        user_settings.set_count_dividends_in_gains(session, False)
+    assert (await holdings.summary("GBP")).parts.total == D("220")
+    assert (await holdings.summary("GBP", count_dividends=True)).parts.counted
+
+
+async def test_dividends_of_shares_all_sold_join_the_sold_figure_when_counted(
+    holdings: HoldingsService, session_factory: sessionmaker[Session], fake: NoRates
+) -> None:
+    with session_factory.begin() as session:
+        p, held = b1(session, fake)
+        a_dividend(session, p, held, "21.93")
+        # Ten bought at 10 pounds and sold at 12: a gain of 20, and 5.50 of dividends.
+        gone = money_data.instrument(session, currency="GBP", ticker="ZZZU")
+        money_data.trade(session, p, gone, "buy", date(2024, 2, 1), 10, 10)
+        money_data.trade(session, p, gone, "sell", date(2024, 7, 1), 10, 12)
+        a_dividend(session, p, gone, "5.50")
+        # A dividend of something there is no trade in at all is not lost either.
+        never = money_data.instrument(session, currency="GBP", ticker="ZZZN")
+        a_dividend(session, p, never, "1.00")
+
+    off = await holdings.summary("GBP")
+    assert off.dividends.amount == D("28.43")
+    assert (off.parts.dividends, off.parts.total) == (D("21.93"), D("220"))
+    assert off.realised.gain == D("20") == off.realised_with_dividends
+    assert [h.dividends for h in off.holdings] == [D("21.93"), D("5.50")]
+
+    on = await holdings.summary("GBP", count_dividends=True)
+    # Each dividend is counted once: with what is held, or with what was sold.
+    assert (on.parts.dividends, on.parts.total) == (D("21.93"), D("241.93"))
+    assert (on.realised.gain, on.realised_with_dividends) == (D("20"), D("26.50"))
+    assert on.dividends.amount == D("28.43")
+    with maths():
+        assert on.parts.dividends + (on.realised_with_dividends - on.realised.gain) == D("28.43")
+
+
+async def test_a_holding_left_out_of_the_gain_keeps_its_dividends_out_of_it_too(
+    holdings: HoldingsService, session_factory: sessionmaker[Session], fake: NoRates
+) -> None:
+    with session_factory.begin() as session:
+        p, share = b1(session, fake)
+        a_dividend(session, p, share, "21.93")
+        unpriced = money_data.instrument(session, currency="GBP", ticker="ZZZU")
+        money_data.trade(session, p, unpriced, "buy", date(2024, 2, 1), 10, 10)
+        a_dividend(session, p, unpriced, "5.50")
+    on = await holdings.summary("GBP", count_dividends=True)
+    assert [h.problems for h in on.holdings] == [(), ("no_price",)]
+    # Still held, so not with what was sold; no gain, so not in the gain.
+    assert (on.parts.dividends, on.parts.total) == (D("21.93"), D("241.93"))
+    assert on.realised_with_dividends == 0 and on.dividends.amount == D("27.43")
+    assert on.holdings[1].dividends == D("5.50")
+
+
+async def test_dividends_never_change_what_a_holding_is_worth(
+    holdings: HoldingsService, session_factory: sessionmaker[Session], fake: NoRates
+) -> None:
+    with session_factory.begin() as session:
+        b1(session, fake)
+    before = await holdings.summary("GBP", count_dividends=True)
+    with session_factory.begin() as session:
+        p, share = (
+            session.scalars(select(Portfolio)).one(),
+            session.scalars(select(Instrument)).one(),
+        )
+        a_dividend(session, p, share, "21.93")
+    stored = everything_stored(session_factory)
+    after = await holdings.summary("GBP", count_dividends=True)
+    assert after.gain == before.gain and after.gain.value == D("1080")
+    (was,), (now,) = before.holdings, after.holdings
+    assert (now.gain, now.cost_in_quote, now.cost_price, now.quantity) == (
+        was.gain,
+        was.cost_in_quote,
+        was.cost_price,
+        was.quantity,
+    )
+    assert (before.parts.total, after.parts.total) == (D("220"), D("241.93"))
+    assert everything_stored(session_factory) == stored
+
+
+async def test_dividends_in_another_currency_are_estimated_and_those_without_a_rate_named(
+    holdings: HoldingsService, session_factory: sessionmaker[Session], fake: NoRates
+) -> None:
+    with session_factory.begin() as session:
+        p, share = b1(session, fake)
+        a_dividend(session, p, share, "10.00", date(2024, 5, 20), "USD")
+        no_rate = a_dividend(session, p, share, "9.00", date(2024, 8, 19), "CHF")
+        ignored = a_dividend(session, p, share, "8.00", date(2024, 11, 18), "GBP")
+        ignore(session, ignored, now=NOW)
+        portfolio_id = p.id
+    fake.set_historical_rate("USD", "GBP", date(2024, 5, 20), D("0.80"))
+    summary = await holdings.summary("GBP", count_dividends=True)
+    assert summary.dividends == DividendTotal(
+        "GBP", D("8.000"), True, False, 0, ((no_rate, "no_rate"),)
+    )
+    (held,) = summary.holdings
+    assert (held.dividends, held.dividends_estimated) == (D("8"), True)
+    assert summary.parts.total == D("228")
+    # A dividend that is left out does not make the holding one that is.
+    assert held.problems == () and summary.left_out == ()
+
+    one = await holdings.summary("GBP", portfolio_id)
+    assert one.dividends == summary.dividends
 
 
 def test_a_holding_is_plain_data() -> None:

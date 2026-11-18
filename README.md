@@ -219,6 +219,12 @@ exactly as one provider writes it goes under that provider's name in capitals:
 | `stocker split ignore CANONICAL YYYY-MM-DD` | Stop a stored split from applying, without deleting it | `stocker split ignore XNAS:TSLA 2022-08-25` |
 | `stocker split restore CANONICAL YYYY-MM-DD` | Make an ignored split apply again | `stocker split restore XNAS:TSLA 2022-08-25` |
 | `stocker split sync CANONICAL` | Fetch and store the splits and dividends of a stored instrument now | `stocker split sync XNAS:TSLA` |
+| `stocker dividend [list] [PORTFOLIO]` | Every dividend entry: what it was worked out from, what was received, and whether it is an estimate | `stocker dividend list "Broker A"` |
+| `stocker dividend confirm ID TOTAL [--currency CCY] [--tax N] [--paid YYYY-MM-DD]` | Say what you really received for an entry, which confirms it | `stocker dividend confirm 3 21.93 --paid 2026-06-10` |
+| `stocker dividend ignore ID` | Leave an entry out of the dividends received, without deleting it | `stocker dividend ignore 3` |
+| `stocker dividend restore ID` | Make an ignored entry count again | `stocker dividend restore 3` |
+| `stocker dividend add PORTFOLIO CANONICAL EX-DATE PER-SHARE SHARES TOTAL [--currency CCY] [--received-currency CCY] [--tax N] [--paid YYYY-MM-DD]` | Add a dividend no provider reported | `stocker dividend add "Broker A" XLON:VOD 2026-06-04 0.0225 1000 22.50` |
+| `stocker dividend delete ID` | Delete a dividend entry you added | `stocker dividend delete 4` |
 
 A quantity, a price or an amount given to `stocker trade add` is written with a
 full stop and no grouping (`1234.56`), whatever the locale, and is stored as
@@ -246,6 +252,31 @@ stored price history of the instrument is fetched again. After each such change
 the alert targets of the instrument are worked out again, from each target as
 you typed it and the splits that now apply: ignoring a split takes it out of
 them, and correcting one puts the corrected ratio in.
+
+For each dividend of a share or a fund, each portfolio that held it when the
+ex-date began has an entry: an estimate, the amount per share as it was paid
+times the shares held that day, counted as they were counted then. The
+estimates follow the trades: `stocker trade add` and `stocker trade delete`
+work them out again. With `stocker dividend confirm` you say what you really
+received, which is often less than the estimate because your broker withheld
+some of it; with `stocker dividend ignore` an entry is left out; and
+`stocker dividend add` stores one no provider reported. What you said of an
+entry stays as you left it. A dividend is shown in another currency at the
+exchange rate of the day it was paid, or of its ex-date when no pay date is
+given, and is then marked `estimated`.
+
+Sources disagree about the unit a dividend is in, so each estimate is put
+beside the share's closing price of its ex-date. One that is less than 0.01% or
+more than 50% of that price is marked `check this amount` in
+`stocker dividend list` and is left out of the dividends received until you
+confirm it, with the amount as it stands or corrected, or ignore it. One that
+cannot be checked, for want of a closing price or of a rate, is counted.
+
+`stocker holdings` shows the dividends received on a line of their own, beside
+the gains: a dividend is never part of what a holding is worth. After
+`stocker settings count-dividends on` they are counted in the gains instead, as
+a part of their own: those of a holding you still have in the gain since you
+bought, and those of one you sold all of in the gain from shares you sold.
 
 On the day a split takes effect the price falls to a fraction of what it was,
 which would set off an alert that waits for a fall. So before an alert on a

@@ -325,7 +325,126 @@ def _parser() -> _Parser:
     _trade_commands(commands, instrument)
     _holdings_commands(commands)
     _split_commands(commands, instrument)
+    _dividend_commands(commands, instrument)
     return parser
+
+
+def _dividend_commands(
+    commands: "argparse._SubParsersAction[_Parser]",
+    instrument: Callable[[argparse.ArgumentParser], None],
+) -> None:
+    numbers = _("Numbers are written with a full stop and no grouping: 1234.56.")
+    dividend = commands.add_parser(
+        "dividend",
+        help=_("List the dividends received, and confirm, correct, ignore or add one."),
+        description=_(
+            "Each dividend of a share you held on its ex-date has an entry in the "
+            "portfolio that held it: an estimate, the amount per share times the shares "
+            "held that day. Confirm one with what you really received, ignore it, or "
+            "add one no provider reported. What you said of an entry stays as you left "
+            "it: nothing fetched later changes it."
+        ),
+    )
+    dividend.set_defaults(run=cli_portfolio.run_dividend)
+    actions = dividend.add_subparsers(dest="action")
+
+    def entry(command: argparse.ArgumentParser) -> None:
+        command.add_argument(
+            "id",
+            type=_at_least_one,
+            metavar="ID",
+            help=_("Its number, as `dividend list` shows it."),
+        )
+
+    def received(command: argparse.ArgumentParser) -> None:
+        command.add_argument(
+            "total",
+            type=_number,
+            metavar="TOTAL",
+            help=_("All that you received, after anything that was withheld."),
+        )
+
+    def extras(command: argparse.ArgumentParser) -> None:
+        command.add_argument(
+            "--tax",
+            type=_number,
+            metavar="N",
+            help=_("What was withheld from it before it reached you, in the dividend's currency."),
+        )
+        command.add_argument(
+            "--paid", type=_day, metavar="YYYY-MM-DD", help=_("The day it was paid to you.")
+        )
+
+    listing = actions.add_parser(
+        "list", help=_("List the dividend entries. This is what `dividend` alone does.")
+    )
+    listing.add_argument(
+        "portfolio", nargs="?", metavar="PORTFOLIO", help=_("Only this portfolio's.")
+    )
+
+    confirming = actions.add_parser(
+        "confirm",
+        help=_("Say what you really received for an entry, which confirms it."),
+        description=numbers,
+    )
+    entry(confirming)
+    received(confirming)
+    confirming.add_argument(
+        "--currency",
+        type=_currency,
+        metavar="CCY",
+        help=_(
+            "The currency you received it in, when that changed. As the entry has it unless told."
+        ),
+    )
+    extras(confirming)
+
+    entry(
+        actions.add_parser(
+            "ignore", help=_("Leave an entry out of the dividends received, without deleting it.")
+        )
+    )
+    entry(actions.add_parser("restore", help=_("Make an ignored entry count again.")))
+
+    add = actions.add_parser(
+        "add", help=_("Add a dividend no provider reported."), description=numbers
+    )
+    add.add_argument("portfolio", metavar="PORTFOLIO", help=_("The portfolio's name."))
+    instrument(add)
+    add.add_argument(
+        "date",
+        type=_day,
+        metavar="EX-DATE",
+        help=_("The ex-date: the first day the shares traded without the dividend."),
+    )
+    add.add_argument(
+        "per_share",
+        type=_number,
+        metavar="PER-SHARE",
+        help=_("What one share paid, as it was paid: pounds, never pence."),
+    )
+    add.add_argument(
+        "shares",
+        type=_number,
+        metavar="SHARES",
+        help=_("How many shares you held when that day began, as they were counted then."),
+    )
+    received(add)
+    add.add_argument(
+        "--currency",
+        type=_currency,
+        metavar="CCY",
+        help=_("The currency the dividend was paid in. The instrument's unless told."),
+    )
+    add.add_argument(
+        "--received-currency",
+        type=_currency,
+        metavar="CCY",
+        help=_("The currency you received it in, when it is not the dividend's."),
+    )
+    extras(add)
+
+    entry(actions.add_parser("delete", help=_("Delete a dividend entry you added.")))
 
 
 def _split_commands(

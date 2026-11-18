@@ -1,5 +1,5 @@
 """The commands that keep the portfolios and their trades, and show what they come to:
-``portfolio``, ``trade``, ``holdings``, ``settings`` and ``split``.
+``portfolio``, ``trade``, ``holdings``, ``settings``, ``split`` and ``dividend``.
 
 Each ``run_<command>`` takes the data layer, the parsed arguments and where to print,
 and returns the exit code. A command that changes something commits it before it
@@ -26,6 +26,13 @@ A figure ``holdings`` works out is rounded to its currency's decimals only as it
 printed. A gain and its two parts are rounded together, so that the parts printed
 add up to the total printed. A figure that could not be worked out is not printed as
 zero: it is left out, and a line under the totals says which and why.
+
+``trade add`` and ``trade delete`` bring the portfolio's dividend estimates for the
+instrument into line with its trades once the trade is stored or gone. ``dividend``
+lists the entries and takes what the user says of one: what was really received, that
+it is to be ignored, or one no provider reported. ``holdings`` shows the dividends
+received beside the gains, and inside them when the user has asked for dividends to be
+counted in gains.
 """
 
 import argparse
@@ -42,10 +49,11 @@ from sqlalchemy.orm import Session
 
 from stocker.cli_data import FAILED, OK, fail, print_credits, problem, source_name
 from stocker.datalayer import DataLayer
-from stocker.db.models import Instrument, Portfolio, Transaction
+from stocker.db.models import DividendEntry, Instrument, Portfolio, Transaction
+from stocker.domain.dividend_maths import with_dividends
 from stocker.domain.errors import ProviderError, SymbolNotSupported
-from stocker.domain.exact import MAX_PLACES, exact, from_fraction, maths
-from stocker.domain.gains import Gain, Realised, display_parts, real_rate
+from stocker.domain.exact import MAX_PLACES, divide, exact, from_fraction, maths
+from stocker.domain.gains import Amount, Gain, Realised, display_parts, real_rate
 from stocker.domain.lots import Side, split_factor
 from stocker.domain.types import Split, SymbolInfo
 from stocker.i18n import (
@@ -61,6 +69,17 @@ from stocker.i18n import (
 from stocker.providers.router import InstrumentRef
 from stocker.services import user_settings
 from stocker.services.corporate_actions import applying_splits
+from stocker.services.dividends import (
+    DividendError,
+    LeftOut,
+    add_manual,
+    confirm,
+    delete_manual,
+    entries,
+    ignore,
+    is_suspect,
+    restore,
+)
 from stocker.services.holdings import Holding, MissingRate, Summary, figures_missing
 from stocker.services.instruments import (
     CanonicalTaken,
@@ -299,10 +318,12 @@ async def run_trade(data: DataLayer, args: argparse.Namespace, out: TextIO) -> i
                     "They will be at the next sync."
                 ).format(id=args.instrument)
             lines = await asyncio.to_thread(_add_trade, data, portfolio_id, instrument.id, args)
+            lines += await _dividends_follow(data, portfolio_id, instrument.id)
         elif args.action == "list":
             lines = await asyncio.to_thread(_list_trades, data, args)
         else:
-            lines = await asyncio.to_thread(_delete_trade, data, args)
+            lines, portfolio_id, instrument_id = await asyncio.to_thread(_delete_trade, data, args)
+            lines += await _dividends_follow(data, portfolio_id, instrument_id)
     except (PortfolioError, TradeError) as error:
         fail(error.message)
         if unsynced is not None:
@@ -329,6 +350,25 @@ async def _splits_synced(data: DataLayer, instrument_id: int) -> bool:
     except ProviderError:
         return False
     return synced.result.splits_error is None
+
+
+async def _dividends_follow(data: DataLayer, portfolio_id: int, instrument_id: int) -> list[str]:
+    """Bring the portfolio's dividend estimates for the instrument into line with its trades.
+
+    What is said of it: nothing, unless an estimate has an amount to check.
+    """
+    ref = await asyncio.to_thread(_ref, data, instrument_id)
+    if ref is None:
+        return []
+    refreshed = await data.dividends.refresh(ref, portfolio_id)
+    if not refreshed.flagged:
+        return []
+    return [
+        _(
+            "Dividend estimates with an amount to check: {count}. `stocker dividend "
+            "list` shows which."
+        ).format(count=_whole(refreshed.flagged, data))
+    ]
 
 
 def _ref(data: DataLayer, instrument_id: int) -> InstrumentRef | None:
@@ -388,10 +428,15 @@ def _list_trades(data: DataLayer, args: argparse.Namespace) -> list[str]:
     return lines or nothing
 
 
-def _delete_trade(data: DataLayer, args: argparse.Namespace) -> list[str]:
+def _delete_trade(data: DataLayer, args: argparse.Namespace) -> tuple[list[str], int, int]:
+    """Delete the trade. What to say, and the portfolio and the instrument it was in."""
     with _writing(data) as session:
+        row = session.get(Transaction, args.id)
         delete_trade(session, args.id)
-    return [_("Trade {id} is deleted.").format(id=_whole(args.id, data))]
+        # Deleted without a refusal, so it was there.
+        assert row is not None
+        where = (row.portfolio_id, row.instrument_id)
+    return [_("Trade {id} is deleted.").format(id=_whole(args.id, data))], *where
 
 
 def _side(side: Side) -> str:
@@ -474,13 +519,14 @@ async def run_holdings(data: DataLayer, args: argparse.Namespace, out: TextIO) -
     except PortfolioError as error:
         fail(error.message)
         return FAILED
-    if not summary.holdings:
+    received = summary.dividends
+    if not summary.holdings and received.amount.is_zero() and not received.left_out:
         print(_("There are no trades yet. Add one with `stocker trade add`."), file=out)
         return OK
     names = await asyncio.to_thread(_names, data, summary)
     priced: list[str] = []
     for holding in summary.holdings:
-        lines = _holding_lines(data, holding, names, summary.display)
+        lines = _holding_lines(data, holding, names, summary.display, summary.parts.counted)
         print(lines[0], file=out)
         for line in lines[1:]:
             print(_INDENT + line, file=out)
@@ -491,6 +537,8 @@ async def run_holdings(data: DataLayer, args: argparse.Namespace, out: TextIO) -
         print(line, file=out)
     for holding in summary.left_out:
         print(_left_out_line(data, holding, names), file=out)
+    for line in _dividends_left_out(summary):
+        print(line, file=out)
     print_credits(data, priced, out)
     return OK
 
@@ -550,17 +598,25 @@ def _marked(figure: str, *, estimated: bool, provisional: bool) -> str:
     return figure
 
 
-def _gain_line(data: DataLayer, gain: Gain, *, in_parts: bool) -> str:
+def _gain_line(
+    data: DataLayer, gain: Gain, *, in_parts: bool, dividends: Amount | None = None
+) -> str:
     """The gain on what is held and, when another currency is in it, its two parts.
 
-    The three are rounded together: the parts printed add up to the total printed.
+    With ``dividends``, the dividends that are counted in it, they are in the total
+    and are its third part. The total and its parts are rounded together: the parts
+    printed add up to the total printed.
     """
     locale = data.settings.locale
-    total, (from_price, from_rates) = display_parts(
-        gain.total, [gain.price, gain.fx], currency_places(gain.currency)
+    counted = with_dividends(gain, Decimal(0) if dividends is None else dividends.value, count=True)
+    total, (from_price, from_rates, from_dividends) = display_parts(
+        counted.total,
+        [counted.price, counted.fx, counted.dividends],
+        currency_places(gain.currency),
     )
     shown = _money(data, total, gain.currency)
-    fraction = gain.percent
+    # Of what was paid: the dividends came on the same money.
+    fraction = None if gain.cost.is_zero() else divide(counted.total, gain.cost)
     if fraction is None:
         line = _("Since you bought: {total}").format(total=shown)
     else:
@@ -569,28 +625,68 @@ def _gain_line(data: DataLayer, gain: Gain, *, in_parts: bool) -> str:
         line = _("Since you bought: {total} ({percent})").format(
             total=shown, percent=format_percent(percent, locale)
         )
+    pieces = [line]
+    if in_parts or dividends is not None:
+        pieces.append(
+            _("from the share price: {amount}").format(
+                amount=_money(data, from_price, gain.currency)
+            )
+        )
     if in_parts:
-        line = _COLUMNS.join(
+        pieces.append(
+            _("from exchange rates: {amount}").format(
+                amount=_money(data, from_rates, gain.currency)
+            )
+        )
+    if dividends is not None:
+        pieces.append(
+            _("from dividends: {amount}").format(amount=_money(data, from_dividends, gain.currency))
+        )
+    return _marked(
+        _COLUMNS.join(pieces),
+        estimated=gain.estimated or (dividends is not None and dividends.estimated),
+        provisional=gain.provisional or (dividends is not None and dividends.provisional),
+    )
+
+
+def _sold_line(data: DataLayer, realised: Realised, dividends: Amount | None = None) -> str:
+    """The gain on what was sold. With ``dividends``, those counted in it, and how much they are."""
+    if dividends is None:
+        return _marked(
+            _("From shares you sold: {gain}").format(
+                gain=_money(data, realised.gain, realised.currency)
+            ),
+            estimated=realised.estimated,
+            provisional=realised.provisional,
+        )
+    with maths():
+        whole = realised.gain + dividends.value
+    total, (_from_sales, from_dividends) = display_parts(
+        whole, [realised.gain, dividends.value], currency_places(realised.currency)
+    )
+    return _marked(
+        _COLUMNS.join(
             [
-                line,
-                _("from the share price: {amount}").format(
-                    amount=_money(data, from_price, gain.currency)
+                _("From shares you sold: {gain}").format(
+                    gain=_money(data, total, realised.currency)
                 ),
-                _("from exchange rates: {amount}").format(
-                    amount=_money(data, from_rates, gain.currency)
+                _("from dividends: {amount}").format(
+                    amount=_money(data, from_dividends, realised.currency)
                 ),
             ]
-        )
-    return _marked(line, estimated=gain.estimated, provisional=gain.provisional)
-
-
-def _sold_line(data: DataLayer, realised: Realised) -> str:
-    return _marked(
-        _("From shares you sold: {gain}").format(
-            gain=_money(data, realised.gain, realised.currency)
         ),
-        estimated=realised.estimated,
-        provisional=realised.provisional,
+        estimated=realised.estimated or dividends.estimated,
+        provisional=realised.provisional or dividends.provisional,
+    )
+
+
+def _received_line(data: DataLayer, received: Amount) -> str:
+    return _marked(
+        _("Dividends received: {amount}").format(
+            amount=_money(data, received.value, received.currency)
+        ),
+        estimated=received.estimated,
+        provisional=received.provisional,
     )
 
 
@@ -614,8 +710,16 @@ def _value_line(data: DataLayer, holding: Holding, gain: Gain) -> str:
     )
 
 
-def _holding_lines(data: DataLayer, holding: Holding, names: _Names, display: str) -> list[str]:
-    """One holding: the line that names it, then a line for each figure there is."""
+def _holding_lines(
+    data: DataLayer, holding: Holding, names: _Names, display: str, counted: bool
+) -> list[str]:
+    """One holding: the line that names it, then a line for each figure there is.
+
+    Its dividends are a line of their own. When they are ``counted`` in gains they are
+    in a gain instead, as the totals have them: in the gain on what is held when
+    something is held and nothing about it is left out, and in the gain on what was
+    sold when none is held.
+    """
     locale = data.settings.locale
     q = holding.quote_currency
     written, name, zone = names.instruments.get(
@@ -632,6 +736,16 @@ def _holding_lines(data: DataLayer, holding: Holding, names: _Names, display: st
         # A count that was worked out carries thirty places: none of its zeros is shown.
         quantity = holding.quantity.quantize(_SMALLEST_PLACE).normalize()
     lines.append(_("Held: {quantity}").format(quantity=format_number(quantity, locale, MAX_PLACES)))
+    received: Amount | None = None
+    if not holding.dividends.is_zero():
+        received = Amount(
+            holding.dividends,
+            display,
+            estimated=holding.dividends_estimated,
+            provisional=holding.dividends_provisional,
+        )
+    in_the_gain = counted and holding.quantity > 0 and not holding.problems
+    in_the_sold = counted and not holding.quantity > 0 and holding.realised is not None
     if holding.quantity > 0:
         cost = holding.cost_in_quote
         if cost is None or holding.cost_price is None:
@@ -670,13 +784,22 @@ def _holding_lines(data: DataLayer, holding: Holding, names: _Names, display: st
             )
         if holding.gain is not None:
             lines.append(_value_line(data, holding, holding.gain))
-            lines.append(_gain_line(data, holding.gain, in_parts=q != display))
+            lines.append(
+                _gain_line(
+                    data,
+                    holding.gain,
+                    in_parts=q != display,
+                    dividends=received if in_the_gain else None,
+                )
+            )
         else:
             lines.append(_("Since you bought: not worked out, see below."))
     if holding.realised is not None:
-        lines.append(_sold_line(data, holding.realised))
+        lines.append(_sold_line(data, holding.realised, received if in_the_sold else None))
     elif holding.sold:
         lines.append(_("From shares you sold: not worked out, see below."))
+    if received is not None and not in_the_gain and not in_the_sold:
+        lines.append(_received_line(data, received))
     return lines
 
 
@@ -691,9 +814,40 @@ def _total_lines(data: DataLayer, summary: Summary, portfolio: str | None) -> li
             holding.gain is not None and holding.quote_currency != display
             for holding in summary.holdings
         )
-        lines.append(_gain_line(data, summary.gain, in_parts=in_parts))
-    if any(holding.realised is not None for holding in summary.holdings):
-        lines.append(_sold_line(data, summary.realised))
+        lines.append(
+            _gain_line(
+                data,
+                summary.gain,
+                in_parts=in_parts,
+                dividends=_counted(summary, summary.parts.dividends),
+            )
+        )
+    with maths():
+        of_sold = _counted(summary, summary.realised_with_dividends - summary.realised.gain)
+    if of_sold is not None or any(holding.realised is not None for holding in summary.holdings):
+        lines.append(_sold_line(data, summary.realised, of_sold))
+    received = summary.dividends
+    if not received.amount.is_zero() or received.unconfirmed:
+        pieces = [
+            _received_line(
+                data,
+                Amount(
+                    received.amount,
+                    display,
+                    estimated=received.estimated,
+                    provisional=received.provisional,
+                ),
+            )
+        ]
+        if summary.parts.counted:
+            pieces.append(_("counted in the gains above"))
+        if received.unconfirmed:
+            pieces.append(
+                _("estimates you have not confirmed: {count}").format(
+                    count=_whole(received.unconfirmed, data)
+                )
+            )
+        lines.append(_COLUMNS.join(pieces))
     if not lines:
         return []
     if portfolio is None:
@@ -701,6 +855,44 @@ def _total_lines(data: DataLayer, summary: Summary, portfolio: str | None) -> li
     else:
         heading = _("{portfolio}, in {currency}").format(portfolio=portfolio, currency=display)
     return [heading, *(_INDENT + line for line in lines)]
+
+
+def _counted(summary: Summary, dividends: Decimal) -> Amount | None:
+    """``dividends`` as a part of a total gain. None when none are counted in it."""
+    if not summary.parts.counted or dividends.is_zero():
+        return None
+    return Amount(
+        dividends,
+        summary.display,
+        estimated=summary.dividends.estimated,
+        provisional=summary.dividends.provisional,
+    )
+
+
+def _dividends_left_out(summary: Summary) -> list[str]:
+    """Which dividend entries the dividends received do not cover, by why."""
+    by_reason: dict[LeftOut, list[str]] = {}
+    for entry_id, why in summary.dividends.left_out:
+        by_reason.setdefault(why, []).append(str(entry_id))
+    sentences: dict[LeftOut, str] = {
+        "suspect": _(
+            "Dividend entries left out of the dividends received, because their amount "
+            "needs checking: {ids}. `stocker dividend list` shows them."
+        ),
+        "no_rate": _(
+            "Dividend entries left out of the dividends received, because no source had "
+            "an exchange rate into {currency} for their day when asked: {ids}."
+        ),
+        "rate_later": _(
+            "Dividend entries left out of the dividends received, because an exchange "
+            "rate into {currency} could not be asked for just now: {ids}. Try again later."
+        ),
+    }
+    return [
+        sentence.format(ids=", ".join(by_reason[why]), currency=summary.display)
+        for why, sentence in sentences.items()
+        if why in by_reason
+    ]
 
 
 def _missing_rate(data: DataLayer, rate: MissingRate) -> str:
@@ -760,6 +952,180 @@ def _left_out_line(data: DataLayer, holding: Holding, names: _Names) -> str:
             )
     reasons.extend(_missing_rate(data, rate) for rate in holding.missing_rates)
     return " ".join([what.format(**where), *reasons])
+
+
+# --- dividend ----------------------------------------------------------------------------
+
+
+async def run_dividend(data: DataLayer, args: argparse.Namespace, out: TextIO) -> int:
+    try:
+        if args.action == "restore":
+            lines = await _restore_dividend(data, args.id)
+        else:
+            action = {
+                None: _list_dividends,
+                "list": _list_dividends,
+                "confirm": _confirm_dividend,
+                "ignore": _ignore_dividend,
+                "add": _add_dividend,
+                "delete": _delete_dividend,
+            }[args.action]
+            lines = await asyncio.to_thread(action, data, args)
+    except (PortfolioError, DividendError) as error:
+        fail(error.message)
+        return FAILED
+    for line in lines:
+        print(line, file=out)
+    return OK
+
+
+def _list_dividends(data: DataLayer, args: argparse.Namespace) -> list[str]:
+    with data.session_factory() as session:
+        portfolio = None
+        if getattr(args, "portfolio", None) is not None:
+            portfolio = _portfolio(session, args.portfolio)
+        lines = [
+            _dividend_line(data, session, entry)
+            for entry in entries(session, None if portfolio is None else portfolio.id)
+        ]
+    return lines or [_("There are no dividend entries to show.")]
+
+
+def _dividend_line(data: DataLayer, session: Session, entry: DividendEntry) -> str:
+    """One dividend entry: what it was worked out from, what was received, and how it stands."""
+    locale = data.settings.locale
+    instrument = session.get(Instrument, entry.instrument_id)
+    portfolio = session.get(Portfolio, entry.portfolio_id)
+    # The table keeps both there as long as the entry is.
+    assert instrument is not None and portfolio is not None
+    with maths():
+        # No further than a typed value goes: shares a split made may have no last digit.
+        shares, received = (
+            exact(value).quantize(_SMALLEST_PLACE).normalize()
+            for value in (entry.shares_held, entry.received_total)
+        )
+    parts = [
+        _("{id}  {date}  {portfolio}  {instrument}  {shares} at {each} each").format(
+            id=entry.id,
+            date=format_date(entry.ex_date, locale),
+            portfolio=portfolio.name,
+            instrument=instrument.canonical_id or instrument.ticker,
+            shares=format_number(shares, locale, MAX_PLACES),
+            each=format_money_in_full(entry.per_share, entry.currency, locale),
+        ),
+        _("received {total}").format(
+            total=format_money_in_full(received, entry.received_currency, locale)
+        ),
+    ]
+    if not entry.tax_withheld.is_zero():
+        parts.append(
+            _("tax withheld {amount}").format(
+                amount=format_money_in_full(entry.tax_withheld, entry.currency, locale)
+            )
+        )
+    if entry.pay_date is not None:
+        parts.append(_("paid {date}").format(date=format_date(entry.pay_date, locale)))
+    if entry.status == "ignored":
+        parts.append(_("ignored"))
+    elif entry.status == "estimated":
+        parts.append(_("estimated"))
+    elif entry.source == "manual":
+        parts.append(_("confirmed, added by hand"))
+    else:
+        parts.append(_("confirmed"))
+    if is_suspect(entry):
+        if entry.unit_check == "too_small":
+            parts.append(_("check this amount: it is unusually small for the share price"))
+        else:
+            parts.append(_("check this amount: it is unusually large for the share price"))
+    return _COLUMNS.join(parts)
+
+
+def _confirm_dividend(data: DataLayer, args: argparse.Namespace) -> list[str]:
+    with _writing(data) as session:
+        entry = confirm(
+            session,
+            args.id,
+            received_total=args.total,
+            received_currency=args.currency,
+            tax_withheld=args.tax,
+            pay_date=args.paid,
+            now=data.clock.now(),
+        )
+        line = _dividend_line(data, session, entry)
+    return [_("Confirmed: {dividend}").format(dividend=line)]
+
+
+def _ignore_dividend(data: DataLayer, args: argparse.Namespace) -> list[str]:
+    with _writing(data) as session:
+        ignore(session, args.id, now=data.clock.now())
+    return [
+        _("Dividend {id} is ignored: it is left out of the dividends received.").format(
+            id=_whole(args.id, data)
+        )
+    ]
+
+
+async def _restore_dividend(data: DataLayer, entry_id: int) -> list[str]:
+    """Make the entry count again and, when it is an estimate again, work it out afresh."""
+    portfolio_id, instrument_id, estimate = await asyncio.to_thread(_restore, data, entry_id)
+    said = _("Dividend {id} counts again.").format(id=_whole(entry_id, data))
+    if not estimate:
+        return [said]
+    lines = await _dividends_follow(data, portfolio_id, instrument_id)
+    if not await asyncio.to_thread(_is_there, data, entry_id):
+        said = _(
+            "Dividend {id} was restored, and then removed: by the trades and the "
+            "dividends stored now, there is nothing to estimate."
+        ).format(id=_whole(entry_id, data))
+    return [said, *lines]
+
+
+def _restore(data: DataLayer, entry_id: int) -> tuple[int, int, bool]:
+    with _writing(data) as session:
+        entry = restore(session, entry_id, now=data.clock.now())
+        return entry.portfolio_id, entry.instrument_id, entry.status == "estimated"
+
+
+def _is_there(data: DataLayer, entry_id: int) -> bool:
+    with data.session_factory() as session:
+        return session.get(DividendEntry, entry_id) is not None
+
+
+def _add_dividend(data: DataLayer, args: argparse.Namespace) -> list[str]:
+    with _writing(data) as session:
+        portfolio = _portfolio(session, args.portfolio)
+        instrument = find_instrument(session, args.instrument)
+        if instrument is None:
+            raise DividendError(
+                "instrument_id",
+                _(
+                    "{id} is not stored: a dividend is added for an instrument that has "
+                    "a trade or an alert."
+                ).format(id=args.instrument),
+            )
+        entry = add_manual(
+            session,
+            portfolio_id=portfolio.id,
+            instrument_id=instrument.id,
+            ex_date=args.date,
+            currency=args.currency or instrument.quote_currency,
+            per_share=args.per_share,
+            shares_held=args.shares,
+            received_total=args.total,
+            received_currency=args.received_currency,
+            tax_withheld=Decimal(0) if args.tax is None else args.tax,
+            pay_date=args.paid,
+            now=data.clock.now(),
+        )
+        line = _dividend_line(data, session, entry)
+    return [_("Added: {dividend}").format(dividend=line)]
+
+
+def _delete_dividend(data: DataLayer, args: argparse.Namespace) -> list[str]:
+    with _writing(data) as session:
+        delete_manual(session, args.id)
+    return [_("Dividend {id} is deleted.").format(id=_whole(args.id, data))]
 
 
 # --- split -------------------------------------------------------------------------------

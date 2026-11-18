@@ -12,6 +12,11 @@ portfolios is two holdings, and is never pooled into one.
 A figure that cannot be worked out is left out, and named. It is never shown as
 zero, and never stops the others: the holding it belongs to carries what the problem
 is, and the totals say which holdings they do not cover.
+
+Dividends are never part of what a holding is worth. What was received is shown beside
+the gains, and is part of them only when the user has asked for dividends to be
+counted. Then the dividends of what is still held join the gain on what is held, and
+those of what is all sold join the gain on what was sold: each is counted once.
 """
 
 import asyncio
@@ -25,6 +30,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from stocker.clock import Clock
 from stocker.db.models import Instrument
 from stocker.domain import gains
+from stocker.domain.dividend_maths import GainParts, with_dividends
 from stocker.domain.exact import maths
 from stocker.domain.gains import Amount, Gain, NoRate, Rate, Realised
 from stocker.domain.lots import CostMethod, Oversold, Position, Trade, build_position
@@ -32,7 +38,9 @@ from stocker.domain.minor_units import major_currency_or_none
 from stocker.domain.types import Quote, Split
 from stocker.i18n import _
 from stocker.providers.router import InstrumentRef
+from stocker.services import user_settings
 from stocker.services.corporate_actions import applying_splits
+from stocker.services.dividends import DividendService, DividendTotal
 from stocker.services.fx import FxService
 from stocker.services.instruments import instrument_refs
 from stocker.services.portfolios import PortfolioError, list_portfolios
@@ -91,6 +99,11 @@ class Holding:
     sold: bool = False
     # The rates behind "no_rate" and "rate_later": the first each figure stopped at.
     missing_rates: tuple[MissingRate, ...] = ()
+    # This holding's counted dividends, in the display currency. Never part of ``gain``.
+    dividends: Decimal = Decimal(0)
+    # Whether some of them were converted at a historical rate, and at one not final.
+    dividends_estimated: bool = False
+    dividends_provisional: bool = False
 
 
 @dataclass(frozen=True)
@@ -107,6 +120,15 @@ class Summary:
     realised: Realised
     # The holdings with problems: what the two sums do not cover in full.
     left_out: tuple[Holding, ...]
+    # Every dividend received that could be counted, of what is held and of what is
+    # not, and the entries that could not be.
+    dividends: DividendTotal
+    # ``gain`` in its parts, with the dividends of the holdings that are in it: those
+    # with something held and no problem. They are in its total only when counted.
+    parts: GainParts
+    # ``realised.gain``, and with it, when dividends are counted, the dividends of
+    # what is no longer held.
+    realised_with_dividends: Decimal
 
 
 @dataclass(frozen=True)
@@ -129,19 +151,31 @@ class HoldingsService:
         session_factory: sessionmaker[Session],
         quotes: QuoteService,
         fx: FxService,
+        dividends: DividendService,
         clock: Clock,
     ) -> None:
         self._session_factory = session_factory
         self._quotes = quotes
         self._fx = fx
+        self._dividends = dividends
         self._clock = clock
 
-    async def summary(self, display: str, portfolio_id: int | None = None) -> Summary:
+    async def summary(
+        self,
+        display: str,
+        portfolio_id: int | None = None,
+        *,
+        count_dividends: bool | None = None,
+    ) -> Summary:
         """The holdings of the portfolio, or of all of them, with gains in ``display``.
 
         A price of any age is used, and each holding carries the quote it was valued
         at. Each price is asked for once and each rate once, and nothing is written
         here.
+
+        ``count_dividends`` says whether the dividends received are part of the gains:
+        None leaves it to the user's setting. Either way ``gain`` and ``realised`` are
+        without them.
 
         Raises ``ValueError`` unless ``display`` is a currency in its major unit, and
         ``PortfolioError`` for a portfolio that is not there. Never raises for a
@@ -149,7 +183,8 @@ class HoldingsService:
         """
         if major_currency_or_none(display) is None:
             raise ValueError(f"{display!r} is not a currency figures can be shown in")
-        stored, refs = await asyncio.to_thread(self._read, portfolio_id)
+        stored, refs, setting = await asyncio.to_thread(self._read, portfolio_id)
+        counted = setting if count_dividends is None else count_dividends
 
         # None: a sell is for more than was held, and nothing about it can be known.
         positions: list[Position | None] = []
@@ -177,25 +212,57 @@ class HoldingsService:
                 )
         await book.load(sorted(needed, key=_rate_order))
 
+        received = await self._dividends.breakdown(display, portfolio_id)
         holdings = tuple(
-            _holding(one, position, prices.get(one.instrument_id), display, book)
+            _holding(
+                one,
+                position,
+                prices.get(one.instrument_id),
+                display,
+                book,
+                received.by_holding.get((one.portfolio_id, one.instrument_id)),
+            )
             for one, position in zip(stored, positions, strict=True)
         )
+        still_held = {(h.portfolio_id, h.instrument_id) for h in holdings if h.quantity > 0}
         with maths():
             gain = sum((h.gain for h in holdings if h.gain is not None), Gain.zero(display))
             realised = sum(
                 (h.realised for h in holdings if h.realised is not None), Realised.zero(display)
             )
+            # Of the holdings that are in the gain. One with a problem keeps its
+            # dividends beside it, in neither sum.
+            of_held = sum(
+                (h.dividends for h in holdings if h.quantity > 0 and not h.problems), Decimal(0)
+            )
+            # Of what is no longer held, and of what there never was a trade in.
+            of_sold = sum(
+                (
+                    amount.value
+                    for pair, amount in received.by_holding.items()
+                    if pair not in still_held
+                ),
+                Decimal(0),
+            )
+            realised_with_dividends = realised.gain + of_sold if counted else realised.gain
         return Summary(
             display=display,
             holdings=holdings,
             gain=gain,
             realised=realised,
             left_out=tuple(h for h in holdings if h.problems),
+            dividends=received.total,
+            parts=with_dividends(gain, of_held, count=counted),
+            realised_with_dividends=realised_with_dividends,
         )
 
-    def _read(self, portfolio_id: int | None) -> tuple[list[_Stored], dict[int, InstrumentRef]]:
-        """Every (portfolio, instrument) with a trade, in the order shown, and the refs."""
+    def _read(
+        self, portfolio_id: int | None
+    ) -> tuple[list[_Stored], dict[int, InstrumentRef], bool]:
+        """Every (portfolio, instrument) with a trade, in the order shown, and the refs.
+
+        And whether the user has asked for dividends to be counted in gains.
+        """
         with self._session_factory() as session:
             portfolios = list_portfolios(session)
             if portfolio_id is not None:
@@ -232,7 +299,11 @@ class HoldingsService:
                     )
                     for instrument_id in sorted(by_instrument, key=place)
                 )
-            return stored, instrument_refs(session, list(instruments))
+            return (
+                stored,
+                instrument_refs(session, list(instruments)),
+                user_settings.count_dividends_in_gains(session),
+            )
 
 
 def _rate_order(key: tuple[str, str, date | None]) -> tuple[str, str, bool, date]:
@@ -241,9 +312,17 @@ def _rate_order(key: tuple[str, str, date | None]) -> tuple[str, str, bool, date
 
 
 def _holding(
-    stored: _Stored, position: Position | None, quote: Quote | None, display: str, book: RateBook
+    stored: _Stored,
+    position: Position | None,
+    quote: Quote | None,
+    display: str,
+    book: RateBook,
+    dividends: Amount | None,
 ) -> Holding:
-    """Every figure of one holding that can be worked out, and what stopped the rest."""
+    """Every figure of one holding that can be worked out, and what stopped the rest.
+
+    ``dividends`` is what it received that could be counted, None for none.
+    """
     q = stored.quote_currency
     problems: list[Problem] = []
     missing: list[MissingRate] = []
@@ -282,6 +361,9 @@ def _holding(
             problems=tuple(problems),
             sold=sold,
             missing_rates=tuple(missing),
+            dividends=Decimal(0) if dividends is None else dividends.value,
+            dividends_estimated=dividends is not None and dividends.estimated,
+            dividends_provisional=dividends is not None and dividends.provisional,
         )
 
     if position is None:

@@ -20,6 +20,7 @@ from stocker.datalayer import DataLayer
 from stocker.db.models import (
     Alert,
     CorporateAction,
+    DividendEntry,
     FxRateRow,
     Instrument,
     Portfolio,
@@ -928,3 +929,250 @@ def test_every_split_sentence_is_extractable() -> None:
         "The splits and dividends of {id} could not be fetched just now. "
         "They will be at the next sync." in found
     )
+
+
+# --- dividend ----------------------------------------------------------------------------
+
+# DEMO.A's made-up dividend: half a euro a share on 15 September 2025, after ``BUY``.
+DIVIDEND_DAY = date(2025, 9, 15)
+
+
+def dividend_rows(tmp_path: Path) -> list[tuple[date, Decimal, Decimal, str, str]]:
+    with database(tmp_path) as session:
+        return [
+            (row.ex_date, row.shares_held, row.received_total, row.status, row.source)
+            for row in session.scalars(select(DividendEntry).order_by(DividendEntry.id))
+        ]
+
+
+def test_adding_a_trade_creates_its_dividend_estimates(broker: CliRunner, tmp_path: Path) -> None:
+    code, out, err = broker(BUY)
+    # Nothing more is said for it: one line, as before.
+    assert code == 0 and err == "" and len(out.splitlines()) == 1
+    assert dividend_rows(tmp_path) == [
+        (DIVIDEND_DAY, Decimal("10"), Decimal("5.00"), "estimated", "auto")
+    ]
+    # Four are sold before the ex-date: the estimate follows.
+    sell = ["trade", "add", "Broker A", "FAKE:DEMO.A", "sell", "2025-08-01", "4", "55"]
+    assert broker(sell)[0] == 0
+    assert dividend_rows(tmp_path) == [
+        (DIVIDEND_DAY, Decimal("6"), Decimal("3.00"), "estimated", "auto")
+    ]
+    code, out, err = broker(["dividend", "list"])
+    assert code == 0 and err == ""
+    (line,) = out.splitlines()
+    assert "Broker A" in line and "FAKE:DEMO.A" in line and "15 Sept 2025" in line
+    assert "6 at €0.50 each" in line and "received €3.00" in line and "estimated" in line
+    assert "check this amount" not in line and "tax withheld" not in line
+
+    # And it follows a trade that is deleted, to nothing when none is left.
+    assert broker(["trade", "delete", "2"])[0] == 0
+    assert dividend_rows(tmp_path)[0][1:3] == (Decimal("10"), Decimal("5.00"))
+    assert broker(["trade", "delete", "1"])[0] == 0
+    assert dividend_rows(tmp_path) == []
+    code, out, err = broker(["dividend"])
+    assert code == 0 and err == "" and "no dividend entries" in out
+
+
+def test_a_trade_after_the_ex_date_gets_no_estimate_and_nor_does_a_coin(
+    broker: CliRunner, tmp_path: Path
+) -> None:
+    late = ["trade", "add", "Broker A", "FAKE:DEMO.A", "buy", "2025-09-15", "10", "50"]
+    assert broker(late)[0] == 0
+    coin = ["trade", "add", "Broker A", "CRYPTO:DEMO-USD", "buy", AFTER_THE_SPLIT, "0.5", "20000"]
+    assert broker(coin)[0] == 0
+    assert dividend_rows(tmp_path) == []
+
+
+def test_dividend_list_marks_estimates_and_amounts_to_check(
+    broker: CliRunner, tmp_path: Path
+) -> None:
+    assert broker(BUY)[0] == 0
+
+    def flag(check: str) -> None:
+        with database(tmp_path) as session:
+            session.scalars(select(DividendEntry)).one().unit_check = check
+
+    flag("too_large")
+    code, out, err = broker(["dividend", "list", "Broker A"])
+    assert code == 0 and err == "" and "estimated" in out
+    assert "check this amount: it is unusually large for the share price" in out
+    flag("too_small")
+    assert (
+        "check this amount: it is unusually small for the share price"
+        in (broker(["dividend", "list"])[1])
+    )
+    # It is not in what was received until somebody has looked, and holdings says so.
+    code, out, err = broker(["holdings", "--in", "EUR"])
+    assert code == 0 and "Dividends received" not in out
+    (left,) = [line for line in out.splitlines() if "Dividend entries left out" in line]
+    assert "amount needs checking: 1." in left and "stocker dividend list" in left
+
+    code, out, err = broker(
+        ["dividend", "confirm", "1", "4.25", "--tax", "0.75", "--paid", "2025-09-29"]
+    )
+    assert code == 0 and err == "" and out.startswith("Confirmed:")
+    code, out, _ = broker(["dividend", "list"])
+    assert "received €4.25" in out and "tax withheld €0.75" in out and "paid 29 Sept 2025" in out
+    assert "confirmed" in out and "check this amount" not in out and "estimated" not in out
+    code, out, _ = broker(["holdings", "--in", "EUR"])
+    assert "Dividends received: €4.25" in out and "left out" not in out
+    assert "not confirmed" not in out
+
+    code, out, err = broker(["dividend", "ignore", "1"])
+    assert code == 0 and err == "" and "ignored" in out
+    assert "ignored" in broker(["dividend", "list"])[1]
+    assert "Dividends received" not in broker(["holdings", "--in", "EUR"])[1]
+    code, out, err = broker(["dividend", "ignore", "1"])
+    assert code == 1 and out == "" and "already ignored" in err
+    # Restored, it is an estimate again, worked out afresh from the trades.
+    code, out, err = broker(["dividend", "restore", "1"])
+    assert code == 0 and err == "" and "counts again" in out
+    assert dividend_rows(tmp_path) == [
+        (DIVIDEND_DAY, Decimal("10"), Decimal("5.00"), "estimated", "auto")
+    ]
+    code, out, _ = broker(["holdings", "--in", "EUR"])
+    assert "Dividends received: €5.00" in out and "estimates you have not confirmed: 1" in out
+
+    # What cannot be right is refused in a sentence, and changes nothing.
+    for wrong, why in (
+        (["dividend", "confirm", "9", "5"], "Dividend 9 is not there."),
+        (["dividend", "confirm", "1", "5", "--paid", "2025-09-01"], "before its ex-date"),
+        (["dividend", "restore", "1"], "not ignored"),
+        (["dividend", "delete", "1"], "stocker dividend ignore"),
+        (["dividend", "list", "Broker Z"], "no portfolio called Broker Z"),
+    ):
+        code, out, err = broker(wrong)
+        assert (code, out) == (1, "") and why in err, wrong
+    assert broker(["dividend", "confirm", "1", "-5"])[0] == 2
+    assert broker(["dividend", "confirm", "1", "5", "--currency", "GBX"])[0] == 2
+    assert dividend_rows(tmp_path)[0][2:4] == (Decimal("5.00"), "estimated")
+
+
+def test_a_dividend_is_added_by_hand_and_deleted(broker: CliRunner, tmp_path: Path) -> None:
+    assert broker(BUY)[0] == 0
+    add = ["dividend", "add", "Broker A", "FAKE:DEMO.A", "2025-12-01", "0.25", "10", "1.80"]
+    code, out, err = broker(
+        [*add, "--received-currency", "GBP", "--tax", "0.40", "--paid", "2025-12-15"]
+    )
+    assert code == 0 and err == "" and out.startswith("Added:")
+    assert "10 at €0.25 each" in out and "received £1.80" in out and "tax withheld €0.40" in out
+    assert "confirmed, added by hand" in out and "paid 15 Dec 2025" in out
+    assert dividend_rows(tmp_path)[1] == (
+        date(2025, 12, 1),
+        Decimal("10"),
+        Decimal("1.80"),
+        "confirmed",
+        "manual",
+    )
+    # A trade that comes later leaves it as it was typed.
+    more = ["trade", "add", "Broker A", "FAKE:DEMO.A", "buy", "2025-11-03", "10", "50"]
+    assert broker(more)[0] == 0
+    assert dividend_rows(tmp_path)[1][1] == Decimal("10")
+
+    for wrong, why in (
+        (add, "already a dividend entry for that day, number 2"),
+        (["dividend", "add", "Broker Z", *add[3:]], "no portfolio called Broker Z"),
+        (["dividend", "add", "Broker A", "FAKE:DEMO.B", *add[4:]], "FAKE:DEMO.B is not stored"),
+    ):
+        code, out, err = broker(wrong)
+        assert (code, out) == (1, "") and why in err, wrong
+    code, out, err = broker(
+        [
+            "dividend",
+            "add",
+            "Broker A",
+            "FAKE:DEMO.A",
+            "2025-12-08",
+            "1",
+            "1",
+            "1",
+            "--currency",
+            "usd",
+        ]
+    )
+    assert code == 0 and "US$1.00 each" in out and "received US$1.00" in out
+    code, out, err = broker(["dividend", "delete", "2"])
+    assert code == 0 and err == "" and "Dividend 2 is deleted." in out
+    assert [row[4] for row in dividend_rows(tmp_path)] == ["auto", "manual"]
+
+
+def test_holdings_shows_dividends_received_as_its_own_line(broker: CliRunner) -> None:
+    # Ten at 50 euros, now 100: a gain of 500, and 5 euros of dividends.
+    assert broker(BUY)[0] == 0
+    code, out, err = broker(["holdings", "--in", "EUR"])
+    assert code == 0 and err == ""
+    received = [line.strip() for line in out.splitlines() if "Dividends received" in line]
+    # The holding's, then the total's.
+    assert received == [
+        "Dividends received: €5.00",
+        "Dividends received: €5.00  estimates you have not confirmed: 1",
+    ]
+    gains = [line for line in out.splitlines() if line.strip().startswith("Since you bought:")]
+    assert len(gains) == 2 and all("€500.00" in line and "100%" in line for line in gains)
+    assert "from dividends" not in out and "left out" not in out
+
+    # Counted, they are a part of the gain, and what is printed adds up.
+    assert broker(["settings", "count-dividends", "on"])[0] == 0
+    code, out, err = broker(["holdings", "--in", "EUR"])
+    assert code == 0 and err == ""
+    gains = [line for line in out.splitlines() if line.strip().startswith("Since you bought:")]
+    assert len(gains) == 2
+    for gain in gains:
+        assert "Since you bought: €505.00 (101%)" in gain
+        assert "from the share price: €500.00" in gain and "from dividends: €5.00" in gain
+        assert "from exchange rates" not in gain
+    received = [line.strip() for line in out.splitlines() if "Dividends received" in line]
+    assert received == [
+        "Dividends received: €5.00  counted in the gains above  estimates you have not confirmed: 1"
+    ]
+    assert "Value: €1,000.00" in out
+
+    # All sold, they are with what the shares fetched instead: 100 and 5.
+    sell = ["trade", "add", "Broker A", "FAKE:DEMO.A", "sell", "2025-10-01", "10", "60"]
+    assert broker(sell)[0] == 0
+    code, out, err = broker(["holdings", "--in", "EUR"])
+    sold = [line.strip() for line in out.splitlines() if "From shares you sold" in line]
+    assert sold == ["From shares you sold: €105.00  from dividends: €5.00"] * 2
+    assert "Since you bought" not in out
+    assert broker(["settings", "count-dividends", "off"])[0] == 0
+    code, out, err = broker(["holdings", "--in", "EUR"])
+    sold = [line.strip() for line in out.splitlines() if "From shares you sold" in line]
+    assert sold == ["From shares you sold: €100.00"] * 2
+    assert len([line for line in out.splitlines() if "Dividends received: €5.00" in line]) == 2
+
+    # In pounds nobody has the rate of the ex-date: the dividend is left out, and named.
+    code, out, err = broker(["holdings", "--in", "GBP"])
+    assert code == 0 and "Dividends received" not in out
+    (left,) = [line for line in out.splitlines() if "Dividend entries left out" in line]
+    assert "no source had an exchange rate into GBP for their day when asked: 1." in left
+
+
+def test_nothing_the_dividend_commands_say_calls_a_method_a_tax_method(run: CliRunner) -> None:
+    shown = ""
+    for command in (
+        ["dividend"],
+        *(["dividend", action] for action in ("list", "confirm", "ignore", "restore", "add")),
+        ["dividend", "delete"],
+    ):
+        code, out, err = run([*command, "--help"])
+        assert code == 0 and err == ""
+        shown += out
+    assert "full stop" in shown and "ex-date" in shown and "--tax" in shown
+    # What a broker withheld is a field of a dividend. No rule and no authority is named.
+    for word in ("taxes", "taxable", "HMRC", "IRS", "lot", "lots", "allowance"):
+        assert re.search(rf"\b{word}\b", shown, re.IGNORECASE) is None, word
+
+
+def test_every_dividend_sentence_is_extractable() -> None:
+    found = {
+        message
+        for _file, _line, message, _comments, _context in extract_from_dir(
+            str(ROOT / "src"), method_map=[("stocker/**.py", "python")]
+        )
+    }
+    assert "check this amount: it is unusually small for the share price" in found
+    assert "check this amount: it is unusually large for the share price" in found
+    assert "Dividends received: {amount}" in found
+    assert "from dividends: {amount}" in found
+    assert "Dividend {id} is not there." in found
