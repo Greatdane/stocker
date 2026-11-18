@@ -211,7 +211,7 @@
     border-radius: var(--radius-control);
     background: var(--color-alert-wash);
     font-size: var(--text-small);
-    font-weight: 500;
+    font-weight: 600;
   }
   .bell-panel {
     position: absolute;
@@ -247,7 +247,7 @@
     color: var(--color-soft);
   }
   .bell-entry.unread .bell-title {
-    font-weight: 500;
+    font-weight: 600;
     color: var(--color-alert);
   }
   .bell-body {
@@ -401,7 +401,7 @@
     font-size: var(--text-small);
   }
   .list b {
-    font-weight: 500;
+    font-weight: 600;
     color: var(--color-alert);
   }
 
@@ -531,7 +531,7 @@
     font-weight: 400;
   }
   .row .target b {
-    font-weight: 500;
+    font-weight: 600;
     color: var(--color-alert);
   }
   .row .status,
@@ -544,7 +544,7 @@
   }
   .row .status-fired {
     color: var(--color-alert);
-    font-weight: 500;
+    font-weight: 600;
   }
   .row .result-ok {
     color: var(--color-up);
@@ -654,7 +654,7 @@
     border-radius: var(--radius-control);
     background: var(--color-alert-wash);
     color: var(--color-alert);
-    font-weight: 500;
+    font-weight: 600;
   }
 
   /* The "Rises to / Falls to" switch: radio buttons drawn as one two-part control. */

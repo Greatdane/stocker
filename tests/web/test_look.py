@@ -216,3 +216,22 @@ async def test_the_stylesheet_follows_the_settings(
 def test_every_page_links_the_look_after_the_stylesheet() -> None:
     base = (TEMPLATES / "base.html").read_text(encoding="utf-8")
     assert base.index('href="/static/css/app.css"') < base.index('href="/chrome/look.css"')
+
+
+def test_words_in_the_alert_colour_are_bold() -> None:
+    """On white the light alert colour is short of what small, regular text needs."""
+    css = re.sub(r"/\*.*?\*/", "", INPUT_CSS, flags=re.DOTALL)
+    rules = {
+        selector.strip(): body
+        for selector, body in re.findall(r"([^{}]+)\{([^{}]*)\}", css)
+        if re.search(r"(?<![-\w])color: var\(--color-alert\);", body)
+    }
+    # The bell is a drawing. The count beside it takes its colour, and is checked below.
+    bell = rules.pop('.bell-button:not([data-unread="0"])')
+    assert "font-weight" not in bell
+    assert len(rules) >= 5
+    for selector, body in rules.items():
+        assert "font-weight: 600;" in body, selector
+    count = re.search(r"\.bell-count \{([^{}]*)\}", css)
+    assert count is not None
+    assert "font-weight: 600;" in count[1]
