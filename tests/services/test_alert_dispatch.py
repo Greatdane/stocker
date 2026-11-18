@@ -14,6 +14,7 @@ from stocker.db.models import Notifier as NotifierRow
 from stocker.db.session import ensure_local_user
 from stocker.domain.errors import DeliveryError
 from stocker.providers.fake import FakeNotifier
+from stocker.providers.registry import Credit
 from stocker.secrets import seal
 from stocker.services.alert_dispatch import (
     AlreadyFired,
@@ -148,6 +149,40 @@ def test_note_is_appended_as_a_second_line(session: Session, instrument: Instrum
     first, second = entry.body.split("\n")
     assert first.endswith("Price from Yahoo at 4 Mar 2026, 11:58 UTC.")
     assert second == "Sell half"
+
+
+CREDIT = Credit("Prices by Nobody", "https://example.invalid", "beside_prices")
+
+
+def test_a_credit_is_its_own_sentence_after_the_price(session: Session, alert: Alert) -> None:
+    entry = record_fire(session, fire_for(alert), NOW, LOCALE, source_name="Nobody", credit=CREDIT)
+    assert entry.body == (
+        "VOW3 rose to €76.40, at or above your target of €76.00. "
+        "Price from Nobody at 4 Mar 2026, 11:58 UTC. "
+        "Prices by Nobody (https://example.invalid)"
+    )
+    session.expire_all()
+    assert alert.status == "fired"
+
+
+def test_a_credit_comes_before_the_note(session: Session, instrument: Instrument) -> None:
+    alert = add_alert(session, instrument, note="Sell half")
+    entry = record_fire(session, fire_for(alert), NOW, LOCALE, source_name="Nobody", credit=CREDIT)
+    first, second = entry.body.split("\n")
+    assert first.endswith("11:58 UTC. Prices by Nobody (https://example.invalid)")
+    assert second == "Sell half"
+
+
+async def test_a_credit_is_sent_to_every_notifier(session: Session, alert: Alert) -> None:
+    entry = record_fire(session, fire_for(alert), NOW, LOCALE, source_name="Nobody", credit=CREDIT)
+    phone, desk = FakeNotifier(channel="phone"), FakeNotifier(channel="desk")
+    await deliver(session, entry, [phone, desk])
+    for notifier in (phone, desk):
+        (sent,) = notifier.sent
+        assert sent[1].endswith("Prices by Nobody (https://example.invalid)")
+    rows = session.scalars(select(NotificationLog).order_by(NotificationLog.id)).all()
+    assert [row.channel for row in rows] == ["in_app", "phone", "desk"]
+    assert all("Prices by Nobody (https://example.invalid)" in row.body for row in rows)
 
 
 def test_times_are_shown_in_the_given_time_zone(session: Session, alert: Alert) -> None:

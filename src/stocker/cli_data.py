@@ -29,7 +29,14 @@ from stocker.domain.errors import (
     SymbolNotSupported,
 )
 from stocker.domain.types import Quote
-from stocker.i18n import _, format_date, format_money, format_number, format_when
+from stocker.i18n import (
+    _,
+    format_credit,
+    format_date,
+    format_money,
+    format_number,
+    format_when,
+)
 from stocker.providers.registry import UnknownProvider
 from stocker.providers.router import InstrumentRef
 from stocker.services.fx import IDENTITY
@@ -93,8 +100,7 @@ def print_credits(data: DataLayer, sources: Iterable[str], out: TextIO) -> None:
         except UnknownProvider:
             continue
         if credit is not None:
-            # The wording is the source's own, and is not translated.
-            print(_("{credit} ({url})").format(credit=credit.text, url=credit.url), file=out)
+            print(format_credit(credit.text, credit.url), file=out)
 
 
 @dataclass(frozen=True)

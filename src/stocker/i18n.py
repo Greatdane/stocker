@@ -122,6 +122,15 @@ def format_date(day: date, locale: str) -> str:
     return dates.format_date(day, format="medium", locale=locale)
 
 
+def format_credit(credit: str, url: str) -> str:
+    """The credit a source asks for, with the address it is to link to, as plain text.
+
+    The wording is the source's own, and is not translated: only how the two are set
+    side by side is.
+    """
+    return _("{credit} ({url})").format(credit=credit, url=url)
+
+
 def parse_price(text: str, locale: str) -> Decimal:
     """Read a price a user typed, written the way ``locale`` writes numbers.
 

@@ -4,6 +4,7 @@ Every provider here is a ``FakeProvider`` under a made-up id, and every symbol a
 price is made up.
 """
 
+import dataclasses
 import logging
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -20,7 +21,7 @@ from stocker.domain.types import Capability
 from stocker.providers.fake import FakeProvider
 from stocker.providers.health import HealthBoard
 from stocker.providers.ratelimit import Limits, RateLimiter
-from stocker.providers.registry import ProviderSpec, Registry, load_registry
+from stocker.providers.registry import Credit, ProviderSpec, Registry, load_registry
 from stocker.providers.router import InstrumentRef, ProviderRouter
 from stocker.services.provider_config import Chains
 from stocker.services.quotes import QuoteService
@@ -489,6 +490,20 @@ async def test_source_name_is_the_providers_display_name(quotes: QuoteService) -
     assert quotes.source_name(MAIN) == "Made Up Main"
     # A source nobody registered is shown as it calls itself, rather than not at all.
     assert quotes.source_name("made_up_stranger") == "made_up_stranger"
+
+
+@pytest.mark.parametrize("where,shown", [("beside_prices", True), ("settings", False)])
+async def test_price_credit_is_the_credit_a_source_asks_for_beside_its_prices(
+    quotes: QuoteService, where: Literal["settings", "beside_prices"], shown: bool
+) -> None:
+    credit = Credit("Prices by Nobody", "https://example.invalid", where)
+    specs = quotes._registry._specs
+    specs[MAIN] = dataclasses.replace(specs[MAIN], credit=credit)
+
+    assert quotes.price_credit(MAIN) == (credit if shown else None)
+    # A source that asks for none, and one nobody registered.
+    assert quotes.price_credit(SLOW) is None
+    assert quotes.price_credit("made_up_stranger") is None
 
 
 async def test_providers_for_names_who_can_be_asked_in_order(quotes: QuoteService) -> None:

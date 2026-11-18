@@ -1,4 +1,5 @@
 import asyncio
+import dataclasses
 import logging
 import threading
 from datetime import UTC, datetime, timedelta
@@ -24,7 +25,7 @@ from stocker.providers.fake import FAKE_LIMITS, FakeNotifier, FakeProvider, fake
 from stocker.providers.health import HealthBoard
 from stocker.providers.notify.apprise_notifier import AppriseNotifier
 from stocker.providers.ratelimit import RateLimiter
-from stocker.providers.registry import Registry
+from stocker.providers.registry import Credit, Registry
 from stocker.providers.router import ProviderRouter
 from stocker.scheduler import jobs
 from stocker.scheduler.jobs import CheckResult, FailureLog, check_alerts_once
@@ -74,14 +75,21 @@ def service_over(
     settings: Settings,
     clock: FixedClock,
     *providers: FakeProvider,
+    credits: dict[str, Credit] | None = None,
 ) -> QuoteService:
     """A quote service whose router asks ``providers``, in that order, and nobody else.
 
     It remembers no quote from one call to the next, so each check sees the price as the
     test last set it. What is remembered, and for how long, is tested with the service.
+    ``credits`` is the credit on the spec of each provider that has one, by provider id.
     """
     settings = settings.model_copy(update={"quote_cache_seconds": 0})
-    registry = Registry([fake_spec(provider) for provider in providers])
+    registry = Registry(
+        [
+            dataclasses.replace(fake_spec(provider), credit=(credits or {}).get(provider.id))
+            for provider in providers
+        ]
+    )
     ids = tuple(provider.id for provider in providers)
     limiter = RateLimiter(
         clock,
@@ -214,6 +222,59 @@ async def test_alert_fires_once_when_target_is_reached(
     assert [(row.channel, row.delivered) for row in log_rows(session_factory)] == [
         ("in_app", True),
         ("phone", True),
+    ]
+
+
+async def test_a_fire_carries_the_credit_its_source_asks_for_beside_prices(
+    session_factory: sessionmaker[Session],
+    fake_provider: RecordingProvider,
+    settings: Settings,
+    clock: FixedClock,
+    phone: FakeNotifier,
+) -> None:
+    credit = Credit("Prices by Nobody", "https://example.invalid", "beside_prices")
+    quotes = service_over(
+        session_factory, settings, clock, fake_provider, credits={fake_provider.id: credit}
+    )
+    alert_id = add_alert(session_factory, add_instrument(session_factory, "VOW3.DE"), "76.00")
+    fake_provider.set_quote("VOW3.DE", Decimal("76.50"), "EUR")
+
+    result = await check_alerts_once(session_factory, quotes, settings, clock, [phone])
+
+    assert result == CheckResult(checked=1, fired=1, failures=0)
+    assert status_of(session_factory, alert_id) == "fired"
+    expected = (
+        "VOW3 rose to €76.50, at or above your target of €76.00. "
+        "Price from Fake at 4 Mar 2026, 12:00 UTC. "
+        "Prices by Nobody (https://example.invalid)"
+    )
+    # What the notifier was sent, the in-app entry and the log of the sending all say it.
+    assert [body for _title, body, _url in phone.sent] == [expected]
+    assert [(row.channel, row.body) for row in log_rows(session_factory)] == [
+        ("in_app", expected),
+        ("phone", expected),
+    ]
+
+
+async def test_a_credit_that_belongs_in_the_settings_is_not_put_in_a_fire(
+    session_factory: sessionmaker[Session],
+    fake_provider: RecordingProvider,
+    settings: Settings,
+    clock: FixedClock,
+    phone: FakeNotifier,
+) -> None:
+    credit = Credit("Rates by Nobody", "https://example.invalid", "settings")
+    quotes = service_over(
+        session_factory, settings, clock, fake_provider, credits={fake_provider.id: credit}
+    )
+    add_alert(session_factory, add_instrument(session_factory, "VOW3.DE"), "76.00")
+    fake_provider.set_quote("VOW3.DE", Decimal("76.50"), "EUR")
+
+    await check_alerts_once(session_factory, quotes, settings, clock, [phone])
+
+    assert [body for _title, body, _url in phone.sent] == [
+        "VOW3 rose to €76.50, at or above your target of €76.00. "
+        "Price from Fake at 4 Mar 2026, 12:00 UTC."
     ]
 
 

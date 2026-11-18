@@ -22,7 +22,7 @@ from stocker.clock import Clock
 from stocker.config import Settings
 from stocker.db.models import QuoteCache
 from stocker.domain.types import Quote, QuoteBatch
-from stocker.providers.registry import ProviderSpec, Registry, UnknownProvider
+from stocker.providers.registry import Credit, ProviderSpec, Registry, UnknownProvider
 from stocker.providers.router import InstrumentRef, ProviderRouter
 
 logger = logging.getLogger(__name__)
@@ -108,6 +108,15 @@ class QuoteService:
         """The name to show for the provider a quote came from."""
         spec = self._spec(provider_id)
         return provider_id if spec is None else spec.display_name
+
+    def price_credit(self, provider_id: str) -> Credit | None:
+        """The credit to show beside a price from the provider, or None if it asks for none.
+
+        Never raises: a provider nobody registered asks for nothing.
+        """
+        spec = self._spec(provider_id)
+        credit = None if spec is None else spec.credit
+        return credit if credit is not None and credit.where == "beside_prices" else None
 
     def providers_for(self, ref: InstrumentRef) -> tuple[str, ...]:
         """The providers that can be asked for the ref's quote, in the order they are asked.

@@ -20,6 +20,7 @@ from stocker.domain.errors import ProviderError, SymbolNotSupported
 from stocker.domain.exchanges import ExchangeTable
 from stocker.domain.types import Quote, SymbolInfo
 from stocker.i18n import PriceError, _, format_money, format_number, parse_price
+from stocker.providers.registry import Credit
 from stocker.providers.router import InstrumentRef
 from stocker.services.alert_eval import target_met
 from stocker.services.instruments import (
@@ -72,6 +73,8 @@ class AlertForm:
     errors: dict[str, str] = field(default_factory=dict)
     # The question to answer before an alert whose target is already met is saved.
     confirm: str | None = None
+    # The credit the source of the price in that question asks for beside its prices.
+    confirm_credit: Credit | None = None
 
     @property
     def unfolded(self) -> bool:
@@ -323,9 +326,17 @@ async def create_alert(
         if current is not None and target_met(direction, threshold, current.price):
             question = _(
                 "{ticker} is already at {price}, so this alert would fire straight away. "
-                "Save it anyway?"
-            ).format(ticker=stock.ticker, price=format_money(current.price, stock.currency, locale))
-            asking = replace(typed, confirm=question)
+                "Price from {source}. Save it anyway?"
+            ).format(
+                ticker=stock.ticker,
+                price=format_money(current.price, stock.currency, locale),
+                source=data.quotes.source_name(current.source),
+            )
+            asking = replace(
+                typed,
+                confirm=question,
+                confirm_credit=data.quotes.price_credit(current.source),
+            )
             return await run_in_threadpool(_form_response, request, asking, 200)
 
     await run_in_threadpool(

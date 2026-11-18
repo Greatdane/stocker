@@ -14,6 +14,7 @@ from stocker.db.models import Alert, Instrument
 from stocker.domain.errors import ProviderError, RateLimited, SymbolNotSupported
 from stocker.domain.types import QuoteBatch
 from stocker.providers.base import Notifier
+from stocker.providers.registry import Credit
 from stocker.providers.router import InstrumentRef
 from stocker.services.alert_dispatch import (
     AlreadyFired,
@@ -124,12 +125,18 @@ async def _fire(
     now: datetime,
     settings: Settings,
     source_name: str,
+    credit: Credit | None,
     notifiers: _Notifiers,
 ) -> bool:
-    """Record ``fire`` and send its messages. False if the alert turned out not to be due."""
+    """Record ``fire`` and send its messages. False if the alert turned out not to be due.
+
+    ``credit`` is what the source of the price asks to have shown beside it, if anything.
+    """
     with session_factory() as session:
         try:
-            entry = record_fire(session, fire, now, settings.locale, source_name=source_name)
+            entry = record_fire(
+                session, fire, now, settings.locale, source_name=source_name, credit=credit
+            )
         except AlreadyFired:
             # Another run got there first, or the alert was paused or deleted meanwhile.
             return False
@@ -276,6 +283,8 @@ async def check_alerts_once(
                 now,
                 settings,
                 quotes.source_name(quote.source),
+                # Whatever the spec of the provider that supplied this quote asks for.
+                quotes.price_credit(quote.source),
                 run_notifiers,
             ):
                 fired += 1

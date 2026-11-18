@@ -1,4 +1,5 @@
-from collections.abc import Callable
+import dataclasses
+from collections.abc import Callable, Iterator
 from decimal import Decimal
 from html import unescape
 
@@ -10,7 +11,9 @@ from sqlalchemy.orm import Session, sessionmaker
 from stocker.db.models import Alert, Instrument, InstrumentSymbol, QuoteCache
 from stocker.domain.errors import ProviderUnavailable
 from stocker.domain.types import SymbolInfo
+from stocker.providers import fake as fake_module
 from stocker.providers.fake import FakeProvider
+from stocker.providers.registry import Credit, ProviderSpec
 
 HTMX = {"HX-Request": "true"}
 
@@ -284,9 +287,11 @@ async def test_already_met_target_asks_first(
     assert r.status_code == 200
     page = unescape(r.text)
     assert (
-        "VOW3.DE is already at €69.36, so this alert would fire straight away. Save it anyway?"
-        in page
+        "VOW3.DE is already at €69.36, so this alert would fire straight away. "
+        "Price from Fake. Save it anyway?" in page
     )
+    # The fake asks for no credit, so none is shown.
+    assert 'class="credit"' not in page
     assert "Save anyway" in page and 'name="confirm_met"' in page
     assert stored_alerts(db) == []
     with db() as session:
@@ -554,3 +559,42 @@ async def test_a_stored_stock_is_checked_at_a_price_that_is_then_kept(
     with db() as session:
         (row,) = session.scalars(select(QuoteCache)).all()
     assert (row.instrument_id, row.price, row.provider) == (1, Decimal("69.36"), "fake")
+
+
+@pytest.fixture
+def credited(monkeypatch: pytest.MonkeyPatch) -> Iterator[Credit]:
+    """The application's provider asks for a credit beside its prices. Ask for this fixture
+    before any that starts the application."""
+    credit = Credit("Prices by Nobody", "https://example.invalid", "beside_prices")
+    spec_of = fake_module.fake_spec
+
+    def with_credit(fake: FakeProvider) -> ProviderSpec:
+        return dataclasses.replace(spec_of(fake), credit=credit)
+
+    monkeypatch.setattr(fake_module, "fake_spec", with_credit)
+    yield credit
+
+
+@pytest.mark.parametrize("headers", [{}, HTMX])
+async def test_the_question_credits_a_source_that_asks_for_it_beside_its_prices(
+    credited: Credit,
+    client: AsyncClient,
+    vow: FakeProvider,
+    db: sessionmaker[Session],
+    headers: dict[str, str],
+) -> None:
+    form = {"symbol": "VOW3.DE", "direction": "rises_to", "price": "60"}
+    r = await client.post("/alerts", data=form, headers=headers)
+    assert r.status_code == 200
+    page = unescape(r.text)
+    assert "VOW3.DE is already at €69.36" in page and "Price from Fake." in page
+    assert (
+        '<p class="credit"><a href="https://example.invalid" rel="noopener noreferrer">'
+        "Prices by Nobody</a></p>" in page
+    )
+    assert stored_alerts(db) == []
+
+    # Once the question is answered there is no price on the page, and no credit.
+    r = await client.post("/alerts", data={**form, "confirm_met": "1"}, headers=HTMX)
+    assert "Prices by Nobody" not in r.text
+    assert len(stored_alerts(db)) == 1

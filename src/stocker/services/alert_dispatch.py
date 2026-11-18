@@ -15,9 +15,10 @@ from sqlalchemy.orm import Session
 from stocker.config import Settings
 from stocker.db.models import Alert, Instrument, NotificationLog
 from stocker.db.models import Notifier as NotifierRow
-from stocker.i18n import _, format_money, format_when
+from stocker.i18n import _, format_credit, format_money, format_when
 from stocker.providers.base import Notifier
 from stocker.providers.notify.apprise_notifier import AppriseNotifier
+from stocker.providers.registry import Credit
 from stocker.secrets import SecretError, mask, unseal
 from stocker.services.alert_eval import Fire
 
@@ -35,9 +36,19 @@ class StaleEvaluation(Exception):
 
 
 def _message(
-    alert: Alert, instrument: Instrument, fire: Fire, locale: str, tz: str, source_name: str
+    alert: Alert,
+    instrument: Instrument,
+    fire: Fire,
+    locale: str,
+    tz: str,
+    source_name: str,
+    credit: Credit | None,
 ) -> tuple[str, str]:
-    """The title and body of the notification for ``fire``."""
+    """The title and body of the notification for ``fire``.
+
+    ``credit`` is what the price's source asks to have shown beside its prices: it
+    follows the price as a sentence of its own.
+    """
     price = format_money(fire.price, instrument.quote_currency, locale)
     title = _("{name} reached {price}").format(name=instrument.name, price=price)
     if alert.direction == "rises_to":
@@ -57,6 +68,8 @@ def _message(
         source=source_name,
         time=format_when(fire.as_of, locale, tz),
     )
+    if credit is not None:
+        body = f"{body} {format_credit(credit.text, credit.url)}"
     if alert.note:
         body = f"{body}\n{alert.note}"
     return title, body
@@ -70,6 +83,7 @@ def record_fire(
     tz: str = "UTC",
     *,
     source_name: str,
+    credit: Credit | None = None,
 ) -> NotificationLog:
     """Mark the alert as fired and write its in-app entry, in one committed transaction.
 
@@ -77,7 +91,9 @@ def record_fire(
     ``StaleEvaluation`` if its direction or threshold is no longer what ``fire``
     was evaluated against; either way nothing is changed. ``session`` must hold
     no uncommitted changes: SQLite refuses to start the transaction otherwise.
-    ``source_name`` is the provider's display name, shown in the message.
+    ``source_name`` is the provider's display name, shown in the message. ``credit`` is
+    the credit that provider asks for beside its prices, if it asks for one: it is added
+    to the message, which every notifier is then sent as it stands.
     """
     # Take SQLite's write lock before reading the alert: of two callers, the second
     # waits here and then sees what the first one did.
@@ -89,7 +105,7 @@ def record_fire(
         if (alert.direction, alert.threshold) != (fire.direction, fire.threshold):
             raise StaleEvaluation(f"alert {fire.alert_id} was edited after it was evaluated")
         instrument = session.get_one(Instrument, alert.instrument_id, populate_existing=True)
-        title, body = _message(alert, instrument, fire, locale, tz, source_name)
+        title, body = _message(alert, instrument, fire, locale, tz, source_name, credit)
         # Every alert is spent, whatever its ``after_fire``: the re-arm rules for
         # "keep alerting" (margin and cooldown) arrive with the full alerts plan.
         alert.status = "fired"
