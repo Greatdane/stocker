@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 
+from live.proof_tickers import PROOF, UNPROVEN
 from stocker.domain import exchanges
 from stocker.domain.exchanges import (
     OVERRIDE_FILE,
@@ -14,6 +15,7 @@ from stocker.domain.exchanges import (
     load_exchange_table,
 )
 from stocker.domain.minor_units import MINOR_UNITS, is_currency
+from stocker.services.instruments import parse_canonical
 
 LARGEST_25 = {
     *("XNYS", "XNAS", "XSHG", "XTKS", "XSHE", "XHKG", "XPAR", "XAMS", "XNSE", "XBOM", "XLON"),
@@ -45,6 +47,18 @@ def exchange(mic: str, **symbols: ProviderSymbols) -> Exchange:
 
 def test_the_25_largest_markets_are_in_the_table() -> None:
     assert {e.mic for e in load_exchange_table().all()} >= LARGEST_25
+
+
+def test_the_25_largest_markets_are_proved_on_a_real_ticker() -> None:
+    assert not LARGEST_25 & set(UNPROVEN)
+    assert {parse_canonical(t.canonical)[0] for t in PROOF} >= LARGEST_25
+
+
+def test_every_tier_of_the_us_over_the_counter_market_is_one_exchange() -> None:
+    # Yahoo's code for each tier, as the proof found them on 2026-11-18.
+    table = load_exchange_table()
+    for code in ("PNK", "OQB", "OQX", "OID"):
+        assert table.from_symbol("yfinance", "ZZZT", code) == ("OTCM", "ZZZT")
 
 
 def test_every_calendar_yahoo_covers_has_an_exchange() -> None:

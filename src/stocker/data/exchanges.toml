@@ -90,7 +90,7 @@ currency = "USD"
 calendar = "XNYS"
 [OTCM.symbols.yfinance]
 format = "{ticker}"
-exchange_codes = ["PNK", "OQB", "OQX"]
+exchange_codes = ["PNK", "OQB", "OQX", "OID"]
 class_separator = "-"
 [OTCM.symbols.finnhub]
 format = "{ticker}"
