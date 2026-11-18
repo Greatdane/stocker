@@ -56,7 +56,7 @@ from stocker.services.portfolios import (
 from stocker.web import holdings_view
 from stocker.web.holdings_view import By, Names
 from stocker.web.pages import data_of, is_htmx, locale_of, render, see_other, writing
-from stocker.web.stock_view import trade_rows
+from stocker.web.stock_view import TradesAt, trade_rows
 
 router = APIRouter()
 
@@ -206,6 +206,8 @@ async def _page(
     form: PortfolioForm | None = None,
     line: PortfolioLine | None = None,
     missing: str | None = None,
+    folded: bool = False,
+    said: tuple[str, ...] = (),
 ) -> HTMLResponse:
     """The page of ``portfolio`` (None: all of them), read from the database now.
 
@@ -217,7 +219,9 @@ async def _page(
     ``form`` is the form that adds a portfolio as it was refused, ``line`` one
     portfolio's line as its form was answered, and ``missing`` the sentence for a
     portfolio that was no longer there to change. With any of them, and on the part a
-    change is answered with, the portfolios are shown unfolded.
+    change is answered with, the portfolios are shown unfolded, unless ``folded``:
+    a change to a trade is none to them. ``said`` is what such a change has to say
+    for itself, above the holdings.
     """
     asked = await asyncio.to_thread(_read, request)
     if portfolio is not None and portfolio not in dict(asked.portfolios):
@@ -240,7 +244,8 @@ async def _page(
         # With no portfolio yet, the form that adds one is the page's whole point.
         "form": form or PortfolioForm(unfolded=not asked.lines),
         "missing": missing,
-        "managing": part
+        "said": said,
+        "managing": (part and not folded)
         or not asked.lines
         or form is not None
         or line is not None
@@ -308,8 +313,24 @@ def set_paid_gain(
     )
 
 
-def _trades(request: Request, portfolio_id: int, instrument_id: int) -> HTMLResponse | None:
-    """For a worker thread: it reads the database. None unless both are stored."""
+def trades_part(portfolio_id: int, instrument_id: int) -> str:
+    """The ``id`` of the part of the page that holds one row's trades."""
+    return f"trades-{portfolio_id}-{instrument_id}"
+
+
+def _trades(
+    request: Request,
+    portfolio_id: int,
+    instrument_id: int,
+    shown: int | None,
+    by: By,
+    status_code: int = 200,
+    error: str | None = None,
+) -> HTMLResponse | None:
+    """For a worker thread: it reads the database. None unless both are stored.
+
+    ``shown`` and ``by`` are what the page the row is on shows: the forms the trades
+    open carry them, for the page to be answered with as it was."""
     data = data_of(request)
     with request.app.state.session_factory() as session:
         instrument = _stored(session, portfolio_id, instrument_id)
@@ -318,6 +339,7 @@ def _trades(request: Request, portfolio_id: int, instrument_id: int) -> HTMLResp
         return render(
             request,
             "_trades_table.html",
+            status_code,
             trades=trade_rows(
                 session,
                 instrument,
@@ -326,7 +348,14 @@ def _trades(request: Request, portfolio_id: int, instrument_id: int) -> HTMLResp
                 locale=locale_of(request),
             ),
             instrument_id=instrument_id,
-            trades_id=f"trades-{portfolio_id}-{instrument_id}",
+            trades_at=TradesAt(
+                "holdings",
+                trades_part(portfolio_id, instrument_id),
+                shown,
+                portfolio_id,
+                "" if by == DEFAULT_BY else by,
+            ),
+            trades_error=error,
         )
 
 
@@ -337,9 +366,44 @@ def _stored(session: Session, portfolio_id: int, instrument_id: int) -> Instrume
 
 
 @router.get("/holdings/{portfolio_id}/{instrument_id}/trades")
-async def holding_trades(request: Request, portfolio_id: int, instrument_id: int) -> HTMLResponse:
-    """The trades behind one row: those of one stock in one portfolio, the newest first."""
-    found = await asyncio.to_thread(_trades, request, portfolio_id, instrument_id)
+async def holding_trades(
+    request: Request,
+    portfolio_id: int,
+    instrument_id: int,
+    shown: int | None = None,
+    by: By = DEFAULT_BY,
+) -> HTMLResponse:
+    """The trades behind one row: those of one stock in one portfolio, the newest first.
+    ``shown`` and ``by`` are what the page the row is on shows."""
+    found = await asyncio.to_thread(_trades, request, portfolio_id, instrument_id, shown, by)
+    if found is None:
+        raise HTTPException(status_code=404)
+    return found
+
+
+async def trades_changed(
+    request: Request, shown: int | None, by: By, said: tuple[str, ...] = ()
+) -> Response:
+    """What a change to a trade is answered with on the Holdings page, with scripts on:
+    the page's own part, read again after the change was written, the portfolios left
+    folded. ``shown`` and ``by`` are what the page showed, and ``said`` is what the
+    change has to say for itself."""
+    return await _changed(request, shown, by, folded=True, said=said)
+
+
+async def trades_unchanged(
+    request: Request,
+    portfolio_id: int,
+    instrument_id: int,
+    shown: int | None,
+    by: By,
+    error: str,
+) -> HTMLResponse:
+    """What a change to a row's trades that was refused is answered with: 422 and that
+    row's trades as they are, with the sentence saying why."""
+    found = await asyncio.to_thread(
+        _trades, request, portfolio_id, instrument_id, shown, by, 422, error
+    )
     if found is None:
         raise HTTPException(status_code=404)
     return found
@@ -383,7 +447,14 @@ def _still_there(request: Request, portfolio: int | None) -> int | None:
         return None if session.get(Portfolio, portfolio) is None else portfolio
 
 
-async def _changed(request: Request, portfolio: int | None, by: By) -> Response:
+async def _changed(
+    request: Request,
+    portfolio: int | None,
+    by: By,
+    *,
+    folded: bool = False,
+    said: tuple[str, ...] = (),
+) -> Response:
     """Answer a change that was made with the page, read back after it.
 
     ``portfolio`` and ``by`` are what the page showed. A portfolio that is no longer
@@ -393,7 +464,7 @@ async def _changed(request: Request, portfolio: int | None, by: By) -> Response:
     where = address(portfolio, by)
     if not is_htmx(request):
         return see_other(where)
-    page = await _page(request, portfolio, by, part=True)
+    page = await _page(request, portfolio, by, part=True, folded=folded, said=said)
     # The form asked for its own line, for what is refused. This is the whole part.
     page.headers["HX-Retarget"] = f"#{PAGE_ID}"
     page.headers["HX-Reswap"] = "outerHTML"

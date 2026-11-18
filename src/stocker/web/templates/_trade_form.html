@@ -1,0 +1,121 @@
+{#
+  The form that adds a trade or edits one (web/routes_trades.py), or the one sentence
+  that stands in its place: the trade is no longer there, there is no portfolio yet,
+  or what was named cannot be held.
+
+  It is sent and answered. With scripts on, HTMX puts the answer in this form's place
+  when it is refused or asked about, and a trade that was saved is answered with the
+  page the form was opened on, read again. Nothing changes before the server has said
+  what it did.
+
+  The price is typed in the stock's currency, in its major unit. Choosing a day asks
+  for that day's close, which is put in the price only while nothing was typed there.
+  A price that looks typed in the smaller unit is asked about: the two buttons under
+  the question then stand where the one that saves stood.
+#}
+{% macro field(name, label, value, error, mode=none, hint=none) -%}
+{% set id = form.prefix ~ "-" ~ name -%}
+<div class="field">
+  <label for="{{ id }}">{{ label }}</label>
+  <input class="input" id="{{ id }}" name="{{ name }}" type="text"{% if mode %} inputmode="{{ mode }}"{% endif %} value="{{ value }}" autocomplete="off"
+         {%- if hint or error %} aria-describedby="{% if hint %}{{ id }}-hint{% endif %}{% if hint and error %} {% endif %}{% if error %}{{ id }}-error{% endif %}"{% endif %}{% if error %} aria-invalid="true"{% endif %}>
+  {% if hint %}<p class="hint" id="{{ id }}-hint">{{ hint }}</p>{% endif %}
+  {% if error %}<p class="error" id="{{ id }}-error">{{ error }}</p>{% endif %}
+</div>
+{%- endmacro %}
+<div class="trade-form">
+{% if form.sentence is defined %}
+  <p class="error" role="alert">{{ form.sentence }}</p>
+  {% if form.to_portfolios %}<p class="more"><a class="act" href="/holdings">{{ _("Your portfolios") }}</a></p>{% endif %}
+{% else %}
+  {% set t = form.typed %}
+  {% set e = t.errors %}
+  {% set id = form.prefix %}
+  <form class="form" method="post" action="{{ form.action }}"{% if form.where.origin %} hx-post="{{ form.action }}" hx-target="closest .trade-form" hx-swap="outerHTML"{% endif %} novalidate x-data="{ side: '{{ form.side }}' }">
+    <input type="hidden" name="instrument_id" value="{{ form.instrument_id }}">
+    <input type="hidden" name="origin" value="{{ form.where.origin }}">
+    <input type="hidden" name="slot" value="{{ form.where.slot }}">
+    <input type="hidden" name="shown" value="{{ '' if form.where.shown is none else form.where.shown }}">
+    <input type="hidden" name="by" value="{{ form.where.by }}">
+    <p class="what">{% if form.editing %}{{ _("Edit the trade") }}{% else %}{{ _("Add a trade") }}{% endif %}: {{ form.name }} <span class="tick">{{ form.ticker }}</span></p>
+    {% for sentence in form.said %}
+    <p class="said" role="status">{{ sentence }}</p>
+    {% endfor %}
+    {% if form.error %}
+    <p class="error" role="alert">{{ form.error }}</p>
+    {% endif %}
+
+    <div class="field">
+      <label for="{{ id }}-portfolio">{{ _("Portfolio") }}</label>
+      {% if form.editing %}
+      {# A trade stays in its portfolio: to move one, it is deleted here and added there. #}
+      <output id="{{ id }}-portfolio">{{ form.portfolio }}</output>
+      {% else %}
+      <select class="input" id="{{ id }}-portfolio" name="portfolio_id"{% if e.portfolio_id %} aria-invalid="true" aria-describedby="{{ id }}-portfolio-error"{% endif %}>
+        {% for number, name in form.portfolios %}
+        <option value="{{ number }}"{% if number|string == t.portfolio_id %} selected{% endif %}>{{ name }}</option>
+        {% endfor %}
+      </select>
+      {% endif %}
+      {% if e.portfolio_id %}<p class="error" id="{{ id }}-portfolio-error">{{ e.portfolio_id }}</p>{% endif %}
+    </div>
+
+    <fieldset class="field">
+      <legend>{{ _("What it was") }}</legend>
+      <div class="seg">
+        <label><input type="radio" name="side" value="buy" x-model="side"{% if form.side == "buy" %} checked{% endif %}><span>{{ _("Bought") }}</span></label>
+        <label><input type="radio" name="side" value="sell" x-model="side"{% if form.side == "sell" %} checked{% endif %}><span>{{ _("Sold") }}</span></label>
+        <label><input type="radio" name="side" value="received" x-model="side"{% if form.side == "received" %} checked{% endif %}><span>{{ _("Received") }}</span></label>
+      </div>
+      <p class="hint">{{ _("Received is for what arrived without being paid for: a reward, a gift, a transfer in.") }}</p>
+      {% if e.side %}<p class="error">{{ e.side }}</p>{% endif %}
+    </fieldset>
+
+    {# Choosing a day asks for its close, for the place under the price. #}
+    <div class="field">
+      <label for="{{ id }}-trade_date">{{ _("Date") }}</label>
+      <input class="input" id="{{ id }}-trade_date" name="trade_date" type="date" value="{{ t.trade_date }}" autocomplete="off" hx-get="/trades/close?instrument={{ form.instrument_id }}" hx-trigger="change" hx-target="next .close" hx-swap="outerHTML"
+             {%- if e.trade_date %} aria-describedby="{{ id }}-trade_date-error" aria-invalid="true"{% endif %}>
+      {% if e.trade_date %}<p class="error" id="{{ id }}-trade_date-error">{{ e.trade_date }}</p>{% endif %}
+    </div>
+    {{ field("quantity", _("Quantity"), t.quantity, e.quantity, mode="decimal") }}
+
+    <div class="field" x-data="{ touched: {{ 'true' if form.touched else 'false' }} }">
+      <label for="{{ id }}-price">{% trans currency=form.currency %}Price per share, in {{ currency }}{% endtrans %}</label>
+      <input class="input" id="{{ id }}-price" name="price" type="text" inputmode="decimal" value="{{ t.price }}" autocomplete="off" x-ref="price" @input="touched = true"
+             {%- if form.unit_hint or e.price %} aria-describedby="{% if form.unit_hint %}{{ id }}-price-hint{% endif %}{% if form.unit_hint and e.price %} {% endif %}{% if e.price %}{{ id }}-price-error{% endif %}"{% endif %}{% if e.price %} aria-invalid="true"{% endif %}>
+      {% if form.unit_hint %}<p class="hint" id="{{ id }}-price-hint">{{ form.unit_hint }}</p>{% endif %}
+      {% if e.price %}<p class="error" id="{{ id }}-price-error">{{ e.price }}</p>{% endif %}
+      {% set close = none %}
+      {% include "_trade_close.html" %}
+    </div>
+
+    {{ field("fees", _("Fees"), t.fees, e.fees, mode="decimal") }}
+    {{ field("fee_currency", _("Currency of the fees"), t.fee_currency, e.fee_currency, hint=_("Leave it empty when that is the stock's own currency.")) }}
+
+    {# What was received was not paid for: there is no currency, total or rate to say. #}
+    <div class="fields" x-show="side !== 'received'"{% if form.side == "received" %} x-cloak{% endif %}>
+      {{ field("paid_currency", _("Currency paid in"), t.paid_currency, e.paid_currency, hint=_("Leave it empty when that is the stock's own currency. With another, give the total or the exchange rate, not both.")) }}
+      <div class="field">
+        <label for="{{ id }}-paid_total"><span x-show="side !== 'sell'"{% if form.side == "sell" %} x-cloak{% endif %}>{{ _("Total paid") }}</span><span x-show="side === 'sell'"{% if form.side != "sell" %} x-cloak{% endif %}>{{ _("Total received") }}</span></label>
+        <input class="input" id="{{ id }}-paid_total" name="paid_total" type="text" inputmode="decimal" value="{{ t.paid_total }}" autocomplete="off" aria-describedby="{{ id }}-paid_total-hint{% if e.paid_total %} {{ id }}-paid_total-error{% endif %}"{% if e.paid_total %} aria-invalid="true"{% endif %}>
+        <p class="hint" id="{{ id }}-paid_total-hint">{{ _("All of it, in the currency paid in: with the fees for what you bought, after them for what you sold.") }}</p>
+        {% if e.paid_total %}<p class="error" id="{{ id }}-paid_total-error">{{ e.paid_total }}</p>{% endif %}
+      </div>
+      {{ field("fx_rate", _("Exchange rate"), t.fx_rate, e.fx_rate, mode="decimal", hint=_("How much of the currency paid in one of the stock's currency came to.")) }}
+    </div>
+
+    {{ field("note", _("Note to self"), t.note, e.note) }}
+
+    {% if form.question %}
+    <p class="confirm" role="alert">{{ form.question.sentence }}</p>
+    <input type="hidden" name="asked" value="{{ form.question.asked }}">
+    <button class="btn" name="price_meant" value="{{ form.question.meant }}">{{ form.question.use }}</button>
+    <button class="act" name="confirmed" value="1">{{ form.question.keep }}</button>
+    {% else %}
+    <button class="btn">{% if form.editing %}{{ _("Save the trade") }}{% else %}{{ _("Add the trade") }}{% endif %}</button>
+    {% endif %}
+    <a class="act" href="{{ form.back }}">{{ _("Leave it") }}</a>
+  </form>
+{% endif %}
+</div>

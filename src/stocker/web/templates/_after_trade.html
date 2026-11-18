@@ -1,0 +1,15 @@
+{#
+  What a change to a trade is answered with on the stock's own page when scripts are
+  on: your trades, which HTMX puts in the place of the old ones, and with them every
+  other part of the page that counts the same shares, each sent to its own place: your
+  position, the alerts (which word a target by whether any is held), the split history
+  (a split may have been fetched before the trade was checked) and the dividends,
+  whose estimates follow the trades. The chart is not among them: the answer says so.
+  All of it was read after the change was written.
+#}
+{% include "_trades_table.html" %}
+{% set oob = true %}
+{% include "_position.html" %}
+{% include "_stock_alerts.html" %}
+{% if splits %}{% include "_splits.html" %}{% endif %}
+{% if dividends %}{% include "_dividends.html" %}{% endif %}

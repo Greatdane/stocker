@@ -1,15 +1,27 @@
 {#
   Your trades in the stock, the newest first, each as it was traded: a split changes
-  no row, and what a trade is now is said beside it. The trades of every portfolio are
-  here, each row naming its own.
+  no row, and what a trade is now is said beside it. On a stock's own page the trades
+  of every portfolio are here, each row naming its own.
 
-  The address to add a trade at is of the stock the trades are of.
+  trades_at says where the table stands (stock_view.TradesAt): the id of this part,
+  and what the addresses it asks for carry, so that a change is answered with the page
+  it was made on, read again. A page that shows the trades of several stocks gives
+  each its own id.
 
-  A page that shows the trades of several stocks gives each its own id (trades_id).
+  A trade is added and edited in a form that opens in the place under the table, and
+  deleted by its button. Nothing here changes before the server has said what it did.
+  Without scripts each link goes to the form on a page of its own.
 #}
 {% import "_macros.html" as m %}
-<section id="{{ trades_id|default('trades') }}"{% if oob %} hx-swap-oob="true"{% endif %}>
+{% set at = trades_at %}
+<section id="{{ at.slot }}"{% if oob %} hx-swap-oob="true"{% endif %}>
   <h2>{{ _("Your trades") }}</h2>
+  {% for sentence in trades_said %}
+  <p class="said" role="status">{{ sentence }}</p>
+  {% endfor %}
+  {% if trades_error %}
+  <p class="error" role="alert">{{ trades_error }}</p>
+  {% endif %}
   {% if trades %}
   <div class="wide">
     <table>
@@ -34,8 +46,8 @@
           <td>{{ trade.price }}{% if trade.now %} <small>{{ trade.now }}</small>{% endif %}</td>
           <td>{{ trade.paid }}{% if trade.rate %} <small>{{ trade.rate }}</small>{% endif %}</td>
           <td>
-            <a class="act" href="/trades/{{ trade.id }}/edit">{{ _("Edit") }}</a>
-            <button type="button" class="act" hx-delete="/trades/{{ trade.id }}" hx-target="closest tr" hx-swap="outerHTML" hx-confirm="{{ _('Delete this trade?') }}">{{ _("Delete") }}</button>
+            <a class="act" href="/trades/{{ trade.id }}/edit" hx-get="/trades/{{ trade.id }}/edit?{{ at.query }}" hx-target="#{{ at.slot }}-form" hx-swap="innerHTML">{{ _("Edit") }}</a>
+            <button type="button" class="act" hx-delete="/trades/{{ trade.id }}?{{ at.query }}" hx-target="#{{ at.slot }}" hx-swap="outerHTML" hx-confirm="{{ _('Delete this trade?') }}">{{ _("Delete") }}</button>
           </td>
         </tr>
         {% endfor %}
@@ -45,5 +57,7 @@
   {% else %}
   {{ m.empty(_("You have no trades in this.")) }}
   {% endif %}
-  <p class="more"><a class="act" href="/trades/new?instrument={{ instrument_id }}">{{ _("Add a trade") }}</a></p>
+  <p class="more"><a class="act" href="/trades/new?instrument={{ instrument_id }}{{ at.new }}" hx-get="/trades/new?instrument={{ instrument_id }}{{ at.new }}&amp;{{ at.query }}" hx-target="#{{ at.slot }}-form" hx-swap="innerHTML">{{ _("Add a trade") }}</a></p>
+  {# Where the form that adds or edits a trade opens. #}
+  <div id="{{ at.slot }}-form"></div>
 </section>

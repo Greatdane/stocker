@@ -1,0 +1,32 @@
+{#
+  The form that adds or edits a trade, on a page of its own: where its links go
+  without scripts. With no stock named yet, the search stands here first, and each of
+  its results opens the form for that stock.
+#}
+{% extends "base.html" %}
+{% block title %}{% if editing %}{{ _("Edit the trade") }}{% else %}{{ _("Add a trade") }}{% endif %}{% endblock %}
+{% block content %}
+<div class="sheet">
+  <div class="head">
+    <h1>{% if editing %}{{ _("Edit the trade") }}{% else %}{{ _("Add a trade") }}{% endif %}</h1>
+    {% if search %}
+    <p class="lede">{{ _("First, the stock it was in. Find it by its name or its ticker; press Enter to look further than the stocks already here.") }}</p>
+    {# Typing looks through what is stored. Sending the form asks a source too, once. #}
+    <form class="search" action="/search" method="get">
+      <label class="sr-only" for="trade-q">{{ _("Name or ticker") }}</label>
+      <input class="input" id="trade-q" name="q" type="search" autocomplete="off" spellcheck="false" autofocus
+             hx-get="/search" hx-trigger="keyup changed delay:400ms" hx-target="#results" hx-swap="outerHTML" hx-vals='{"local": "1"}' hx-include="closest form">
+      <input type="hidden" name="then" value="{{ search }}">
+      <button class="btn">{{ _("Search") }}</button>
+    </form>
+    {% endif %}
+  </div>
+  {% if search %}
+  <div id="results"></div>
+  {% else %}
+  <div class="ledger">
+    {% include "_trade_form.html" %}
+  </div>
+  {% endif %}
+</div>
+{% endblock %}

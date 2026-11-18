@@ -1,0 +1,9 @@
+{#
+  The place under the form's price for the close of the day that was chosen. With a
+  close, it carries the price as it is typed, and the page puts it in the field unless
+  something was typed there (the form keeps "touched"); beside it, where it is from.
+  With none it is empty, and kept, for the next day that is chosen.
+#}
+<p class="hint close"{% if close %} data-close="{{ close.typed }}" x-init="if (!touched) $refs.price.value = $el.dataset.close"{% endif %}>
+  {%- if close %}{{ close.sentence }}{% if close.credit %} <a class="credit" href="{{ close.credit.url }}" rel="noopener noreferrer">{{ close.credit.text }}</a>{% endif %}{% endif -%}
+</p>

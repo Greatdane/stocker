@@ -16,6 +16,7 @@ from dataclasses import dataclass, field, replace
 from datetime import date, datetime
 from decimal import Decimal
 from fractions import Fraction
+from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import select
@@ -740,6 +741,38 @@ class TradeRow:
     paid: str
     # "your real rate: 1 EUR = 0.86 GBP". None when paid in the stock's currency.
     rate: str | None
+
+
+@dataclass(frozen=True)
+class TradesAt:
+    """Where a table of trades stands, for the forms it opens to say when they are
+    sent: what is answered is the page they were opened on, read again."""
+
+    # "stock" for a stock's own page, "holdings" for a row of the Holdings page.
+    origin: str
+    # The ``id`` of the table's part of the page. A form opens in the place under it.
+    slot: str
+    # The portfolio the page shows. None for all of them.
+    shown: int | None = None
+    # The portfolio a new trade is offered for first. None for no one in particular.
+    portfolio: int | None = None
+    # What the Holdings page's allocation is by, when that is not what it is by itself.
+    by: str = ""
+
+    @property
+    def query(self) -> str:
+        """What every address the table asks for carries, to say where it stands."""
+        asked = {"origin": self.origin, "slot": self.slot}
+        if self.shown is not None:
+            asked["shown"] = str(self.shown)
+        if self.by:
+            asked["by"] = self.by
+        return urlencode(asked)
+
+    @property
+    def new(self) -> str:
+        """What the address of a new trade's form carries after the stock."""
+        return "" if self.portfolio is None else f"&portfolio={self.portfolio}"
 
 
 class _NoRates:

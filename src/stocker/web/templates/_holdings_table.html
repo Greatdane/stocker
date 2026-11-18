@@ -11,7 +11,8 @@
 
   While a market is open this part asks for itself again, and is put in the place of
   the old one. Each row opens to its trades, which are asked for when it is opened;
-  without scripts it opens to a link to the stock's own page.
+  without scripts it opens to a link to the stock's own page. The trades are told
+  what the page shows, so that a trade changed from a row is answered with this page.
 
   On a phone a row is a block, and each figure carries the name of its column.
 #}
@@ -51,7 +52,7 @@
       <tr class="under">
         <td colspan="{{ columns }}">
           {% if row.problem %}<p class="left-out">{{ row.problem }}</p>{% endif %}
-          <details hx-get="/holdings/{{ row.portfolio_id }}/{{ row.instrument_id }}/trades" hx-trigger="toggle once" hx-target="find .trades-here" hx-swap="innerHTML">
+          <details hx-get="/holdings/{{ row.portfolio_id }}/{{ row.instrument_id }}/trades?by={{ by }}{% if portfolio_id is not none %}&amp;shown={{ portfolio_id }}{% endif %}" hx-trigger="toggle once" hx-target="find .trades-here" hx-swap="innerHTML">
             <summary class="act">{{ _("Trades") }}</summary>
             <div class="trades-here ledger"><a class="act" href="{{ row.url }}?portfolio={{ row.portfolio_id }}#trades">{{ _("See its trades on its own page") }}</a></div>
           </details>

@@ -69,6 +69,7 @@ from stocker.web.stock_view import (
     SplitsView,
     SplitTyped,
     TradeRow,
+    TradesAt,
     dividends_view,
     key_figures_view,
     position_view,
@@ -80,6 +81,8 @@ router = APIRouter()
 
 # The ``id`` of the chart's part of the page: a link in it asks for that part alone.
 CHART_ID = "chart"
+# The ``id`` of your trades' part of the page.
+TRADES_ID = "trades"
 
 _RangeAsked = Annotated[Range, Query(alias="range")]
 # How many times the key figures have asked for themselves again already.
@@ -392,6 +395,7 @@ async def _page(
         key_figures=figures,
         alerts=alerts,
         trades=trades,
+        trades_at=TradesAt("stock", TRADES_ID, portfolio, portfolio),
         splits=splits or stored_splits,
         dividends=dividends,
     )
@@ -585,6 +589,51 @@ async def _change_splits(
     await dividends_follow(data, None, instrument.id)
     if not is_htmx(request):
         return see_other(_back(instrument.id, shown, "splits"))
+    counted = await _counted_again(request, asked, shown)
+    if counted.splits is None:
+        raise HTTPException(status_code=404)
+    said = (
+        *split_said(moved, counted.holdings, locale=locale),
+        # The chart is the one part that is not sent again with this answer.
+        _chart_later(),
+    )
+    return render(
+        request,
+        "_after_split.html",
+        splits=replace(counted.splits, said=said),
+        position=counted.position,
+        trades=counted.trades,
+        trades_at=TradesAt("stock", TRADES_ID, shown, shown),
+        alerts=counted.alerts,
+        instrument_id=instrument.id,
+        dividends=await _dividends(request, asked, shown),
+    )
+
+
+def _chart_later() -> str:
+    return _("The chart shows this once the page is loaded again.")
+
+
+@dataclass(frozen=True)
+class _Counted:
+    """Every part of the page that counts shares or holds a target a split moves, read
+    back after a change to the trades or the splits."""
+
+    # None for a stock nobody has traded.
+    holdings: tuple[Holding, ...] | None
+    position: PositionView
+    # None for what cannot split.
+    splits: SplitsView | None
+    trades: list[TradeRow]
+    alerts: list[AlertLine]
+
+
+async def _counted_again(request: Request, asked: _Asked, shown: int | None) -> _Counted:
+    """Read back what a change to the trades or the splits of a stock changed.
+    ``asked`` is what was stored of it after the change. A 404 for a portfolio that is
+    not there."""
+    data = data_of(request)
+    instrument = asked.instrument
     holdings: tuple[Holding, ...] | None = None
     if asked.traded:
         holdings = (
@@ -605,23 +654,82 @@ async def _change_splits(
     stored, trades, alerts = await asyncio.to_thread(
         _read_splits, request, instrument, shown, quote, held is not None
     )
-    if stored is None:
-        raise HTTPException(status_code=404)
-    said = (
-        *split_said(moved, holdings, locale=locale),
-        # The chart is the one part that is not sent again with this answer.
-        _("The chart shows this once the page is loaded again."),
-    )
-    return render(
+    return _Counted(holdings, position, stored, trades, alerts)
+
+
+async def trades_changed(
+    request: Request, instrument_id: int, portfolio_id: int | None, said: tuple[str, ...] = ()
+) -> HTMLResponse:
+    """What a change to the trades of a stock is answered with on its own page, with
+    scripts on: your trades, for the place of the old ones, and with them every other
+    part that counts the same shares, each for its own place. All of it is read here,
+    after the change was written.
+
+    ``portfolio_id`` is the portfolio the page shows; one that is no longer there is
+    answered as all of them. ``said`` is what the change has to say for itself.
+    """
+    asked = await _asked(request, instrument_id, None)
+    try:
+        counted = await _counted_again(request, asked, portfolio_id)
+    except HTTPException:
+        if portfolio_id is None:
+            raise
+        portfolio_id = None
+        counted = await _counted_again(request, asked, None)
+    page = render(
         request,
-        "_after_split.html",
-        splits=replace(stored, said=said),
-        position=position,
-        trades=trades,
-        alerts=alerts,
-        instrument_id=instrument.id,
-        dividends=await _dividends(request, asked, shown),
+        "_after_trade.html",
+        trades=counted.trades,
+        trades_at=TradesAt("stock", TRADES_ID, portfolio_id, portfolio_id),
+        # The chart marks each trade, and is the one part not sent again.
+        trades_said=(*said, _chart_later()),
+        position=counted.position,
+        alerts=counted.alerts,
+        splits=counted.splits,
+        dividends=await _dividends(request, asked, portfolio_id),
+        instrument_id=instrument_id,
     )
+    # The form asked for its own place, for what is refused. This is all the trades.
+    page.headers["HX-Retarget"] = f"#{TRADES_ID}"
+    page.headers["HX-Reswap"] = "outerHTML"
+    return page
+
+
+def _only_trades(
+    request: Request, instrument_id: int, portfolio_id: int | None, error: str
+) -> HTMLResponse | None:
+    """For a worker thread: it reads the database. None for a stock that is not stored."""
+    with request.app.state.session_factory() as session:
+        instrument = session.get(Instrument, instrument_id)
+        if instrument is None:
+            return None
+        return render(
+            request,
+            "_trades_table.html",
+            422,
+            trades=stock_view.trade_rows(
+                session,
+                instrument,
+                None,
+                today=_today(request, instrument),
+                locale=locale_of(request),
+            ),
+            trades_at=TradesAt("stock", TRADES_ID, portfolio_id, portfolio_id),
+            trades_error=error,
+            instrument_id=instrument_id,
+        )
+
+
+async def trades_unchanged(
+    request: Request, instrument_id: int, portfolio_id: int | None, error: str
+) -> HTMLResponse:
+    """What a change to the trades of a stock that was refused is answered with on its
+    own page: 422 and your trades as they are, with the sentence saying why. Nothing
+    was changed, so nothing else is new."""
+    found = await asyncio.to_thread(_only_trades, request, instrument_id, portfolio_id, error)
+    if found is None:
+        raise HTTPException(status_code=404)
+    return found
 
 
 def _ratio(new: str, old: str) -> tuple[int, int] | None:

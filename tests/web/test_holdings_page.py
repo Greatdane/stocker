@@ -202,7 +202,10 @@ async def test_a_row_opens_to_its_trades(
     buy(db, ids.b, ids.zzze, date(2024, 5, 1), "7", "55")
     page = (await client.get("/holdings")).text
     address = f"/holdings/{ids.a}/{ids.zzze}/trades"
-    assert f'hx-get="{address}"' in page
+    # It says what the page shows, for a trade changed from the row to be answered with.
+    assert f'hx-get="{address}?by=market"' in page
+    one = (await client.get(f"/holdings?portfolio={ids.a}&by=currency")).text
+    assert f'hx-get="{address}?by=currency&amp;shown={ids.a}"' in one
     # With scripts off, the row opens to a link to the stock's own page.
     assert f'<a class="act" href="/stocks/{ids.zzze}?portfolio={ids.a}#trades">' in page
 

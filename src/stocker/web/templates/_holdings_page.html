@@ -22,6 +22,8 @@
       <a href="{{ address(id, by) }}"{% if id == portfolio_id %} class="on" aria-current="true"{% endif %}>{{ name }}</a>
       {% endfor %}
     </nav>
+    {# In a stock that is not held yet: it is searched for, then the form opens for it. #}
+    <p class="more"><a class="act add" href="/trades/new{% if portfolio_id is not none %}?portfolio={{ portfolio_id }}{% endif %}">{{ _("Add a trade") }}</a></p>
     {% endif %}
   </div>
   {% if empty %}{{ m.empty(empty) }}{% endif %}
@@ -44,6 +46,10 @@
     </details>
   </section>
 </div>
+{# What a change to a trade had to say for itself. #}
+{% for sentence in said %}
+<p class="said" role="status">{{ sentence }}</p>
+{% endfor %}
 {% if not empty %}
 {% include "_totals.html" %}
 {% include "_holdings_table.html" %}

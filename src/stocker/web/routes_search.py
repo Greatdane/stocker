@@ -35,8 +35,9 @@ SOURCE_LIMIT = 10
 # Longer than any source's symbol.
 MAX_SYMBOL_LENGTH = 64
 # Where to go once a hit is opened, when not to its page: the dashboard's pins
-# (Task 17), a watchlist (Task 15), a comparison on another stock's chart (Task 10).
-_THEN = re.compile(r"pin|watchlist:[0-9]{1,18}|compare:[0-9]{1,18}", re.ASCII)
+# (Task 17), a watchlist (Task 15), a comparison on another stock's chart (Task 10),
+# the form that adds a trade in it, with a portfolio chosen first or none (Task 14b).
+_THEN = re.compile(r"pin|watchlist:[0-9]{1,18}|compare:[0-9]{1,18}|trade(:[0-9]{1,9})?", re.ASCII)
 
 
 @dataclass(frozen=True)
@@ -85,11 +86,16 @@ def _compared_on(then: str) -> int | None:
 
 def _after(then: str, instrument_id: int) -> str:
     """Where the browser goes for a stored instrument that was picked: the chart it was
-    picked to be compared on, with it laid over, and otherwise its own page. The tasks
+    picked to be compared on, with it laid over, the form that adds a trade in it when
+    it was picked for one, and otherwise its own page. The tasks
     that add pins and watchlists send it on from here."""
     on = _compared_on(then)
     if on is not None and on != instrument_id:
         return compare_url(on, instrument_id)
+    kind, _colon, portfolio = then.partition(":")
+    if kind == "trade":
+        chosen = f"&portfolio={portfolio}" if portfolio else ""
+        return f"/trades/new?instrument={instrument_id}{chosen}"
     return stock_url(instrument_id)
 
 
