@@ -15,6 +15,7 @@ from stocker.db.session import ensure_local_user, make_engine, make_session_fact
 from stocker.i18n import make_jinja_env
 from stocker.scheduler.jobs import daily_runs
 from stocker.scheduler.runner import AlreadyRunning, start_scheduler, stop_scheduler
+from stocker.services.instruments import exchanges_of, followed_instrument_ids
 from stocker.web import routes_alerts, routes_api, routes_chrome, routes_notifications
 from stocker.web.pages import STATIC_DIR
 from stocker.web.security import HostOriginMiddleware
@@ -56,6 +57,33 @@ async def _purge_quotes(data: DataLayer) -> None:
         logger.info("Stored quotes: %d deleted, kept as long as their source allows", deleted)
 
 
+def _read_calendars(data: DataLayer) -> None:
+    """Ask for the state of every followed exchange, so that its calendar has been read.
+
+    For a worker thread: it reads the database, and reading a calendar takes seconds.
+    """
+    with data.session_factory() as session:
+        mics = exchanges_of(session, followed_instrument_ids(session))
+    for mic in sorted(mics):
+        data.calendars.status(mic)
+
+
+async def _warm_calendars(data: DataLayer) -> None:
+    """Read the calendars of what is followed ahead of the first page that shows them.
+
+    Runs beside the application: nothing waits for it but the shutdown, and a page that
+    comes first reads what it needs itself. Never stops anything.
+    """
+    try:
+        await asyncio.to_thread(_read_calendars, data)
+    except Exception as error:
+        # Only the class, as for the stored quotes.
+        logger.warning(
+            "The opening hours could not be read ahead of the first page (%s)",
+            type(error).__name__,
+        )
+
+
 def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or Settings()
 
@@ -95,10 +123,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                                 "Another Stocker is already checking alerts for this data "
                                 "directory. This one serves pages but checks no alerts."
                             )
+                    # The first reading of a calendar takes seconds: it is done now, on a
+                    # worker thread, and no request waits for it.
+                    warming = asyncio.create_task(_warm_calendars(data))
                     try:
                         yield
                     finally:
                         await stop_scheduler(app.state)
+                        # Let the thread finish before what it reads from is closed.
+                        await warming
                 finally:
                     await data.aclose()
             finally:

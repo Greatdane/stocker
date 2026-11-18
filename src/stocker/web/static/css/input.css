@@ -178,6 +178,10 @@
     font-size: var(--text-small);
     color: var(--color-soft);
   }
+  /* With nothing followed there is no row. */
+  .markets:empty {
+    display: none;
+  }
   /* Whether a market is open: filled in when it is. */
   .dot {
     display: inline-block;
@@ -189,6 +193,38 @@
   }
   .dot.open {
     background: var(--color-ok);
+  }
+
+  /* ---- The currency the totals are shown in ---- */
+  .switch {
+    position: relative;
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    font-size: var(--text-small);
+  }
+  .switch .input {
+    inline-size: auto;
+    padding-inline: 0.5rem;
+    background: var(--color-page);
+  }
+  .switch-other {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.5rem;
+  }
+  /* A code that was refused: said under the switch, over the page, moving nothing. */
+  .switch .error {
+    position: absolute;
+    inset-block-start: calc(100% + 0.375rem);
+    inset-inline-start: 0;
+    z-index: 10;
+    inline-size: max-content;
+    max-inline-size: min(20rem, 80vw);
+    padding: 0.5rem 0.75rem;
+    background: var(--color-sheet);
+    border: 1px solid var(--color-rule);
+    border-radius: var(--radius-control);
   }
 
   /* ---- The bell ---- */
@@ -280,6 +316,16 @@
   /* The place the banners load into takes no room while there are none. */
   #banners:empty {
     display: none;
+  }
+  /* What to know before reading the figures: one line each, and one way to dismiss. */
+  .banners {
+    display: grid;
+    gap: 0.375rem;
+    justify-items: start;
+    padding: 0.75rem var(--spacing-pad);
+    background: var(--color-alert-wash);
+    border-radius: var(--radius-sheet);
+    font-size: var(--text-row);
   }
   .sheet {
     background: var(--color-sheet);

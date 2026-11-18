@@ -304,3 +304,39 @@ def test_an_entry_cannot_be_changed_after_it_is_loaded() -> None:
     assert london is not None
     with pytest.raises(TypeError):
         london.symbols["yfinance"] = ProviderSymbols(format="{ticker}")  # type: ignore[index]
+
+
+# --- the short name, for the row of markets -----------------------------------------------
+
+
+def test_every_bundled_exchange_has_a_short_name_of_its_own() -> None:
+    table = load_exchange_table().all()
+    short_names = [e.short_name for e in table]
+    assert all(isinstance(name, str) and name.strip() for name in short_names)
+    assert len(set(short_names)) == len(table)
+    by_mic = {e.mic: e.short_name for e in table}
+    assert (by_mic["XNYS"], by_mic["XLON"], by_mic["XTKS"]) == ("New York", "London", "Tokyo")
+    # Two exchanges in one city are told apart.
+    assert (by_mic["XFRA"], by_mic["XETR"]) == ("Frankfurt", "Frankfurt (Xetra)")
+
+
+def test_a_users_exchange_may_have_a_short_name_or_none(tmp_path: Path) -> None:
+    (tmp_path / OVERRIDE_FILE).write_text(
+        A_VALID_ENTRY
+        + '[XLON]\nname = "London, renamed"\nshort_name = "The City"\ncountry = "GB"\n'
+        + 'timezone = "Europe/London"\ncurrency = "GBP"\n'
+    )
+    table = load_exchange_table(tmp_path)
+    added, replaced = table.get("XZZZ"), table.get("XLON")
+    assert added is not None and added.short_name is None
+    assert replaced is not None and replaced.short_name == "The City"
+
+
+def test_a_short_name_that_is_empty_is_refused(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    (tmp_path / OVERRIDE_FILE).write_text(A_VALID_ENTRY + 'short_name = ""\n')
+    with caplog.at_level(logging.ERROR, logger="stocker.domain.exchanges"):
+        table = load_exchange_table(tmp_path)
+    assert table.get("XZZZ") is None
+    assert "needs 'short_name', as text that is not empty" in caplog.text

@@ -462,12 +462,17 @@ entry with the same code. For example:
 ```toml
 [XBER]
 name = "Boerse Berlin"
+short_name = "Berlin"
 country = "DE"
 timezone = "Europe/Berlin"
 currency = "EUR"
 [XBER.symbols.yfinance]
 format = "{ticker}.BE"
 ```
+
+`short_name` is what the row of markets at the top of every page calls the
+exchange ("Berlin open, closes in 4h 30m"). It can be left out: the row then
+uses `name`.
 
 Then try it on a real listing: `stocker quote XBER:<ticker>`. A wrong entry
 cannot give a wrong price for another exchange; it can only fail to find

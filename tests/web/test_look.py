@@ -103,6 +103,15 @@ def test_text_can_be_read_on_the_sheet(tokens: Mapping[str, str]) -> None:
     assert contrast(tokens["alert"], tokens["sheet"]) >= 3
 
 
+@pytest.mark.parametrize("tokens", [LIGHT, DARK], ids=["light", "dark"])
+def test_a_banner_can_be_read_on_its_wash(tokens: Mapping[str, str]) -> None:
+    banners = re.search(r"\.banners \{([^}]*)\}", INPUT_CSS)
+    assert banners is not None and "background: var(--color-alert-wash);" in banners[1]
+    # Its words are the page's own ink: no colour of theirs is set.
+    assert "color:" not in banners[1].replace("background: var(--color-alert-wash);", "")
+    assert contrast(tokens["ink"], tokens["alert-wash"]) >= 7
+
+
 @pytest.mark.parametrize(
     "tokens",
     [LIGHT, DARK, red_for_up(LIGHT), red_for_up(DARK)],

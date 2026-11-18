@@ -1,0 +1,4 @@
+{#- Nothing at all when nothing is followed, so that the row is :empty and takes no room. -#}
+{%- for market in markets -%}
+<span><i class="dot{% if market.open %} open{% endif %}"></i>{{ market.sentence }}</span>
+{% endfor -%}

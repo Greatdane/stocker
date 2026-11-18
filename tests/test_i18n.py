@@ -1,4 +1,4 @@
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 
@@ -13,12 +13,14 @@ from stocker.i18n import (
     PriceError,
     _,
     currency_places,
+    format_countdown,
     format_date,
     format_money,
     format_money_in_full,
     format_number,
     format_percent,
     format_quoted,
+    format_time,
     format_when,
     make_jinja_env,
     parse_price,
@@ -313,3 +315,34 @@ def test_every_minor_unit_stocker_knows_has_a_pattern() -> None:
     for major, scale in QUOTED_PATTERNS:
         one = Decimal(1)
         assert format_quoted(one, major, scale, "en_GB") != format_money(one, major, "en_GB")
+
+
+# --- how long until, and the time of day -------------------------------------------------
+
+
+def test_countdowns() -> None:
+    assert [format_countdown(timedelta(minutes=m), "en_GB") for m in (5, 245, 60, 3060)] == [
+        "5m",
+        "4h 05m",
+        "1h 00m",
+        "2d 3h",
+    ]
+    assert format_countdown(timedelta(seconds=-5), "en_GB") == "0m"
+    assert format_countdown(timedelta(0), "en_GB") == "0m"
+
+
+def test_a_countdown_never_says_less_than_a_started_minute() -> None:
+    # A change 20 seconds away is not "0m" away, and 59m 01s is an hour.
+    assert format_countdown(timedelta(seconds=20), "en_GB") == "1m"
+    assert format_countdown(timedelta(minutes=4, seconds=1), "en_GB") == "5m"
+    assert format_countdown(timedelta(minutes=59, seconds=1), "en_GB") == "1h 00m"
+    assert format_countdown(timedelta(hours=23, minutes=59, seconds=30), "en_GB") == "1d 0h"
+    # With days in it, the minutes are left off.
+    assert format_countdown(timedelta(days=2, hours=7, minutes=30), "en_GB") == "2d 7h"
+
+
+def test_a_time_of_day_is_in_the_zone_asked_for() -> None:
+    moment = datetime(2026, 7, 3, 16, 35, tzinfo=UTC)
+    assert format_time(moment, "en_GB", "Europe/London") == "17:35"
+    assert format_time(moment, "en_GB", "UTC") == "16:35"
+    assert format_time(moment, "en_US", "America/New_York") == f"12:35{NARROW_NBSP}PM"

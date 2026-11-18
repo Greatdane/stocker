@@ -1,6 +1,7 @@
 import dataclasses
 import logging
 import sys
+import threading
 import types
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -15,9 +16,11 @@ from sqlalchemy.orm import Session
 from stocker.config import Settings
 from stocker.datalayer import build_data_layer
 from stocker.db.models import Alert, Instrument, InstrumentSymbol, QuoteCache, User
-from stocker.db.session import make_engine, run_migrations
+from stocker.db.session import ensure_local_user, make_engine, run_migrations
 from stocker.main import create_app
 from stocker.providers.fake import FakeProvider, fake_spec
+from stocker.services import pins
+from stocker.services.calendars import CalendarService, ExchangeStatus
 
 
 async def test_startup_migrates_and_creates_the_local_user(
@@ -240,6 +243,94 @@ async def test_a_purge_that_fails_does_not_stop_the_start(
         raise OSError("disk says madeupmadeup5678")
 
     monkeypatch.setattr("stocker.services.quotes.QuoteService.purge_expired", purge_expired)
+    app = create_app(settings)
+    async with app.router.lifespan_context(app):
+        assert app.state.data is not None
+    (warning,) = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert "OSError" in warning and "madeupmadeup5678" not in warning
+
+
+# --- the opening hours are read ahead of the first page ----------------------------------
+
+
+def follow_some(settings: Settings) -> None:
+    """Store a share in Munich with an alert, one in Hanover that is pinned, a coin that
+    is pinned, and a share in Hamburg that nobody follows."""
+    now = datetime.now(UTC)
+    engine = make_engine(settings)
+    try:
+        run_migrations(engine)
+        with Session(engine) as session, session.begin():
+            ensure_local_user(session)
+            rows = (("share", "XMUN"), ("share", "XHAN"), ("crypto", None), ("share", "XHAM"))
+            for instrument_id, (kind, mic) in enumerate(rows, start=1):
+                session.add(
+                    Instrument(
+                        id=instrument_id,
+                        kind=kind,
+                        mic=mic,
+                        ticker=f"ZZZ{instrument_id}",
+                        name="Made-up",
+                        quote_currency="EUR",
+                        quote_unit_scale=1,
+                        created_at=now,
+                    )
+                )
+            session.flush()
+            session.add(
+                Alert(
+                    user_id=1,
+                    instrument_id=1,
+                    direction="rises_to",
+                    threshold=Decimal("76"),
+                    original_threshold=Decimal("76"),
+                    status="paused",
+                    note="",
+                    created_at=now,
+                )
+            )
+            pins.add_pin(session, 2)
+            pins.add_pin(session, 3)
+    finally:
+        engine.dispose()
+
+
+async def test_the_calendars_of_what_is_followed_are_read_in_the_background_at_start(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    follow_some(settings)
+    asked: list[tuple[str, bool]] = []
+    go_on = threading.Event()
+    real_status = CalendarService.status
+
+    def status(self: CalendarService, mic: str, at: datetime | None = None) -> ExchangeStatus:
+        # As slow as a calendar's first reading can be: it waits to be let go.
+        assert go_on.wait(timeout=10)
+        asked.append((mic, threading.current_thread() is threading.main_thread()))
+        return real_status(self, mic, at)
+
+    monkeypatch.setattr(CalendarService, "status", status)
+    app = create_app(settings)
+    async with app.router.lifespan_context(app):
+        # The start did not wait for it, and neither does a request.
+        assert asked == []
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://localhost") as c:
+            assert (await c.get("/healthz")).status_code == 200
+        assert asked == []
+        go_on.set()
+    # Each followed exchange once, on a worker thread; no coin, and nothing unfollowed.
+    assert sorted(asked) == [("XHAN", False), ("XMUN", False)]
+
+
+async def test_calendars_that_cannot_be_read_ahead_are_said_once_and_stop_nothing(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    follow_some(settings)
+
+    def status(self: CalendarService, mic: str, at: datetime | None = None) -> ExchangeStatus:
+        raise OSError("disk says madeupmadeup5678")
+
+    monkeypatch.setattr(CalendarService, "status", status)
     app = create_app(settings)
     async with app.router.lifespan_context(app):
         assert app.state.data is not None

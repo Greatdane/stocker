@@ -245,3 +245,9 @@ def test_the_keys_are_named_once(session: Session) -> None:
         COUNT_DIVIDENDS_KEY,
     ]
     assert len(set(keys)) == len(keys)
+
+
+def test_a_hidden_exchange_is_stored_in_capitals_however_it_was_written(session: Session) -> None:
+    set_hidden_exchanges(session, ["xlon", "Xetr", "XLON"])
+    assert hidden_exchanges(session) == frozenset({"XLON", "XETR"})
+    assert stored(session)["hidden_exchanges"] == ["XETR", "XLON"]

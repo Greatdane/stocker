@@ -60,6 +60,8 @@ from stocker.services.history import HistoryService
 ALERT_PLACES = Decimal("0.000001")
 # The ``source`` and the ``status`` of a split typed by the user.
 MANUAL: Final = "manual"
+# The ``cause`` of a ``notification_log`` row that says a split was applied.
+SPLIT_CAUSE: Final = "split_applied"
 # What can split or pay a dividend.
 SPLITTABLE: frozenset[InstrumentKind] = frozenset({"share", "etf", "fund"})
 # A price further than this share of the previous close from it may be a split's doing.

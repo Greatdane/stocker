@@ -135,12 +135,13 @@ def hidden_exchanges(session: Session) -> frozenset[str]:
 def set_hidden_exchanges(session: Session, mics: Iterable[str]) -> None:
     """Hide these exchanges, and no others, from now on.
 
+    A MIC is stored in capitals, as an instrument has it, however it was written.
     Raises ``ValueError``, having stored nothing, if one of them is not a name.
     """
-    wanted = set(mics)
+    wanted = list(mics)
     if not all(isinstance(mic, str) and mic for mic in wanted):
         raise ValueError("an exchange is named by its MIC")
-    _store(session, HIDDEN_EXCHANGES_KEY, sorted(wanted))
+    _store(session, HIDDEN_EXCHANGES_KEY, sorted({mic.upper() for mic in wanted}))
 
 
 def hide_sold_line(session: Session) -> bool:

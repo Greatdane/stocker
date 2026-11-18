@@ -35,7 +35,9 @@ _TICKER = "{ticker}"
 # In a ticker, a share class is always written after a full stop.
 _CLASS_MARK = "."
 
-_EXCHANGE_KEYS = frozenset({"name", "country", "timezone", "currency", "calendar", "symbols"})
+_EXCHANGE_KEYS = frozenset(
+    {"name", "short_name", "country", "timezone", "currency", "calendar", "symbols"}
+)
 _SYMBOLS_KEYS = frozenset({"format", "exchange_codes", "suffixes", "class_separator"})
 
 
@@ -72,6 +74,8 @@ class Exchange:
     currency: str
     # An exchange_calendars name; None means the opening hours are not known.
     calendar: str | None
+    # What the row of markets calls it, usually its city. None: it goes by its name.
+    short_name: str | None = None
     # By provider id.
     symbols: Mapping[str, ProviderSymbols] = field(default_factory=dict)
 
@@ -272,6 +276,9 @@ def _exchange(mic: str, entry: Any) -> Exchange:
     calendar = table.get("calendar")
     if calendar is not None:
         calendar = _a_string(table, "calendar", where)
+    short_name = table.get("short_name")
+    if short_name is not None:
+        short_name = _a_string(table, "short_name", where)
     symbols = {
         provider: _provider_symbols(provider_entry, f"[{mic}.symbols.{provider}]")
         for provider, provider_entry in _a_table(
@@ -285,6 +292,7 @@ def _exchange(mic: str, entry: Any) -> Exchange:
         timezone=_a_string(table, "timezone", where),
         currency=_a_string(table, "currency", where),
         calendar=calendar,
+        short_name=short_name,
         symbols=symbols,
     )
 

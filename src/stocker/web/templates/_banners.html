@@ -1,0 +1,13 @@
+{#- Nothing at all when there is nothing to say, so that the place is :empty. -#}
+{%- if banners -%}
+<div class="banners" role="status">
+  {% for banner in banners %}
+  <p class="banner">{% if banner.stock_url %}<a href="{{ banner.stock_url }}">{{ banner.sentence }}</a>{% else %}{{ banner.sentence }}{% endif %}</p>
+  {% endfor %}
+  {% if banners|selectattr("kind", "equalto", "split")|list %}
+  <form method="post" action="/banners/splits/seen" hx-post="/banners/splits/seen" hx-target="#banners">
+    <button class="act">{{ _("Got it") }}</button>
+  </form>
+  {% endif %}
+</div>
+{%- endif -%}

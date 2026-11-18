@@ -8,7 +8,7 @@ template), and every number, money amount, percentage and date through the
 import unicodedata
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal, localcontext
 from pathlib import Path
 
@@ -188,6 +188,38 @@ def format_when(moment: datetime, locale: str, tz: str) -> str:
     # The locale's own way of joining a date and a time: "{1}, {0}" in English.
     joined = str(dates.get_datetime_format("medium", locale=locale)).replace("'", "")
     return joined.replace("{0}", time).replace("{1}", date)
+
+
+def format_time(moment: datetime, locale: str, tz: str) -> str:
+    """The time of day of a timezone-aware ``moment`` in the ``tz`` timezone ("17:35").
+
+    The zone is not named: say whose time it is beside it, or use ``format_when``.
+    """
+    return dates.format_time(moment, format="short", tzinfo=dates.get_timezone(tz), locale=locale)
+
+
+_ONE_MINUTE = timedelta(minutes=1)
+
+
+def format_countdown(delta: timedelta, locale: str) -> str:
+    """How long ``delta`` is, in its two largest units: "5m", "4h 05m", "2d 3h".
+
+    A started minute counts as a whole one, so what is 20 seconds away is "1m" away
+    and only what is due is "0m". With days in it, the minutes are left off. A time
+    that has passed is "0m", never a negative wait.
+    """
+    minutes = max(-(-delta // _ONE_MINUTE), 0)
+    hours, minutes = divmod(minutes, 60)
+    days, hours = divmod(hours, 24)
+
+    def whole(count: int, pattern: str = "0") -> str:
+        return numbers.format_decimal(count, format=pattern, locale=locale)
+
+    if days:
+        return _("{days}d {hours}h").format(days=whole(days), hours=whole(hours))
+    if hours:
+        return _("{hours}h {minutes}m").format(hours=whole(hours), minutes=whole(minutes, "00"))
+    return _("{minutes}m").format(minutes=whole(minutes))
 
 
 def format_date(day: date, locale: str) -> str:

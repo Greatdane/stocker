@@ -138,6 +138,22 @@ def followed_instrument_ids(session: Session) -> set[int]:
     )
 
 
+def exchanges_of(session: Session, instrument_ids: Collection[int]) -> set[str]:
+    """The exchanges, by MIC, that these instruments trade on.
+
+    A coin trades on none, whatever it was stored with, and neither does an instrument
+    stored with none.
+    """
+    if not instrument_ids:
+        return set()
+    rows = session.execute(
+        select(Instrument.id, Instrument.mic).where(
+            Instrument.kind != "crypto", Instrument.mic.is_not(None)
+        )
+    )
+    return {mic for instrument_id, mic in rows if mic and instrument_id in instrument_ids}
+
+
 def instrument_refs(session: Session, instrument_ids: Collection[int]) -> dict[int, InstrumentRef]:
     """Each stored instrument of ``instrument_ids`` as the router needs it, by id.
 

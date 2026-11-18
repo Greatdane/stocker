@@ -2,6 +2,9 @@
 # market identifier code (MIC).
 #
 #   name, country (ISO 3166), timezone (IANA), currency (ISO 4217, the major unit)
+#   short_name  what the row of markets on every page calls it, usually its city
+#               ("New York open, closes in 4h 30m"); left out, its name is used.
+#               No two exchanges here share one.
 #   calendar    the exchange_calendars name its opening hours follow; left out
 #               where they are not known
 #   [MIC.symbols.PROVIDER]   how that provider writes a symbol on this exchange:
@@ -23,6 +26,7 @@
 
 [XNYS]
 name = "New York Stock Exchange"
+short_name = "New York"
 country = "US"
 timezone = "America/New_York"
 currency = "USD"
@@ -36,6 +40,7 @@ format = "{ticker}"
 
 [XNAS]
 name = "Nasdaq"
+short_name = "Nasdaq"
 country = "US"
 timezone = "America/New_York"
 currency = "USD"
@@ -49,6 +54,7 @@ format = "{ticker}"
 
 [XASE]
 name = "NYSE American"
+short_name = "NYSE American"
 country = "US"
 timezone = "America/New_York"
 currency = "USD"
@@ -62,6 +68,7 @@ format = "{ticker}"
 
 [ARCX]
 name = "NYSE Arca"
+short_name = "NYSE Arca"
 country = "US"
 timezone = "America/New_York"
 currency = "USD"
@@ -75,6 +82,7 @@ format = "{ticker}"
 
 [BATS]
 name = "Cboe BZX"
+short_name = "Cboe BZX"
 country = "US"
 timezone = "America/New_York"
 currency = "USD"
@@ -88,6 +96,7 @@ format = "{ticker}"
 
 [OTCM]
 name = "OTC Markets"
+short_name = "OTC Markets"
 country = "US"
 timezone = "America/New_York"
 currency = "USD"
@@ -101,6 +110,7 @@ format = "{ticker}"
 
 [XTSE]
 name = "Toronto Stock Exchange"
+short_name = "Toronto"
 country = "CA"
 timezone = "America/Toronto"
 currency = "CAD"
@@ -114,6 +124,7 @@ format = "{ticker}.TO"
 
 [XTSX]
 name = "TSX Venture"
+short_name = "Toronto (TSXV)"
 country = "CA"
 timezone = "America/Toronto"
 currency = "CAD"
@@ -127,6 +138,7 @@ format = "{ticker}.V"
 
 [XCNQ]
 name = "Canadian Securities Exchange"
+short_name = "Toronto (CSE)"
 country = "CA"
 timezone = "America/Toronto"
 currency = "CAD"
@@ -140,6 +152,7 @@ format = "{ticker}.CN"
 
 [NEOE]
 name = "Cboe Canada"
+short_name = "Cboe Canada"
 country = "CA"
 timezone = "America/Toronto"
 currency = "CAD"
@@ -153,6 +166,7 @@ format = "{ticker}.NE"
 
 [XMEX]
 name = "Mexican Stock Exchange"
+short_name = "Mexico City"
 country = "MX"
 timezone = "America/Mexico_City"
 currency = "MXN"
@@ -165,6 +179,7 @@ format = "{ticker}.MX"
 
 [BVMF]
 name = "B3"
+short_name = "São Paulo"
 country = "BR"
 timezone = "America/Sao_Paulo"
 currency = "BRL"
@@ -177,6 +192,7 @@ format = "{ticker}.SA"
 
 [XBUE]
 name = "Buenos Aires"
+short_name = "Buenos Aires"
 country = "AR"
 timezone = "America/Argentina/Buenos_Aires"
 currency = "ARS"
@@ -189,6 +205,7 @@ format = "{ticker}.BA"
 
 [XSGO]
 name = "Santiago"
+short_name = "Santiago"
 country = "CL"
 timezone = "America/Santiago"
 currency = "CLP"
@@ -201,6 +218,7 @@ format = "{ticker}.SN"
 
 [XBOG]
 name = "Colombia"
+short_name = "Bogotá"
 country = "CO"
 timezone = "America/Bogota"
 currency = "COP"
@@ -213,6 +231,7 @@ format = "{ticker}.CL"
 
 [XLON]
 name = "London Stock Exchange"
+short_name = "London"
 country = "GB"
 timezone = "Europe/London"
 currency = "GBP"
@@ -226,6 +245,7 @@ format = "{ticker}.L"
 
 [XDUB]
 name = "Euronext Dublin"
+short_name = "Dublin"
 country = "IE"
 timezone = "Europe/Dublin"
 currency = "EUR"
@@ -238,6 +258,7 @@ format = "{ticker}.IR"
 
 [XPAR]
 name = "Euronext Paris"
+short_name = "Paris"
 country = "FR"
 timezone = "Europe/Paris"
 currency = "EUR"
@@ -250,6 +271,7 @@ format = "{ticker}.PA"
 
 [XAMS]
 name = "Euronext Amsterdam"
+short_name = "Amsterdam"
 country = "NL"
 timezone = "Europe/Amsterdam"
 currency = "EUR"
@@ -262,6 +284,7 @@ format = "{ticker}.AS"
 
 [XBRU]
 name = "Euronext Brussels"
+short_name = "Brussels"
 country = "BE"
 timezone = "Europe/Brussels"
 currency = "EUR"
@@ -274,6 +297,7 @@ format = "{ticker}.BR"
 
 [XLIS]
 name = "Euronext Lisbon"
+short_name = "Lisbon"
 country = "PT"
 timezone = "Europe/Lisbon"
 currency = "EUR"
@@ -286,6 +310,7 @@ format = "{ticker}.LS"
 
 [XMIL]
 name = "Borsa Italiana"
+short_name = "Milan"
 country = "IT"
 timezone = "Europe/Rome"
 currency = "EUR"
@@ -298,6 +323,7 @@ format = "{ticker}.MI"
 
 [XMAD]
 name = "Madrid"
+short_name = "Madrid"
 country = "ES"
 timezone = "Europe/Madrid"
 currency = "EUR"
@@ -310,6 +336,7 @@ format = "{ticker}.MC"
 
 [XETR]
 name = "Xetra"
+short_name = "Frankfurt (Xetra)"
 country = "DE"
 timezone = "Europe/Berlin"
 currency = "EUR"
@@ -322,6 +349,7 @@ format = "{ticker}.DE"
 
 [XFRA]
 name = "Frankfurt"
+short_name = "Frankfurt"
 country = "DE"
 timezone = "Europe/Berlin"
 currency = "EUR"
@@ -334,6 +362,7 @@ format = "{ticker}.F"
 
 [XSTU]
 name = "Stuttgart"
+short_name = "Stuttgart"
 country = "DE"
 timezone = "Europe/Berlin"
 currency = "EUR"
@@ -346,6 +375,7 @@ format = "{ticker}.SG"
 
 [XHAM]
 name = "Hamburg"
+short_name = "Hamburg"
 country = "DE"
 timezone = "Europe/Berlin"
 currency = "EUR"
@@ -358,6 +388,7 @@ format = "{ticker}.HM"
 
 [XDUS]
 name = "Dusseldorf"
+short_name = "Düsseldorf"
 country = "DE"
 timezone = "Europe/Berlin"
 currency = "EUR"
@@ -370,6 +401,7 @@ format = "{ticker}.DU"
 
 [XMUN]
 name = "Munich"
+short_name = "Munich"
 country = "DE"
 timezone = "Europe/Berlin"
 currency = "EUR"
@@ -381,6 +413,7 @@ format = "{ticker}.MU"
 
 [XHAN]
 name = "Hanover"
+short_name = "Hanover"
 country = "DE"
 timezone = "Europe/Berlin"
 currency = "EUR"
@@ -392,6 +425,7 @@ format = "{ticker}.HA"
 
 [XSWX]
 name = "SIX Swiss Exchange"
+short_name = "Zurich"
 country = "CH"
 timezone = "Europe/Zurich"
 currency = "CHF"
@@ -404,6 +438,7 @@ format = "{ticker}.SW"
 
 [XWBO]
 name = "Vienna"
+short_name = "Vienna"
 country = "AT"
 timezone = "Europe/Vienna"
 currency = "EUR"
@@ -416,6 +451,7 @@ format = "{ticker}.VI"
 
 [XSTO]
 name = "Nasdaq Stockholm"
+short_name = "Stockholm"
 country = "SE"
 timezone = "Europe/Stockholm"
 currency = "SEK"
@@ -428,6 +464,7 @@ format = "{ticker}.ST"
 
 [XCSE]
 name = "Nasdaq Copenhagen"
+short_name = "Copenhagen"
 country = "DK"
 timezone = "Europe/Copenhagen"
 currency = "DKK"
@@ -440,6 +477,7 @@ format = "{ticker}.CO"
 
 [XHEL]
 name = "Nasdaq Helsinki"
+short_name = "Helsinki"
 country = "FI"
 timezone = "Europe/Helsinki"
 currency = "EUR"
@@ -452,6 +490,7 @@ format = "{ticker}.HE"
 
 [XOSL]
 name = "Oslo"
+short_name = "Oslo"
 country = "NO"
 timezone = "Europe/Oslo"
 currency = "NOK"
@@ -464,6 +503,7 @@ format = "{ticker}.OL"
 
 [XICE]
 name = "Nasdaq Iceland"
+short_name = "Reykjavik"
 country = "IS"
 timezone = "Atlantic/Reykjavik"
 currency = "ISK"
@@ -476,6 +516,7 @@ format = "{ticker}.IC"
 
 [XWAR]
 name = "Warsaw"
+short_name = "Warsaw"
 country = "PL"
 timezone = "Europe/Warsaw"
 currency = "PLN"
@@ -488,6 +529,7 @@ format = "{ticker}.WA"
 
 [XPRA]
 name = "Prague"
+short_name = "Prague"
 country = "CZ"
 timezone = "Europe/Prague"
 currency = "CZK"
@@ -500,6 +542,7 @@ format = "{ticker}.PR"
 
 [XBUD]
 name = "Budapest"
+short_name = "Budapest"
 country = "HU"
 timezone = "Europe/Budapest"
 currency = "HUF"
@@ -512,6 +555,7 @@ format = "{ticker}.BD"
 
 [ASEX]
 name = "Athens"
+short_name = "Athens"
 country = "GR"
 timezone = "Europe/Athens"
 currency = "EUR"
@@ -524,6 +568,7 @@ format = "{ticker}.AT"
 
 [XIST]
 name = "Borsa Istanbul"
+short_name = "Istanbul"
 country = "TR"
 timezone = "Europe/Istanbul"
 currency = "TRY"
@@ -536,6 +581,7 @@ format = "{ticker}.IS"
 
 [XTAL]
 name = "Nasdaq Tallinn"
+short_name = "Tallinn"
 country = "EE"
 timezone = "Europe/Tallinn"
 currency = "EUR"
@@ -548,6 +594,7 @@ format = "{ticker}.TL"
 
 [XRIS]
 name = "Nasdaq Riga"
+short_name = "Riga"
 country = "LV"
 timezone = "Europe/Riga"
 currency = "EUR"
@@ -560,6 +607,7 @@ format = "{ticker}.RG"
 
 [XLIT]
 name = "Nasdaq Vilnius"
+short_name = "Vilnius"
 country = "LT"
 timezone = "Europe/Vilnius"
 currency = "EUR"
@@ -572,6 +620,7 @@ format = "{ticker}.VS"
 
 [XBSE]
 name = "Bucharest"
+short_name = "Bucharest"
 country = "RO"
 timezone = "Europe/Bucharest"
 currency = "RON"
@@ -584,6 +633,7 @@ format = "{ticker}.RO"
 
 [XTKS]
 name = "Tokyo Stock Exchange"
+short_name = "Tokyo"
 country = "JP"
 timezone = "Asia/Tokyo"
 currency = "JPY"
@@ -596,6 +646,7 @@ format = "{ticker}.T"
 
 [XHKG]
 name = "Hong Kong"
+short_name = "Hong Kong"
 country = "HK"
 timezone = "Asia/Hong_Kong"
 currency = "HKD"
@@ -608,6 +659,7 @@ format = "{ticker}.HK"
 
 [XSHG]
 name = "Shanghai"
+short_name = "Shanghai"
 country = "CN"
 timezone = "Asia/Shanghai"
 currency = "CNY"
@@ -620,6 +672,7 @@ format = "{ticker}.SS"
 
 [XSHE]
 name = "Shenzhen"
+short_name = "Shenzhen"
 country = "CN"
 timezone = "Asia/Shanghai"
 currency = "CNY"
@@ -632,6 +685,7 @@ format = "{ticker}.SZ"
 
 [XKRX]
 name = "Korea Exchange"
+short_name = "Seoul"
 country = "KR"
 timezone = "Asia/Seoul"
 currency = "KRW"
@@ -644,6 +698,7 @@ format = "{ticker}.KS"
 
 [XKOS]
 name = "KOSDAQ"
+short_name = "Seoul (KOSDAQ)"
 country = "KR"
 timezone = "Asia/Seoul"
 currency = "KRW"
@@ -656,6 +711,7 @@ format = "{ticker}.KQ"
 
 [XTAI]
 name = "Taiwan Stock Exchange"
+short_name = "Taipei"
 country = "TW"
 timezone = "Asia/Taipei"
 currency = "TWD"
@@ -668,6 +724,7 @@ format = "{ticker}.TW"
 
 [ROCO]
 name = "Taipei Exchange"
+short_name = "Taipei (TPEx)"
 country = "TW"
 timezone = "Asia/Taipei"
 currency = "TWD"
@@ -680,6 +737,7 @@ format = "{ticker}.TWO"
 
 [XSES]
 name = "Singapore"
+short_name = "Singapore"
 country = "SG"
 timezone = "Asia/Singapore"
 currency = "SGD"
@@ -692,6 +750,7 @@ format = "{ticker}.SI"
 
 [XNSE]
 name = "National Stock Exchange of India"
+short_name = "Mumbai (NSE)"
 country = "IN"
 timezone = "Asia/Kolkata"
 currency = "INR"
@@ -704,6 +763,7 @@ format = "{ticker}.NS"
 
 [XBOM]
 name = "BSE"
+short_name = "Mumbai (BSE)"
 country = "IN"
 timezone = "Asia/Kolkata"
 currency = "INR"
@@ -716,6 +776,7 @@ format = "{ticker}.BO"
 
 [XIDX]
 name = "Indonesia"
+short_name = "Jakarta"
 country = "ID"
 timezone = "Asia/Jakarta"
 currency = "IDR"
@@ -728,6 +789,7 @@ format = "{ticker}.JK"
 
 [XKLS]
 name = "Bursa Malaysia"
+short_name = "Kuala Lumpur"
 country = "MY"
 timezone = "Asia/Kuala_Lumpur"
 currency = "MYR"
@@ -740,6 +802,7 @@ format = "{ticker}.KL"
 
 [XBKK]
 name = "Thailand"
+short_name = "Bangkok"
 country = "TH"
 timezone = "Asia/Bangkok"
 currency = "THB"
@@ -752,6 +815,7 @@ format = "{ticker}.BK"
 
 [XSTC]
 name = "Ho Chi Minh"
+short_name = "Ho Chi Minh City"
 country = "VN"
 timezone = "Asia/Ho_Chi_Minh"
 currency = "VND"
@@ -763,6 +827,7 @@ format = "{ticker}.VN"
 
 [XASX]
 name = "Australian Securities Exchange"
+short_name = "Sydney"
 country = "AU"
 timezone = "Australia/Sydney"
 currency = "AUD"
@@ -775,6 +840,7 @@ format = "{ticker}.AX"
 
 [XNZE]
 name = "New Zealand"
+short_name = "Wellington"
 country = "NZ"
 timezone = "Pacific/Auckland"
 currency = "NZD"
@@ -787,6 +853,7 @@ format = "{ticker}.NZ"
 
 [XJSE]
 name = "Johannesburg"
+short_name = "Johannesburg"
 country = "ZA"
 timezone = "Africa/Johannesburg"
 currency = "ZAR"
@@ -799,6 +866,7 @@ format = "{ticker}.JO"
 
 [XTAE]
 name = "Tel Aviv"
+short_name = "Tel Aviv"
 country = "IL"
 timezone = "Asia/Jerusalem"
 currency = "ILS"
@@ -811,6 +879,7 @@ format = "{ticker}.TA"
 
 [XSAU]
 name = "Saudi Exchange"
+short_name = "Riyadh"
 country = "SA"
 timezone = "Asia/Riyadh"
 currency = "SAR"
@@ -823,6 +892,7 @@ format = "{ticker}.SR"
 
 [XKUW]
 name = "Boursa Kuwait"
+short_name = "Kuwait"
 country = "KW"
 timezone = "Asia/Kuwait"
 currency = "KWD"
@@ -834,6 +904,7 @@ format = "{ticker}.KW"
 
 [DSMD]
 name = "Qatar"
+short_name = "Doha"
 country = "QA"
 timezone = "Asia/Qatar"
 currency = "QAR"
@@ -845,6 +916,7 @@ format = "{ticker}.QA"
 
 [XDFM]
 name = "Dubai Financial Market"
+short_name = "Dubai"
 country = "AE"
 timezone = "Asia/Dubai"
 currency = "AED"

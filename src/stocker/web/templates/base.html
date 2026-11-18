@@ -29,18 +29,18 @@
     </form>
     <div class="tools">
       {# The currency the totals are shown in: loads itself, as the bell does. #}
-      <div id="currency"></div>
+      <div id="currency" hx-get="/chrome/currency" hx-trigger="load"></div>
       <div class="bell" x-data="{ open: false }" @click.outside="open = false" @keydown.escape.window="open = false">
         <div id="bell" hx-get="/notifications/bell" hx-trigger="load, every 60s"></div>
       </div>
     </div>
   </div>
   {# The markets row: which exchanges are open, and for how long. Loads itself. #}
-  <div class="markets" id="markets"></div>
+  <div class="markets" id="markets" hx-get="/chrome/markets" hx-trigger="load, every 60s"></div>
 </header>
 <main class="page">
 {# What the owner should know before reading the figures. Loads itself; no room while empty. #}
-<div id="banners"></div>
+<div id="banners" hx-get="/chrome/banners" hx-trigger="load, every 120s"></div>
 {% block content %}{% endblock %}
 </main>
 <footer class="foot">

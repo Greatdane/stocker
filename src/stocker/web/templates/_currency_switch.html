@@ -1,0 +1,21 @@
+{# Choosing a currency sends the form; the last entry shows a box to type any other code in. #}
+<form class="switch" method="post" action="/display-currency" hx-post="/display-currency" hx-target="#currency"
+      x-data="{ other: {{ 'true' if error else 'false' }} }">
+  <input type="hidden" name="next" value="{{ next }}">
+  <label class="sr-only" for="display-currency">{{ _("The currency totals are shown in") }}</label>
+  <select class="input" id="display-currency" name="currency"
+          @change="other = $el.value === ''; if (!other) { $el.form.requestSubmit() }">
+    <option value="{{ current }}"{% if not error %} selected{% endif %}>{{ _("Show in %(currency)s", currency=current) }}</option>
+    {% for code in others %}
+    <option value="{{ code }}">{{ _("Show in %(currency)s", currency=code) }}</option>
+    {% endfor %}
+    <option value=""{% if error %} selected{% endif %}>{{ _("Another currency") }}</option>
+  </select>
+  <span class="switch-other" x-show="other" x-cloak>
+    <label class="sr-only" for="other-currency">{{ _("Its three-letter code, like GBP") }}</label>
+    <input class="input" id="other-currency" name="other" value="{{ typed }}" maxlength="3" size="3" placeholder="{{ _('GBP') }}"
+           autocomplete="off" autocapitalize="characters" spellcheck="false"{% if error %} aria-invalid="true" aria-describedby="currency-error"{% endif %}>
+    <button class="act">{{ _("Show") }}</button>
+  </span>
+  {% if error %}<p class="error" id="currency-error" role="alert">{{ error }}</p>{% endif %}
+</form>
