@@ -14,9 +14,17 @@ unit, the market value is in the major unit: a hundredth of that product for pen
 (GBp), South African cents (ZAc) and Israeli agorot (ILA), a thousandth for Kuwaiti
 fils (KWF). So it is taken as stated and never divided. ``Ticker.info`` gave the same
 two figures as the batched row for one share quoted in pence. Not known: whether
-that holds for every listing, and what Yahoo does where a company reports in
-another currency than its shares trade in (the price to earnings is Yahoo's own
-ratio, taken as it states it).
+that holds for every listing. So each market value is also set beside the price times
+the number of shares of its own row, when the row has both, and left out when it is
+more than ``MARKET_VALUE_WITHIN`` times away.
+
+The price to earnings was checked the same day for companies that report in another
+currency than the listing trades in (the row then names it as ``financialCurrency``).
+Yahoo converts the earnings: the ratio of a listing in New York of a company that
+reports in yen, and of a listing in London of one that reports in dollars, each stood
+within a few per cent of the ratio of the same company's listing in its reporting
+currency. Unconverted they would have been some 160 times and a quarter apart. So the
+ratio is taken as Yahoo states it whatever ``financialCurrency`` says.
 """
 
 import asyncio
@@ -28,7 +36,7 @@ from typing import Any
 from stocker.domain.errors import ProviderUnavailable, RateLimited, SymbolNotSupported
 from stocker.domain.minor_units import MINOR_UNITS, to_major
 from stocker.domain.types import Fundamentals, InstrumentKind, SearchHit, SymbolInfo
-from stocker.providers.market.yahoo_numbers import currency_code, stated_amount
+from stocker.providers.market.yahoo_numbers import currency_code, positive_decimal, stated_amount
 from stocker.providers.market.yahoo_session import (
     _CURRENCY_LENGTH,
     _FX_MARK,
@@ -41,6 +49,7 @@ from stocker.providers.market.yahoo_session import (
     _text,
     _unavailable,
     _warn_of_fallback_once,
+    logger,
 )
 
 # Yahoo's ``quoteType`` -> our kind. A type that is not listed is not supported.
@@ -58,6 +67,11 @@ KINDS: dict[str, InstrumentKind] = {
 # major unit (the module's first lines say when and how). For a share quoted in any
 # other minor unit no market value is given: it might be a hundred times out.
 MARKET_VALUE_IN_MAJOR_UNIT: frozenset[str] = frozenset({"GBp", "ZAc", "ILA", "KWF"})
+# A market value is believed only if it is within this many times of the price times
+# the number of shares, either way, when Yahoo states both beside it. A wrong unit is
+# a hundred or a thousand times out; a company with several classes of share, of which
+# Yahoo counts one, is two or three.
+MARKET_VALUE_WITHIN = 10
 
 
 def _fetch_info(symbol: str) -> Mapping[str, Any]:
@@ -176,14 +190,17 @@ def _fundamentals(
     A figure that is missing, not a finite number, or not above zero is None. The
     market value is taken as stated, in the major unit of the currency the symbol is
     quoted in; it is None too for a symbol quoted in a minor unit that is not in
-    ``MARKET_VALUE_IN_MAJOR_UNIT``. Raises ``SymbolNotSupported`` for a symbol that
+    ``MARKET_VALUE_IN_MAJOR_UNIT``, and for one that ``_near_price_times_shares``
+    turns down. Raises ``SymbolNotSupported`` for a symbol that
     ``describe`` would refuse.
     """
     _kind, quoted_currency = _kind_and_quoted_currency(symbol, info)
     market_cap = stated_amount(info.get("marketCap"))
     if quoted_currency in MINOR_UNITS and quoted_currency not in MARKET_VALUE_IN_MAJOR_UNIT:
         market_cap = None
-    currency, _one, _scale = to_major(quoted_currency, Decimal(1))
+    currency, _one, scale = to_major(quoted_currency, Decimal(1))
+    if market_cap is not None and not _near_price_times_shares(symbol, market_cap, info, scale):
+        market_cap = None
     return Fundamentals(
         market_cap=market_cap,
         market_cap_currency=None if market_cap is None else currency,
@@ -191,6 +208,32 @@ def _fundamentals(
         as_of=answered,
         source=source,
     )
+
+
+def _near_price_times_shares(
+    symbol: str, market_cap: Decimal, info: Mapping[str, Any], scale: int
+) -> bool:
+    """Whether ``market_cap`` can be in the major unit, going by the price and the
+    number of shares in the same ``info``. True when either is missing: there is then
+    nothing to check it against.
+
+    ``scale`` is how many of the units the price is quoted in make one major unit. A
+    market value that fails is logged by how far out it is, and by nothing Yahoo sent.
+    """
+    price = positive_decimal(info.get("regularMarketPrice"))
+    shares = positive_decimal(info.get("sharesOutstanding"))
+    if price is None or shares is None:
+        return True
+    ratio = market_cap * scale / (price * shares)
+    if Decimal(1) / MARKET_VALUE_WITHIN <= ratio <= MARKET_VALUE_WITHIN:
+        return True
+    logger.warning(
+        "Yahoo's market value for %s is %s times its price times its number of shares, "
+        "so it may be in another unit: it is left out.",
+        symbol,
+        format(ratio, ".4g"),
+    )
+    return False
 
 
 def _search_hit(found: object, source: str) -> SearchHit | None:

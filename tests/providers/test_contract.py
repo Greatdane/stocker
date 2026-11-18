@@ -221,7 +221,11 @@ class TestContract:
             if figures.market_cap_currency is not None:
                 assert is_currency_code(figures.market_cap_currency)
         stated = answers[case.symbol]
-        assert (stated.market_cap, stated.trailing_pe) == (MARKET_CAP, TRAILING_PE)
+        assert (stated.market_cap, stated.market_cap_currency, stated.trailing_pe) == (
+            MARKET_CAP,
+            "USD",
+            TRAILING_PE,
+        )
         if case.minor_symbol is not None:
             # In pounds as the source states it, or left out: never a hundredth of it,
             # and never in pence.

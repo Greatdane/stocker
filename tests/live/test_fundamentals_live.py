@@ -6,7 +6,12 @@ each other, never a value, and stores nothing. It sends three requests: one for 
 of two symbols, as the provider reads them, and one to read beside them the price and
 the number of shares the source states.
 
-What it settles is the unit of a market value. For a share quoted in pence the
+The second test sends one request more. It settles whether the source converts the
+earnings of a company that reports in another currency than its shares trade in,
+by setting the price to earnings of such a listing beside that of the same company's
+listing in the reporting currency.
+
+What the first settles is the unit of a market value. For a share quoted in pence the
 source could state it in pounds or in pence, and the two are a hundred times apart.
 The price times the number of shares says which, to the order of magnitude.
 """
@@ -64,3 +69,37 @@ async def test_real_fundamentals_are_in_the_major_unit_also_for_a_share_quoted_i
 
     assert rows[MAJOR_SYMBOL]["currency"] == "USD"
     assert rows[PENCE_SYMBOL]["currency"] == "GBp"
+
+
+# (a listing that trades in another currency than its company reports in, the same
+# company's listing in the reporting currency, how far apart their price to earnings
+# may stand). Unconverted earnings would put the first pair some 160 times apart (yen
+# for a dollar) and the second about a quarter (dollars for a pound), so the second is
+# held closer. The two markets of a pair trade at different hours: a few per cent.
+CROSS_LISTED = (
+    ("TM", "7203.T", Decimal("1.5")),
+    ("BP.L", "BP", Decimal("1.12")),
+)
+
+
+@pytest.mark.live
+async def test_real_price_to_earnings_is_the_same_whatever_currency_the_company_reports_in() -> (
+    None
+):
+    provider = YFinanceProvider(SystemClock(), batch_size=Settings().quote_batch_size)
+    symbols = [symbol for there, home, _ in CROSS_LISTED for symbol in (there, home)]
+    rows = await provider._batch_rows(symbols)
+
+    for there, home, within in CROSS_LISTED:
+        # The row says which currency the company reports in, and it is not the one
+        # this listing trades in.
+        reports_in = rows[there].get("financialCurrency")
+        assert isinstance(reports_in, str) and reports_in == rows[home]["currency"]
+        assert rows[there]["currency"] not in (reports_in, None)
+        ratios = [positive_decimal(rows[symbol].get("trailingPE")) for symbol in (there, home)]
+        if None in ratios:
+            pytest.skip(f"{there} has no price to earnings just now: a year with a loss")
+        assert ratios[0] is not None and ratios[1] is not None
+        apart = ratios[0] / ratios[1]
+        # Only how the two stand to each other is shown if this fails, never a figure.
+        assert 1 / within < apart < within, f"{there} against {home}: {apart:.3g} times"

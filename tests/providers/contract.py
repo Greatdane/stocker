@@ -14,8 +14,8 @@ What a case's provider must be able to answer, for the capabilities it declares:
 - ``history_daily`` / ``history_intraday``: at least one bar for ``symbol`` between
   ``HISTORY_START`` and ``HISTORY_END``, at ``"1d"`` and ``INTRADAY`` respectively.
 - ``splits`` / ``dividends``: at least one of each for ``symbol``.
-- ``fundamentals``: for ``symbol``, a market value of ``MARKET_CAP`` in a major
-  currency and a price to earnings of ``TRAILING_PE``; for ``minor_symbol`` (when
+- ``fundamentals``: for ``symbol``, a market value of ``MARKET_CAP`` in ``USD``
+  and a price to earnings of ``TRAILING_PE``; for ``minor_symbol`` (when
   given), whose source states ``MINOR_MARKET_CAP``, that many pounds or no market
   value at all; nothing for ``unknown_symbol``.
 - ``fx_live`` / ``fx_historical``: ``fx_pair``, the historical rate on ``FX_DAY``.

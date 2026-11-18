@@ -409,12 +409,29 @@ uv run pytest -q && uv run ruff check . && uv run ruff format --check . && uv ru
   goes by the unit Yahoo names in its answer, not by what stocker has
   stored. The opt-in check is `uv run pytest -m live -k fundamentals`; it
   compares orders of magnitude and records nothing.
-- **Not known about these two figures:** whether every listing follows the
-  rule above, and how Yahoo works out the price to earnings of a company
-  that reports in another currency than its shares trade in. The ratio is
-  shown as Yahoo states it.
+- **Every market value is checked against its own row.** Whether every
+  listing follows the rule above is not known. So when Yahoo's answer also
+  has the price and the number of shares, the provider multiplies them (the
+  price in the major unit) and gives no market value if the stated one is
+  more than ten times larger or smaller. It then logs how many times out it
+  was, and no figure. A company with several classes of share, of which
+  Yahoo counts one, is two or three times out and is kept. Without a price
+  or a number of shares there is nothing to check against, and the value is
+  kept.
+- **The price to earnings of a company that reports in another currency,
+  checked against the live service on 19 November 2026.** Yahoo's answer
+  names the currency a company reports in (`financialCurrency`), and for
+  some listings it is not the one the shares trade in: `TM` and `SONY` trade
+  in dollars and report in yen, `BP.L` and `SHEL.L` trade in pence and
+  report in dollars. **Yahoo converts the earnings.** Each of those four
+  ratios stood within 5% of the ratio of the same company's listing in its
+  reporting currency (`7203.T`, `6758.T`, `BP`, `SHEL`). Unconverted, the
+  first two would have been about 160 times out and the last two about a
+  quarter. So the ratio is given as Yahoo states it, whatever currency the
+  company reports in.
 - Verified against the live service: prices, search, history, splits and
-  dividends, the unit of a market value as above, and one real listing on
+  dividends, the unit of a market value and the price to earnings of a
+  company reporting in another currency as above, and one real listing on
   each of the 69 exchanges in the table.
 
 ### Exchange rates (`yfinance`, `frankfurter`, `fawazahmed0`, `open_er_api`)

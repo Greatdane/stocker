@@ -2465,7 +2465,9 @@ class Figures:
             # ``Ticker.info`` has no ``symbol`` of the batched row's kind, and much else.
             self._stub.add_info(symbol, trailingPegRatio=None, **fields)
         else:
-            self._yahoo.add(symbol, regularMarketPrice=12.34, regularMarketTime=TRADED, **fields)
+            self._yahoo.add(
+                symbol, **{"regularMarketPrice": 12.34, "regularMarketTime": TRADED} | fields
+            )
 
 
 @pytest.fixture(params=["batch", "info"])
@@ -2633,6 +2635,106 @@ async def test_the_fallback_goes_by_the_unit_the_source_quotes_in(
     pounds = await provider.get_fundamentals("ZZZT.L")
     assert (pence.market_cap, pence.market_cap_currency) == (None, None)
     assert (pounds.market_cap, pounds.market_cap_currency) == (Decimal("20000000000"), "GBP")
+
+
+# A made-up company: 1,000,000,000 shares at 20.00, so worth 20,000,000,000.
+_SHARES = 1_000_000_000
+
+
+@pytest.mark.parametrize(
+    ("quoted", "price", "stated"),
+    [
+        # Stated in pence where pounds were expected, and the other way about.
+        ("GBp", 2000.0, 2_000_000_000_000),
+        ("GBp", 2000.0, 200_000_000),
+        ("USD", 20.0, 2_000_000_000_000),
+        ("KWF", 20000.0, 20_000_000_000_000),
+        # Just past either end of what is allowed.
+        ("USD", 20.0, 200_000_000_001),
+        ("USD", 20.0, 1_999_999_999),
+    ],
+)
+async def test_a_market_value_far_from_price_times_shares_is_left_out_and_only_the_ratio_logged(
+    provider: YFinanceProvider,
+    figures: Figures,
+    caplog: pytest.LogCaptureFixture,
+    quoted: str,
+    price: float,
+    stated: int,
+) -> None:
+    figures.add(
+        "ZZZP.L",
+        quoteType="EQUITY",
+        currency=quoted,
+        marketCap=stated,
+        trailingPE=11.5,
+        **{"regularMarketPrice": price, "sharesOutstanding": _SHARES},
+    )
+    with caplog.at_level(logging.WARNING, logger=LOGGER):
+        f = await provider.get_fundamentals("ZZZP.L")
+    assert (f.market_cap, f.market_cap_currency, f.trailing_pe) == (None, None, Decimal("11.5"))
+    said = [r.getMessage() for r in caplog.records if "market value" in r.getMessage()]
+    assert len(said) == 1 and "ZZZP.L" in said[0]
+    # How far out it is, and no figure the source gave.
+    for figure in (str(stated), str(_SHARES), str(price), str(int(price))):
+        assert figure not in said[0]
+
+
+@pytest.mark.parametrize(
+    ("quoted", "major", "price", "stated"),
+    [
+        ("GBp", "GBP", 2000.0, 20_000_000_000),
+        # Several classes of share, of which the row counts one: about twice.
+        ("USD", "USD", 20.0, 41_300_000_000),
+        ("USD", "USD", 20.0, 9_700_000_000),
+        # The ends of what is allowed are allowed.
+        ("USD", "USD", 20.0, 200_000_000_000),
+        ("USD", "USD", 20.0, 2_000_000_000),
+    ],
+)
+async def test_a_market_value_within_ten_times_of_price_times_shares_is_kept(
+    provider: YFinanceProvider,
+    figures: Figures,
+    caplog: pytest.LogCaptureFixture,
+    quoted: str,
+    major: str,
+    price: float,
+    stated: int,
+) -> None:
+    figures.add(
+        "ZZZP.L",
+        quoteType="EQUITY",
+        currency=quoted,
+        marketCap=stated,
+        **{"regularMarketPrice": price, "sharesOutstanding": _SHARES},
+    )
+    with caplog.at_level(logging.WARNING, logger=LOGGER):
+        f = await provider.get_fundamentals("ZZZP.L")
+    assert (f.market_cap, f.market_cap_currency) == (Decimal(stated), major)
+    assert not [r for r in caplog.records if "market value" in r.getMessage()]
+
+
+@pytest.mark.parametrize(
+    "beside",
+    [
+        {},
+        {"regularMarketPrice": 20.0},
+        {"sharesOutstanding": _SHARES},
+        {"regularMarketPrice": 0, "sharesOutstanding": _SHARES},
+        {"regularMarketPrice": 20.0, "sharesOutstanding": float("nan")},
+    ],
+    ids=["neither", "no shares", "no price", "a price of nothing", "shares that are no number"],
+)
+async def test_without_a_price_and_a_number_of_shares_the_market_value_is_not_checked(
+    provider: YFinanceProvider, yahoo: StubYahoo, beside: dict[str, Any]
+) -> None:
+    yahoo.add("ZZZT", quoteType="EQUITY", currency="USD", marketCap=2_000_000_000_000, **beside)
+    f = await provider.get_fundamentals("ZZZT")
+    assert (f.market_cap, f.market_cap_currency) == (Decimal("2000000000000"), "USD")
+
+
+def test_how_far_a_market_value_may_stand_from_price_times_shares_is_named() -> None:
+    assert yahoo_lookup.MARKET_VALUE_WITHIN == 10
 
 
 async def test_fundamentals_never_leave_as_floats_or_with_float_noise(
