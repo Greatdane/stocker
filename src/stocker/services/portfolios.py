@@ -68,7 +68,7 @@ def create_portfolio(
     """
     ensure_local_user(session)
     name = _free_name(session, name, None)
-    _known_method(cost_method)
+    cost_method = known_method(cost_method)
     portfolio = Portfolio(
         user_id=LOCAL_USER_ID, name=name, cost_method=cost_method, note=note, created_at=now
     )
@@ -92,7 +92,7 @@ def set_cost_method(session: Session, portfolio_id: int, cost_method: CostMethod
     for what was sold are worked out again, the new way, the next time they are read.
     """
     portfolio = _stored(session, portfolio_id)
-    _known_method(cost_method)
+    cost_method = known_method(cost_method)
     portfolio.cost_method = cost_method
     session.flush()
     return portfolio
@@ -142,14 +142,21 @@ def _stored(session: Session, portfolio_id: int) -> Portfolio:
     return portfolio
 
 
-def _known_method(cost_method: str) -> None:
-    if cost_method not in get_args(CostMethod):
-        raise PortfolioError(
-            _(
-                "{method} is not a way of working out cost: it is fifo, for first in, "
-                "first out, or average, for average cost."
-            ).format(method=cost_method)
-        )
+def known_method(cost_method: str) -> CostMethod:
+    """``cost_method`` as one of the two ways of working out cost.
+
+    Raises ``PortfolioError`` for anything else, as whatever was typed may be.
+    """
+    for known in get_args(CostMethod):
+        if cost_method == known:
+            method: CostMethod = known
+            return method
+    raise PortfolioError(
+        _(
+            "{method} is not a way of working out cost: it is fifo, for first in, "
+            "first out, or average, for average cost."
+        ).format(method=cost_method)
+    )
 
 
 def _free_name(session: Session, name: str, own_id: int | None) -> str:

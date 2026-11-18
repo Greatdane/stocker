@@ -1,0 +1,52 @@
+{#
+  The Holdings page's own part: which portfolio, the portfolios themselves, then what
+  the holdings come to, a row for each, and how what is held is spread. Every figure
+  comes worked out and written (web/holdings_view.py); nothing is added up here.
+
+  Which portfolio is shown is the address's to say, so each choice is a link.
+
+  The portfolios are kept here: one is added, renamed, given another way of working
+  out cost, or deleted. Each is a form that is sent and answered, and nothing changes
+  before the server has said what it did. What was done is answered with this whole
+  part, read again; what was refused, with the one line or form it came from.
+#}
+{% import "_macros.html" as m %}
+<div id="holdings-page" class="parts">
+<div class="sheet">
+  <div class="head">
+    <h1>{{ _("Holdings") }}</h1>
+    {% if portfolios %}
+    <nav class="choice" aria-label="{{ _('Which portfolio is shown') }}">
+      <a href="{{ address(none, by) }}"{% if portfolio_id is none %} class="on" aria-current="true"{% endif %}>{{ _("All portfolios") }}</a>
+      {% for id, name in portfolios -%}
+      <a href="{{ address(id, by) }}"{% if id == portfolio_id %} class="on" aria-current="true"{% endif %}>{{ name }}</a>
+      {% endfor %}
+    </nav>
+    {% endif %}
+  </div>
+  {% if empty %}{{ m.empty(empty) }}{% endif %}
+  <section id="portfolios" class="portfolios">
+    <details{% if managing %} open{% endif %}>
+      <summary class="act">{{ _("Your portfolios") }}</summary>
+      {% if missing %}
+      <p class="error" role="alert">{{ missing }}</p>
+      {% endif %}
+      {% if lines %}
+      <ul>
+        {% for row in lines %}
+        {% include "_portfolio_row.html" %}
+        {% endfor %}
+      </ul>
+      {% endif %}
+      <div class="adder">
+        {% include "_portfolio_form.html" %}
+      </div>
+    </details>
+  </section>
+</div>
+{% if not empty %}
+{% include "_totals.html" %}
+{% include "_holdings_table.html" %}
+{% include "_donut.html" %}
+{% endif %}
+</div>

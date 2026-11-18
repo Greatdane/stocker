@@ -54,6 +54,7 @@ from typing import TextIO
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from stocker.after_trade import dividends_follow, splits_synced
 from stocker.cli_data import (
     FAILED,
     OK,
@@ -351,7 +352,7 @@ async def run_trade(data: DataLayer, args: argparse.Namespace, out: TextIO) -> i
                 return FAILED
             # Before the trade is checked: a sell of shares a split made is covered
             # only once the split is stored.
-            if instrument.kind in SPLITTABLE and not await _splits_synced(data, instrument.id):
+            if instrument.kind in SPLITTABLE and not await splits_synced(data, instrument.id):
                 unsynced = _(
                     "The splits and dividends of {id} could not be fetched just now. "
                     "They will be at the next sync."
@@ -378,41 +379,20 @@ async def run_trade(data: DataLayer, args: argparse.Namespace, out: TextIO) -> i
     return OK
 
 
-async def _splits_synced(data: DataLayer, instrument_id: int) -> bool:
-    """Fetch and apply the instrument's splits. False if they could not be fetched.
-
-    The trade goes on either way, checked against the splits already stored.
-    """
-    ref = await asyncio.to_thread(_ref, data, instrument_id)
-    if ref is None:
-        return False
-    try:
-        synced = await data.splits.sync(ref)
-    except ProviderError:
-        return False
-    return synced.result.splits_error is None
-
-
 async def _dividends_follow(
     data: DataLayer, portfolio_id: int | None, instrument_id: int
 ) -> list[str]:
-    """Bring the dividend estimates for the instrument into line with its trades and splits.
-
-    Those of the portfolio named, or of every portfolio when none is.
-
-    What is said of it: nothing, unless an estimate has an amount to check.
+    """Bring the dividend estimates for the instrument into line (``dividends_follow``),
+    and what is said of it: nothing, unless an estimate has an amount to check.
     """
-    ref = await asyncio.to_thread(_ref, data, instrument_id)
-    if ref is None:
-        return []
-    refreshed = await data.dividends.refresh(ref, portfolio_id)
-    if not refreshed.flagged:
+    flagged = await dividends_follow(data, portfolio_id, instrument_id)
+    if not flagged:
         return []
     return [
         _(
             "Dividend estimates with an amount to check: {count}. `stocker dividend "
             "list` shows which."
-        ).format(count=_whole(refreshed.flagged, data))
+        ).format(count=_whole(flagged, data))
     ]
 
 

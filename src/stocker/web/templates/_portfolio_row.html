@@ -1,0 +1,84 @@
+{#
+  One portfolio's line: its name, how it works out cost, its note, and what can be
+  done to it. Each change is a form that is sent and answered. With scripts on, HTMX
+  puts the answer in this line's place when it is a question or a refusal; a change
+  that was made is answered with the page's whole part, read again.
+
+  Changing how cost is worked out is asked about first, here, and done only by the
+  button under the question. A portfolio with trades or dividend entries is not
+  deleted by the first button: the answer says how many there are, and has the one
+  that deletes them with it.
+
+  row is none for a portfolio that was no longer there to change: then missing, the
+  sentence saying so, is the whole line. portfolio_id and by are what the page shows.
+#}
+{% if row is none %}
+<li class="row portfolio-row"><p class="error" role="alert">{{ missing }}</p></li>
+{% else %}
+{% set one = "/portfolios/%d"|format(row.id) %}
+{% set shown = "" if portfolio_id is none else portfolio_id %}
+<li class="row portfolio-row" id="portfolio-{{ row.id }}">
+  <span class="who">{{ row.name }}</span>
+  <span class="status">{{ row.method }}</span>
+  <span class="note">{{ row.note }}</span>
+  {% if row.ask %}
+  <div class="asked">
+    <p class="confirm" role="alert">{{ row.ask }}</p>
+    <form method="post" action="{{ one }}/method" hx-post="{{ one }}/method" hx-target="closest li" hx-swap="outerHTML">
+      <input type="hidden" name="cost_method" value="{{ row.ask_method }}">
+      <input type="hidden" name="confirmed" value="1">
+      <input type="hidden" name="portfolio" value="{{ shown }}">
+      <input type="hidden" name="by" value="{{ by }}">
+      <button class="btn">{{ _("Change it") }}</button>
+    </form>
+    <a class="act" href="{{ address(portfolio_id, by) }}">{{ _("Leave it as it is") }}</a>
+  </div>
+  {% endif %}
+  {% if row.refusal %}
+  <div class="asked">
+    <p class="error" role="alert">{{ row.refusal }}</p>
+    <button type="button" class="btn" hx-delete="{{ one }}?with_trades=1&amp;portfolio={{ shown }}&amp;by={{ by }}" hx-target="closest li" hx-swap="outerHTML">{{ _("Delete it and everything in it") }}</button>
+    <a class="act" href="{{ address(portfolio_id, by) }}">{{ _("Keep it") }}</a>
+  </div>
+  {% endif %}
+  <span class="acts">
+    <details{% if row.errors.name or row.errors.note %} open{% endif %}>
+      <summary class="act">{{ _("Rename") }}</summary>
+      <form class="form" method="post" action="{{ one }}" hx-post="{{ one }}" hx-target="closest li" hx-swap="outerHTML" novalidate>
+        <input type="hidden" name="portfolio" value="{{ shown }}">
+        <input type="hidden" name="by" value="{{ by }}">
+        <div class="field">
+          <label for="portfolio-{{ row.id }}-name">{{ _("Name") }}</label>
+          <input class="input" id="portfolio-{{ row.id }}-name" name="name" type="text" value="{{ row.typed_name }}" maxlength="80" autocomplete="off"
+                 {% if row.errors.name %}aria-invalid="true" aria-describedby="portfolio-{{ row.id }}-name-error"{% endif %}>
+          {% if row.errors.name %}<p class="error" id="portfolio-{{ row.id }}-name-error">{{ row.errors.name }}</p>{% endif %}
+        </div>
+        <div class="field">
+          <label for="portfolio-{{ row.id }}-note">{{ _("Note to self") }}</label>
+          <input class="input" id="portfolio-{{ row.id }}-note" name="note" type="text" value="{{ row.typed_note }}" maxlength="200" autocomplete="off"
+                 {% if row.errors.note %}aria-invalid="true" aria-describedby="portfolio-{{ row.id }}-note-error"{% endif %}>
+          {% if row.errors.note %}<p class="error" id="portfolio-{{ row.id }}-note-error">{{ row.errors.note }}</p>{% endif %}
+        </div>
+        <button class="btn">{{ _("Save the name and note") }}</button>
+      </form>
+    </details>
+    <details{% if row.errors.cost_method %} open{% endif %}>
+      <summary class="act">{{ _("Change how cost is worked out") }}</summary>
+      <form class="form" method="post" action="{{ one }}/method" hx-post="{{ one }}/method" hx-target="closest li" hx-swap="outerHTML">
+        <input type="hidden" name="portfolio" value="{{ shown }}">
+        <input type="hidden" name="by" value="{{ by }}">
+        <fieldset class="field">
+          <legend>{{ _("How cost is worked out") }}</legend>
+          <div class="seg">
+            <label><input type="radio" name="cost_method" value="fifo"{% if row.cost_method == "fifo" %} checked{% endif %}><span>{{ _("First in, first out") }}</span></label>
+            <label><input type="radio" name="cost_method" value="average"{% if row.cost_method == "average" %} checked{% endif %}><span>{{ _("Average cost") }}</span></label>
+          </div>
+          {% if row.errors.cost_method %}<p class="error">{{ row.errors.cost_method }}</p>{% endif %}
+        </fieldset>
+        <button class="btn">{{ _("Change") }}</button>
+      </form>
+    </details>
+    <button type="button" class="act" hx-delete="{{ one }}?portfolio={{ shown }}&amp;by={{ by }}" hx-target="closest li" hx-swap="outerHTML" hx-confirm="{% trans name=row.name %}Delete {{ name }}?{% endtrans %}">{{ _("Delete") }}</button>
+  </span>
+</li>
+{% endif %}

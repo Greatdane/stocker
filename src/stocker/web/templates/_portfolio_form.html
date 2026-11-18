@@ -1,0 +1,38 @@
+{#
+  The form that adds a portfolio: its name, how it works out the cost of what was
+  sold, and a note. Sent and answered: with scripts on, HTMX puts the answer in this
+  form's place when it is refused, and the page's whole part when the portfolio is
+  added. portfolio_id and by are what the page shows, for the answer to show again.
+#}
+<details id="portfolio-add"{% if form.unfolded %} open{% endif %}>
+  <summary class="act add">{{ _("Add a portfolio") }}</summary>
+  <form class="form" method="post" action="/portfolios" hx-post="/portfolios" hx-target="#portfolio-add" hx-swap="outerHTML" novalidate>
+    <input type="hidden" name="portfolio" value="{{ '' if portfolio_id is none else portfolio_id }}">
+    <input type="hidden" name="by" value="{{ by }}">
+    <div class="field">
+      <label for="portfolio-add-name">{{ _("Name") }}</label>
+      <input class="input" id="portfolio-add-name" name="name" type="text" value="{{ form.name }}" maxlength="80" autocomplete="off"
+             aria-describedby="portfolio-add-name-hint{% if form.errors.name %} portfolio-add-name-error{% endif %}"{% if form.errors.name %} aria-invalid="true"{% endif %}>
+      <p class="hint" id="portfolio-add-name-hint">{{ _("One portfolio for each account you trade in.") }}</p>
+      {% if form.errors.name %}<p class="error" id="portfolio-add-name-error">{{ form.errors.name }}</p>{% endif %}
+    </div>
+
+    <fieldset class="field">
+      <legend>{{ _("How cost is worked out") }}</legend>
+      <div class="seg">
+        <label><input type="radio" name="cost_method" value="fifo"{% if form.cost_method == "fifo" %} checked{% endif %}><span>{{ _("First in, first out") }}</span></label>
+        <label><input type="radio" name="cost_method" value="average"{% if form.cost_method == "average" %} checked{% endif %}><span>{{ _("Average cost") }}</span></label>
+      </div>
+      {% if form.errors.cost_method %}<p class="error">{{ form.errors.cost_method }}</p>{% endif %}
+    </fieldset>
+
+    <div class="field">
+      <label for="portfolio-add-note">{{ _("Note to self") }}</label>
+      <input class="input" id="portfolio-add-note" name="note" type="text" value="{{ form.note }}" maxlength="200" autocomplete="off"
+             {% if form.errors.note %}aria-invalid="true" aria-describedby="portfolio-add-note-error"{% endif %}>
+      {% if form.errors.note %}<p class="error" id="portfolio-add-note-error">{{ form.errors.note }}</p>{% endif %}
+    </div>
+
+    <button class="btn">{{ _("Add the portfolio") }}</button>
+  </form>
+</details>

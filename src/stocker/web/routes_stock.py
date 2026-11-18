@@ -36,6 +36,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, Response
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from stocker.after_trade import dividends_follow
 from stocker.db.models import DividendEntry, Instrument, Portfolio
 from stocker.domain.dividend_maths import shares_on
 from stocker.domain.exact import MAX_PLACES, maths
@@ -581,8 +582,7 @@ async def _change_splits(
         return await _split_refused(
             request, asked, shown, error.message, opened=opened, typed=typed
         )
-    if asked.ref is not None:
-        await data.dividends.refresh(asked.ref, None)
+    await dividends_follow(data, None, instrument.id)
     if not is_htmx(request):
         return see_other(_back(instrument.id, shown, "splits"))
     holdings: tuple[Holding, ...] | None = None
@@ -939,7 +939,7 @@ async def restore_dividend(request: Request, entry_id: int, portfolio: _Typed = 
         return await _dividend_refused(request, asked, _shown(portfolio), error=error.message)
     said: tuple[str, ...] = ()
     if estimate and asked.ref is not None:
-        await data_of(request).dividends.refresh(asked.ref, portfolio_id)
+        await dividends_follow(data_of(request), portfolio_id, asked.instrument.id)
         if await asyncio.to_thread(_instrument_of, request, entry_id) is None:
             said = (
                 _(

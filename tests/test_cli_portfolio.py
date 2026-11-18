@@ -1936,3 +1936,55 @@ def test_a_count_on_a_watchlist_line_is_written_for_the_locale(
     tech(["watchlist", "list"])
     tech(["watchlist", "delete", "Tech"])
     assert written == [1, 1]
+
+
+def test_the_command_line_still_follows_trades_with_the_moved_functions(
+    run: CliRunner, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from stocker import after_trade
+
+    # What the pages use too is what the command line calls: there is one of each.
+    assert cli_portfolio.splits_synced is after_trade.splits_synced
+    assert cli_portfolio.dividends_follow is after_trade.dividends_follow
+    assert not hasattr(cli_portfolio, "_splits_synced")
+
+    asked: list[tuple[str, int | None, int]] = []
+    flagged = [0]
+
+    async def synced(data: DataLayer, instrument_id: int) -> bool:
+        asked.append(("splits", None, instrument_id))
+        return await after_trade.splits_synced(data, instrument_id)
+
+    async def follow(data: DataLayer, portfolio_id: int | None, instrument_id: int) -> int:
+        asked.append(("dividends", portfolio_id, instrument_id))
+        return await after_trade.dividends_follow(data, portfolio_id, instrument_id) + flagged[0]
+
+    monkeypatch.setattr(cli_portfolio, "splits_synced", synced)
+    monkeypatch.setattr(cli_portfolio, "dividends_follow", follow)
+
+    assert run(["portfolio", "add", "Broker A"])[0] == 0
+    # A buy before DEMO.A's split: the splits first, then every portfolio's estimates.
+    buy = ["trade", "add", "Broker A", "FAKE:DEMO.A", "buy", "2025-05-01", "10", "50"]
+    code, out, err = run(buy)
+    assert code == 0 and err == ""
+    # Nothing is flagged, so nothing more is said: one line, as before the move.
+    assert len(out.splitlines()) == 1 and "now 20 at €25.00 each, after splits" in out
+    assert asked == [("splits", None, 1), ("dividends", None, 1)]
+    assert split_rows(tmp_path) == [(date(2025, 6, 2), 1, 2, "fake", "applied")]
+    assert dividend_rows(tmp_path) == [
+        (DIVIDEND_DAY, Decimal("20"), Decimal("10.00"), "estimated", "auto")
+    ]
+
+    # A deleted trade is followed in its own portfolio only, and no source is asked.
+    asked.clear()
+    assert run(["trade", "delete", "1"])[0] == 0
+    assert asked == [("dividends", 1, 1)]
+    assert dividend_rows(tmp_path) == []
+
+    # The count is the function's, and the sentence the command line's own.
+    flagged[0] = 2
+    code, out, err = run(buy)
+    assert code == 0 and err == ""
+    assert out.splitlines()[1] == (
+        "Dividend estimates with an amount to check: 2. `stocker dividend list` shows which."
+    )
