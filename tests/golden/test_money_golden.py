@@ -54,9 +54,6 @@ from stocker.domain.lots import (
 )
 from stocker.domain.types import Split
 
-# Each group fails until the task that writes its functions, and must pass after it.
-DIVIDENDS = pytest.mark.xfail(strict=True, raises=NotImplementedError, reason="Plan 3 Task 4")
-
 D = Decimal
 NO_RATES = FixedRates()
 
@@ -718,7 +715,6 @@ def test_rates_needed_names_exactly_the_rates_a_calculation_asks_for(case: Case)
 # Group C: dividends.
 
 
-@DIVIDENDS
 def test_c1_shares_are_counted_as_they_were_on_the_ex_date() -> None:
     assert shares_on([A1], TESLA, date(2019, 6, 3)) == D("20")
     assert shares_on([A1], TESLA, date(2021, 1, 15)) == D("100")
@@ -727,7 +723,6 @@ def test_c1_shares_are_counted_as_they_were_on_the_ex_date() -> None:
     assert shares_on(A4, TESLA, date(2021, 1, 15)) == D("75")
 
 
-@DIVIDENDS
 def test_c2_a_buy_on_the_ex_date_is_too_late_and_a_sell_on_it_is_not() -> None:
     bought = buy(1, date(2024, 3, 1), "10", "10")
     sold = sell(2, date(2024, 3, 4), "10", "12")
@@ -740,7 +735,6 @@ def test_c2_a_buy_on_the_ex_date_is_too_late_and_a_sell_on_it_is_not() -> None:
     assert shares_on([bought, sold], two_for_one, date(2024, 3, 1)) == D("0")
 
 
-@DIVIDENDS
 def test_c3_a_dividend_in_the_currency_received_is_exact_and_in_another_is_estimated() -> None:
     day = date(2024, 6, 10)
     assert dividend_in(D("21.93"), "GBP", day, "GBP", NO_RATES) == Amount(D("21.93"), "GBP")
@@ -750,7 +744,6 @@ def test_c3_a_dividend_in_the_currency_received_is_exact_and_in_another_is_estim
     )
 
 
-@DIVIDENDS
 def test_c4_dividends_are_a_third_part_only_when_they_are_counted() -> None:
     gain = b1()
     assert with_dividends(gain, D("21.93"), count=False) == GainParts(
@@ -761,7 +754,6 @@ def test_c4_dividends_are_a_third_part_only_when_they_are_counted() -> None:
     )
 
 
-@DIVIDENDS
 def test_c5_the_limits_themselves_pass() -> None:
     close = D("2.50")
     # 0.8%, 0.008%, exactly 0.01%, exactly 50%, 50.4%.
@@ -776,7 +768,6 @@ def test_c5_the_limits_themselves_pass() -> None:
     assert unit_check(D("0.02"), D("0")) is None
 
 
-@DIVIDENDS
 def test_c6_a_good_dividend_of_a_split_share_is_not_flagged() -> None:
     then = close_as_traded(D("13.00"), TESLA, date(2019, 6, 3), date(2026, 11, 17))
     assert then == D("195.00")

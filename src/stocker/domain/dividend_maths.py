@@ -24,10 +24,12 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
+from fractions import Fraction
 from typing import Literal
 
-from stocker.domain.gains import Amount, Gain, Rates
-from stocker.domain.lots import Trade
+from stocker.domain.exact import divide, exact, from_fraction, maths
+from stocker.domain.gains import Amount, Gain, NoRate, Rates
+from stocker.domain.lots import Trade, split_factor
 from stocker.domain.types import Split
 
 UnitCheck = Literal["ok", "too_small", "too_large"]
@@ -57,7 +59,20 @@ def shares_on(trades: Sequence[Trade], splits: Sequence[Split], ex_date: date) -
     Trades before ``ex_date`` count and trades on it do not. Splits with an
     ex-date up to and including ``ex_date`` are applied and later ones are not.
     """
-    raise NotImplementedError
+    with maths():
+        held = Fraction(0)
+        for trade in trades:
+            if not trade.trade_date < ex_date:
+                continue
+            # As the trade's shares were counted when the ex-date began.
+            units = Fraction(trade.quantity) * split_factor(
+                splits, trade.trade_date, through=ex_date
+            )
+            held += -units if trade.side == "sell" else units
+        if held < 0:
+            # More sold than held: no trades that were accepted come to this.
+            return Decimal(0)
+        return from_fraction(held)
 
 
 def close_as_traded(
@@ -68,16 +83,26 @@ def close_as_traded(
     ``adjusted_close`` is multiplied back by every split with an ex-date after
     ``on`` and up to ``adjusted_through``, the day its series is adjusted through.
     """
-    raise NotImplementedError
+    with maths():
+        factor = split_factor(splits, on, through=adjusted_through)
+        return from_fraction(Fraction(adjusted_close) * factor)
 
 
 def unit_check(per_share: Decimal, close: Decimal) -> UnitCheck | None:
     """Whether a dividend of ``per_share`` is believable for a share that closed at ``close``.
 
     Both are in the same currency and on the same share basis. None when
-    ``close`` is zero, and nothing can be said.
+    ``close`` is not above zero, and nothing can be said.
     """
-    raise NotImplementedError
+    with maths():
+        if not close > 0:
+            return None
+        part = divide(per_share, close)
+        if part < YIELD_FLOOR:
+            return "too_small"
+        if part > YIELD_CEILING:
+            return "too_large"
+        return "ok"
 
 
 def dividend_in(total: Decimal, currency: str, on: date, display: str, rates: Rates) -> Amount:
@@ -86,9 +111,23 @@ def dividend_in(total: Decimal, currency: str, on: date, display: str, rates: Ra
     As received when the two are the same currency. Otherwise at the rate of
     ``on``, and estimated. Raises ``NoRate`` when there is no rate for that day.
     """
-    raise NotImplementedError
+    with maths():
+        if currency == display:
+            return Amount(total, display)
+        if total.is_zero():
+            return Amount(Decimal(0), display)
+        rate = rates.historical(currency, display, on)
+        if rate is None:
+            raise NoRate(base=currency, quote=display, on=on)
+        return Amount(
+            exact(total * rate.rate), display, estimated=True, provisional=rate.provisional
+        )
 
 
 def with_dividends(gain: Gain, dividends: Decimal, *, count: bool) -> GainParts:
     """``gain`` in its parts, with ``dividends`` added to the total only when ``count`` is set."""
-    raise NotImplementedError
+    with maths():
+        total = gain.total + dividends if count else gain.total
+        return GainParts(
+            price=gain.price, fx=gain.fx, dividends=dividends, total=total, counted=count
+        )
