@@ -667,6 +667,9 @@ async def _question(request: Request, instrument: Instrument, new: NewTrade) -> 
     currency = instrument.quote_currency
     beside = await close_on(data, instrument, new.trade_date)
     closed = beside is not None
+    # The latest price as it is, when that is not what the trade is set beside: a
+    # split came since the trade's day.
+    latest: Decimal | None = None
     if beside is None:
         quote = data.quotes.remembered(instrument.id)
         if quote is None or quote.currency != currency:
@@ -674,6 +677,8 @@ async def _question(request: Request, instrument: Instrument, new: NewTrade) -> 
         factor = await asyncio.to_thread(_splits_factor, data, instrument, new.trade_date)
         with maths():
             beside = from_fraction(Fraction(quote.price) * factor)
+        if factor != 1:
+            latest = quote.price
     with maths():
         if not beside > 0 or new.price * 2 < beside * scale:
             return None
@@ -689,10 +694,21 @@ async def _question(request: Request, instrument: Instrument, new: NewTrade) -> 
             "{typed} a share is far above the {close} it closed at that day. "
             "Did you mean {smaller}?"
         ).format(typed=typed, close=shown, smaller=meant)
-    else:
+    elif latest is None:
         sentence = _(
             "{typed} a share is far above its latest price of {price}. Did you mean {smaller}?"
         ).format(typed=typed, price=shown, smaller=meant)
+    else:
+        sentence = _(
+            "{typed} a share is far above its latest price, {price}, which is {then} a "
+            "share as shares were counted on {day}. Did you mean {smaller}?"
+        ).format(
+            typed=typed,
+            price=format_money_in_full(latest, currency, locale),
+            then=shown,
+            day=format_date(new.trade_date, locale),
+            smaller=meant,
+        )
     return Question(
         sentence=sentence,
         asked="",

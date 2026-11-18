@@ -623,7 +623,12 @@ async def test_the_latest_price_is_set_beside_a_trade_as_shares_were_counted_on_
     split(db, pence.id, date(2026, 6, 1))
     before = typed(a, pence.id, trade_date="2026-05-30", price="74.2")
     r = await client.post("/trades", data=before, headers=HX)
-    assert "far above its latest price of £1.484. Did you mean £0.742?" in words(r.text)
+    # The latest price is said as it is, and beside it what it comes to for that day.
+    assert (
+        "£74.20 a share is far above its latest price, £0.742, which is £1.484 a share "
+        "as shares were counted on 30 May 2026. Did you mean £0.742?"
+    ) in words(r.text)
+    assert "Add a trade in Made-up Pence plc ZZZP" in words(r.text)
     r = await client.post("/trades", data=before | {"price": "74.1"}, headers=HX)
     assert "Did you mean" not in r.text and len(trades(db)) == 1
 
@@ -832,6 +837,7 @@ async def test_editing_a_trade_changes_it_and_the_figures(
     assert re.search(r'name="side" value="buy"[^>]*checked', form.text)
     # A trade stays in its portfolio and its stock: neither can be chosen.
     assert "<select" not in form.text and "Broker A" in words(form.text)
+    assert "Edit the trade in Made-up Euro Co ZZZE" in words(form.text)
     assert 'x-data="{ touched: true }"' in form.text
 
     changed = typed(a, euro.id, trade_date="2024-01-10", quantity="10", price="50")

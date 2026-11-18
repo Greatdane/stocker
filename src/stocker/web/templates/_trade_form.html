@@ -37,7 +37,7 @@
     <input type="hidden" name="slot" value="{{ form.where.slot }}">
     <input type="hidden" name="shown" value="{{ '' if form.where.shown is none else form.where.shown }}">
     <input type="hidden" name="by" value="{{ form.where.by }}">
-    <p class="what">{% if form.editing %}{{ _("Edit the trade") }}{% else %}{{ _("Add a trade") }}{% endif %}: {{ form.name }} <span class="tick">{{ form.ticker }}</span></p>
+    <p class="what">{% if form.editing %}{% trans name=form.name %}Edit the trade in {{ name }}{% endtrans %}{% else %}{% trans name=form.name %}Add a trade in {{ name }}{% endtrans %}{% endif %} <span class="tick">{{ form.ticker }}</span></p>
     {% for sentence in form.said %}
     <p class="said" role="status">{{ sentence }}</p>
     {% endfor %}
