@@ -10,6 +10,7 @@ from decimal import Decimal
 
 import money_data
 import pytest
+from golden_dashboard import GoldenIds, store_golden_dashboard
 from money_data import NOW, TODAY
 from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
@@ -26,15 +27,21 @@ from stocker.db.models import (
 )
 from stocker.domain.dividend_maths import GainParts
 from stocker.domain.errors import ProviderUnavailable
-from stocker.domain.exact import maths
-from stocker.domain.gains import Gain, Rate, Realised
+from stocker.domain.exact import divide, maths
+from stocker.domain.gains import Amount, Gain, Rate, Realised
 from stocker.domain.types import FxRate
 from stocker.services import user_settings
 from stocker.services.corporate_actions import CorporateActionsService
 from stocker.services.dividends import DividendService, DividendTotal, add_manual, ignore
 from stocker.services.fx import FxService
 from stocker.services.history import HistoryService
-from stocker.services.holdings import Holding, HoldingsService, MissingRate, Summary
+from stocker.services.holdings import (
+    DayChange,
+    Holding,
+    HoldingsService,
+    MissingRate,
+    Summary,
+)
 from stocker.services.portfolios import PortfolioError, set_cost_method
 from stocker.services.quotes import QuoteService
 
@@ -811,3 +818,312 @@ def test_a_holding_is_plain_data() -> None:
         problems=(),
     )
     assert (held.sold, held.missing_rates) == (False, ())
+    assert (held.value, held.value_in_quote, held.day_change) == (None, None, None)
+    assert held.paid_currencies == ()
+
+
+# --- a holding's value on its own, and what its price did today ---------------------------
+
+
+def golden(
+    session_factory: sessionmaker[Session], fake: NoRates, *, usd: bool = False
+) -> GoldenIds:
+    with session_factory.begin() as session:
+        return store_golden_dashboard(session, fake, provider=MAIN, usd=usd)
+
+
+def held(summary: Summary, instrument_id: int) -> Holding:
+    (one,) = [h for h in summary.holdings if h.instrument_id == instrument_id]
+    return one
+
+
+async def test_the_golden_dashboard_in_pounds(
+    holdings: HoldingsService, session_factory: sessionmaker[Session], fake: NoRates
+) -> None:
+    ids = golden(session_factory, fake)
+
+    s = await holdings.summary("GBP")
+    assert [(h.portfolio_id, h.instrument_id) for h in s.holdings] == [
+        (ids.a, ids.zzze),
+        (ids.a, ids.zzzj),
+        (ids.b, ids.zzzu),
+    ]
+    assert (s.gain.value, s.gain.cost, s.gain.cost_at_live) == (
+        D("3280"),
+        D("2770"),
+        D("2697.2875"),
+    )
+    assert (s.gain.total, s.gain.price, s.gain.fx) == (D("510"), D("582.7125"), D("-72.7125"))
+    assert (s.gain.estimated, s.gain.provisional, s.left_out) == (False, False, ())
+    assert s.day_change == DayChange("GBP", amount=D("20.60"), before=D("3259.40"))
+    assert s.day_change is not None and s.day_change.provisional is False
+    assert s.day_change.percent == divide(D("20.60"), D("3259.40"))
+    assert s.day_change_left_out == ()
+    assert [(h.value, h.value_in_quote, h.day_change) for h in s.holdings] == [
+        (Amount(D("1080"), "GBP"), D("1200"), D("10.80")),
+        (Amount(D("1300"), "GBP"), D("250000"), D("-5.20")),
+        (Amount(D("900"), "GBP"), D("1200"), D("15.00")),
+    ]
+
+    a = await holdings.summary("GBP", ids.a)
+    assert a.day_change is not None
+    assert (a.gain.total, a.day_change.amount, a.day_change.before) == (
+        D("415"),
+        D("5.60"),
+        D("2374.40"),
+    )
+    b = await holdings.summary("GBP", ids.b)
+    assert b.day_change is not None
+    assert (b.gain.total, b.day_change.amount, b.day_change.before) == (
+        D("95"),
+        D("15.00"),
+        D("885"),
+    )
+
+
+async def test_the_golden_dashboard_in_dollars_is_estimated(
+    holdings: HoldingsService, session_factory: sessionmaker[Session], fake: NoRates
+) -> None:
+    ids = golden(session_factory, fake, usd=True)
+
+    s = await holdings.summary("USD")
+    assert (
+        s.gain.value,
+        s.gain.cost,
+        s.gain.total,
+        s.gain.price,
+        s.gain.fx,
+        s.gain.estimated,
+    ) == (D("4325"), D("3509.75"), D("815.25"), D("765.5"), D("49.75"), True)
+    assert s.left_out == ()
+    # The dollar share is exact in dollars; the other two went through a trade date's rate.
+    assert [h.gain is not None and h.gain.estimated for h in s.holdings] == [True, True, False]
+    # What each is worth now is never estimated: only the current rate is in it.
+    assert [h.value for h in s.holdings] == [
+        Amount(D("1500"), "USD"),
+        Amount(D("1625"), "USD"),
+        Amount(D("1200"), "USD"),
+    ]
+    # 20 x 0.60 x 1.25, 100 x -10 x 0.0065 and 10 x 2.
+    assert [h.day_change for h in s.holdings] == [D("15"), D("-6.5"), D("20")]
+    assert s.day_change == DayChange("USD", amount=D("28.5"), before=D("4296.5"))
+    assert held(s, ids.zzzu).value_in_quote == D("1200")
+
+
+async def test_a_holding_with_no_previous_close_is_left_out_of_today_and_named(
+    holdings: HoldingsService, session_factory: sessionmaker[Session], fake: NoRates
+) -> None:
+    ids = golden(session_factory, fake)
+    fake.set_quote("ZZZU", D("120"), "USD", prev_close=None)
+
+    s = await holdings.summary("GBP")
+    assert s.day_change is not None
+    assert (s.day_change.amount, s.day_change.before) == (D("5.60"), D("2374.40"))
+    assert [h.instrument_id for h in s.day_change_left_out] == [ids.zzzu]
+    left = held(s, ids.zzzu)
+    assert (left.day_change, left.value, left.problems) == (None, Amount(D("900"), "GBP"), ())
+    # It is still in everything else.
+    assert (s.gain.value, s.gain.total, s.left_out) == (D("3280"), D("510"), ())
+
+
+@pytest.mark.parametrize("close", ["0", "-118"])
+async def test_a_previous_close_of_nothing_or_less_is_none(
+    holdings: HoldingsService,
+    session_factory: sessionmaker[Session],
+    fake: NoRates,
+    close: str,
+) -> None:
+    ids = golden(session_factory, fake)
+    fake.set_quote("ZZZU", D("120"), "USD", prev_close=D(close))
+
+    s = await holdings.summary("GBP")
+    assert s.day_change is not None
+    assert (s.day_change.amount, s.day_change.before) == (D("5.60"), D("2374.40"))
+    assert [h.instrument_id for h in s.day_change_left_out] == [ids.zzzu]
+    assert held(s, ids.zzzu).day_change is None
+
+
+async def test_a_holding_with_a_current_rate_and_no_historical_one_has_its_value_alone(
+    holdings: HoldingsService, session_factory: sessionmaker[Session], fake: NoRates
+) -> None:
+    ids = golden(session_factory, fake)
+    # Everything the three need in dollars, but for euros to dollars on the day of the buy.
+    fake.set_rate("EUR", "USD", D("1.25"))
+    fake.set_rate("JPY", "USD", D("0.0065"))
+    fake.set_historical_rate("JPY", "USD", date(2024, 3, 1), D("0.0070"))
+
+    s = await holdings.summary("USD")
+    h = held(s, ids.zzze)
+    assert h.value == Amount(D("1500"), "USD") and h.gain is None and h.problems == ("no_rate",)
+    assert h.missing_rates == (MissingRate("EUR", "USD", date(2024, 1, 10), "none"),)
+    assert (h.value_in_quote, h.day_change) == (D("1200"), D("15"))
+    # 1625 + 1200: the total is unchanged, and still does not cover it.
+    assert h in s.left_out and s.gain.value == D("2825")
+    # Not in the gain, so not in today's change, and not named as missing from it either:
+    # ``left_out`` already names it.
+    assert s.day_change == DayChange("USD", amount=D("13.5"), before=D("2811.5"))
+    assert s.day_change_left_out == ()
+
+
+async def test_without_the_current_rate_there_is_no_value_and_no_day_change(
+    holdings: HoldingsService, session_factory: sessionmaker[Session], fake: NoRates
+) -> None:
+    ids = golden(session_factory, fake)
+
+    # Nobody carries euros or yen to dollars.
+    s = await holdings.summary("USD")
+    for instrument_id in (ids.zzze, ids.zzzj):
+        h = held(s, instrument_id)
+        assert (h.value, h.day_change, h.gain, h.problems) == (None, None, None, ("no_rate",))
+        # One problem, named once.
+        assert len(h.missing_rates) == 1 and h.missing_rates[0].on is None
+    # What needs no rate is still there.
+    assert held(s, ids.zzze).value_in_quote == D("1200")
+    assert s.day_change == DayChange("USD", amount=D("20"), before=D("1180"))
+
+
+async def test_value_and_gain_value_are_the_same_number(
+    holdings: HoldingsService, session_factory: sessionmaker[Session], fake: NoRates
+) -> None:
+    # Eighteen places in the count and the price, and a rate that divides nothing evenly.
+    with session_factory.begin() as session:
+        p = money_data.portfolio(session, "Elsewhere")
+        share = money_data.instrument(session, currency="EUR")
+        money_data.trade(
+            session,
+            p,
+            share,
+            "buy",
+            date(2024, 1, 10),
+            D("1.000000000000000001"),
+            D("1000.000000000000000001"),
+        )
+        money_data.trade(session, p, share, "sell", date(2024, 2, 10), D("0.3"), 1100)
+    fake.set_quote("ZZZT", D("1234.567890123456789"), "EUR", prev_close=D("1200.1"))
+    fake.set_rate("EUR", "USD", D("1.0912345"))
+    fake.set_historical_rate("EUR", "USD", date(2024, 1, 10), D("1.0787878"))
+    fake.set_historical_rate("EUR", "USD", date(2024, 2, 10), D("1.0787878"))
+
+    (h,) = (await holdings.summary("USD")).holdings
+    assert h.gain is not None and h.value is not None and h.problems == ()
+    assert h.value.value == h.gain.value
+    assert h.value == Amount(h.gain.value, "USD")
+    # The golden three too.
+    golden(session_factory, fake, usd=True)
+    for h in (await holdings.summary("USD")).holdings:
+        assert h.gain is not None and h.value is not None
+        assert h.value.value == h.gain.value
+
+
+async def test_no_day_change_at_all_is_none_not_zero(
+    holdings: HoldingsService, session_factory: sessionmaker[Session], fake: NoRates
+) -> None:
+    ids = golden(session_factory, fake)
+    fake.set_quote("ZZZE", D("60"), "EUR")
+    fake.set_quote("ZZZJ", D("2500"), "JPY")
+    fake.set_quote("ZZZU", D("120"), "USD")
+
+    s = await holdings.summary("GBP")
+    assert s.day_change is None
+    assert [h.instrument_id for h in s.day_change_left_out] == [ids.zzze, ids.zzzj, ids.zzzu]
+    assert [h.day_change for h in s.holdings] == [None, None, None]
+    assert s.gain.value == D("3280")
+
+
+async def test_with_nothing_held_today_has_nothing_and_names_nobody(
+    holdings: HoldingsService, session_factory: sessionmaker[Session], fake: NoRates
+) -> None:
+    with session_factory.begin() as session:
+        p = money_data.portfolio(session)
+        share = money_data.instrument(session)
+        money_data.trade(session, p, share, "buy", date(2024, 1, 10), 10, 10)
+        money_data.trade(session, p, share, "sell", date(2024, 2, 10), 10, 20)
+
+    s = await holdings.summary("USD")
+    (h,) = s.holdings
+    assert (h.value, h.value_in_quote, h.day_change, h.paid_currencies) == (None, None, None, ())
+    assert (s.day_change, s.day_change_left_out) == (None, ())
+
+
+async def test_a_holding_with_no_price_has_no_value_and_is_not_named_twice(
+    holdings: HoldingsService, session_factory: sessionmaker[Session], fake: NoRates
+) -> None:
+    with session_factory.begin() as session:
+        p = money_data.portfolio(session)
+        share = money_data.instrument(session)
+        money_data.trade(session, p, share, "buy", date(2024, 1, 10), 10, 10)
+    # A price in a currency the share is not stored in is no price.
+    fake.set_quote("ZZZT", D("12"), "EUR", prev_close=D("11"))
+
+    s = await holdings.summary("USD")
+    (h,) = s.holdings
+    assert h.problems == ("currency_mismatch",)
+    assert (h.value, h.value_in_quote, h.day_change) == (None, None, None)
+    assert h.paid_currencies == ("USD",)
+    assert (s.day_change, s.day_change_left_out) == (None, ())
+
+
+async def test_paid_currencies_are_those_of_the_lots_still_held(
+    holdings: HoldingsService, session_factory: sessionmaker[Session], fake: NoRates
+) -> None:
+    with session_factory.begin() as session:
+        fifo = money_data.portfolio(session, "Broker A", "fifo")
+        average = money_data.portfolio(session, "Broker B", "average")
+        share = money_data.instrument(session, currency="EUR")
+        for p in (fifo, average):
+            # Paid for in pounds, then in euros, then twice in dollars; the oldest is sold.
+            money_data.trade(
+                session,
+                p,
+                share,
+                "buy",
+                date(2024, 1, 10),
+                10,
+                50,
+                paid_currency="GBP",
+                paid_total=D("430"),
+            )
+            money_data.trade(session, p, share, "buy", date(2024, 2, 10), 10, 50)
+            for day in (date(2024, 3, 10), date(2024, 3, 11)):
+                money_data.trade(
+                    session,
+                    p,
+                    share,
+                    "buy",
+                    day,
+                    10,
+                    50,
+                    paid_currency="USD",
+                    paid_total=D("550"),
+                )
+            money_data.trade(session, p, share, "sell", date(2024, 4, 10), 10, 60)
+        fifo_id, average_id = fifo.id, average.id
+    fake.set_quote("ZZZT", D("60"), "EUR")
+
+    s = await holdings.summary("EUR")
+    by_portfolio = {h.portfolio_id: h.paid_currencies for h in s.holdings}
+    # First in, first out sold the lot paid for in pounds. Average cost took a quarter of each.
+    assert by_portfolio == {fifo_id: ("EUR", "USD"), average_id: ("EUR", "GBP", "USD")}
+
+
+def test_a_days_change_as_a_fraction_of_what_it_was_worth_before() -> None:
+    assert DayChange("GBP", amount=D("5.60"), before=D("2374.40")).percent == divide(
+        D("5.60"), D("2374.40")
+    )
+    assert DayChange("GBP", amount=D("-10"), before=D("40")).percent == D("-0.25")
+    assert DayChange("GBP", amount=D("10"), before=D("0")).percent is None
+    assert DayChange("GBP", amount=D("10"), before=D("0")).provisional is False
+
+
+def test_a_summary_built_without_todays_change_has_none() -> None:
+    empty = Summary(
+        "USD",
+        (),
+        Gain.zero("USD"),
+        Realised.zero("USD"),
+        (),
+        dividends=DividendTotal("USD", D(0), False, False, 0, ()),
+        parts=GainParts(D(0), D(0), D(0), D(0), False),
+        realised_with_dividends=D(0),
+    )
+    assert (empty.day_change, empty.day_change_left_out) == (None, ())

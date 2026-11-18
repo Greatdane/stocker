@@ -45,6 +45,8 @@ artifacts = ["src/stocker/web/static/css/app.css"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# What the tests of the services build on, for the tests of the pages to build on too.
+pythonpath = ["tests/services"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 addopts = "-m 'not live'"

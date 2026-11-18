@@ -18,6 +18,11 @@ the gains, and is part of them only when the user has asked for dividends to be
 counted. Then the dividends of what is still held join the gain on what is held, and
 those of what is all sold join the gain on what was sold: each is counted once. The
 dividends of a holding that is left out of its gain stay beside it, in neither.
+
+What a holding is worth is also worked out on its own, from its price and the current
+rate alone, so it is there when its cost is not. What its price did today is the move
+from the previous close, at the rate now. "Today" for a portfolio is the sum of that
+over the holdings that are in its gain, and names those of them it could not cover.
 """
 
 import asyncio
@@ -32,7 +37,7 @@ from stocker.clock import Clock
 from stocker.db.models import Instrument
 from stocker.domain import gains
 from stocker.domain.dividend_maths import GainParts, with_dividends
-from stocker.domain.exact import maths
+from stocker.domain.exact import divide, maths
 from stocker.domain.gains import Amount, Gain, NoRate, Rate, Realised
 from stocker.domain.lots import CostMethod, Oversold, Position, Trade, build_position
 from stocker.domain.minor_units import major_currency_or_none
@@ -105,6 +110,37 @@ class Holding:
     # Whether some of them were converted at a historical rate, and at one not final.
     dividends_estimated: bool = False
     dividends_provisional: bool = False
+    # What is held is worth now, in the display currency: there whenever a price and
+    # the current rate are, also when ``gain`` is not. Equal to ``gain.value`` when
+    # both are there.
+    value: Amount | None = None
+    # The same in the quote currency: the shares held x the price. None without a price.
+    value_in_quote: Decimal | None = None
+    # What the move from the previous close to the price did to ``value``, in the
+    # display currency. None without a previous close, a price or the current rate.
+    day_change: Decimal | None = None
+    # The currencies the lots still held were paid for in: sorted, each once.
+    paid_currencies: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class DayChange:
+    """What today's price moves did to a set of holdings, in the display currency."""
+
+    currency: str
+    # The sum of the holdings' day changes.
+    amount: Decimal
+    # What those holdings were worth at their previous closes, at the rate now.
+    before: Decimal
+    # Never set as things are: no current rate is ever marked as not final.
+    provisional: bool = False
+
+    @property
+    def percent(self) -> Decimal | None:
+        """``amount`` as a fraction of ``before``: 0.01 is 1%. None when ``before`` is zero."""
+        if self.before.is_zero():
+            return None
+        return divide(self.amount, self.before)
 
 
 @dataclass(frozen=True)
@@ -130,6 +166,11 @@ class Summary:
     # ``realised.gain``, and with it, when dividends are counted, the dividends of
     # what is no longer held and has no problem, and of what was never traded.
     realised_with_dividends: Decimal
+    # What today's price moves did to the holdings in ``gain`` that have a previous
+    # close. None when none of them has one: never a zero.
+    day_change: DayChange | None = None
+    # The holdings that are in ``gain`` and not in ``day_change``.
+    day_change_left_out: tuple[Holding, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -260,6 +301,10 @@ class HoldingsService:
             dividends=received.total,
             parts=with_dividends(gain, of_held, count=counted),
             realised_with_dividends=realised_with_dividends,
+            day_change=_day_change(holdings, display),
+            day_change_left_out=tuple(
+                h for h in holdings if h.gain is not None and h.day_change is None
+            ),
         )
 
     def _read(
@@ -317,6 +362,24 @@ def _rate_order(key: tuple[str, str, date | None]) -> tuple[str, str, bool, date
     return base, quote, on is not None, on or date.min
 
 
+def _day_change(holdings: tuple[Holding, ...], display: str) -> DayChange | None:
+    """Today's change over the holdings that are in the gain and have one, None for none."""
+    moved = [
+        (h.value, h.day_change)
+        for h in holdings
+        if h.gain is not None and h.value is not None and h.day_change is not None
+    ]
+    if not moved:
+        return None
+    with maths():
+        return DayChange(
+            currency=display,
+            amount=sum((change for _value, change in moved), Decimal(0)),
+            before=sum((value.value - change for value, change in moved), Decimal(0)),
+            provisional=any(value.provisional for value, _change in moved),
+        )
+
+
 def _holding(
     stored: _Stored,
     position: Position | None,
@@ -351,6 +414,10 @@ def _holding(
         gain: Gain | None = None,
         realised: Realised | None = None,
         sold: bool = False,
+        value: Amount | None = None,
+        value_in_quote: Decimal | None = None,
+        day_change: Decimal | None = None,
+        paid_currencies: tuple[str, ...] = (),
     ) -> Holding:
         return Holding(
             portfolio_id=stored.portfolio_id,
@@ -370,6 +437,10 @@ def _holding(
             dividends=Decimal(0) if dividends is None else dividends.value,
             dividends_estimated=dividends is not None and dividends.estimated,
             dividends_provisional=dividends is not None and dividends.provisional,
+            value=value,
+            value_in_quote=value_in_quote,
+            day_change=day_change,
+            paid_currencies=paid_currencies,
         )
 
     if position is None:
@@ -381,6 +452,9 @@ def _holding(
     live_rate: Rate | None = None
     gain: Gain | None = None
     realised: Realised | None = None
+    value: Amount | None = None
+    value_in_quote: Decimal | None = None
+    day_change: Decimal | None = None
     if position.open:
         try:
             cost = gains.cost_in_quote(position.open, q, book)
@@ -395,10 +469,21 @@ def _holding(
         elif quote.currency != q:
             problems.append("currency_mismatch")
         else:
+            value_in_quote = gains.open_value(position.open, q, q, quote.price, book).value
             try:
                 gain = gains.open_gain(position.open, q, display, quote.price, book)
             except NoRate as error:
                 without_a_rate(error)
+            try:
+                # Apart from the gain: only the current rate is in these two.
+                value = gains.open_value(position.open, q, display, quote.price, book)
+                if quote.prev_close is not None and quote.prev_close > 0:
+                    day_change = gains.day_change(
+                        position.open, q, display, quote.price, quote.prev_close, book
+                    ).value
+            except NoRate:
+                # The current rate, which the gain stopped at first and has named.
+                pass
     if position.disposals:
         try:
             realised = gains.realised_gain(position.disposals, q, display, book)
@@ -412,6 +497,10 @@ def _holding(
         gain=gain,
         realised=realised,
         sold=bool(position.disposals),
+        value=value,
+        value_in_quote=value_in_quote,
+        day_change=day_change,
+        paid_currencies=tuple(sorted({held.trade.paid_currency for held in position.open})),
     )
 
 

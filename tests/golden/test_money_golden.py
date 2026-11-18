@@ -37,8 +37,10 @@ from stocker.domain.gains import (
     amount_in_quote,
     cost_in_quote,
     cost_price,
+    day_change,
     display_parts,
     open_gain,
+    open_value,
     rates_needed,
     real_rate,
     realised_gain,
@@ -775,3 +777,65 @@ def test_c6_a_good_dividend_of_a_split_share_is_not_flagged() -> None:
     assert unit_check(D("8.00"), then) == "ok"
     # What reading the stored close as it stands would say.
     assert unit_check(D("8.00"), D("13.00")) == "too_large"
+
+
+# Group D: what a holding is worth on its own, and what its price did today.
+
+
+def test_d1_a_value_needs_no_historical_rate() -> None:
+    # The current rate alone: 20 x 60 x 1.25.
+    rates = B3_USD.rates(only=frozenset({("EUR", "USD", None)}))
+    held = position_of(B3_USD).open
+    assert open_value(held, "EUR", "USD", D("60"), rates) == Amount(D("1500"), "USD")
+    assert rates.asked == [("EUR", "USD", None)]
+    with pytest.raises(NoRate):
+        gain_of(B3_USD, rates)
+
+
+@pytest.mark.parametrize("case", ALL_OPEN_CASES)
+def test_d1_a_value_is_the_gains_value_to_the_last_place(case: Case) -> None:
+    worth = open_value(position_of(case).open, case.q, case.display, D(case.price), case.rates())
+    assert (worth.value, worth.currency) == (gain_of(case).value, case.display)
+    assert worth.estimated is False
+
+
+def test_d1_without_the_current_rate_there_is_no_value() -> None:
+    with pytest.raises(NoRate) as missing:
+        open_value(position_of(B3_USD).open, "EUR", "USD", D("60"), NO_RATES)
+    assert (missing.value.base, missing.value.quote, missing.value.on) == ("EUR", "USD", None)
+    with pytest.raises(NoRate) as missing:
+        day_change(position_of(B3_USD).open, "EUR", "USD", D("60"), D("59.40"), NO_RATES)
+    assert (missing.value.base, missing.value.quote, missing.value.on) == ("EUR", "USD", None)
+
+
+def test_d2_the_days_change_is_the_price_move_at_the_rate_now() -> None:
+    # 20 x (60 - 59.40) x 0.90, and 100 x (2500 - 2510) x 0.0052.
+    up = day_change(position_of(B1_GBP).open, "EUR", "GBP", D("60"), D("59.40"), B1_GBP.rates())
+    assert up == Amount(D("10.80"), "GBP")
+    yen = B5_IN["GBP"]
+    down = day_change(position_of(yen).open, "JPY", "GBP", D("2500"), D("2510"), yen.rates())
+    assert down == Amount(D("-5.20"), "GBP")
+    # 10 x (120 - 118) x 0.75: the fees of the buy have no part in it.
+    dollars = day_change(position_of(B4_GBP).open, "USD", "GBP", D("120"), D("118"), B4_GBP.rates())
+    assert dollars == Amount(D("15.00"), "GBP")
+
+
+def test_d2_the_days_change_counts_the_shares_held_now() -> None:
+    # 300 after the two splits, less the 5 sold before them, which are 75 now: 225 x (20 - 19).
+    held = position_of(B8_PART_SOLD).open
+    assert day_change(held, "USD", "USD", D("20"), D("19"), NO_RATES) == Amount(D("225"), "USD")
+
+
+def test_d3_in_the_quote_currency_no_rate_is_asked_for() -> None:
+    rates = FixedRates()
+    held = position_of(B2_EUR).open
+    assert open_value(held, "EUR", "EUR", D("60"), rates) == Amount(D("1200"), "EUR")
+    assert day_change(held, "EUR", "EUR", D("60"), D("59.40"), rates) == Amount(D("12.00"), "EUR")
+    assert rates.asked == []
+
+
+def test_d4_nothing_held_is_worth_nothing_and_asks_for_no_rate() -> None:
+    rates = FixedRates()
+    assert open_value([], "EUR", "USD", D("60"), rates) == Amount(D("0"), "USD")
+    assert day_change([], "EUR", "USD", D("60"), D("59.40"), rates) == Amount(D("0"), "USD")
+    assert rates.asked == []

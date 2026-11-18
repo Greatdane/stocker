@@ -48,6 +48,14 @@ The total gain is value - cost. The part from the share price is value -
 cost_at_live, and the part from exchange rates is cost_at_live - cost, so the
 two parts are the total exactly, and a cost of zero divides nothing.
 
+What is held is worth the same on its own (``open_value``): the units held x p
+x L, which is the value above to the last place. It needs the current rate and
+no historical one, so it is there when the cost is not.
+
+What the price did today (``day_change``), from the previous close c: the units
+held x (p - c) x L. Both prices are at the rate now, so a move in the exchange
+rate since yesterday is no part of it. Neither figure is ever estimated.
+
 What was sold (``realised_gain``): for each part of an acquisition a sell took,
 the proceeds are the sell's amount in D x that part's units ÷ the sell's units,
 and the cost is the acquisition's amount in D x the share of it taken.
@@ -438,6 +446,55 @@ def open_gain(
             estimated=estimated,
             provisional=provisional,
         )
+
+
+def _at_the_rate_now(
+    slices: Sequence[Slice], quote_currency: str, display: str, each: Decimal, rates: Rates
+) -> Amount:
+    """The units held x ``each`` x the current rate from the quote currency to ``display``."""
+    if not slices:
+        return Amount(Decimal(0), display)
+    live = Fraction(1)
+    provisional = False
+    if display != quote_currency:
+        now = rates.live(quote_currency, display)
+        if now is None:
+            raise NoRate(base=quote_currency, quote=display, on=None)
+        live = Fraction(now.rate)
+        provisional = now.provisional
+    units = sum((held.units for held in slices), Fraction(0))
+    return Amount(from_fraction(units * Fraction(each) * live), display, provisional=provisional)
+
+
+def open_value(
+    slices: Sequence[Slice], quote_currency: str, display: str, price: Decimal, rates: Rates
+) -> Amount:
+    """What is still held is worth, at ``price`` in the quote currency, shown in ``display``.
+
+    The same number as the value of ``open_gain``. Only the current rate is asked
+    for, once, and no historical one. Raises ``NoRate`` when it is needed and
+    missing.
+    """
+    with maths():
+        return _at_the_rate_now(slices, quote_currency, display, price, rates)
+
+
+def day_change(
+    slices: Sequence[Slice],
+    quote_currency: str,
+    display: str,
+    price: Decimal,
+    prev_close: Decimal,
+    rates: Rates,
+) -> Amount:
+    """What the move from ``prev_close`` to ``price`` did to what is still held, in ``display``.
+
+    Both prices are in the quote currency, and both are taken at the current
+    rate, which is asked for once. Raises ``NoRate`` when it is needed and
+    missing.
+    """
+    with maths():
+        return _at_the_rate_now(slices, quote_currency, display, price - prev_close, rates)
 
 
 def realised_gain(
