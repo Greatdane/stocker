@@ -87,6 +87,8 @@ KEY_HEADER = "X-Finnhub-Token"
 MARKET = "US"
 # How long the list of that market's symbols is used before it is fetched again.
 LIST_KEPT = timedelta(hours=24)
+# How long after a failed attempt to fetch it again the next one waits.
+LIST_RETRY = timedelta(minutes=15)
 # There is no call for many quotes: one request each, this many at a time.
 IN_FLIGHT = 4
 
@@ -142,6 +144,8 @@ class FinnhubProvider:
         self._clock = clock
         self._listings: dict[str, _Listing] = {}
         self._listed_at: datetime | None = None
+        # When the last attempt to fetch the list again failed; None once one succeeds.
+        self._refresh_failed_at: datetime | None = None
         self._listing = asyncio.Lock()
 
     # --- asking -------------------------------------------------------------------
@@ -160,28 +164,54 @@ class FinnhubProvider:
         raise missing
 
     async def _listed(self) -> dict[str, _Listing]:
-        """The symbols of the market, by symbol: fetched once and kept for a day."""
+        """The symbols of the market, by symbol: fetched once and kept for a day.
+
+        When the day is up and the list cannot be fetched again, whatever the reason,
+        the list in hand goes on being used: what a symbol is priced in does not change
+        in a day. That is logged once, and the fetch is tried again no sooner than
+        every ``LIST_RETRY``. Only with no list in hand is the failure raised.
+        """
         async with self._listing:
             now = self._clock.now()
             at = self._listed_at
             if at is not None and at <= now < at + LIST_KEPT:
                 return self._listings
-            body = await self._get("/stock/symbol", {"exchange": MARKET})
-            listings = {}
-            for row in body if isinstance(body, list) else ():
-                symbol = _text(row.get("symbol")) if isinstance(row, Mapping) else ""
-                if symbol:
-                    listings[symbol] = _Listing(
-                        name=_text(row.get("description")),
-                        type=_text(row.get("type")),
-                        currency=_text(row.get("currency")),
-                        mic=_text(row.get("mic")) or None,
+            failed = self._refresh_failed_at
+            if failed is not None and failed <= now < failed + LIST_RETRY:
+                return self._listings
+            try:
+                listings = await self._fetched_listings()
+            except ProviderError as error:
+                if at is None:
+                    raise
+                if failed is None:
+                    logger.warning(
+                        "%s: the list of symbols could not be fetched again (%s); "
+                        "the one in hand is used until it can",
+                        self.id,
+                        type(error).__name__,
                     )
-            if not listings:
-                # Not kept: it would say for a day that nothing is listed.
-                raise ProviderUnavailable(f"{self.id}: the list of symbols lists nothing")
-            self._listings, self._listed_at = listings, now
+                self._refresh_failed_at = now
+                return self._listings
+            self._listings, self._listed_at, self._refresh_failed_at = listings, now, None
             return listings
+
+    async def _fetched_listings(self) -> dict[str, _Listing]:
+        body = await self._get("/stock/symbol", {"exchange": MARKET})
+        listings = {}
+        for row in body if isinstance(body, list) else ():
+            symbol = _text(row.get("symbol")) if isinstance(row, Mapping) else ""
+            if symbol:
+                listings[symbol] = _Listing(
+                    name=_text(row.get("description")),
+                    type=_text(row.get("type")),
+                    currency=_text(row.get("currency")),
+                    mic=_text(row.get("mic")) or None,
+                )
+        if not listings:
+            # Never kept: it would say for a day that nothing is listed.
+            raise ProviderUnavailable(f"{self.id}: the list of symbols lists nothing")
+        return listings
 
     async def _known(self, symbol: str) -> tuple[_Listing, str]:
         """The listing of ``symbol`` and the currency it is priced in."""

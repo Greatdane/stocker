@@ -26,7 +26,12 @@ from stocker.domain.errors import (
 )
 from stocker.domain.exchanges import load_exchange_table
 from stocker.domain.types import Dividend, QuoteRequest, Split
-from stocker.providers.market.finnhub_provider import LIST_KEPT, SPEC, FinnhubProvider
+from stocker.providers.market.finnhub_provider import (
+    LIST_KEPT,
+    LIST_RETRY,
+    SPEC,
+    FinnhubProvider,
+)
 from stocker.providers.ratelimit import Limits
 from stocker.providers.registry import ProviderContext, load_registry
 
@@ -565,3 +570,100 @@ def test_finnhub_terms_are_on_its_spec() -> None:
     # Dividends are built but not offered: which basis they are on is not established.
     assert spec.capabilities == {"quote", "describe", "search", "splits", "history_daily"}
     assert callable(FinnhubProvider.get_dividends)
+
+
+# --- a list that cannot be fetched again ---------------------------------------------
+
+
+def break_the_list(served: Served, how: str) -> None:
+    if how == "timeout":
+        served.error = httpx.ReadTimeout("the made-up host is slow")
+    elif how == "empty":
+        served.answer("/stock/symbol", "[]")
+    else:
+        served.answer("/stock/symbol", "made-up refusal", status=int(how))
+
+
+def list_requests(served: Served) -> int:
+    return paths(served).count("/stock/symbol")
+
+
+@pytest.mark.parametrize("how", ["502", "timeout", "empty", "429", "401"])
+async def test_a_list_past_its_day_is_used_when_it_cannot_be_fetched_again(
+    finnhub: Any,
+    served: Served,
+    clock: MovingClock,
+    caplog: pytest.LogCaptureFixture,
+    how: str,
+) -> None:
+    await finnhub.describe("ZZZT")
+    clock.moment += LIST_KEPT
+    break_the_list(served, how)
+
+    caplog.set_level(logging.WARNING)
+    for _ in range(3):
+        assert (await finnhub.describe("ZZZT")).currency == "USD"
+        with pytest.raises(SymbolNotSupported):
+            await finnhub.describe("NOPE")
+    # One attempt, and one warning, however often the list is needed.
+    assert list_requests(served) == 2
+    warnings = [r for r in caplog.records if r.levelno >= logging.WARNING]
+    assert len(warnings) == 1
+    assert "finnhub" in warnings[0].getMessage()
+    assert KEY not in caplog.text and "http" not in caplog.text.lower()
+
+    # No second attempt until the wait is over, then one, and still no second warning.
+    clock.moment += LIST_RETRY - timedelta(seconds=1)
+    await finnhub.describe("ZZZT")
+    assert list_requests(served) == 2
+    clock.moment += timedelta(seconds=1)
+    await finnhub.describe("ZZZT")
+    await finnhub.describe("ZZZT")
+    assert list_requests(served) == 3
+    assert len([r for r in caplog.records if r.levelno >= logging.WARNING]) == 1
+
+
+async def test_a_quote_goes_ahead_on_the_list_in_hand_when_the_new_one_is_refused(
+    finnhub: Any, served: Served, clock: MovingClock
+) -> None:
+    await finnhub.get_quotes(ask_for("ZZZT"))
+    clock.moment += LIST_KEPT
+    served.answer("/stock/symbol", "made-up refusal", status=429, headers={"Retry-After": "60"})
+    batch = await finnhub.get_quotes(ask_for("ZZZT", "ZZZU"))
+    assert set(batch.quotes) == {1, 2} and batch.failures == {}
+
+
+async def test_a_list_fetched_again_replaces_the_old_one_and_the_next_failure_is_logged(
+    finnhub: Any, served: Served, clock: MovingClock, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.WARNING)
+    await finnhub.describe("ZZZT")
+    clock.moment += LIST_KEPT
+    served.answer("/stock/symbol", "made-up outage", status=502)
+    await finnhub.describe("ZZZT")
+
+    clock.moment += LIST_RETRY
+    served.answer("/stock/symbol", json.dumps([listing("ZZZNEW")]))
+    assert (await finnhub.describe("ZZZNEW")).currency == "USD"
+    with pytest.raises(SymbolNotSupported):
+        await finnhub.describe("ZZZT")
+    # The new list is good for its own day.
+    clock.moment += LIST_KEPT - timedelta(seconds=1)
+    await finnhub.describe("ZZZNEW")
+    assert list_requests(served) == 3
+
+    clock.moment += timedelta(seconds=1)
+    served.answer("/stock/symbol", "made-up outage", status=502)
+    await finnhub.describe("ZZZNEW")
+    assert len([r for r in caplog.records if r.levelno >= logging.WARNING]) == 2
+
+
+@pytest.mark.parametrize("how", ["502", "timeout", "empty", "429"])
+async def test_with_no_list_in_hand_the_failure_is_raised_each_time(
+    finnhub: Any, served: Served, how: str
+) -> None:
+    break_the_list(served, how)
+    for _ in range(2):
+        with pytest.raises(RateLimited if how == "429" else ProviderUnavailable):
+            await finnhub.describe("ZZZT")
+    assert list_requests(served) == 2
