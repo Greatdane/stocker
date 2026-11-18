@@ -54,6 +54,22 @@ def ngettext(singular: str, plural: str, count: int) -> str:
     return singular if count == 1 else plural
 
 
+class AmountError(ValueError):
+    """An amount typed into a form that cannot be read. ``message`` says so to the user."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message)
+        self.message = message
+
+
+class DayError(ValueError):
+    """A day typed into a form that cannot be read. ``message`` says so to the user."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message)
+        self.message = message
+
+
 class PriceError(ValueError):
     """Text a user typed could not be read as a price. ``message`` is safe to show them."""
 
@@ -357,6 +373,29 @@ def format_credit(credit: str, url: str) -> str:
     return _("{credit} ({url})").format(credit=credit, url=url)
 
 
+def _typed_number(text: str, locale: str) -> Decimal | None:
+    """The number a user typed, written the way ``locale`` writes numbers. None for what
+    is not one, and for one too long to be stored exactly.
+
+    Currency symbols and surrounding whitespace are ignored.
+    """
+    cleaned = "".join(ch for ch in text if unicodedata.category(ch) != "Sc").strip()
+    # Babel would read "1e3", "NaN" and "Infinity" as numbers; a typed number has no letters.
+    if any(ch.isalpha() for ch in cleaned):
+        return None
+    try:
+        value = numbers.parse_decimal(cleaned, locale=locale, strict=True)
+    except numbers.NumberFormatError:
+        return None
+    if not value.is_finite():
+        return None
+    integer_digits = value.adjusted() + 1
+    decimal_places = -int(value.as_tuple().exponent)
+    if integer_digits > MAX_PRICE_INTEGER_DIGITS or decimal_places > MAX_PRICE_DECIMAL_PLACES:
+        return None
+    return value
+
+
 def parse_price(text: str, locale: str) -> Decimal:
     """Read a price a user typed, written the way ``locale`` writes numbers.
 
@@ -364,22 +403,56 @@ def parse_price(text: str, locale: str) -> Decimal:
     not a plain number above zero raises ``PriceError``, and so does a number
     with more than 12 digits before the decimal point or more than 18 after it.
     """
-    error = PriceError(_("Enter a price above zero, like 76.50."))
-    cleaned = "".join(ch for ch in text if unicodedata.category(ch) != "Sc").strip()
-    # Babel would read "1e3", "NaN" and "Infinity" as numbers; a typed price has no letters.
-    if any(ch.isalpha() for ch in cleaned):
-        raise error
-    try:
-        value = numbers.parse_decimal(cleaned, locale=locale, strict=True)
-    except numbers.NumberFormatError:
-        raise error from None
-    if not value.is_finite() or value <= 0:
-        raise error
-    integer_digits = value.adjusted() + 1
-    decimal_places = -int(value.as_tuple().exponent)
-    if integer_digits > MAX_PRICE_INTEGER_DIGITS or decimal_places > MAX_PRICE_DECIMAL_PLACES:
-        raise error
+    value = _typed_number(text, locale)
+    if value is None or value <= 0:
+        raise PriceError(_("Enter a price above zero, like 76.50."))
     return value
+
+
+def parse_amount(text: str, locale: str, *, allow_zero: bool = True) -> Decimal:
+    """Read an amount a user typed, written the way ``locale`` writes numbers.
+
+    As ``parse_price`` reads a price, but nothing is a valid amount unless
+    ``allow_zero`` is False: the tax withheld from a dividend can be none. Anything
+    that is not a plain number, or is below zero, raises ``AmountError``, and so does
+    a number with more than 12 digits before the decimal point or more than 18 after it.
+    """
+    value = _typed_number(text, locale)
+    if allow_zero:
+        if value is None or value < 0:
+            raise AmountError(_("Enter an amount, like 21.93."))
+    elif value is None or value <= 0:
+        raise AmountError(_("Enter an amount above zero, like 21.93."))
+    return value
+
+
+def format_typed(value: Decimal, locale: str) -> str:
+    """A number as it is typed into a field in ``locale``: its decimal sign, no grouping,
+    and no zeros at its end. ``parse_amount`` and ``parse_price`` read it back as it was.
+    """
+    with _room_for(value):
+        return numbers.format_decimal(
+            value, format="0." + "#" * MAX_PRICE_DECIMAL_PLACES, locale=locale
+        )
+
+
+# What a date field of a form sends, whatever the locale it is shown in.
+_DAY = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+
+
+def parse_day(text: str) -> date:
+    """Read the day a date field sent: year, month and day, as in 2026-06-10.
+
+    A browser sends that whatever the locale it shows the date in. Anything else, and
+    a day no calendar has, raises ``DayError``.
+    """
+    cleaned = text.strip()
+    if _DAY.fullmatch(cleaned) is not None:
+        try:
+            return date.fromisoformat(cleaned)
+        except ValueError:
+            pass
+    raise DayError(_("Enter a date as year-month-day, like 2026-06-10."))
 
 
 def make_jinja_env(settings: Settings) -> Environment:

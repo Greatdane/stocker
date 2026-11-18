@@ -6,7 +6,7 @@
   scripts on, HTMX asks for this part alone and puts it in the place of the old one.
 #}
 {% import "_macros.html" as m %}
-<section id="position" class="position">
+<section id="position" class="position"{% if oob %} hx-swap-oob="true"{% endif %}>
   <h2>{{ _("Your position") }}</h2>
   {% if position.options %}
   <nav class="choice" aria-label="{{ _('Which portfolio the position is of') }}">

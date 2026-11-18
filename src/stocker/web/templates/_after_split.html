@@ -1,0 +1,11 @@
+{#
+  What a change to the splits is answered with when scripts are on: the split history,
+  which HTMX puts in the place of the old one, and with it every other part of the
+  page that counts shares, each sent to its own place. All of it was read after the
+  change was written.
+#}
+{% include "_splits.html" %}
+{% set oob = true %}
+{% include "_position.html" %}
+{% include "_trades_table.html" %}
+{% include "_dividends.html" %}

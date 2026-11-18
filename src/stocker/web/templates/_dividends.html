@@ -1,0 +1,125 @@
+{#
+  The dividends received from the stock, in the portfolio the page shows or in all: each
+  entry, the newest first, then what those that count come to, and which are left out
+  and why. Every figure comes worked out and written (web/stock_view.py).
+
+  An entry that counts can be confirmed with what really arrived, or ignored; an
+  ignored one restored; and one no source reported added. Every change is a form that
+  is sent and answered: nothing here changes before the server has said what it did.
+#}
+{% import "_macros.html" as m %}
+{% set shown = "" if dividends.portfolio_id is none else dividends.portfolio_id %}
+
+{# One field of a form: its label, its box, and what is wrong with what is in it. #}
+{% macro field(id, name, label, value, error, type="text", mode=none, hint=none) -%}
+<div class="field">
+  <label for="{{ id }}">{{ label }}</label>
+  <input class="input" id="{{ id }}" name="{{ name }}" type="{{ type }}"{% if mode %} inputmode="{{ mode }}"{% endif %} value="{{ value }}" autocomplete="off"
+         {%- if hint or error %} aria-describedby="{% if hint %}{{ id }}-hint{% endif %}{% if hint and error %} {% endif %}{% if error %}{{ id }}-error{% endif %}"{% endif %}{% if error %} aria-invalid="true"{% endif %}>
+  {% if hint %}<p class="hint" id="{{ id }}-hint">{{ hint }}</p>{% endif %}
+  {% if error %}<p class="error" id="{{ id }}-error">{{ error }}</p>{% endif %}
+</div>
+{%- endmacro %}
+
+<section id="dividends" class="dividends"{% if oob %} hx-swap-oob="true"{% endif %}>
+  <h2>{{ _("Dividends received") }}</h2>
+  {% for sentence in dividends.said %}
+  <p class="said" role="status">{{ sentence }}</p>
+  {% endfor %}
+  {% if dividends.error %}
+  <p class="error" role="alert">{{ dividends.error }}</p>
+  {% endif %}
+  {% if dividends.rows %}
+  <div class="wide">
+    <table>
+      <thead>
+        <tr>
+          <th scope="col">{{ _("Ex-date") }}</th>
+          <th scope="col">{{ _("Portfolio") }}</th>
+          <th scope="col">{{ _("Shares and amount each") }}</th>
+          <th scope="col">{{ _("Received") }}</th>
+          <th scope="col">{{ _("How it stands") }}</th>
+          <th scope="col"><span class="sr-only">{{ _("Change it") }}</span></th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for row in dividends.rows %}
+        {% set one = "/dividends/%d"|format(row.id) %}
+        {% set id = "dividend-%d"|format(row.id) %}
+        <tr>
+          <td>{{ row.ex_date }}</td>
+          <td>{{ row.portfolio }}</td>
+          <td>{% trans shares=row.shares, each=row.per_share %}{{ shares }} at {{ each }}{% endtrans %}</td>
+          <td>{{ row.received }}
+            {%- if row.in_display %} {% trans converted=row.in_display.text %}≈ {{ converted }}{% endtrans %}{% if row.marks.text %} <span class="mark">{% trans mark=row.marks.text %}({{ mark }}){% endtrans %}</span>{% endif %}{% endif %}
+            {%- if row.tax %} <small>{{ row.tax }}</small>{% endif %}
+            {%- if row.paid %} <small>{% trans date=row.paid %}paid {{ date }}{% endtrans %}</small>{% endif %}</td>
+          <td>{{ row.status }}{% if row.check %} <small>{{ row.check }}</small>{% endif %}</td>
+          <td>
+            {% if row.ignored %}
+            <form method="post" action="{{ one }}/restore" hx-post="{{ one }}/restore" hx-target="#dividends" hx-swap="outerHTML">
+              <input type="hidden" name="portfolio" value="{{ shown }}">
+              <button class="act">{{ _("Restore") }}</button>
+            </form>
+            {% else %}
+            <details{% if row.open %} open{% endif %}>
+              <summary class="act">{{ _("Confirm") }}</summary>
+              <form class="form" method="post" action="{{ one }}/confirm" hx-post="{{ one }}/confirm" hx-target="#dividends" hx-swap="outerHTML" novalidate>
+                <input type="hidden" name="portfolio" value="{{ shown }}">
+                {{ field(id ~ "-total", "received_total", _("What you received"), row.form.received_total, row.form.errors.received_total, mode="decimal") }}
+                {{ field(id ~ "-currency", "received_currency", _("In which currency"), row.form.received_currency, row.form.errors.received_currency) }}
+                {{ field(id ~ "-tax", "tax_withheld", _("Tax withheld"), row.form.tax_withheld, row.form.errors.tax_withheld, mode="decimal") }}
+                {{ field(id ~ "-paid", "pay_date", _("The day it was paid"), row.form.pay_date, row.form.errors.pay_date, type="date") }}
+                <button class="btn">{{ _("Save what you received") }}</button>
+              </form>
+            </details>
+            <form method="post" action="{{ one }}/ignore" hx-post="{{ one }}/ignore" hx-target="#dividends" hx-swap="outerHTML">
+              <input type="hidden" name="portfolio" value="{{ shown }}">
+              <button class="act">{{ _("Ignore") }}</button>
+            </form>
+            {% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  {{ m.empty(_("No dividend of this is stored for you.")) }}
+  {% endif %}
+  {% if dividends.total %}
+  <p class="line">{% trans amount=dividends.total.text %}Dividends received: {{ amount }}{% endtrans %}{% if dividends.total_marks.text %} <span class="mark">{% trans mark=dividends.total_marks.text %}({{ mark }}){% endtrans %}</span>{% endif %}</p>
+  {% endif %}
+  {% for sentence in dividends.left_out %}
+  <p class="left-out">{{ sentence }}</p>
+  {% endfor %}
+  {% if dividends.portfolios %}
+  {% set new = dividends.adding %}
+  {% set add = "/stocks/%d/dividends"|format(dividends.instrument_id) %}
+  <div class="more">
+    <details{% if dividends.adding_open %} open{% endif %}>
+      <summary class="act add">{{ _("Add a dividend") }}</summary>
+      <form class="form" method="post" action="{{ add }}" hx-post="{{ add }}" hx-target="#dividends" hx-swap="outerHTML" novalidate>
+        <input type="hidden" name="portfolio" value="{{ shown }}">
+        <div class="field">
+          <label for="dividend-add-portfolio">{{ _("Portfolio") }}</label>
+          <select class="input" id="dividend-add-portfolio" name="portfolio_id"{% if new.errors.portfolio_id %} aria-invalid="true" aria-describedby="dividend-add-portfolio-error"{% endif %}>
+            {% for number, name in dividends.portfolios %}
+            <option value="{{ number }}"{% if number|string == new.portfolio_id %} selected{% endif %}>{{ name }}</option>
+            {% endfor %}
+          </select>
+          {% if new.errors.portfolio_id %}<p class="error" id="dividend-add-portfolio-error">{{ new.errors.portfolio_id }}</p>{% endif %}
+        </div>
+        {{ field("dividend-add-ex", "ex_date", _("Ex-date"), new.ex_date, new.errors.ex_date, type="date", hint=_("The first day the shares traded without the dividend. What you held when it began is worked out from your trades.")) }}
+        {{ field("dividend-add-each", "per_share", _("Amount per share"), new.per_share, new.errors.per_share, mode="decimal", hint=_("In the currency below, and not in pence or cents: 0.25 for 25p.")) }}
+        {{ field("dividend-add-currency", "currency", _("Its currency"), new.currency, new.errors.currency) }}
+        {{ field("dividend-add-total", "received_total", _("What you received"), new.received_total, new.errors.received_total, mode="decimal") }}
+        {{ field("dividend-add-received-in", "received_currency", _("In which currency"), new.received_currency, new.errors.received_currency, hint=_("Leave it empty when that is the dividend's own currency.")) }}
+        {{ field("dividend-add-tax", "tax_withheld", _("Tax withheld"), new.tax_withheld, new.errors.tax_withheld, mode="decimal") }}
+        {{ field("dividend-add-paid", "pay_date", _("The day it was paid"), new.pay_date, new.errors.pay_date, type="date") }}
+        <button class="btn">{{ _("Add the dividend") }}</button>
+      </form>
+    </details>
+  </div>
+  {% endif %}
+</section>

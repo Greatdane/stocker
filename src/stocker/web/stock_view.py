@@ -1,5 +1,6 @@
 """What a stock's own page shows: its name, whether its exchange is open and its price,
-then your position in it, its key figures, its alerts and your trades.
+then your position in it, its key figures, its alerts and your trades, and under those
+its split history and the dividends you received.
 
 No figure of a holding is worked out here: each is ``HoldingsService.summary``'s. A
 position over several portfolios is the sum of the holdings the service worked out one
@@ -10,8 +11,8 @@ written by ``web/figures.py``.
 """
 
 import asyncio
-from collections.abc import Sequence
-from dataclasses import dataclass, replace
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime
 from decimal import Decimal
 from fractions import Fraction
@@ -21,7 +22,15 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
 from stocker.datalayer import DataLayer
-from stocker.db.models import Alert, AlertDirection, Instrument, Portfolio, Transaction
+from stocker.db.models import (
+    Alert,
+    AlertDirection,
+    DividendEntry,
+    Instrument,
+    Portfolio,
+    Transaction,
+)
+from stocker.domain.dividend_maths import dividend_in
 from stocker.domain.exact import divide, exact, from_fraction, maths
 from stocker.domain.exchanges import Exchange
 from stocker.domain.gains import Amount, Gain, NoRate, Rate, Realised, amount_in_quote, real_rate
@@ -36,6 +45,7 @@ from stocker.i18n import (
     format_number,
     format_percent,
     format_time,
+    format_typed,
     format_weekday,
     format_weekday_and_day,
     format_when,
@@ -45,11 +55,13 @@ from stocker.providers.registry import Credit
 from stocker.services import user_settings
 from stocker.services.calendars import ExchangeStatus
 from stocker.services.corporate_actions import applying_splits
+from stocker.services.dividends import LeftOut, entries, is_suspect
 from stocker.services.holdings import Holding, day_change_of
 from stocker.services.instruments import display_symbol
 from stocker.services.key_figures import KeyFigures
 from stocker.services.portfolios import PortfolioError, list_portfolios, method_name
-from stocker.services.splits import plural_of
+from stocker.services.ratebook import RateBook
+from stocker.services.splits import MANUAL, StoredSplit, plural_of, stored_splits
 from stocker.services.trades import as_trade, trades_of
 from stocker.services.user_settings import DEFAULT_TIME_ZONE
 from stocker.web import figures
@@ -909,3 +921,478 @@ def _status(alert: Alert, zone: str, locale: str) -> str:
     if alert.last_fired_at is None:
         return _("Fired")
     return _("Fired {time}").format(time=format_when(alert.last_fired_at, locale, zone))
+
+
+# --- the split history ---------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class SplitRow:
+    """One stored split, whatever its status."""
+
+    # For the address of what changes it, and as it is shown.
+    ex_date: date
+    date: str
+    # "3 for 1": new shares for old.
+    ratio: str
+    # "Applied, from Yahoo", "Entered by you", "Changed by you (from Yahoo)",
+    # "Ignored (from Yahoo)".
+    status: str
+    # False only for one that is ignored: that one can be restored, the others
+    # corrected or ignored.
+    applies: bool
+    # The two numbers as the form to correct it opens with.
+    new: str
+    old: str
+
+
+@dataclass(frozen=True)
+class SplitTyped:
+    """What was typed into a form for a split, as it was typed."""
+
+    ex_date: str = ""
+    new: str = ""
+    old: str = ""
+
+
+@dataclass(frozen=True)
+class SplitAsk:
+    """A request that was refused for a twin, to be made again saying they are two splits."""
+
+    # Where it was sent.
+    action: str
+    # What it carried, by name.
+    fields: tuple[tuple[str, str], ...]
+
+
+@dataclass(frozen=True)
+class SplitsView:
+    """The split history of a stock, and what the last change to it came to."""
+
+    instrument_id: int
+    # The portfolio the page shows, which every form carries along. None: all.
+    portfolio_id: int | None
+    # The newest first.
+    rows: tuple[SplitRow, ...]
+    # What the change just made did, each a sentence.
+    said: tuple[str, ...] = ()
+    # Why the change just asked for was refused.
+    error: str | None = None
+    # Set when it was refused only for a twin: the same request, to be made again.
+    ask: SplitAsk | None = None
+    # Which form is open with ``typed`` in it: "add", or the ex-date of the split
+    # being corrected as the address has it. None: none.
+    open: str | None = None
+    typed: SplitTyped = SplitTyped()
+
+
+def split_rows(
+    session: Session,
+    instrument: Instrument,
+    names: Callable[[str], str],
+    *,
+    today: date,
+    locale: str,
+) -> list[SplitRow]:
+    """Every stored split of ``instrument``, the newest first, with how it stands.
+
+    ``names`` gives the name a source is shown by, from its id. ``today`` is the day at
+    the instrument's exchange: a split whose day has not come applies to nothing yet,
+    and is not said to be applied. Reads the database on the calling thread.
+    """
+    return [
+        SplitRow(
+            ex_date=split.ex_date,
+            date=format_date(split.ex_date, locale),
+            ratio=_("{new} for {old}").format(
+                new=format_number(Decimal(split.ratio_to), locale, 0),
+                old=format_number(Decimal(split.ratio_from), locale, 0),
+            ),
+            status=_split_status(split, names, today),
+            applies=split.applies,
+            new=str(split.ratio_to),
+            old=str(split.ratio_from),
+        )
+        for split in stored_splits(session, instrument.id)
+    ]
+
+
+def _split_status(split: StoredSplit, names: Callable[[str], str], today: date) -> str:
+    typed = split.source == MANUAL
+    if split.shown == "ignored":
+        if typed:
+            return _("Ignored (entered by you)")
+        return _("Ignored (from {source})").format(source=names(split.source))
+    if split.shown == "entered":
+        return _("Entered by you")
+    if split.ex_date > today:
+        # A source may name a split before its day: until then it scales nothing.
+        return _("Not applied yet: its day has not come (from {source})").format(
+            source=names(split.source)
+        )
+    if split.shown == "applied":
+        return _("Applied, from {source}").format(source=names(split.source))
+    return _("Changed by you (from {source})").format(source=names(split.source))
+
+
+def split_said(moved: int, holdings: Sequence[Holding] | None, *, locale: str) -> tuple[str, ...]:
+    """What a change to the splits did: how many alert targets it moved and, when the
+    stock is held, how many are held now.
+
+    ``moved`` is what the splits service answered, and ``holdings`` what a summary
+    worked out after the change, of every portfolio. None when nobody has traded the
+    stock. A holding that could not be counted (more sold than held, as the splits now
+    stand) leaves the count unsaid: the position names it.
+    """
+    said = []
+    if moved:
+        said.append(
+            ngettext(
+                "{count} alert target was moved.", "{count} alert targets were moved.", moved
+            ).format(count=format_number(Decimal(moved), locale, 0))
+        )
+    held = [holding for holding in holdings or () if holding.quantity > 0]
+    if held and not any("oversold" in holding.problems for holding in holdings or ()):
+        with maths():
+            count = sum((holding.quantity for holding in held), Decimal(0))
+        said.append(
+            _("You now hold {quantity}.").format(quantity=figures.quantity(count, locale=locale))
+        )
+    return tuple(said)
+
+
+# --- the dividends received ----------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class DividendTyped:
+    """The form that confirms a dividend: what is in its fields, and what is wrong with it."""
+
+    received_total: str = ""
+    received_currency: str = ""
+    tax_withheld: str = ""
+    pay_date: str = ""
+    # The message by the name of its field.
+    errors: Mapping[str, str] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class NewDividend:
+    """The form for a dividend no source reported: what is in its fields, and what is
+    wrong with it."""
+
+    portfolio_id: str = ""
+    ex_date: str = ""
+    per_share: str = ""
+    currency: str = ""
+    received_total: str = ""
+    received_currency: str = ""
+    tax_withheld: str = ""
+    pay_date: str = ""
+    # The message by the name of its field.
+    errors: Mapping[str, str] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class DividendRow:
+    """One dividend entry: what a portfolio received, or is taken to have received."""
+
+    id: int
+    portfolio: str
+    ex_date: str
+    # The day it was paid, when one was given.
+    paid: str | None
+    # As paid and as counted on the ex-date: never changed by a later split. Written
+    # as the share's market quotes a price when it is in the share's own currency
+    # ("2.345p"), and never cut.
+    per_share: str
+    shares: str
+    # "£21.93", in the currency it was received in.
+    received: str
+    # The same in the display currency, when that is another and the entry counts.
+    in_display: Money | None
+    # What ``in_display`` is marked with.
+    marks: Marks
+    # "tax withheld £3.87". None when none was.
+    tax: str | None
+    # "Estimated", "Confirmed", "Ignored".
+    status: str
+    # "Check this amount: it is unusually large for the share price." None unless
+    # it is flagged and nobody has looked.
+    check: str | None
+    # One that is ignored can only be restored; another confirmed or ignored.
+    ignored: bool
+    # What the form to confirm it holds: the entry as it stands, or what was typed.
+    form: DividendTyped
+    # Whether that form is open: it was sent, and refused.
+    open: bool
+
+
+@dataclass(frozen=True)
+class DividendsView:
+    """The dividends received from a stock, in one portfolio or in all."""
+
+    instrument_id: int
+    # None: all portfolios.
+    portfolio_id: int | None
+    # The newest first.
+    rows: tuple[DividendRow, ...]
+    # What the entries that count come to in the display currency. None when none counts.
+    total: Money | None
+    total_marks: Marks
+    # Which entries are not in ``total``, a sentence for each reason.
+    left_out: tuple[str, ...]
+    # Every portfolio, for the form that adds a dividend.
+    portfolios: tuple[tuple[int, str], ...]
+    adding: NewDividend
+    # Whether the form that adds one is open: it was sent, and refused.
+    adding_open: bool
+    # What the change just made came to, when there is something to say of it.
+    said: tuple[str, ...] = ()
+    # Why the change just asked for was refused, when no field is at fault.
+    error: str | None = None
+
+
+@dataclass(frozen=True)
+class _StoredDividends:
+    """What the database says of the dividends of a stock."""
+
+    # The oldest first.
+    entries: list[DividendEntry]
+    # Every portfolio's name by its id, in the order portfolios are shown.
+    portfolios: dict[int, str]
+
+
+def _stored_dividends(
+    session_factory: sessionmaker[Session], instrument_id: int, portfolio_id: int | None
+) -> _StoredDividends:
+    """For a worker thread: it reads the database."""
+    with session_factory() as session:
+        return _StoredDividends(
+            entries=entries(session, portfolio_id, instrument_id),
+            portfolios={row.id: row.name for row in list_portfolios(session)},
+        )
+
+
+async def dividend_rows(
+    data: DataLayer,
+    instrument: Instrument,
+    display: str,
+    portfolio_id: int | None,
+    *,
+    locale: str,
+) -> list[DividendRow]:
+    """The dividend entries of ``instrument``, of the portfolio or of all, newest first.
+
+    See ``dividends_view``, which this is the rows of.
+    """
+    view = await dividends_view(data, instrument, display, portfolio_id, locale=locale)
+    return list(view.rows)
+
+
+async def dividends_view(
+    data: DataLayer,
+    instrument: Instrument,
+    display: str,
+    portfolio_id: int | None,
+    *,
+    locale: str,
+    confirming: tuple[int, DividendTyped] | None = None,
+    adding: NewDividend | None = None,
+    said: tuple[str, ...] = (),
+    error: str | None = None,
+) -> DividendsView:
+    """The dividends received from ``instrument``, in the portfolio or in all of them.
+
+    The total, its marks and which entries are left out of it are
+    ``DividendService.received``'s. Each entry that counts and was received in another
+    currency than ``display`` has that beside it, at the rate of the day it was paid
+    or else of its ex-date, as the total has it. One that is left out has nothing
+    beside it and is named with why, and no total is shown that nothing went into.
+
+    ``confirming`` is the entry whose form was sent and refused, with what was typed,
+    and ``adding`` the same of the form for a new one. ``said`` and ``error`` are what
+    the change just asked for came to.
+
+    Raises ``PortfolioError`` for a portfolio that is not there.
+    """
+    stored = await asyncio.to_thread(
+        _stored_dividends, data.session_factory, instrument.id, portfolio_id
+    )
+    if portfolio_id is not None and portfolio_id not in stored.portfolios:
+        raise PortfolioError(_("That portfolio is no longer there."))
+    total = await data.dividends.received(display, portfolio_id, instrument.id)
+    why = dict(total.left_out)
+    counted = [
+        entry for entry in stored.entries if entry.status != "ignored" and entry.id not in why
+    ]
+    # Only what the total was made of is asked for again, each rate once.
+    book = RateBook(data.fx)
+    await book.load(
+        sorted(
+            {
+                (entry.received_currency, display, entry.pay_date or entry.ex_date)
+                for entry in counted
+                if entry.received_currency != display and not entry.received_total.is_zero()
+            }
+        )
+    )
+    counts = {entry.id for entry in counted}
+    rows = []
+    for entry in reversed(stored.entries):
+        converted: Amount | None = None
+        if entry.id in counts and entry.received_currency != display:
+            try:
+                converted = dividend_in(
+                    entry.received_total,
+                    entry.received_currency,
+                    entry.pay_date or entry.ex_date,
+                    display,
+                    book,
+                )
+            except NoRate:
+                # Had a moment ago, for the total, and not now: nothing is put beside it.
+                converted = None
+        typed = confirming[1] if confirming is not None and confirming[0] == entry.id else None
+        rows.append(
+            _dividend_row(entry, instrument, stored.portfolios, converted, typed, locale=locale)
+        )
+    several = len({entry.portfolio_id for entry in stored.entries}) > 1
+    return DividendsView(
+        instrument_id=instrument.id,
+        portfolio_id=portfolio_id,
+        rows=tuple(rows),
+        total=figures.money(total.amount, display, locale=locale) if counted else None,
+        total_marks=figures.marks(
+            estimated=bool(counted) and total.estimated,
+            provisional=bool(counted) and total.provisional,
+        ),
+        left_out=_dividends_left_out(
+            stored.entries, why, stored.portfolios, display, several, locale
+        ),
+        portfolios=tuple(stored.portfolios.items()),
+        adding=adding
+        or NewDividend(
+            portfolio_id="" if portfolio_id is None else str(portfolio_id),
+            currency=instrument.quote_currency,
+        ),
+        adding_open=adding is not None,
+        said=said,
+        error=error,
+    )
+
+
+def _dividend_row(
+    entry: DividendEntry,
+    instrument: Instrument,
+    portfolios: Mapping[int, str],
+    converted: Amount | None,
+    typed: DividendTyped | None,
+    *,
+    locale: str,
+) -> DividendRow:
+    # A price in pence is the share's own market's way of writing one: a dividend in
+    # another currency than the share's is written as that currency is.
+    own = entry.currency == instrument.quote_currency
+    each = figures.per_share(
+        entry.per_share,
+        entry.currency,
+        unit_scale=instrument.quote_unit_scale if own else 1,
+        locale=locale,
+    )[1]
+    if entry.status == "ignored":
+        status = _("Ignored")
+    elif entry.status == "estimated":
+        status = _("Estimated")
+    else:
+        status = _("Confirmed")
+    check: str | None = None
+    if is_suspect(entry):
+        if entry.unit_check == "too_small":
+            check = _("Check this amount: it is unusually small for the share price.")
+        else:
+            check = _("Check this amount: it is unusually large for the share price.")
+    return DividendRow(
+        id=entry.id,
+        portfolio=portfolios.get(entry.portfolio_id, ""),
+        ex_date=format_date(entry.ex_date, locale),
+        paid=None if entry.pay_date is None else format_date(entry.pay_date, locale),
+        per_share=each,
+        shares=figures.quantity(entry.shares_held, locale=locale),
+        received=figures.money(entry.received_total, entry.received_currency, locale=locale).text,
+        in_display=(
+            None
+            if converted is None
+            else figures.money(converted.value, converted.currency, locale=locale)
+        ),
+        marks=figures.marks(
+            estimated=converted is not None and converted.estimated,
+            provisional=converted is not None and converted.provisional,
+        ),
+        tax=(
+            None
+            if entry.tax_withheld.is_zero()
+            else _("tax withheld {amount}").format(
+                amount=figures.money(entry.tax_withheld, entry.currency, locale=locale).text
+            )
+        ),
+        status=status,
+        check=check,
+        ignored=entry.status == "ignored",
+        form=typed
+        or DividendTyped(
+            received_total=format_typed(entry.received_total, locale),
+            received_currency=entry.received_currency,
+            tax_withheld=(
+                "" if entry.tax_withheld.is_zero() else format_typed(entry.tax_withheld, locale)
+            ),
+            pay_date="" if entry.pay_date is None else entry.pay_date.isoformat(),
+        ),
+        open=typed is not None,
+    )
+
+
+def _dividends_left_out(
+    stored: Sequence[DividendEntry],
+    why: Mapping[int, LeftOut],
+    portfolios: Mapping[int, str],
+    display: str,
+    several: bool,
+    locale: str,
+) -> tuple[str, ...]:
+    """Which entries the dividends received do not cover, a sentence for each reason.
+
+    The sentences are the command line's (``cli_portfolio._dividends_left_out``),
+    without the command it names. An entry is named by its ex-date, and by its
+    portfolio too when those of ``several`` are shown.
+    """
+    by_reason: dict[LeftOut, list[str]] = {}
+    for entry in stored:
+        reason = why.get(entry.id)
+        if reason is None:
+            continue
+        day = format_date(entry.ex_date, locale)
+        if several:
+            day = _("{date} in {portfolio}").format(
+                date=day, portfolio=portfolios.get(entry.portfolio_id, "")
+            )
+        by_reason.setdefault(reason, []).append(day)
+    sentences: dict[LeftOut, str] = {
+        "suspect": _(
+            "Dividend entries left out of the dividends received, because their amount "
+            "needs checking: {which}."
+        ),
+        "no_rate": _(
+            "Dividend entries left out of the dividends received, because no source had "
+            "an exchange rate into {currency} for their day when asked: {which}."
+        ),
+        "rate_later": _(
+            "Dividend entries left out of the dividends received, because an exchange "
+            "rate into {currency} could not be asked for just now: {which}. Try again later."
+        ),
+    }
+    return tuple(
+        sentence.format(which=", ".join(by_reason[reason]), currency=display)
+        for reason, sentence in sentences.items()
+        if reason in by_reason
+    )

@@ -11,7 +11,13 @@
       {% include "_key_figures.html" %}
       {% include "_stock_alerts.html" %}
     </div>
-    {% include "_trades_table.html" %}
+    {# Under the chart: your trades, then what changed how they count, then what they paid. #}
+    <div class="ledger">
+      {% set instrument_id = stock.instrument_id %}
+      {% include "_trades_table.html" %}
+      {% if splits %}{% include "_splits.html" %}{% endif %}
+      {% if dividends %}{% include "_dividends.html" %}{% endif %}
+    </div>
   </div>
 </div>
 {# What the chart is first drawn from: the script reads it, and fetches only a later chart. #}

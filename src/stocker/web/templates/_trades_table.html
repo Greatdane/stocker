@@ -2,9 +2,11 @@
   Your trades in the stock, the newest first, each as it was traded: a split changes
   no row, and what a trade is now is said beside it. The trades of every portfolio are
   here, each row naming its own.
+
+  The address to add a trade at is of the stock the trades are of.
 #}
 {% import "_macros.html" as m %}
-<div class="ledger" id="trades">
+<section id="trades"{% if oob %} hx-swap-oob="true"{% endif %}>
   <h2>{{ _("Your trades") }}</h2>
   {% if trades %}
   <div class="wide">
@@ -41,5 +43,5 @@
   {% else %}
   {{ m.empty(_("You have no trades in this.")) }}
   {% endif %}
-  <p class="more"><a class="act" href="/trades/new?instrument={{ stock.instrument_id }}">{{ _("Add a trade") }}</a></p>
-</div>
+  <p class="more"><a class="act" href="/trades/new?instrument={{ instrument_id }}">{{ _("Add a trade") }}</a></p>
+</section>

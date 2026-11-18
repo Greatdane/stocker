@@ -1,0 +1,10 @@
+{#
+  What the switch between portfolios is answered with: your position in the one chosen,
+  which HTMX puts in the place of the old one, and with it the dividends of that
+  portfolio, sent to their own place. A stock that pays none has the position alone.
+#}
+{% include "_position.html" %}
+{% if dividends %}
+{% set oob = true %}
+{% include "_dividends.html" %}
+{% endif %}

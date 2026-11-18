@@ -1,0 +1,9 @@
+{#
+  What a change to a dividend is answered with when scripts are on: the dividends,
+  which HTMX puts in the place of the old ones, and with them your position, which
+  counts them too and is sent to its own place. Both were read after the change was
+  written.
+#}
+{% include "_dividends.html" %}
+{% set oob = true %}
+{% include "_position.html" %}

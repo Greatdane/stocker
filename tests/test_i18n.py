@@ -10,6 +10,8 @@ from stocker.config import Settings
 from stocker.domain.minor_units import MINOR_UNITS
 from stocker.i18n import (
     QUOTED_PATTERNS,
+    AmountError,
+    DayError,
     PriceError,
     _,
     currency_places,
@@ -25,12 +27,15 @@ from stocker.i18n import (
     format_percent,
     format_quoted,
     format_time,
+    format_typed,
     format_weekday,
     format_weekday_and_day,
     format_when,
     format_zone,
     make_jinja_env,
     ngettext,
+    parse_amount,
+    parse_day,
     parse_price,
 )
 
@@ -469,3 +474,77 @@ def test_a_day_without_its_year_and_a_month_with_it_are_written_as_the_locale_ha
 def test_a_day_named_by_its_weekday() -> None:
     assert format_weekday_and_day(date(2025, 11, 14), "en_GB") == "Friday 14 November"
     assert format_weekday_and_day(date(2025, 11, 14), "de_DE") == "Freitag, 14. November"
+
+
+# --- an amount and a day typed into a form ---------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("21.93", "21.93"),
+        (" 3.87 ", "3.87"),
+        ("£21.93", "21.93"),
+        ("1,234.5", "1234.5"),
+        ("0", "0"),
+    ],
+)
+def test_parse_amount_accepts(text: str, expected: str) -> None:
+    assert parse_amount(text, "en_GB") == Decimal(expected)
+
+
+def test_parse_amount_follows_locale() -> None:
+    assert parse_amount("21,93", "de_DE") == Decimal("21.93")
+    assert parse_amount("1.234,5 €", "de_DE") == Decimal("1234.5")
+
+
+@pytest.mark.parametrize("text", ["", "abc", "-5", "1e3", "NaN", "Infinity", "7 6", "21,93", "€"])
+def test_parse_amount_refuses(text: str) -> None:
+    with pytest.raises(AmountError) as caught:
+        parse_amount(text, "en_GB")
+    assert caught.value.message == "Enter an amount, like 21.93."
+    assert str(caught.value) == caught.value.message
+
+
+def test_parse_amount_takes_zero_unless_told_not_to() -> None:
+    assert parse_amount("0.00", "en_GB") == Decimal("0.00")
+    with pytest.raises(AmountError) as caught:
+        parse_amount("0.00", "en_GB", allow_zero=False)
+    assert caught.value.message == "Enter an amount above zero, like 21.93."
+    assert parse_amount("0.01", "en_GB", allow_zero=False) == Decimal("0.01")
+
+
+def test_parse_amount_refuses_a_number_too_long_to_be_stored() -> None:
+    assert parse_amount("9" * 12 + "." + "9" * 18, "en_GB") == Decimal("9" * 12 + "." + "9" * 18)
+    for text in ("9" * 13, "0." + "0" * 18 + "1"):
+        with pytest.raises(AmountError):
+            parse_amount(text, "en_GB")
+
+
+def test_parse_amount_is_never_a_float() -> None:
+    assert isinstance(parse_amount("0.1", "en_GB"), Decimal)
+    assert parse_amount("0.1", "en_GB") + parse_amount("0.2", "en_GB") == Decimal("0.3")
+
+
+def test_parse_day_reads_what_a_date_field_sends() -> None:
+    assert parse_day("2026-06-10") == date(2026, 6, 10)
+    assert parse_day(" 2026-06-10 ") == date(2026, 6, 10)
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["", "10/06/2026", "2026-13-01", "2026-02-30", "20260610", "2026-W01-1", "2026-6-1", "x"],
+)
+def test_parse_day_refuses_what_is_no_day(text: str) -> None:
+    with pytest.raises(DayError) as caught:
+        parse_day(text)
+    assert caught.value.message == "Enter a date as year-month-day, like 2026-06-10."
+
+
+def test_a_number_for_a_field_is_written_as_the_locale_types_it() -> None:
+    assert format_typed(Decimal("1234.50"), "en_GB") == "1234.5"
+    assert format_typed(Decimal("21.930"), "de_DE") == "21,93"
+    assert format_typed(Decimal("0"), "en_GB") == "0"
+    assert format_typed(Decimal("0.000000000000000001"), "en_GB") == "0.000000000000000001"
+    # What is written is read back as it was.
+    assert parse_amount(format_typed(Decimal("1234.5"), "de_DE"), "de_DE") == Decimal("1234.5")

@@ -1,0 +1,108 @@
+{#
+  The split history of the stock: every stored split, the newest first, with how it
+  stands. One that applies can be corrected or ignored, an ignored one restored, and
+  one no source reported added.
+
+  Every change is a form that is sent and answered: nothing here changes before the
+  server has said what it did. With scripts on, HTMX puts the answer in the place of
+  this part; without, the page is loaded again.
+#}
+{% import "_macros.html" as m %}
+{% set base = "/stocks/%d/splits"|format(splits.instrument_id) %}
+{% set shown = "" if splits.portfolio_id is none else splits.portfolio_id %}
+<section id="splits" class="splits"{% if oob %} hx-swap-oob="true"{% endif %}>
+  <h2>{{ _("Split history") }}</h2>
+  {% for sentence in splits.said %}
+  <p class="said" role="status">{{ sentence }}</p>
+  {% endfor %}
+  {% if splits.error %}
+  <p class="error" role="alert">{{ splits.error }}</p>
+  {% endif %}
+  {% if splits.ask %}
+  <form method="post" action="{{ splits.ask.action }}" hx-post="{{ splits.ask.action }}" hx-target="#splits" hx-swap="outerHTML">
+    {% for name, value in splits.ask.fields %}
+    <input type="hidden" name="{{ name }}" value="{{ value }}">
+    {% endfor %}
+    <input type="hidden" name="two_splits" value="1">
+    <input type="hidden" name="portfolio" value="{{ shown }}">
+    <button class="btn">{{ _("They are two splits, apply both") }}</button>
+  </form>
+  {% endif %}
+  {% if splits.rows %}
+  <div class="wide">
+    <table>
+      <thead>
+        <tr>
+          <th scope="col">{{ _("Date") }}</th>
+          <th scope="col">{{ _("New shares for old") }}</th>
+          <th scope="col">{{ _("How it stands") }}</th>
+          <th scope="col"><span class="sr-only">{{ _("Change it") }}</span></th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for split in splits.rows %}
+        {% set one = "%s/%s"|format(base, split.ex_date) %}
+        {% set correcting = splits.open == split.ex_date|string %}
+        <tr>
+          <td>{{ split.date }}</td>
+          <td>{{ split.ratio }}</td>
+          <td>{{ split.status }}</td>
+          <td>
+            {% if split.applies %}
+            <details{% if correcting %} open{% endif %}>
+              <summary class="act">{{ _("Correct") }}</summary>
+              <form class="form" method="post" action="{{ one }}/correct" hx-post="{{ one }}/correct" hx-target="#splits" hx-swap="outerHTML" novalidate>
+                <input type="hidden" name="portfolio" value="{{ shown }}">
+                <div class="field">
+                  <label for="split-{{ split.ex_date }}-new">{{ _("New shares") }}</label>
+                  <input class="input" id="split-{{ split.ex_date }}-new" name="new" type="text" inputmode="numeric" value="{{ splits.typed.new if correcting else split.new }}" autocomplete="off">
+                </div>
+                <div class="field">
+                  <label for="split-{{ split.ex_date }}-old">{{ _("For this many old ones") }}</label>
+                  <input class="input" id="split-{{ split.ex_date }}-old" name="old" type="text" inputmode="numeric" value="{{ splits.typed.old if correcting else split.old }}" autocomplete="off">
+                </div>
+                <button class="btn">{{ _("Save the ratio") }}</button>
+              </form>
+            </details>
+            <form method="post" action="{{ one }}/ignore" hx-post="{{ one }}/ignore" hx-target="#splits" hx-swap="outerHTML">
+              <input type="hidden" name="portfolio" value="{{ shown }}">
+              <button class="act">{{ _("Ignore") }}</button>
+            </form>
+            {% else %}
+            <form method="post" action="{{ one }}/restore" hx-post="{{ one }}/restore" hx-target="#splits" hx-swap="outerHTML">
+              <input type="hidden" name="portfolio" value="{{ shown }}">
+              <button class="act">{{ _("Restore") }}</button>
+            </form>
+            {% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  {{ m.empty(_("No split of this is stored.")) }}
+  {% endif %}
+  <div class="more">
+    <details{% if splits.open == "add" %} open{% endif %}>
+      <summary class="act add">{{ _("Add a split") }}</summary>
+      <form class="form" method="post" action="{{ base }}" hx-post="{{ base }}" hx-target="#splits" hx-swap="outerHTML" novalidate>
+        <input type="hidden" name="portfolio" value="{{ shown }}">
+        {% set typed = splits.typed if splits.open == "add" else none %}
+        <div class="field">
+          <label for="split-add-date">{{ _("The first day the shares traded as split") }}</label>
+          <input class="input" id="split-add-date" name="ex_date" type="date" value="{{ typed.ex_date if typed else '' }}">
+        </div>
+        <div class="field">
+          <label for="split-add-new">{{ _("New shares") }}</label>
+          <input class="input" id="split-add-new" name="new" type="text" inputmode="numeric" value="{{ typed.new if typed else '' }}" autocomplete="off">
+        </div>
+        <div class="field">
+          <label for="split-add-old">{{ _("For this many old ones") }}</label>
+          <input class="input" id="split-add-old" name="old" type="text" inputmode="numeric" value="{{ typed.old if typed else '' }}" autocomplete="off">
+        </div>
+        <button class="btn">{{ _("Add the split") }}</button>
+      </form>
+    </details>
+  </div>
+</section>
