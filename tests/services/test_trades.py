@@ -391,9 +391,9 @@ def test_a_split_that_is_ignored_does_not_count_and_a_manual_one_does(
     money_data.trade(session, p, share, "buy", date(2024, 1, 10), 10, 20)
     money_data.stored_split(session, share, date(2024, 6, 3), 1, 2, status="ignored")
     money_data.stored_split(session, share, date(2024, 8, 5), 1, 3, status="manual")
-    assert [(s.ex_date, s.ratio_from, s.ratio_to) for s in applying_splits(session, share.id)] == [
-        (date(2024, 8, 5), 1, 3)
-    ]
+    assert [
+        (s.ex_date, s.ratio_from, s.ratio_to) for s in applying_splits(session, share.id, TODAY)
+    ] == [(date(2024, 8, 5), 1, 3)]
     refused(session, new_trade(p, share, "sell", date(2024, 7, 1), 11, 25), "quantity")
     money_data.trade(session, p, share, "sell", date(2024, 9, 2), 30, 25)
 

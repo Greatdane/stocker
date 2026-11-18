@@ -269,7 +269,9 @@ def build_data_layer(
         split_guard=SplitGuard(splits, exchanges, settings, clock),
         fx=fx,
         dividends=dividends,
-        holdings=HoldingsService(session_factory, quotes, fx, dividends, clock),
+        holdings=HoldingsService(
+            session_factory, quotes, fx, dividends, clock, exchanges=exchanges
+        ),
         calendars=CalendarService(exchanges, settings.data_dir, clock),
         fake=fake,
         _settings=settings,

@@ -218,13 +218,15 @@ of the same ratio that you typed, the source's is stored as ignored, so that
 yours goes on applying and nothing is scaled twice. And when a source reports
 a split within 7 days of one of the same ratio that a source reported before,
 it is the same split with its date moved, by that source or by the next one
-asked: nothing more is stored, and the stored one stays as it is, also when
-you ignored or corrected it.
+asked, or listed twice in one answer: nothing more is stored, and the stored
+one stays as it is, also when you ignored it. Once you have corrected a
+source's split, or restored it, its ratio is yours, so whatever the source
+reports within 7 days of it, at any ratio, is taken for that same split.
 
-A split is stored from the day it takes effect at the stock's exchange, and not
-before, even when a source lists it earlier: a stored split scales holdings and
-alert targets at once, and an alert must not be measured against tomorrow's
-price today.
+A split is stored from the day it takes effect at the stock's exchange, and
+counts from that day: not before, even when a source lists it earlier. A split
+that has not begun scales no holding and no alert target, so an alert is never
+measured against tomorrow's shares at today's price.
 
 `stocker split restore` and `stocker split correct` keep to the same rule. Each
 refuses to make a split apply within 7 days of another of the same ratio that

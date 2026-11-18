@@ -31,7 +31,6 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from typing import Literal
-from zoneinfo import ZoneInfo
 
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session, sessionmaker
@@ -54,7 +53,11 @@ from stocker.domain.minor_units import major_currency_or_none
 from stocker.domain.types import Bar, Dividend, Split
 from stocker.i18n import _
 from stocker.providers.router import InstrumentRef
-from stocker.services.corporate_actions import CorporateActionsService, applying_splits
+from stocker.services.corporate_actions import (
+    CorporateActionsService,
+    applying_splits,
+    exchange_day,
+)
 from stocker.services.fx import FutureDay, FxService
 from stocker.services.history import HistoryService, NotStorable
 from stocker.services.ratebook import RateBook
@@ -375,13 +378,12 @@ class DividendService:
 
     # --- the tables (on a worker thread) ----------------------------------------------------
 
+    def _today(self, instrument: Instrument) -> date:
+        return exchange_day(self._clock.now(), instrument.mic, self._exchanges)
+
     def _begun(self, instrument: Instrument) -> list[Dividend]:
         """The stored dividends that apply and whose ex-date has begun at the exchange."""
-        exchange = None
-        if self._exchanges is not None and instrument.mic is not None:
-            exchange = self._exchanges.get(instrument.mic)
-        zone = UTC if exchange is None else ZoneInfo(exchange.timezone)
-        today = self._clock.now().astimezone(zone).date()
+        today = self._today(instrument)
         return [
             dividend
             for dividend in self._actions.dividends(instrument.id)
@@ -394,7 +396,7 @@ class DividendService:
             if instrument is None:
                 return _ToCheck((), "", (), ())
             dividends = self._begun(instrument)
-            splits = applying_splits(session, instrument_id)
+            splits = applying_splits(session, instrument_id, self._today(instrument))
             existing = _existing(session, instrument_id, portfolio_id)
             estimated: set[date] = set()
             for scope_id, trades in _scope(session, instrument_id, portfolio_id).items():
@@ -433,7 +435,7 @@ class DividendService:
             if instrument is None:
                 return RefreshResult(0, 0, 0, 0)
             dividends = {dividend.ex_date: dividend for dividend in self._begun(instrument)}
-            splits = applying_splits(session, instrument_id)
+            splits = applying_splits(session, instrument_id, self._today(instrument))
             existing = _existing(session, instrument_id, portfolio_id)
             for scope_id, trades in _scope(session, instrument_id, portfolio_id).items():
                 for dividend in dividends.values():

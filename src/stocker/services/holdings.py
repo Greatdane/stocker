@@ -38,6 +38,7 @@ from stocker.db.models import Instrument
 from stocker.domain import gains
 from stocker.domain.dividend_maths import GainParts, with_dividends
 from stocker.domain.exact import divide, maths
+from stocker.domain.exchanges import ExchangeTable
 from stocker.domain.gains import Amount, Gain, NoRate, Rate, Realised
 from stocker.domain.lots import CostMethod, Oversold, Position, Trade, build_position
 from stocker.domain.minor_units import major_currency_or_none
@@ -45,7 +46,7 @@ from stocker.domain.types import Quote, Split
 from stocker.i18n import _
 from stocker.providers.router import InstrumentRef
 from stocker.services import user_settings
-from stocker.services.corporate_actions import applying_splits
+from stocker.services.corporate_actions import applying_splits, exchange_day
 from stocker.services.dividends import DividendService, DividendTotal
 from stocker.services.fx import FxService
 from stocker.services.instruments import instrument_refs
@@ -195,12 +196,16 @@ class HoldingsService:
         fx: FxService,
         dividends: DividendService,
         clock: Clock,
+        exchanges: ExchangeTable | None = None,
     ) -> None:
         self._session_factory = session_factory
         self._quotes = quotes
         self._fx = fx
         self._dividends = dividends
         self._clock = clock
+        # Tells which day it is where an instrument trades: a split counts from its
+        # ex-date there. Without it the day is that of UTC.
+        self._exchanges = exchanges
 
     async def summary(
         self,
@@ -333,7 +338,10 @@ class HoldingsService:
                         # The table keeps an instrument there as long as a trade is in it.
                         assert instrument is not None
                         instruments[instrument_id] = instrument
-                        splits[instrument_id] = tuple(applying_splits(session, instrument_id))
+                        today = exchange_day(self._clock.now(), instrument.mic, self._exchanges)
+                        splits[instrument_id] = tuple(
+                            applying_splits(session, instrument_id, today)
+                        )
 
                 def place(instrument_id: int) -> tuple[str, str, int]:
                     ticker = instruments[instrument_id].ticker

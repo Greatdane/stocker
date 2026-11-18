@@ -466,7 +466,10 @@ def _refuse_if_uncovered(
     is the one being added or changed, None when one is being deleted: it decides
     whether the sentence is about that trade or about another that it would leave short.
     """
-    splits = applying_splits(session, instrument_id)
+    # Every stored split, also one that has not begun (``date.max``): each trade is
+    # dated before such a one, so it multiplies what was bought and what was sold
+    # alike, and whether a sell is covered, and by how much, is the same without it.
+    splits = applying_splits(session, instrument_id, date.max)
     try:
         # Whether a sell is covered does not depend on the way cost is worked out.
         build_position(trades, splits, portfolio.cost_method)

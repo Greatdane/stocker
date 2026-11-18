@@ -85,6 +85,8 @@ OLD_SPLITS = [
     Split(ex_date=date(2014, 6, 9), ratio_from=1, ratio_to=7, source=MAIN),
     Split(ex_date=date(2020, 8, 31), ratio_from=1, ratio_to=4, source=MAIN),
 ]
+# The clock's day.
+TODAY = NOON.date()
 # Before SPLIT.
 TYPED = datetime(2022, 8, 1, 12, 0, tzinfo=UTC)
 # Ten days before the clock's noon of 12 March 2026.
@@ -278,7 +280,7 @@ def test_a_three_for_one_split_turns_900_into_300_and_keeps_the_original(
     session: Session, instrument: Instrument
 ) -> None:
     alert = add_alert(session, instrument.id, "900")
-    assert rescale_alerts(session, instrument.id, [SPLIT], UTC) == 1
+    assert rescale_alerts(session, instrument.id, [SPLIT], UTC, TODAY) == 1
     assert (alert.threshold, alert.original_threshold, alert.split_adjusted_through) == (
         D("300"),
         D("900"),
@@ -290,13 +292,13 @@ def test_rescaling_twice_changes_nothing_the_second_time(
     session: Session, instrument: Instrument
 ) -> None:
     alert = add_alert(session, instrument.id, "900")
-    rescale_alerts(session, instrument.id, [SPLIT], UTC)
-    assert rescale_alerts(session, instrument.id, [SPLIT], UTC) == 0
+    rescale_alerts(session, instrument.id, [SPLIT], UTC, TODAY)
+    assert rescale_alerts(session, instrument.id, [SPLIT], UTC, TODAY) == 0
     assert alert.threshold == D("300")
     # Nor after it was written and read back.
     session.flush()
     session.expire_all()
-    assert rescale_alerts(session, instrument.id, [SPLIT], UTC) == 0
+    assert rescale_alerts(session, instrument.id, [SPLIT], UTC, TODAY) == 0
     assert (alert.threshold, alert.original_threshold) == (D("300"), D("900"))
 
 
@@ -304,7 +306,7 @@ def test_the_first_sync_of_an_old_stock_rescales_nothing_typed_since(
     session: Session, instrument: Instrument
 ) -> None:
     alert = add_alert(session, instrument.id, "300", datetime(2026, 11, 10, 9, 0, tzinfo=UTC))
-    assert rescale_alerts(session, instrument.id, OLD_SPLITS, UTC) == 0
+    assert rescale_alerts(session, instrument.id, OLD_SPLITS, UTC, TODAY) == 0
     assert (alert.threshold, alert.split_adjusted_through) == (D("300"), None)
 
 
@@ -313,7 +315,7 @@ def test_only_the_splits_after_the_alert_was_typed_count(
 ) -> None:
     alert = add_alert(session, instrument.id, "300", datetime(2026, 11, 10, 9, 0, tzinfo=UTC))
     recent = Split(ex_date=date(2026, 11, 16), ratio_from=1, ratio_to=2, source=MAIN)
-    assert rescale_alerts(session, instrument.id, [*OLD_SPLITS, recent], UTC) == 1
+    assert rescale_alerts(session, instrument.id, [*OLD_SPLITS, recent], UTC, recent.ex_date) == 1
     assert (alert.threshold, alert.original_threshold, alert.split_adjusted_through) == (
         D("150"),
         D("300"),
@@ -326,7 +328,7 @@ def test_an_alert_typed_on_the_ex_date_is_not_scaled(
 ) -> None:
     # Typed against the new prices.
     alert = add_alert(session, instrument.id, "900", datetime(2022, 8, 25, 0, 0, tzinfo=UTC))
-    assert rescale_alerts(session, instrument.id, [SPLIT], UTC) == 0
+    assert rescale_alerts(session, instrument.id, [SPLIT], UTC, TODAY) == 0
     assert (alert.threshold, alert.split_adjusted_through) == (D("900"), None)
 
 
@@ -337,19 +339,19 @@ def test_the_alerts_day_is_the_day_at_its_exchange(
     # Half past midnight UTC on the 16th is still the 15th in New York.
     typed = datetime(2026, 11, 16, 0, 30, tzinfo=UTC)
     there = add_alert(session, instrument.id, "300", typed)
-    assert rescale_alerts(session, instrument.id, [split], NEW_YORK) == 1
+    assert rescale_alerts(session, instrument.id, [split], NEW_YORK, split.ex_date) == 1
     assert there.threshold == D("150")
 
     other = money_data.instrument(session, ticker="ZZZP")
     here = add_alert(session, other.id, "300", typed)
-    assert rescale_alerts(session, other.id, [split], UTC) == 0
+    assert rescale_alerts(session, other.id, [split], UTC, split.ex_date) == 0
     assert here.threshold == D("300")
 
 
 def test_a_consolidation_multiplies(session: Session, instrument: Instrument) -> None:
     alert = add_alert(session, instrument.id, "0.50")
     one_for_ten = Split(ex_date=date(2022, 8, 25), ratio_from=10, ratio_to=1, source=MAIN)
-    assert rescale_alerts(session, instrument.id, [one_for_ten], UTC) == 1
+    assert rescale_alerts(session, instrument.id, [one_for_ten], UTC, TODAY) == 1
     assert (alert.threshold, alert.original_threshold) == (D("5"), D("0.50"))
 
 
@@ -357,7 +359,7 @@ def test_a_target_that_does_not_divide_evenly_is_kept_to_six_places(
     session: Session, instrument: Instrument
 ) -> None:
     alert = add_alert(session, instrument.id, "100")
-    assert rescale_alerts(session, instrument.id, [SPLIT], UTC) == 1
+    assert rescale_alerts(session, instrument.id, [SPLIT], UTC, TODAY) == 1
     assert alert.threshold == D("33.333333")
     assert D("0.000001") == ALERT_PLACES
 
@@ -366,7 +368,7 @@ def test_a_target_is_stored_without_zeros_it_was_not_typed_with(
     session: Session, instrument: Instrument
 ) -> None:
     alert = add_alert(session, instrument.id, "900")
-    rescale_alerts(session, instrument.id, [SPLIT], UTC)
+    rescale_alerts(session, instrument.id, [SPLIT], UTC, TODAY)
     assert str(alert.threshold) == "300"
 
 
@@ -375,7 +377,7 @@ def test_paused_and_fired_alerts_are_rescaled_too(session: Session, instrument: 
         add_alert(session, instrument.id, "900", status=status)
         for status in ("active", "paused", "fired")
     ]
-    assert rescale_alerts(session, instrument.id, [SPLIT], UTC) == 3
+    assert rescale_alerts(session, instrument.id, [SPLIT], UTC, TODAY) == 3
     assert [alert.threshold for alert in alerts] == [D("300")] * 3
     assert [alert.status for alert in alerts] == ["active", "paused", "fired"]
 
@@ -385,20 +387,20 @@ def test_a_later_split_scales_from_where_the_last_one_left_off(
 ) -> None:
     alert = add_alert(session, instrument.id, "900")
     later = Split(ex_date=date(2024, 6, 10), ratio_from=1, ratio_to=2, source=MAIN)
-    assert rescale_alerts(session, instrument.id, [SPLIT], UTC) == 1
-    assert rescale_alerts(session, instrument.id, [SPLIT, later], UTC) == 1
+    assert rescale_alerts(session, instrument.id, [SPLIT], UTC, TODAY) == 1
+    assert rescale_alerts(session, instrument.id, [SPLIT, later], UTC, TODAY) == 1
     assert (alert.threshold, alert.original_threshold, alert.split_adjusted_through) == (
         D("150"),
         D("900"),
         date(2024, 6, 10),
     )
-    assert rescale_alerts(session, instrument.id, [SPLIT, later], UTC) == 0
+    assert rescale_alerts(session, instrument.id, [SPLIT, later], UTC, TODAY) == 0
 
 
 def test_two_splits_at_once_scale_by_both(session: Session, instrument: Instrument) -> None:
     alert = add_alert(session, instrument.id, "900")
     later = Split(ex_date=date(2024, 6, 10), ratio_from=1, ratio_to=2, source=MAIN)
-    assert rescale_alerts(session, instrument.id, [later, SPLIT], UTC) == 1
+    assert rescale_alerts(session, instrument.id, [later, SPLIT], UTC, TODAY) == 1
     assert (alert.threshold, alert.split_adjusted_through) == (D("150"), date(2024, 6, 10))
 
 
@@ -407,7 +409,7 @@ def test_another_instruments_alerts_are_left_alone(
 ) -> None:
     other = money_data.instrument(session, ticker="ZZZP")
     alert = add_alert(session, other.id, "900")
-    assert rescale_alerts(session, instrument.id, [SPLIT], UTC) == 0
+    assert rescale_alerts(session, instrument.id, [SPLIT], UTC, TODAY) == 0
     assert alert.threshold == D("900")
 
 
@@ -417,7 +419,7 @@ def test_a_target_is_always_worked_out_from_the_one_typed(
     # No command leaves an alert so, but whatever the target is, it is not what is scaled.
     alert = add_alert(session, instrument.id, "900")
     alert.threshold = D("123")
-    assert rescale_alerts(session, instrument.id, [SPLIT], UTC) == 1
+    assert rescale_alerts(session, instrument.id, [SPLIT], UTC, TODAY) == 1
     assert (alert.threshold, alert.original_threshold) == (D("300"), D("900"))
 
 
@@ -426,16 +428,16 @@ def test_a_split_that_no_longer_applies_no_longer_counts(
 ) -> None:
     alert = add_alert(session, instrument.id, "900")
     later = Split(ex_date=date(2024, 6, 10), ratio_from=1, ratio_to=2, source=MAIN)
-    rescale_alerts(session, instrument.id, [SPLIT, later], UTC)
-    assert rescale_alerts(session, instrument.id, [SPLIT], UTC) == 1
+    rescale_alerts(session, instrument.id, [SPLIT, later], UTC, TODAY)
+    assert rescale_alerts(session, instrument.id, [SPLIT], UTC, TODAY) == 1
     assert (alert.threshold, alert.split_adjusted_through) == (D("300"), SPLIT.ex_date)
-    assert rescale_alerts(session, instrument.id, [], UTC) == 1
+    assert rescale_alerts(session, instrument.id, [], UTC, TODAY) == 1
     assert (alert.threshold, alert.original_threshold, alert.split_adjusted_through) == (
         D("900"),
         D("900"),
         None,
     )
-    assert rescale_alerts(session, instrument.id, [], UTC) == 0
+    assert rescale_alerts(session, instrument.id, [], UTC, TODAY) == 0
 
 
 def test_a_split_behind_the_one_already_worked_in_is_not_missed(
@@ -443,8 +445,8 @@ def test_a_split_behind_the_one_already_worked_in_is_not_missed(
 ) -> None:
     alert = add_alert(session, instrument.id, "900", datetime(2020, 3, 2, 12, 0, tzinfo=UTC))
     later = Split(ex_date=date(2024, 6, 10), ratio_from=1, ratio_to=2, source=MAIN)
-    assert rescale_alerts(session, instrument.id, [later], UTC) == 1
-    assert rescale_alerts(session, instrument.id, [SPLIT, later], UTC) == 1
+    assert rescale_alerts(session, instrument.id, [later], UTC, TODAY) == 1
+    assert rescale_alerts(session, instrument.id, [SPLIT, later], UTC, TODAY) == 1
     assert (alert.threshold, alert.split_adjusted_through) == (D("150"), date(2024, 6, 10))
 
 
@@ -452,13 +454,24 @@ def test_a_target_is_never_rounded_to_nothing(session: Session, instrument: Inst
     # 0.001 after 10,000 for 1 is 0.0000001: a target of zero would be met by any price.
     alert = add_alert(session, instrument.id, "0.001")
     huge = Split(ex_date=date(2022, 8, 25), ratio_from=1, ratio_to=10_000, source=MAIN)
-    assert rescale_alerts(session, instrument.id, [huge], UTC) == 1
+    assert rescale_alerts(session, instrument.id, [huge], UTC, TODAY) == 1
     assert (alert.threshold, alert.original_threshold) == (D("0.000001"), D("0.001"))
-    assert rescale_alerts(session, instrument.id, [huge], UTC) == 0
+    assert rescale_alerts(session, instrument.id, [huge], UTC, TODAY) == 0
     # Half a millionth rounds to nothing as well, and is kept above it too.
     other = add_alert(session, instrument.id, "0.005")
-    rescale_alerts(session, instrument.id, [huge], UTC)
+    rescale_alerts(session, instrument.id, [huge], UTC, TODAY)
     assert other.threshold == D("0.000001")
+
+
+def test_a_split_that_has_not_begun_moves_no_target(
+    session: Session, instrument: Instrument
+) -> None:
+    alert = add_alert(session, instrument.id, "900", LAST_MONTH)
+    tomorrow = Split(ex_date=TODAY + timedelta(days=1), ratio_from=1, ratio_to=3, source=MAIN)
+    assert rescale_alerts(session, instrument.id, [tomorrow], UTC, TODAY) == 0
+    assert (alert.threshold, alert.split_adjusted_through) == (D("900"), None)
+    assert rescale_alerts(session, instrument.id, [tomorrow], UTC, tomorrow.ex_date) == 1
+    assert (alert.threshold, alert.split_adjusted_through) == (D("300"), tomorrow.ex_date)
 
 
 # --- a sync --------------------------------------------------------------------------------
@@ -2002,6 +2015,72 @@ async def test_a_split_that_has_not_happened_yet_changes_nothing_until_its_day(
         "and 1 alert target was moved."
     ]
     assert (await splits.sync(ref)).notices == 0 and len(phone.sent) == 1
+
+
+async def test_a_future_split_an_older_version_stored_scales_nothing_before_its_day(
+    splits: SplitsService,
+    holdings: HoldingsService,
+    session_factory: sessionmaker[Session],
+    ref: InstrumentRef,
+    clock: ManualClock,
+) -> None:
+    buy(session_factory, ref, 100)
+    alert_id = stored_alert(session_factory, ref.instrument_id, "900", LAST_MONTH)
+    tomorrow = Split(ex_date=date(2026, 3, 13), ratio_from=1, ratio_to=3, source=MAIN)
+    store_split(session_factory, ref.instrument_id, tomorrow)
+
+    assert (await splits.sync(ref)).alerts_rescaled == 0
+    assert target(session_factory, alert_id) == (D("900"), D("900"), None)
+    assert await held(holdings) == D("100")
+
+    clock.advance(days=1)
+    assert await held(holdings) == D("300")
+    assert (await splits.sync(ref)).alerts_rescaled == 1
+    assert target(session_factory, alert_id) == (D("300"), D("900"), tomorrow.ex_date)
+
+
+async def test_a_split_listed_twice_in_one_answer_scales_the_shares_once(
+    splits: SplitsService,
+    holdings: HoldingsService,
+    fake: Breakable,
+    session_factory: sessionmaker[Session],
+    ref: InstrumentRef,
+    phone: FakeNotifier,
+) -> None:
+    buy(session_factory, ref, 100)
+    two_days_before = Split(ex_date=date(2026, 3, 9), ratio_from=1, ratio_to=3, source=MAIN)
+    fake.set_splits(SYMBOL, [two_days_before, NEW_SPLIT])
+
+    synced = await splits.sync(ref)
+
+    assert synced.result.new_splits == (two_days_before,)
+    # Three times as many, not nine.
+    assert await held(holdings) == D("300")
+    assert synced.notices == 1 and len(phone.sent) == 1
+
+
+async def test_a_corrected_split_reported_again_a_day_later_is_not_applied_twice(
+    splits: SplitsService,
+    holdings: HoldingsService,
+    fake: Breakable,
+    session_factory: sessionmaker[Session],
+    ref: InstrumentRef,
+    phone: FakeNotifier,
+) -> None:
+    buy(session_factory, ref, 100)
+    fake.set_splits(SYMBOL, [NEW_SPLIT])
+    await splits.sync(ref)
+    await splits.correct(ref.instrument_id, EX_DATE, 1, 2)
+    assert await held(holdings) == D("200")
+
+    # The source keeps its 3 for 1, and moves it to today.
+    fake.set_splits(SYMBOL, [Split(ex_date=TODAY, ratio_from=1, ratio_to=3, source=MAIN)])
+    synced = await splits.sync(ref)
+
+    assert synced.result.new_splits == () and synced.notices == 0
+    assert await held(holdings) == D("200")
+    assert shown(session_factory, ref.instrument_id) == ["changed"]
+    assert len(phone.sent) == 1
 
 
 async def test_a_split_is_announced_before_its_history_is_fetched_again(

@@ -91,7 +91,7 @@ from stocker.i18n import (
 from stocker.providers.router import InstrumentRef
 from stocker.scheduler.jobs import run_daily_once
 from stocker.services import user_settings
-from stocker.services.corporate_actions import applying_splits
+from stocker.services.corporate_actions import applying_splits, exchange_day_of
 from stocker.services.dividends import (
     DividendError,
     LeftOut,
@@ -445,8 +445,14 @@ def _add_trade(
     )
     with _writing(data) as session:
         row = add_trade(session, new, now=data.clock.now(), locale=data.settings.locale)
-        line = _trade_line(data, session, row, applying_splits(session, instrument_id))
+        line = _trade_line(data, session, row, _splits_now(data, session, instrument_id))
     return [_("Added: {trade}").format(trade=line)]
+
+
+def _splits_now(data: DataLayer, session: Session, instrument_id: int) -> list[Split]:
+    """The splits that apply today, by the day at the instrument's exchange."""
+    today = exchange_day_of(session, instrument_id, data.clock.now(), data.exchanges)
+    return applying_splits(session, instrument_id, today)
 
 
 def _list_trades(data: DataLayer, args: argparse.Namespace) -> list[str]:
@@ -468,7 +474,7 @@ def _list_trades(data: DataLayer, args: argparse.Namespace) -> list[str]:
         lines = []
         for row in rows:
             if row.instrument_id not in splits:
-                splits[row.instrument_id] = applying_splits(session, row.instrument_id)
+                splits[row.instrument_id] = _splits_now(data, session, row.instrument_id)
             lines.append(_trade_line(data, session, row, splits[row.instrument_id]))
     return lines or nothing
 

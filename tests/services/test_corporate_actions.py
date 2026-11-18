@@ -51,6 +51,7 @@ from stocker.services.corporate_actions import (
     SAME_SPLIT_DAYS,
     CorporateActionsService,
     SyncResult,
+    applying_splits,
 )
 from stocker.services.history import HistoryService
 
@@ -718,6 +719,86 @@ async def test_two_splits_of_one_ratio_more_than_a_week_apart_are_both_stored(
     fake.set_splits(SYMBOL, [SPLIT, other, later])
     assert (await actions.sync(ref)).new_splits == (other, later)
     assert len(split_dates(session_factory)) == 3
+
+
+async def test_one_answer_that_lists_a_split_under_two_dates_stores_it_once(
+    actions: CorporateActionsService,
+    fake: Breakable,
+    ref: InstrumentRef,
+    session_factory: sessionmaker[Session],
+) -> None:
+    two_days_later = Split(
+        ex_date=SPLIT.ex_date + timedelta(days=2), ratio_from=1, ratio_to=3, source=MAIN
+    )
+    fake.set_splits(SYMBOL, [two_days_later, SPLIT])
+    fake.set_dividends(SYMBOL, [])
+    # The earlier of the two is the one kept.
+    assert (await actions.sync(ref)).new_splits == (SPLIT,)
+    assert split_dates(session_factory) == [(SPLIT.ex_date, MAIN, "applied")]
+    assert (await actions.sync(ref)).new_splits == ()
+
+
+async def test_a_split_the_user_corrected_is_still_the_one_its_source_means(
+    actions: CorporateActionsService,
+    fake: Breakable,
+    ref: InstrumentRef,
+    session_factory: sessionmaker[Session],
+) -> None:
+    fake.set_splits(SYMBOL, [SPLIT])
+    fake.set_dividends(SYMBOL, [])
+    await actions.sync(ref)
+    with session_factory.begin() as session:
+        # As `stocker split correct` leaves it: the user's ratio, the source's name.
+        row = session.scalars(select(CorporateAction)).one()
+        row.ratio_to, row.status = 2, "manual"
+
+    # The source still says 3 for 1, and now a day later: no ratio of its own to match.
+    fake.set_splits(SYMBOL, [A_DAY_LATER])
+    assert (await actions.sync(ref)).new_splits == ()
+    assert actions.splits(ref.instrument_id) == [
+        Split(ex_date=SPLIT.ex_date, ratio_from=1, ratio_to=2, source=MAIN)
+    ]
+    assert len(split_dates(session_factory)) == 1
+
+
+# --- a split that has not begun does not apply ---------------------------------------------
+
+
+def test_a_stored_split_applies_from_its_ex_date_on(
+    session_factory: sessionmaker[Session], ref: InstrumentRef
+) -> None:
+    """A row an older version stored before its day: it counts for nothing until then."""
+    add_split(session_factory, ref.instrument_id, "applied")
+    add_split(session_factory, ref.instrument_id, "applied", ex_date=TOMORROW.ex_date)
+    with session_factory() as session:
+        today = NOON.date()
+        assert applying_splits(session, ref.instrument_id, today) == [SPLIT]
+        assert applying_splits(session, ref.instrument_id, TOMORROW.ex_date) == [SPLIT, TOMORROW]
+        assert applying_splits(session, ref.instrument_id, SPLIT.ex_date) == [SPLIT]
+        assert applying_splits(session, ref.instrument_id, date(2022, 8, 24)) == []
+
+
+def test_the_splits_of_the_service_are_those_that_have_begun_at_the_exchange(
+    session_factory: sessionmaker[Session],
+    settings: Settings,
+    clock: ManualClock,
+    fake: Breakable,
+    history: HistoryService,
+    ref: InstrumentRef,
+) -> None:
+    router, _registry = wired(settings, clock, [fake])
+    actions = CorporateActionsService(
+        router, session_factory, history, clock, exchanges=load_exchange_table(settings.data_dir)
+    )
+    with session_factory.begin() as session:
+        session.get_one(Instrument, ref.instrument_id).mic = "XNYS"
+    add_split(session_factory, ref.instrument_id, "applied", ex_date=TOMORROW.ex_date)
+
+    # 03:00 UTC on the 13th is still the 12th in New York.
+    clock.moment = datetime(2026, 3, 13, 3, 0, tzinfo=UTC)
+    assert actions.splits(ref.instrument_id) == []
+    clock.moment = datetime(2026, 3, 13, 4, 30, tzinfo=UTC)
+    assert actions.splits(ref.instrument_id) == [TOMORROW]
 
 
 # --- two syncs at once ---------------------------------------------------------------------

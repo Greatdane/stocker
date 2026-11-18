@@ -1,9 +1,10 @@
 """Splits and dividends: fetched through the router and kept in ``corporate_actions``.
 
 A sync adds what a provider reports and is not yet stored. It deletes nothing.
-A split is stored from its ex-date on and not before: a stored split applies to
-holdings and to alert targets at once, and one that has not happened must not. And a
-split is stored once: the same split under an ex-date a few days off is not another. It never
+A split is stored from its ex-date on and not before, and a stored split applies from
+its ex-date on and not before (a version before this one stored them early): one that
+has not happened must scale no holding and no alert target. And a split is stored
+once: the same split under an ex-date a few days off is not another. It never
 changes a row the user has decided about (``ignored`` or ``manual``), and it never
 changes a stored split: holdings and alerts are scaled by a split once, by the ratio
 stored then.
@@ -98,9 +99,12 @@ class CorporateActionsService:
 
         * one whose ex-date is after today at the instrument's exchange. It is stored,
           as new, by the first sync on or after its day;
-        * one within ``SAME_SPLIT_DAYS`` days of a stored split of the same ratio that a
+        * one within ``SAME_SPLIT_DAYS`` days of a split of the same ratio that a
           provider reported, whatever the status of that one: it is the same split
-          under another date, from the same provider or from the next one in line.
+          under another date, from the same provider or from the next one in line. The
+          other may be stored, or earlier in this very answer. When the user has
+          corrected the stored one, its ratio is the user's and no longer says what the
+          provider meant, so any ratio within those days is taken for it.
 
         A new one is stored as ``applied``, but for a split within ``SAME_SPLIT_DAYS``
         days of one of the same ratio that the user typed and keeps (``manual``): that
@@ -171,7 +175,7 @@ class CorporateActionsService:
         Reads the database: call it from a worker thread, not from the event loop.
         """
         with self._session_factory() as session:
-            return applying_splits(session, instrument_id)
+            return applying_splits(session, instrument_id, self._today(session, instrument_id))
 
     def dividends(self, instrument_id: int) -> list[Dividend]:
         """The stored dividends that apply (``applied`` or ``manual``), oldest first.
@@ -215,13 +219,7 @@ class CorporateActionsService:
             return _applying(session, instrument_id, type_)
 
     def _today(self, session: Session, instrument_id: int) -> date:
-        """The day it is at the instrument's exchange: in UTC when that cannot be told."""
-        exchange = None
-        mic = session.scalar(select(Instrument.mic).where(Instrument.id == instrument_id))
-        if self._exchanges is not None and mic is not None:
-            exchange = self._exchanges.get(mic)
-        zone = UTC if exchange is None else ZoneInfo(exchange.timezone)
-        return self._clock.now().astimezone(zone).date()
+        return exchange_day_of(session, instrument_id, self._clock.now(), self._exchanges)
 
     def _any_new(self, instrument_id: int, splits: list[Split]) -> bool:
         if not splits:
@@ -229,6 +227,8 @@ class CorporateActionsService:
         with self._session_factory() as session:
             stored = _stored(session, instrument_id)
             today = self._today(session, instrument_id)
+        # The first that is to be stored settles it. What ``_store`` leaves out for
+        # being a second listing of one earlier in the answer comes after such a one.
         return any(_to_be_stored(stored, split, today) for split in splits)
 
     def _store(
@@ -257,18 +257,20 @@ class CorporateActionsService:
                     if not _to_be_stored(stored, split, today):
                         continue
                     typed = _typed_already(stored.values(), split)
-                    session.add(
-                        CorporateAction(
-                            instrument_id=instrument_id,
-                            type="split",
-                            ex_date=split.ex_date,
-                            ratio_from=split.ratio_from,
-                            ratio_to=split.ratio_to,
-                            source=split.source,
-                            status="applied" if typed is None else "ignored",
-                            detected_at=now,
-                        )
+                    added = CorporateAction(
+                        instrument_id=instrument_id,
+                        type="split",
+                        ex_date=split.ex_date,
+                        ratio_from=split.ratio_from,
+                        ratio_to=split.ratio_to,
+                        source=split.source,
+                        status="applied" if typed is None else "ignored",
+                        detected_at=now,
                     )
+                    session.add(added)
+                    # The next in this answer is compared with it too: an answer may
+                    # list one split under two dates.
+                    stored[("split", split.ex_date)] = added
                     if typed is None:
                         new_splits.append(split)
                     else:
@@ -338,10 +340,35 @@ class CorporateActionsService:
         )
 
 
-def applying_splits(session: Session, instrument_id: int) -> list[Split]:
+def exchange_day(now: datetime, mic: str | None, exchanges: ExchangeTable | None) -> date:
+    """The day ``now`` falls on at the exchange ``mic``.
+
+    The day of UTC with no exchange, with one that is not known, and with no table.
+    """
+    exchange = None
+    if exchanges is not None and mic is not None:
+        exchange = exchanges.get(mic)
+    zone = UTC if exchange is None else ZoneInfo(exchange.timezone)
+    return now.astimezone(zone).date()
+
+
+def exchange_day_of(
+    session: Session, instrument_id: int, now: datetime, exchanges: ExchangeTable | None
+) -> date:
+    """The day ``now`` falls on where the stored instrument trades (see ``exchange_day``).
+
+    Reads the database on the calling thread.
+    """
+    mic = session.scalar(select(Instrument.mic).where(Instrument.id == instrument_id))
+    return exchange_day(now, mic, exchanges)
+
+
+def applying_splits(session: Session, instrument_id: int, today: date) -> list[Split]:
     """The stored splits of the instrument that apply (``applied`` or ``manual``), oldest first.
 
-    One the user has said to ignore is left out. Reads the database on the calling thread.
+    One the user has said to ignore is left out, and so is one whose ex-date is after
+    ``today``: it has not happened, and scales nothing yet. ``today`` is the day at the
+    instrument's exchange (``exchange_day``). Reads the database on the calling thread.
     """
     return [
         Split(
@@ -352,7 +379,7 @@ def applying_splits(session: Session, instrument_id: int) -> list[Split]:
         )
         for row in _applying(session, instrument_id, "split")
         # The table's CHECK keeps both present on a split.
-        if row.ratio_from is not None and row.ratio_to is not None
+        if row.ratio_from is not None and row.ratio_to is not None and row.ex_date <= today
     ]
 
 
@@ -393,14 +420,24 @@ def _to_be_stored(
     Not when a split is stored on its ex-date already, not before its ex-date, and not
     when a provider's split of the same ratio is stored within ``SAME_SPLIT_DAYS`` days
     (see ``same_split``), whatever was made of that one since: it is the one meant.
+
+    A provider's split that the user corrected carries the user's ratio, and what the
+    provider reported is kept nowhere. Its status is ``manual``, as is that of one the
+    user ignored and restored: the table does not tell the two apart. So a provider's
+    split with that status is the one meant by any report within ``SAME_SPLIT_DAYS``
+    days of it, whatever the ratio.
     """
     if ("split", split.ex_date) in stored or split.ex_date > today:
         return False
-    return not any(
+    for row in stored.values():
         # A split the user typed has "manual" for its source, and is ``_typed_already``'s.
-        row.source != "manual" and same_split(row, split.ex_date, split.ratio_from, split.ratio_to)
-        for row in stored.values()
-    )
+        if row.type != "split" or row.source == "manual":
+            continue
+        if same_split(row, split.ex_date, split.ratio_from, split.ratio_to):
+            return False
+        if row.status == "manual" and abs((row.ex_date - split.ex_date).days) <= SAME_SPLIT_DAYS:
+            return False
+    return True
 
 
 def _typed_already(rows: Iterable[CorporateAction], split: Split) -> CorporateAction | None:

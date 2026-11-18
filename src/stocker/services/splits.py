@@ -165,13 +165,15 @@ def _as_stored(row: CorporateAction) -> StoredSplit:
 
 
 def rescale_alerts(
-    session: Session, instrument_id: int, splits: Sequence[Split], zone: tzinfo
+    session: Session, instrument_id: int, splits: Sequence[Split], zone: tzinfo, today: date
 ) -> int:
     """Work out each alert target of the instrument again, from what was typed.
 
     ``splits`` are the ones that apply now, in any order. For each alert, whatever its
     status, the ones that count have their ex-date after the day the alert was typed
-    (``created_at`` as a day in ``zone``, the instrument's exchange). An alert typed on
+    (``created_at`` as a day in ``zone``, the instrument's exchange) and no later than
+    ``today``, the day it is there: a split that has not begun moves no target, or a
+    price of today would be compared with a target of tomorrow's shares. An alert typed on
     an ex-date was typed against the new prices, and that split does not count. The
     target becomes ``original_threshold`` multiplied by the old shares and divided by
     the new ones of every split that counts, rounded once to ``ALERT_PLACES``, and
@@ -193,7 +195,7 @@ def rescale_alerts(
     changed = 0
     for alert in session.scalars(select(Alert).where(Alert.instrument_id == instrument_id)):
         typed = alert.created_at.astimezone(zone).date()
-        counting = [split for split in splits if split.ex_date > typed]
+        counting = [split for split in splits if typed < split.ex_date <= today]
         old_shares, new_shares = 1, 1
         for split in counting:
             old_shares *= split.ratio_from
@@ -536,7 +538,7 @@ class SplitsService:
                 return []
             zone = self._zone(instrument)
             today = self._today(instrument)
-            applying = applying_splits(session, instrument_id)
+            applying = applying_splits(session, instrument_id, today)
             held = [
                 [as_trade(row) for row in trades_of(session, portfolio.id, instrument_id)]
                 for portfolio in list_portfolios(session)
@@ -652,11 +654,13 @@ class SplitsService:
             instrument = session.get(Instrument, instrument_id)
             if instrument is None or instrument.kind not in SPLITTABLE:
                 return 0
+            today = self._today(instrument)
             return rescale_alerts(
                 session,
                 instrument_id,
-                applying_splits(session, instrument_id),
+                applying_splits(session, instrument_id, today),
                 self._zone(instrument),
+                today,
             )
 
     def _recently_split(self, instrument_id: int) -> bool:
@@ -667,7 +671,7 @@ class SplitsService:
             today = self._today(instrument)
             return any(
                 0 <= (today - split.ex_date).days <= self._settings.history_refetch_days
-                for split in applying_splits(session, instrument_id)
+                for split in applying_splits(session, instrument_id, today)
             )
 
     def _instrument(self, session: Session, instrument_id: int) -> Instrument:
