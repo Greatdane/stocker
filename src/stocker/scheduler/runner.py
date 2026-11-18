@@ -4,7 +4,7 @@ directory."""
 import asyncio
 import fcntl
 import logging
-from datetime import UTC, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import IO
 
@@ -18,12 +18,7 @@ from stocker.config import Settings
 from stocker.data_dir import create_private_file, ensure_data_dir
 from stocker.datalayer import DataLayer
 from stocker.domain.types import SymbolInfo
-from stocker.scheduler.jobs import (
-    FailureLog,
-    backfill_history_once,
-    check_alerts_once,
-    sync_actions_once,
-)
+from stocker.scheduler.jobs import DailyRuns, FailureLog, check_alerts_once, run_daily_once
 from stocker.services.instruments import repair_identities
 
 logger = logging.getLogger(__name__)
@@ -42,6 +37,9 @@ DAILY_JOB_ID = "daily_data"
 # How long after start the splits, dividends and price history are first brought up to
 # date: after the first alert checks, so a start does not open with a burst of requests.
 DAILY_FIRST_RUN_DELAY = timedelta(minutes=2)
+# A daily run that started and never ran to its end is not tried again sooner than this
+# after its start: an app that stops in the middle of each run does not ask without end.
+DAILY_RETRY_DELAY = timedelta(minutes=30)
 
 
 class AlreadyRunning(Exception):
@@ -76,8 +74,36 @@ class SchedulerLock:
         self._file = None
 
 
+def first_daily_run(now: datetime, runs: DailyRuns, interval: timedelta) -> datetime:
+    """When an app that starts at ``now`` first runs the daily job.
+
+    ``DAILY_FIRST_RUN_DELAY`` after the start when no run is on record. Otherwise no
+    sooner than that, and no sooner than one ``interval`` after the last run that ran
+    to its end, by the scheduler or by hand: an app restarted often does not sync
+    often. And when a run started within the last ``interval`` and did not run to its
+    end, no sooner than ``DAILY_RETRY_DELAY`` after it started.
+
+    A time on record that is later than ``now`` means the clock was set back: when
+    that run was is unknown, and it is left out.
+    """
+    first = now + DAILY_FIRST_RUN_DELAY
+    completed = runs.completed if runs.completed is not None and runs.completed <= now else None
+    started = runs.started if runs.started is not None and runs.started <= now else None
+    if completed is not None:
+        first = max(first, completed + interval)
+    unfinished = completed is None or (started is not None and completed < started)
+    if started is not None and unfinished and now - started < interval:
+        first = max(first, started + DAILY_RETRY_DELAY)
+    return first
+
+
 def start_scheduler(
-    app_state: State, settings: Settings, data: DataLayer, clock: Clock
+    app_state: State,
+    settings: Settings,
+    data: DataLayer,
+    clock: Clock,
+    *,
+    daily_runs: DailyRuns | None = None,
 ) -> AsyncIOScheduler:
     """Take the scheduler lock and start checking alerts on a timer.
 
@@ -87,6 +113,9 @@ def start_scheduler(
     stored quotes whose provider allows them to be kept for a day at most. And, every
     ``Settings.daily_sync_hours``, fetches the splits and dividends of everything that
     is held, watched or has an alert, and then brings its daily prices up to date.
+    ``daily_runs`` is what is stored of that job's last runs (``jobs.daily_runs``, read
+    by the caller, off the event loop): it decides when the first one is, see
+    ``first_daily_run``. Without it the first is ``DAILY_FIRST_RUN_DELAY`` after the start.
 
     Must be called with the event loop running. Raises ``AlreadyRunning``,
     starting nothing, if another instance holds the lock. The scheduler and
@@ -138,23 +167,26 @@ def start_scheduler(
     history_log = FailureLog()
 
     async def daily() -> None:
-        # In this order: a split that is new, or recent, discards the stored prices,
-        # and the second step fetches them whole.
-        actions = await sync_actions_once(
-            app_state.session_factory, data.splits, data.dividends, failure_log=actions_log
+        actions, filled = await run_daily_once(
+            app_state.session_factory,
+            data.splits,
+            data.dividends,
+            data.history,
+            clock,
+            actions_log=actions_log,
+            history_log=history_log,
         )
         logger.info(
             "Splits and dividends: %d asked about, %d new splits, %d new dividends, "
-            "%d alert targets changed, %d dividend entries changed, %d could not be fetched",
+            "%d alert targets changed, %d dividend entries changed, %d skipped, "
+            "%d could not be fetched",
             actions.instruments,
             actions.new_splits,
             actions.new_dividends,
             actions.alerts_rescaled,
             actions.entries_changed,
+            actions.skipped,
             actions.failures,
-        )
-        filled = await backfill_history_once(
-            app_state.session_factory, data.history, clock, failure_log=history_log
         )
         logger.info(
             "Price history: %d up to date, %d skipped, %d could not be fetched",
@@ -186,7 +218,9 @@ def start_scheduler(
             id=DAILY_JOB_ID,
             max_instances=1,
             coalesce=True,
-            next_run_time=clock.now() + DAILY_FIRST_RUN_DELAY,
+            next_run_time=first_daily_run(
+                clock.now(), daily_runs or DailyRuns(), timedelta(hours=settings.daily_sync_hours)
+            ),
         )
         scheduler.add_job(
             purge,

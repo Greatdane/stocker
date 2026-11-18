@@ -39,6 +39,8 @@ from stocker.domain.errors import (
 from stocker.domain.types import Bar, BarSeries, Dividend, SymbolInfo
 from stocker.providers import fake as fake_module
 from stocker.providers.registry import Credit, ProviderSpec
+from stocker.scheduler.jobs import DailyRuns, daily_runs
+from stocker.scheduler.runner import first_daily_run
 
 ROOT = Path(__file__).parent.parent
 # Stands for anything a provider's error might carry that must never be shown.
@@ -959,7 +961,8 @@ def test_sync_prints_both_results(run: CliRunner, tmp_path: Path) -> None:
     actions, history = out.splitlines()
     assert actions == (
         "Splits and dividends  Instruments asked about: 1  New splits: 1  New dividends: 0  "
-        "Alert targets changed: 1  Dividend entries changed: 0  Could not be fetched: 0"
+        "Alert targets changed: 1  Dividend entries changed: 0  Skipped: 0  "
+        "Could not be fetched: 0"
     )
     assert history == (
         "Price history  Instruments up to date: 2  Skipped: 0  Could not be fetched: 0"
@@ -978,6 +981,67 @@ def test_sync_prints_both_results(run: CliRunner, tmp_path: Path) -> None:
     assert actions.endswith("Could not be fetched: 1")
     assert history.endswith("Instruments up to date: 0  Skipped: 0  Could not be fetched: 2")
     assert "next sync" in err
+
+
+def test_sync_skips_a_stock_no_provider_has_splits_or_dividends_for(
+    broker: CliRunner,
+) -> None:
+    broker(BUY)
+
+    def no_actions(data: DataLayer) -> None:
+        async def unknown(symbol: str, since: date | None = None) -> list[object]:
+            raise SymbolNotSupported(symbol)
+
+        assert data.fake is not None
+        data.fake.get_splits = unknown  # type: ignore[method-assign,assignment]
+        data.fake.get_dividends = unknown  # type: ignore[method-assign,assignment]
+
+    broker.on_build.append(no_actions)
+    code, out, err = broker(["sync"])
+
+    # Nothing to try again later, so nothing failed.
+    assert code == 0 and "next sync" not in err
+    actions, history = out.splitlines()
+    assert "Instruments asked about: 1" in actions
+    assert actions.endswith("Skipped: 1  Could not be fetched: 0")
+    assert history.endswith("Instruments up to date: 1  Skipped: 0  Could not be fetched: 0")
+
+
+def test_a_sync_by_hand_always_runs_and_is_what_the_next_start_waits_from(
+    broker: CliRunner, tmp_path: Path
+) -> None:
+    broker(BUY)
+
+    def runs() -> DailyRuns:
+        engine = make_engine(Settings(data_dir=tmp_path / "data"))
+        try:
+            return daily_runs(make_session_factory(engine))
+        finally:
+            engine.dispose()
+
+    assert runs() == DailyRuns(started=None, completed=None)
+    before = datetime.now(UTC)
+    assert broker(["sync"])[0] == 0
+    first = runs()
+    assert first.started is not None and first.completed is not None
+    assert before <= first.started <= first.completed
+
+    # Run again at once, it runs again: only the scheduler waits.
+    code, out, _ = broker(["sync"])
+    assert code == 0 and "Instruments asked about: 1" in out
+    second = runs()
+    assert second.completed is not None and second.completed > first.completed
+
+    # An app that starts now waits a whole interval from the sync by hand.
+    now = datetime.now(UTC)
+    assert first_daily_run(now, second, timedelta(hours=24)) == second.completed + timedelta(
+        hours=24
+    )
+    # And when everything failed, the run still ran to its end.
+    fail_everything(broker, RateLimited(SECRET))
+    assert broker(["sync"])[0] == 1
+    third = runs()
+    assert third.completed is not None and third.completed > second.completed
 
 
 def test_sync_with_nothing_followed_says_so_in_numbers(run: CliRunner) -> None:

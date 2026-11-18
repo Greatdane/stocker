@@ -510,11 +510,19 @@ class SplitGuard:
         return "checked" if failed is None else _unanswered(failed)
 
 
+def cannot_know(error: ProviderError) -> bool:
+    """Whether ``error`` says that no provider in use has the answer at all.
+
+    None knows the symbol, none can be asked the question, or none is in use for it:
+    waiting changes nothing about that. Any other error passes, and is worth asking
+    again later.
+    """
+    return isinstance(error, SymbolNotSupported | CapabilityNotSupported) or nobody_to_ask(error)
+
+
 def _unanswered(error: ProviderError) -> SplitCheck:
     """What it means for an alert that the splits were not answered, because of ``error``."""
-    if isinstance(error, SymbolNotSupported | CapabilityNotSupported) or nobody_to_ask(error):
-        return "cannot_know"
-    return "try_later"
+    return "cannot_know" if cannot_know(error) else "try_later"
 
 
 def _zone(exchanges: ExchangeTable, mic: str | None) -> tzinfo:

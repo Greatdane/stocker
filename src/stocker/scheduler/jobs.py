@@ -16,8 +16,9 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from stocker.clock import Clock
 from stocker.config import Settings
-from stocker.db.models import Alert, Instrument
-from stocker.domain.errors import RateLimited, SymbolNotSupported
+from stocker.db.models import Alert, Instrument, Setting
+from stocker.db.session import LOCAL_USER_ID, ensure_local_user
+from stocker.domain.errors import ProviderError, RateLimited, SymbolNotSupported
 from stocker.domain.types import Quote, QuoteBatch
 from stocker.providers.base import Notifier
 from stocker.providers.registry import Credit
@@ -34,7 +35,13 @@ from stocker.services.dividends import DividendService
 from stocker.services.history import HistoryService, NotStorable
 from stocker.services.instruments import followed_instrument_ids, instrument_refs
 from stocker.services.quotes import QuoteService
-from stocker.services.splits import SPLITTABLE, SplitCheck, SplitGuard, SplitsService
+from stocker.services.splits import (
+    SPLITTABLE,
+    SplitCheck,
+    SplitGuard,
+    SplitsService,
+    cannot_know,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -395,6 +402,9 @@ class ActionsResult:
     alerts_rescaled: int
     # Dividend entries created, updated or removed.
     entries_changed: int
+    # Instruments, of those asked about, whose splits and dividends no provider in use
+    # has at all: asking again later would come to the same.
+    skipped: int
     # Instruments of which something could not be fetched or worked out this time.
     failures: int
 
@@ -466,8 +476,12 @@ async def sync_actions_once(
     dividend whose ex-date has begun since the last run. The estimates are refreshed
     from what is stored even when nothing could be fetched.
 
-    An instrument fails when either question could not be asked: what is not known
-    is never taken for "there is none", and the next run asks again. One failure
+    An instrument fails when either question could not be asked for a reason that
+    passes: what is not known is never taken for "there is none", and the next run
+    asks again. It is skipped, not failed, when no provider in use has its splits or
+    its dividends at all (none knows the symbol, none can be asked, none is in use for
+    them): that is said once in the log while it lasts. When only one of the two
+    cannot be known and the other was answered, the instrument is synced. One failure
     never stops the others, and nothing that goes wrong gets out of here. Failures are
     logged through ``failure_log`` as ``check_alerts_once`` logs its own: pass the
     same one to every run and a lasting failure is logged once. It must not be the
@@ -486,11 +500,13 @@ async def sync_actions_once(
             new_dividends=0,
             alerts_rescaled=0,
             entries_changed=0,
+            skipped=0,
             failures=1,
         )
 
     current = {_ACTIONS_SUBJECT}
-    instruments = new_splits = new_dividends = alerts_rescaled = entries_changed = failures = 0
+    instruments = new_splits = new_dividends = alerts_rescaled = entries_changed = 0
+    skipped = failures = 0
     for ref in refs:
         if ref.kind not in SPLITTABLE:
             continue
@@ -498,22 +514,28 @@ async def sync_actions_once(
         subject = f"{_ACTIONS_SUBJECT} of {_symbol(ref)}"
         current.add(subject)
         problems: list[str] = []
+        unknowable = False
         try:
             synced = await splits.sync(ref)
+        except ProviderError as error:
+            # Neither question was answered, and the error is that of the splits.
+            if cannot_know(error):
+                unknowable = True
+            else:
+                problems.append(f"could not be fetched ({_cause(error)})")
         except Exception as exc:
             problems.append(f"could not be fetched ({_cause(exc)})")
         else:
             new_splits += len(synced.result.new_splits)
             new_dividends += synced.result.new_dividends
             alerts_rescaled += synced.alerts_rescaled
-            if synced.result.splits_error is not None:
-                problems.append(
-                    f"the splits could not be fetched ({_cause(synced.result.splits_error)})"
-                )
-            if synced.result.dividends_error is not None:
-                problems.append(
-                    f"the dividends could not be fetched ({_cause(synced.result.dividends_error)})"
-                )
+            # One that cannot be known, beside one that was answered, is no problem.
+            for what, unanswered in (
+                ("splits", synced.result.splits_error),
+                ("dividends", synced.result.dividends_error),
+            ):
+                if unanswered is not None and not cannot_know(unanswered):
+                    problems.append(f"the {what} could not be fetched ({_cause(unanswered)})")
         try:
             refreshed = await dividends.refresh(ref)
         except Exception as exc:
@@ -523,6 +545,9 @@ async def sync_actions_once(
         if problems:
             failures += 1
             failure_log.failing(subject, "; ".join(problems))
+        elif unknowable:
+            skipped += 1
+            failure_log.failing(subject, "not to be had from any provider in use; skipped")
         else:
             failure_log.working(subject)
 
@@ -533,6 +558,7 @@ async def sync_actions_once(
         new_dividends=new_dividends,
         alerts_rescaled=alerts_rescaled,
         entries_changed=entries_changed,
+        skipped=skipped,
         failures=failures,
     )
 
@@ -604,3 +630,78 @@ async def backfill_history_once(
 
     failure_log.forget_all_but(current)
     return BackfillResult(instruments=instruments, skipped=skipped, failures=failures)
+
+
+# --- the daily job as a whole, and when it last ran ----------------------------------------
+
+# The keys, in ``settings``, of when the daily job last started and last ran to its end.
+DAILY_STARTED_KEY = "daily_sync_started_at"
+DAILY_COMPLETED_KEY = "daily_sync_completed_at"
+
+
+@dataclass(frozen=True)
+class DailyRuns:
+    """When the daily job last started, and when it last ran to its end. None: never."""
+
+    started: datetime | None = None
+    completed: datetime | None = None
+
+
+def _moment(session: Session, key: str) -> datetime | None:
+    row = session.get(Setting, (LOCAL_USER_ID, key))
+    if row is None or not isinstance(row.value, str):
+        return None
+    try:
+        moment = datetime.fromisoformat(row.value)
+    except ValueError:
+        return None
+    return None if moment.tzinfo is None else moment
+
+
+def daily_runs(session_factory: sessionmaker[Session]) -> DailyRuns:
+    """What is stored of the daily job's last runs, by the scheduler or by hand.
+
+    Reads the database: call it from a worker thread, not from the event loop.
+    """
+    with session_factory() as session:
+        return DailyRuns(
+            started=_moment(session, DAILY_STARTED_KEY),
+            completed=_moment(session, DAILY_COMPLETED_KEY),
+        )
+
+
+def _record(session_factory: sessionmaker[Session], key: str, moment: datetime) -> None:
+    with session_factory.begin() as session:
+        ensure_local_user(session)
+        row = session.get(Setting, (LOCAL_USER_ID, key))
+        if row is None:
+            session.add(Setting(user_id=LOCAL_USER_ID, key=key, value=moment.isoformat()))
+        else:
+            row.value = moment.isoformat()
+
+
+async def run_daily_once(
+    session_factory: sessionmaker[Session],
+    splits: SplitsService,
+    dividends: DividendService,
+    history: HistoryService,
+    clock: Clock,
+    *,
+    actions_log: FailureLog | None = None,
+    history_log: FailureLog | None = None,
+) -> tuple[ActionsResult, BackfillResult]:
+    """The daily job, once: ``sync_actions_once``, then ``backfill_history_once``.
+
+    In that order: a split that is new, or recent, discards the stored prices, and the
+    second step fetches them whole.
+
+    When it started is stored before anything is asked, and when it ran to its end is
+    stored after both steps, whatever failed for one instrument or another: so that a
+    start of the app soon afterwards does not ask for everything again (see
+    ``DailyRuns``). A run that is cut short stores no end.
+    """
+    await asyncio.to_thread(_record, session_factory, DAILY_STARTED_KEY, clock.now())
+    actions = await sync_actions_once(session_factory, splits, dividends, failure_log=actions_log)
+    filled = await backfill_history_once(session_factory, history, clock, failure_log=history_log)
+    await asyncio.to_thread(_record, session_factory, DAILY_COMPLETED_KEY, clock.now())
+    return actions, filled

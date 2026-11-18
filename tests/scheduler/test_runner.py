@@ -10,11 +10,19 @@ from sqlalchemy import select
 
 from stocker.clock import SystemClock
 from stocker.config import Settings
-from stocker.db.models import Alert, Instrument, InstrumentSymbol, NotificationLog, PriceBar
+from stocker.db.models import (
+    Alert,
+    Instrument,
+    InstrumentSymbol,
+    NotificationLog,
+    PriceBar,
+    Setting,
+)
 from stocker.domain.errors import ProviderUnavailable
 from stocker.domain.types import Bar, BarSeries, InstrumentKind, Split, SymbolInfo
 from stocker.main import create_app
 from stocker.providers.fake import FakeProvider
+from stocker.scheduler.jobs import DAILY_COMPLETED_KEY, DAILY_STARTED_KEY, DailyRuns, daily_runs
 from stocker.scheduler.runner import (
     ALERT_JOB_ID,
     DAILY_JOB_ID,
@@ -22,6 +30,7 @@ from stocker.scheduler.runner import (
     REPAIR_JOB_ID,
     AlreadyRunning,
     SchedulerLock,
+    first_daily_run,
     start_scheduler,
     stop_scheduler,
 )
@@ -564,7 +573,8 @@ async def test_the_daily_job_syncs_splits_and_dividends_and_then_fills_the_histo
     assert asked.index("get_splits") < asked.index("get_history")
     assert [record.getMessage() for record in caplog.records] == [
         "Splits and dividends: 1 asked about, 1 new splits, 0 new dividends, "
-        "1 alert targets changed, 0 dividend entries changed, 0 could not be fetched",
+        "1 alert targets changed, 0 dividend entries changed, 0 skipped, "
+        "0 could not be fetched",
         "Price history: 1 up to date, 0 skipped, 0 could not be fetched",
     ]
 
@@ -617,3 +627,96 @@ async def test_the_daily_job_survives_a_provider_that_is_down(
         "Splits and dividends of ZZZT: could not be fetched (ProviderUnavailable)",
         "Price history of ZZZT: not available (ProviderUnavailable)",
     ]
+
+
+# --- when a start first runs the daily job ---------------------------------------------------
+
+# The app starts at noon. Times are a fake clock's: nothing here waits.
+START = datetime(2026, 3, 12, 12, 0, tzinfo=UTC)
+A_DAY = timedelta(hours=24)
+
+
+def ago(**how_long: float) -> datetime:
+    return START - timedelta(**how_long)
+
+
+def test_a_start_with_no_run_on_record_runs_the_daily_job_after_two_minutes() -> None:
+    assert first_daily_run(START, DailyRuns(), A_DAY) == START + timedelta(minutes=2)
+
+
+def test_a_restart_soon_after_a_run_waits_until_the_interval_is_up() -> None:
+    runs = DailyRuns(started=ago(hours=3, minutes=5), completed=ago(hours=3))
+    assert first_daily_run(START, runs, A_DAY) == START + timedelta(hours=21)
+    # However often it is restarted: the wait is counted from the run, not from the start.
+    later = START + timedelta(hours=1)
+    assert first_daily_run(later, runs, A_DAY) == START + timedelta(hours=21)
+    # And by the interval that is set.
+    assert first_daily_run(START, runs, timedelta(hours=6)) == START + timedelta(hours=3)
+
+
+def test_a_restart_after_the_interval_is_up_runs_after_two_minutes() -> None:
+    runs = DailyRuns(started=ago(hours=30, minutes=5), completed=ago(hours=30))
+    assert first_daily_run(START, runs, A_DAY) == START + timedelta(minutes=2)
+
+
+def test_a_run_that_did_not_finish_is_retried_no_sooner_than_half_an_hour_after_its_start() -> None:
+    # It never finished, and there was none before it.
+    crashed = DailyRuns(started=ago(minutes=4), completed=None)
+    assert first_daily_run(START, crashed, A_DAY) == START + timedelta(minutes=26)
+    # It started after the last run that finished, a day and more before.
+    crashed = DailyRuns(started=ago(minutes=4), completed=ago(hours=25))
+    assert first_daily_run(START, crashed, A_DAY) == START + timedelta(minutes=26)
+    # Half an hour and more since it started: the two minutes of any start.
+    crashed = DailyRuns(started=ago(minutes=45), completed=None)
+    assert first_daily_run(START, crashed, A_DAY) == START + timedelta(minutes=2)
+    # A crash loop: each start finds a start a few minutes old, and none asks before
+    # half an hour after the newest of them.
+    looping = DailyRuns(started=ago(minutes=1), completed=ago(hours=40))
+    assert first_daily_run(START, looping, A_DAY) == START + timedelta(minutes=29)
+
+
+def test_a_run_cut_short_soon_after_one_that_finished_waits_for_the_interval() -> None:
+    # A sync by hand finished an hour ago, and another was cut short just now.
+    runs = DailyRuns(started=ago(minutes=4), completed=ago(hours=1))
+    assert first_daily_run(START, runs, A_DAY) == START + timedelta(hours=23)
+
+
+def test_a_run_on_record_in_the_future_is_left_out() -> None:
+    # The clock was set back: when those runs were is not known.
+    runs = DailyRuns(started=START + timedelta(hours=5), completed=START + timedelta(days=9))
+    assert first_daily_run(START, runs, A_DAY) == START + timedelta(minutes=2)
+
+
+async def test_the_app_starts_the_daily_job_an_interval_after_the_run_on_record(
+    enabled: Settings,
+) -> None:
+    app = create_app(enabled)
+    async with app.router.lifespan_context(app):
+        # Nothing on record at the first start: two minutes.
+        soon = app.state.scheduler.get_job(DAILY_JOB_ID).next_run_time - datetime.now(UTC)
+        assert timedelta(minutes=1) < soon <= timedelta(minutes=2)
+        completed = datetime.now(UTC) - timedelta(hours=3)
+        with app.state.session_factory.begin() as session:
+            for key in (DAILY_STARTED_KEY, DAILY_COMPLETED_KEY):
+                session.add(Setting(user_id=1, key=key, value=completed.isoformat()))
+
+    app = create_app(enabled)
+    async with app.router.lifespan_context(app):
+        daily = app.state.scheduler.get_job(DAILY_JOB_ID)
+        assert daily.next_run_time == completed + timedelta(hours=24)
+        assert daily.trigger.interval == timedelta(hours=24)
+
+
+async def test_the_scheduled_daily_job_puts_its_run_on_record(
+    app: FastAPI, enabled: Settings
+) -> None:
+    before = datetime.now(UTC)
+    scheduler = start_scheduler(app.state, enabled, app.state.data, SystemClock())
+    try:
+        await scheduler.get_job(DAILY_JOB_ID).func()
+    finally:
+        await stop_scheduler(app.state)
+
+    runs = daily_runs(app.state.session_factory)
+    assert runs.started is not None and runs.completed is not None
+    assert before <= runs.started <= runs.completed <= datetime.now(UTC)

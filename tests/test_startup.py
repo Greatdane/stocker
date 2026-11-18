@@ -52,7 +52,9 @@ async def test_pages_and_the_alert_check_share_one_data_layer(
 ) -> None:
     started: list[tuple[Any, Any]] = []
 
-    def start_scheduler(app_state: Any, _settings: Settings, data: Any, clock: Any) -> None:
+    def start_scheduler(
+        app_state: Any, _settings: Settings, data: Any, clock: Any, *, daily_runs: Any = None
+    ) -> None:
         started.append((data, clock))
 
     monkeypatch.setattr("stocker.main.start_scheduler", start_scheduler)

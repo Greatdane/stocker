@@ -19,6 +19,7 @@ from stocker.db.models import (
     InstrumentSymbol,
     NotificationLog,
     PriceBar,
+    Setting,
 )
 from stocker.db.models import Notifier as NotifierRow
 from stocker.db.session import ensure_local_user
@@ -54,16 +55,19 @@ from stocker.scheduler.jobs import (
     ActionsResult,
     BackfillResult,
     CheckResult,
+    DailyRuns,
     FailureLog,
     backfill_history_once,
     check_alerts_once,
+    daily_runs,
+    run_daily_once,
     sync_actions_once,
 )
 from stocker.secrets import seal
 from stocker.services.alert_dispatch import AlreadyFired, record_fire
 from stocker.services.alert_eval import Fire
 from stocker.services.corporate_actions import CorporateActionsService
-from stocker.services.dividends import DividendService, entries
+from stocker.services.dividends import DividendService, RefreshResult, entries
 from stocker.services.fx import FxService
 from stocker.services.history import DAILY_START, HistoryService
 from stocker.services.portfolios import create_portfolio
@@ -2094,6 +2098,7 @@ async def test_the_sync_asks_about_what_is_held_watched_or_alerted_and_nothing_e
         new_dividends=0,
         alerts_rescaled=0,
         entries_changed=0,
+        skipped=0,
         failures=0,
     )
     # One at a time, in the order they were stored, and each asked both questions once.
@@ -2136,6 +2141,7 @@ async def test_a_new_split_rescales_the_alert_and_a_new_dividend_gets_its_estima
         new_dividends=1,
         alerts_rescaled=1,
         entries_changed=1,
+        skipped=0,
         failures=0,
     )
 
@@ -2154,6 +2160,7 @@ async def test_a_new_split_rescales_the_alert_and_a_new_dividend_gets_its_estima
         new_dividends=0,
         alerts_rescaled=0,
         entries_changed=0,
+        skipped=0,
         failures=0,
     )
 
@@ -2221,6 +2228,7 @@ async def test_one_stock_that_cannot_be_asked_does_not_stop_the_next(
         new_dividends=0,
         alerts_rescaled=1,
         entries_changed=0,
+        skipped=0,
         failures=1,
     )
     assert target_of(session_factory, alert_id)[0] == Decimal("100")
@@ -2275,6 +2283,76 @@ async def test_dividends_that_cannot_be_fetched_are_a_failure_though_the_splits_
     assert job_messages(caplog, logging.WARNING) == [
         "Splits and dividends of ZZZT: the dividends could not be fetched (ProviderUnavailable)"
     ]
+
+
+@pytest.mark.parametrize("error", [SymbolNotSupported("ZZZT"), CapabilityNotSupported("splits")])
+async def test_a_stock_no_provider_has_splits_or_dividends_for_is_skipped_not_failed(
+    session_factory: sessionmaker[Session],
+    stock: SplittingProvider,
+    daily: Daily,
+    caplog: pytest.LogCaptureFixture,
+    error: ProviderError,
+) -> None:
+    typed_before_the_split(session_factory)
+    stock.splits_error = stock.dividends_error = error
+    failure_log = FailureLog()
+
+    with caplog.at_level(logging.INFO, logger="stocker.scheduler.jobs"):
+        for _ in range(2):
+            result = await sync_actions_once(
+                session_factory, daily.splits, daily.dividends, failure_log=failure_log
+            )
+            # Asked about, and nothing to try again later: waiting changes nothing.
+            assert (result.instruments, result.skipped, result.failures) == (1, 1, 0)
+
+    assert job_messages(caplog, logging.WARNING) == [
+        "Splits and dividends of ZZZT: not to be had from any provider in use; skipped"
+    ]
+
+
+@pytest.mark.parametrize("error", [SymbolNotSupported("ZZZT"), CapabilityNotSupported("dividends")])
+async def test_a_stock_whose_dividends_alone_cannot_be_known_is_synced(
+    session_factory: sessionmaker[Session],
+    stock: SplittingProvider,
+    daily: Daily,
+    caplog: pytest.LogCaptureFixture,
+    error: ProviderError,
+) -> None:
+    alert_id = typed_before_the_split(session_factory)
+    stock.dividends_error = error
+
+    with caplog.at_level(logging.INFO, logger="stocker.scheduler.jobs"):
+        result = await sync_actions_once(session_factory, daily.splits, daily.dividends)
+
+    assert result == ActionsResult(
+        instruments=1,
+        new_splits=1,
+        new_dividends=0,
+        alerts_rescaled=1,
+        entries_changed=0,
+        skipped=0,
+        failures=0,
+    )
+    assert target_of(session_factory, alert_id)[0] == Decimal("100")
+    assert job_messages(caplog, logging.WARNING) == []
+
+
+async def test_a_stock_whose_splits_alone_cannot_be_known_is_synced(
+    session_factory: sessionmaker[Session],
+    stock: SplittingProvider,
+    daily: Daily,
+) -> None:
+    hold(session_factory, add_instrument(session_factory, "ZZZT"))
+    stock.splits_error = SymbolNotSupported("ZZZT")
+    stock.set_dividends(
+        "ZZZT",
+        [Dividend(ex_date=date(2026, 3, 5), amount=Decimal("0.50"), currency="EUR", source="fake")],
+    )
+
+    result = await sync_actions_once(session_factory, daily.splits, daily.dividends)
+
+    assert (result.new_dividends, result.entries_changed) == (1, 1)
+    assert (result.skipped, result.failures) == (0, 0)
 
 
 async def test_a_fault_in_the_sync_of_one_stock_does_not_get_out(
@@ -2612,3 +2690,94 @@ async def test_after_a_split_three_days_old_the_series_is_fetched_whole_again(
     assert stored_closes(session_factory, instrument_id) == [
         (date(2026, 3, 6 + index), Decimal(300 + index + 1)) for index in range(7)
     ]
+
+
+# --- the daily job as a whole: both steps, and when it last ran ----------------------------
+
+
+async def test_a_daily_run_is_on_record_from_its_start_to_its_end(
+    session_factory: sessionmaker[Session],
+    stock: SplittingProvider,
+    split_day: FixedClock,
+    daily: Daily,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    add_alert(session_factory, add_instrument(session_factory, "ZZZT"), "300", created=TYPED)
+    with_history(stock, "ZZZT")
+    assert daily_runs(session_factory) == DailyRuns(started=None, completed=None)
+    refresh = daily.dividends.refresh
+    during: list[DailyRuns] = []
+
+    async def slow(ref: InstrumentRef, portfolio_id: int | None = None) -> RefreshResult:
+        during.append(daily_runs(session_factory))
+        split_day.moment += timedelta(minutes=7)
+        return await refresh(ref, portfolio_id)
+
+    monkeypatch.setattr(daily.dividends, "refresh", slow)
+    actions, filled = await run_daily_once(
+        session_factory, daily.splits, daily.dividends, daily.history, split_day
+    )
+
+    assert (actions.new_splits, actions.failures) == (1, 0)
+    assert filled == BackfillResult(instruments=1, skipped=0, failures=0)
+    # The splits before the history, and the start on record before anything is asked.
+    assert asked(stock, "get_splits") + asked(stock, "get_history") == ["ZZZT", "ZZZT"]
+    assert during == [DailyRuns(started=SPLIT_DAY, completed=None)]
+    assert daily_runs(session_factory) == DailyRuns(
+        started=SPLIT_DAY, completed=SPLIT_DAY + timedelta(minutes=7)
+    )
+
+
+async def test_a_daily_run_in_which_everything_failed_still_ran_to_its_end(
+    session_factory: sessionmaker[Session],
+    stock: SplittingProvider,
+    split_day: FixedClock,
+    daily: Daily,
+) -> None:
+    add_alert(session_factory, add_instrument(session_factory, "ZZZT"), "300", created=TYPED)
+    stock.fail_all(ProviderUnavailable("down"))
+
+    actions, filled = await run_daily_once(
+        session_factory, daily.splits, daily.dividends, daily.history, split_day
+    )
+
+    assert (actions.failures, filled.failures) == (1, 1)
+    assert daily_runs(session_factory) == DailyRuns(started=SPLIT_DAY, completed=SPLIT_DAY)
+
+
+async def test_a_daily_run_that_is_cut_short_has_no_end_on_record(
+    session_factory: sessionmaker[Session],
+    stock: SplittingProvider,
+    split_day: FixedClock,
+    daily: Daily,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    add_alert(session_factory, add_instrument(session_factory, "ZZZT"), "300", created=TYPED)
+    await run_daily_once(session_factory, daily.splits, daily.dividends, daily.history, split_day)
+    earlier = SPLIT_DAY
+
+    async def stopped(ref: InstrumentRef) -> SplitSync:
+        # The app is shut down in the middle of the run.
+        raise asyncio.CancelledError
+
+    split_day.moment += timedelta(hours=30)
+    monkeypatch.setattr(daily.splits, "sync", stopped)
+    with pytest.raises(asyncio.CancelledError):
+        await run_daily_once(
+            session_factory, daily.splits, daily.dividends, daily.history, split_day
+        )
+
+    assert daily_runs(session_factory) == DailyRuns(
+        started=earlier + timedelta(hours=30), completed=earlier
+    )
+
+
+def test_what_is_stored_of_a_run_and_is_no_time_reads_as_no_run(
+    session_factory: sessionmaker[Session],
+) -> None:
+    with session_factory.begin() as session:
+        session.add(Setting(user_id=1, key=jobs.DAILY_STARTED_KEY, value="yesterday"))
+        session.add(Setting(user_id=1, key=jobs.DAILY_COMPLETED_KEY, value="2026-03-10T15:00:00"))
+
+    # Not a time, and a time without a zone: neither says when.
+    assert daily_runs(session_factory) == DailyRuns(started=None, completed=None)

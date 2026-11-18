@@ -1,5 +1,6 @@
 """The FastAPI application factory."""
 
+import asyncio
 import logging
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager, contextmanager
@@ -12,6 +13,7 @@ from stocker.config import Settings
 from stocker.datalayer import DataLayer, build_data_layer
 from stocker.db.session import ensure_local_user, make_engine, make_session_factory, run_migrations
 from stocker.i18n import make_jinja_env
+from stocker.scheduler.jobs import daily_runs
 from stocker.scheduler.runner import AlreadyRunning, start_scheduler, stop_scheduler
 from stocker.web import routes_alerts, routes_api, routes_notifications
 from stocker.web.pages import STATIC_DIR
@@ -83,8 +85,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     # quotes too, and some may be kept for a day at most.
                     await _purge_quotes(data)
                     if settings.scheduler_enabled:
+                        # When the daily job last ran, so that a restart soon after
+                        # does not ask for everything again.
+                        last_runs = await asyncio.to_thread(daily_runs, session_factory)
                         try:
-                            start_scheduler(app.state, settings, data, clock)
+                            start_scheduler(app.state, settings, data, clock, daily_runs=last_runs)
                         except AlreadyRunning:
                             logger.error(
                                 "Another Stocker is already checking alerts for this data "

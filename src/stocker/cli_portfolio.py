@@ -89,7 +89,7 @@ from stocker.i18n import (
     format_when,
 )
 from stocker.providers.router import InstrumentRef
-from stocker.scheduler.jobs import backfill_history_once, sync_actions_once
+from stocker.scheduler.jobs import run_daily_once
 from stocker.services import user_settings
 from stocker.services.corporate_actions import applying_splits
 from stocker.services.dividends import (
@@ -1303,25 +1303,31 @@ async def _sync_splits(data: DataLayer, canonical: str, instrument_id: int, out:
 
 
 async def run_sync(data: DataLayer, args: argparse.Namespace, out: TextIO) -> int:
-    """The daily job, once: splits and dividends first, then the price history."""
-    actions = await sync_actions_once(data.session_factory, data.splits, data.dividends)
+    """The daily job, once: splits and dividends first, then the price history.
+
+    Always runs, however lately it last did, and is on record as a run: the scheduler
+    counts its interval from it at the next start.
+    """
+    actions, filled = await run_daily_once(
+        data.session_factory, data.splits, data.dividends, data.history, data.clock
+    )
     print(
         _(
             "Splits and dividends  Instruments asked about: {instruments}  "
             "New splits: {splits}  New dividends: {dividends}  "
             "Alert targets changed: {alerts}  Dividend entries changed: {entries}  "
-            "Could not be fetched: {failures}"
+            "Skipped: {skipped}  Could not be fetched: {failures}"
         ).format(
             instruments=_whole(actions.instruments, data),
             splits=_whole(actions.new_splits, data),
             dividends=_whole(actions.new_dividends, data),
             alerts=_whole(actions.alerts_rescaled, data),
             entries=_whole(actions.entries_changed, data),
+            skipped=_whole(actions.skipped, data),
             failures=_whole(actions.failures, data),
         ),
         file=out,
     )
-    filled = await backfill_history_once(data.session_factory, data.history, data.clock)
     print(
         _(
             "Price history  Instruments up to date: {instruments}  Skipped: {skipped}  "
