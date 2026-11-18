@@ -201,7 +201,7 @@ exactly as one provider writes it goes under that provider's name in capitals:
 | `stocker providers test ID [SYMBOL]` | Try a provider and say what works | `stocker providers test yfinance VOD.L` |
 | `stocker instruments repair [--all]` | Work out the exchange and ticker of stored instruments that lack them | `stocker instruments repair` |
 | `stocker instruments link CANONICAL PROVIDER SYMBOL` | Tell stocker what a provider calls a stored instrument | `stocker instruments link XNAS:AAPL finnhub AAPL` |
-| `stocker exchanges` | The exchanges stocker knows | `stocker exchanges` |
+| `stocker exchanges` | The exchanges stocker knows, and whether each is open now | `stocker exchanges` |
 | `stocker portfolio [list]` | Every portfolio, how it works out cost, and how many trades it has | `stocker portfolio` |
 | `stocker portfolio add NAME [--method fifo\|average]` | Add a portfolio (first in, first out unless told) | `stocker portfolio add "Broker A"` |
 | `stocker portfolio method NAME fifo\|average` | Change how a portfolio works out the cost of shares you sold | `stocker portfolio method "Broker A" average` |
@@ -307,6 +307,61 @@ sometimes come back empty. Try again, or another spelling.
 
 Where a source's terms ask for a credit, it is printed under the figures that
 source gave. A running stocker reads a changed setting when it next starts.
+
+## Opening hours of exchanges
+
+stocker knows when each stock exchange is open: its holidays, the days it
+closes early, its lunch break if it has one, and its own daylight saving. The
+hours come from the exchange_calendars library, which is installed with
+stocker; nothing is fetched for them. `stocker exchanges` shows each exchange
+as open, on its lunch break, closed or closed for a holiday, with the time
+that next changes in the exchange's own time zone. It takes a few seconds,
+because every calendar is read.
+
+Where stocker cannot know, it says "opening hours unknown" and why. It never
+guesses that an exchange is open.
+
+- **No calendar.** The library has none for six exchanges in the table: Qatar
+  (`DSMD`), Dubai (`XDFM`), Hanover (`XHAN`), Kuwait (`XKUW`), Munich (`XMUN`)
+  and Ho Chi Minh City (`XSTC`).
+- **The calendar could not be read.** The library has a calendar but cannot
+  build it. As this is written that is so for Athens (`ASEX`) and Bucharest
+  (`XBSE`), and for Tel Aviv (`XTAE`) when the calendar reaches back to
+  October 2025. stocker's log names each such calendar once.
+- **The calendar ends before now.** A calendar is read when it is first
+  needed and runs about a year ahead: restart stocker to read it afresh. A
+  few calendars in the library stop at the end of the year they were written
+  in, and need a newer version of the library to go on.
+
+Crypto trades on no exchange and never has opening hours.
+
+### Your own closed days and hours
+
+If a calendar is wrong, or an exchange announces a closure the library does
+not have yet, put the days in a file named `calendars.toml` in the data
+folder (`data/calendars.toml`) and restart stocker:
+
+```toml
+[XLON]
+closed = ["2026-12-28"]          # whole days with no trading
+
+[XLON.hours]
+"2026-12-24" = "08:00-12:30"     # that day's hours, in the exchange's own time
+```
+
+Each section is named by the exchange's code, as `stocker exchanges` lists
+them. A day under `closed` has no trading. A day under `hours` trades for
+exactly those hours, with no lunch break, and that opens a day the calendar
+has closed. A day named in both is closed. Every other day follows the
+calendar.
+
+You can give days to an exchange whose opening hours are unknown too: the
+days you name are then known, and every other day stays unknown.
+
+If the file cannot be read, or anything in it is not a date or a pair of times
+with the end after the start, stocker ignores the whole file, uses the
+calendars alone, and says so once in its log, naming the fault. A section for a
+code stocker does not know is skipped with a warning, and the rest is used.
 
 ## Data sources
 

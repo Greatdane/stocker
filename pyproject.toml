@@ -19,6 +19,7 @@ dependencies = [
     "babel",
     "cryptography",
     "httpx",
+    "exchange-calendars",
 ]
 
 [project.scripts]
@@ -31,7 +32,6 @@ dev = [
     "time-machine",
     "ruff",
     "mypy",
-    "exchange-calendars",
 ]
 
 [build-system]
@@ -73,6 +73,11 @@ files = ["src/stocker"]
 [[tool.mypy.overrides]]
 # yfinance ships no type information.
 module = ["yfinance", "yfinance.*"]
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+# exchange_calendars ships no type information.
+module = ["exchange_calendars", "exchange_calendars.*"]
 ignore_missing_imports = true
 
 [[tool.mypy.overrides]]

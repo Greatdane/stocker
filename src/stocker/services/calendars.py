@@ -1,0 +1,418 @@
+"""Whether an exchange is open: its calendar, and the days the user says otherwise.
+
+The opening hours come from the ``exchange_calendars`` library, by the calendar
+each exchange in the table names: holidays, half days, lunch breaks and the
+exchange's own daylight saving are all in it. The library is heavy, so it is
+imported only when the first calendar is wanted, and a calendar is read once, on
+the first question about an exchange that uses it. That first answer can take a
+second, so ``CalendarService.status`` is for a worker thread, not the event loop.
+
+A file named ``calendars.toml`` in the data directory can close a day or give a
+day its own hours, for when the library is wrong or has not caught up::
+
+    [XLON]
+    closed = ["2026-12-28"]
+
+    [XLON.hours]
+    "2026-12-24" = "08:00-12:30"
+
+Nothing here ever guesses. An exchange with no calendar, one whose calendar the
+library cannot build, and a time after a calendar's last day all read as
+``unknown``, with the reason.
+
+Crypto trades on no exchange and never has a status: ``status_of`` is None for it.
+"""
+
+import logging
+import re
+import threading
+import tomllib
+import warnings
+from collections.abc import Mapping
+from dataclasses import dataclass
+from datetime import UTC, date, datetime, time, timedelta
+from pathlib import Path
+from typing import Any, Literal
+from zoneinfo import ZoneInfo
+
+from stocker.clock import Clock
+from stocker.domain.exchanges import Exchange, ExchangeTable
+from stocker.domain.types import InstrumentKind
+
+logger = logging.getLogger(__name__)
+
+# The user's own days, in the data directory.
+OVERRIDE_FILE = "calendars.toml"
+# How far ahead the next change is looked for.
+LOOK_AHEAD = timedelta(days=14)
+# How long before the clock's now a calendar starts when it is read.
+_LOOK_BACK = timedelta(days=30)
+
+State = Literal["open", "break", "closed", "holiday", "unknown"]
+Unknown = Literal["no_calendar", "calendar_failed", "calendar_ended"]
+
+_ONE_DAY = timedelta(days=1)
+_EVERY_WEEKDAY = frozenset(range(7))
+_DATE = re.compile(r"\d{4}-\d{2}-\d{2}", re.ASCII)
+_HOURS = re.compile(r"(\d{2}:\d{2})-(\d{2}:\d{2})", re.ASCII)
+_OVERRIDE_KEYS = frozenset({"closed", "hours"})
+
+# A stretch of trading: from its first moment up to, and not including, its last. In UTC.
+_Interval = tuple[datetime, datetime]
+
+
+@dataclass(frozen=True)
+class ExchangeStatus:
+    mic: str
+    state: State
+    # Open or on its break, on a day that ends before the usual time.
+    closes_early: bool
+    # UTC: when the state next changes. None when unknown, or none is found in LOOK_AHEAD.
+    next_change: datetime | None
+    # Why, when the state is "unknown".
+    unknown: Unknown | None
+
+
+@dataclass(frozen=True)
+class _Day:
+    """One day at an exchange: none, one or two stretches of trading."""
+
+    intervals: tuple[_Interval, ...]
+    # It ends before the usual time, or its hours are the user's own.
+    early: bool
+
+
+@dataclass(frozen=True)
+class _Calendar:
+    """What was read from the library for one calendar. Nothing of the library's is kept."""
+
+    # The days it covers, both included.
+    first: date
+    last: date
+    # The days of the week it trades on, Monday being 0.
+    weekdays: frozenset[int]
+    # By the day at the exchange. A day it covers that is not here has no trading.
+    sessions: Mapping[date, _Day]
+
+
+@dataclass(frozen=True)
+class _Override:
+    """The user's own days for one exchange."""
+
+    closed: frozenset[date]
+    # The day's hours, in the exchange's own time.
+    hours: Mapping[date, tuple[time, time]]
+
+
+class _OverrideError(Exception):
+    """The overrides file cannot be used. The message says what is wrong."""
+
+
+class CalendarService:
+    """Answers whether an exchange is open at a moment, and when that next changes.
+
+    The user's overrides are read once, here. A calendar is read from the library the
+    first time an exchange that uses it is asked about, starting 30 days before the
+    clock's now, and kept: exchanges that share a calendar share the one reading, and
+    one that cannot be read is not tried again.
+    """
+
+    def __init__(self, exchanges: ExchangeTable, data_dir: Path | None, clock: Clock) -> None:
+        self._exchanges = exchanges
+        self._clock = clock
+        self._overrides = _read_overrides(data_dir, exchanges)
+        # By the calendar's name. None is a calendar that could not be read.
+        self._calendars: dict[str, _Calendar | None] = {}
+        self._lock = threading.Lock()
+
+    def status(self, mic: str, at: datetime | None = None) -> ExchangeStatus:
+        """The state of the exchange ``mic`` at the moment ``at``, or now.
+
+        Never raises for what it cannot know: that is the state ``unknown``. Raises
+        ``ValueError`` for a moment with no time zone, and for one before the day the
+        calendar was read from, which the running app never asks about.
+
+        It reads no database, but the first call for a calendar takes about a second:
+        call it from a worker thread.
+        """
+        moment = self._clock.now() if at is None else at
+        if moment.utcoffset() is None:
+            raise ValueError("the moment to give an exchange's status for needs a time zone")
+        moment = moment.astimezone(UTC)
+        exchange = self._exchanges.get(mic)
+        if exchange is None:
+            return _unknown(mic, "no_calendar")
+        calendar = self._calendar(exchange)
+        days = _Days(exchange, calendar, self._overrides.get(mic))
+        today = moment.astimezone(days.zone).date()
+        day = days.on(today)
+        if day is None:
+            if calendar is not None:
+                if today < calendar.first:
+                    raise ValueError(
+                        f"the calendar of {mic} was read from {calendar.first}, "
+                        f"and cannot say what happened on {today}"
+                    )
+                return _unknown(mic, "calendar_ended")
+            if exchange.calendar is None:
+                return _unknown(mic, "no_calendar")
+            return _unknown(mic, "calendar_failed")
+        state = _state(day, moment, today.weekday() in days.weekdays)
+        return ExchangeStatus(
+            mic=mic,
+            state=state,
+            closes_early=day.early and state in ("open", "break"),
+            next_change=days.next_change(today, moment),
+            unknown=None,
+        )
+
+    def status_of(
+        self, kind: InstrumentKind, mic: str | None, at: datetime | None = None
+    ) -> ExchangeStatus | None:
+        """The status of the exchange an instrument trades on, or None if it trades on none.
+
+        Crypto never has an exchange status, whatever ``mic`` it comes with.
+        """
+        if kind == "crypto" or mic is None:
+            return None
+        return self.status(mic, at)
+
+    def is_open(self, mic: str, at: datetime | None = None) -> bool | None:
+        """True when the exchange is trading at ``at``, or now. None when that is not known."""
+        state = self.status(mic, at).state
+        return None if state == "unknown" else state == "open"
+
+    def _calendar(self, exchange: Exchange) -> _Calendar | None:
+        """The calendar ``exchange`` names, read on first use. None if it has or reads none."""
+        name = exchange.calendar
+        if name is None:
+            return None
+        # One reading at a time: no calendar is read twice, and the warnings that are
+        # switched off while the library works are switched off by one thread only.
+        with self._lock:
+            if name not in self._calendars:
+                self._calendars[name] = self._read(name)
+            return self._calendars[name]
+
+    def _read(self, name: str) -> _Calendar | None:
+        start = (self._clock.now() - _LOOK_BACK).date()
+        try:
+            return _read_calendar(name, start)
+        except Exception as error:
+            # Only the class: the library's messages run to every date it choked on.
+            logger.warning(
+                "The calendar %s could not be read (%s): the opening hours of every "
+                "exchange that follows it are unknown",
+                name,
+                type(error).__name__,
+            )
+            return None
+
+
+class _Days:
+    """The days of one exchange: the user's own where there are any, else the calendar's."""
+
+    def __init__(
+        self, exchange: Exchange, calendar: _Calendar | None, override: _Override | None
+    ) -> None:
+        self.zone = ZoneInfo(exchange.timezone)
+        self._calendar = calendar
+        self._override = override
+        # With no calendar, the only closed days known are ones the user named: holidays.
+        self.weekdays = _EVERY_WEEKDAY if calendar is None else calendar.weekdays
+
+    def on(self, day: date) -> _Day | None:
+        """The trading on ``day`` at the exchange. None when that is not known."""
+        override = self._override
+        if override is not None:
+            if day in override.closed:
+                return _Day(intervals=(), early=False)
+            hours = override.hours.get(day)
+            if hours is not None:
+                opens, closes = (
+                    datetime.combine(day, at, tzinfo=self.zone).astimezone(UTC) for at in hours
+                )
+                return _Day(intervals=((opens, closes),), early=True)
+        calendar = self._calendar
+        if calendar is None or not calendar.first <= day <= calendar.last:
+            return None
+        return calendar.sessions.get(day, _Day(intervals=(), early=False))
+
+    def next_change(self, today: date, moment: datetime) -> datetime | None:
+        """The first time after ``moment`` that trading starts or stops, within LOOK_AHEAD.
+
+        None if there is none that soon, or a day that is not known comes first.
+        """
+        limit = moment + LOOK_AHEAD
+        day = today
+        # A day at an exchange can start a day ahead of the same day in UTC.
+        for _ in range(LOOK_AHEAD.days + 2):
+            known = self.on(day)
+            if known is None:
+                return None
+            for interval in known.intervals:
+                for change in interval:
+                    if change > moment:
+                        return change if change <= limit else None
+            day += _ONE_DAY
+        return None
+
+
+def _state(day: _Day, moment: datetime, trades_that_weekday: bool) -> State:
+    intervals = day.intervals
+    if any(opens <= moment < closes for opens, closes in intervals):
+        return "open"
+    if len(intervals) == 2 and intervals[0][1] <= moment < intervals[1][0]:
+        return "break"
+    if not intervals and trades_that_weekday:
+        return "holiday"
+    return "closed"
+
+
+def _unknown(mic: str, why: Unknown) -> ExchangeStatus:
+    return ExchangeStatus(
+        mic=mic, state="unknown", closes_early=False, next_change=None, unknown=why
+    )
+
+
+def _read_calendar(name: str, start: date) -> _Calendar:
+    """Read the calendar ``name`` from the library, from ``start`` to as far as it goes.
+
+    Raises whatever the library raises. Its warnings stay inside: it warns about its
+    own use of pandas on almost every calendar, and that is nothing the caller can act on.
+    """
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        # Imported here and nowhere else: it brings pandas with it, and takes a while.
+        import exchange_calendars
+
+        calendar = exchange_calendars.get_calendar(name, start=start.isoformat())
+        early = {session.date() for session in calendar.early_closes}
+        schedule = calendar.schedule
+        rows = zip(
+            schedule.index,
+            schedule["open"],
+            schedule["break_start"],
+            schedule["break_end"],
+            schedule["close"],
+            schedule["break_start"].notna() & schedule["break_end"].notna(),
+            strict=True,
+        )
+        sessions: dict[date, _Day] = {}
+        for session, opens, break_start, break_end, closes, has_break in rows:
+            intervals: tuple[_Interval, ...]
+            if has_break:
+                intervals = ((_utc(opens), _utc(break_start)), (_utc(break_end), _utc(closes)))
+            else:
+                intervals = ((_utc(opens), _utc(closes)),)
+            day = session.date()
+            sessions[day] = _Day(intervals=intervals, early=day in early)
+        weekmask = str(calendar.weekmask)
+        return _Calendar(
+            first=start,
+            last=calendar.last_session.date(),
+            weekdays=frozenset(index for index, traded in enumerate(weekmask) if traded == "1"),
+            sessions=sessions,
+        )
+
+
+def _utc(timestamp: Any) -> datetime:
+    """A pandas timestamp as an ordinary ``datetime`` in UTC."""
+    moment: datetime = timestamp.to_pydatetime()
+    return moment.astimezone(UTC)
+
+
+# --- the user's own days -----------------------------------------------------------------
+
+
+def _read_overrides(data_dir: Path | None, exchanges: ExchangeTable) -> dict[str, _Override]:
+    """The user's own days by MIC. A file that cannot be used is reported and left out whole."""
+    if data_dir is None:
+        return {}
+    path = data_dir / OVERRIDE_FILE
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return {}
+    except (OSError, UnicodeDecodeError) as error:
+        _report_ignored(path, f"it cannot be read ({type(error).__name__})")
+        return {}
+    try:
+        document = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as error:
+        _report_ignored(path, f"not valid TOML: {error}")
+        return {}
+    overrides: dict[str, _Override] = {}
+    unknown: list[str] = []
+    try:
+        for mic, entry in document.items():
+            if exchanges.get(mic) is None:
+                unknown.append(mic)
+            else:
+                overrides[mic] = _override(mic, entry)
+    except _OverrideError as error:
+        _report_ignored(path, str(error))
+        return {}
+    for mic in unknown:
+        logger.warning(
+            "The calendar file %s has days for [%s], which is not an exchange stocker knows: "
+            "they are ignored",
+            path,
+            mic,
+        )
+    return overrides
+
+
+def _report_ignored(path: Path, reason: str) -> None:
+    logger.error(
+        "The calendar file %s is ignored, and only the built-in opening hours are used: %s",
+        path,
+        reason,
+    )
+
+
+def _override(mic: str, entry: Any) -> _Override:
+    where = f"[{mic}]"
+    if not isinstance(entry, dict):
+        raise _OverrideError(f"{where} must be a table")
+    not_known = sorted(set(entry) - _OVERRIDE_KEYS)
+    if not_known:
+        raise _OverrideError(f"{where} has a key that is not known: {not_known[0]!r}")
+    closed = entry.get("closed", [])
+    if not isinstance(closed, list):
+        raise _OverrideError(f"{where} needs 'closed' as a list of dates")
+    hours = entry.get("hours", {})
+    if not isinstance(hours, dict):
+        raise _OverrideError(f"{where} needs 'hours' as a table of dates and their hours")
+    return _Override(
+        closed=frozenset(_a_date(day, f"{where} closed") for day in closed),
+        hours={
+            _a_date(day, f"[{mic}.hours]"): _some_hours(value, f"[{mic}.hours] {day!r}")
+            for day, value in hours.items()
+        },
+    )
+
+
+def _a_date(value: Any, where: str) -> date:
+    # TOML has dates of its own, and a date in quotation marks does as well.
+    if isinstance(value, date) and not isinstance(value, datetime):
+        return value
+    if isinstance(value, str) and _DATE.fullmatch(value):
+        try:
+            return date.fromisoformat(value)
+        except ValueError:
+            pass
+    raise _OverrideError(f"{where}: {value!r} is not a date (write it as 2026-12-24)")
+
+
+def _some_hours(value: Any, where: str) -> tuple[time, time]:
+    match = _HOURS.fullmatch(value) if isinstance(value, str) else None
+    if match is None:
+        raise _OverrideError(f"{where}: {value!r} is not a day's hours (write them as 08:00-12:30)")
+    try:
+        opens, closes = time.fromisoformat(match[1]), time.fromisoformat(match[2])
+    except ValueError as error:
+        raise _OverrideError(f"{where}: {value!r} holds a time that is not one") from error
+    if closes <= opens:
+        raise _OverrideError(f"{where}: {value!r} must end after it starts")
+    return opens, closes

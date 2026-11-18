@@ -5,6 +5,7 @@ from pathlib import Path
 
 import httpx
 import pytest
+import time_machine
 from sqlalchemy import select
 
 from cli_runner import CliRunner
@@ -16,6 +17,7 @@ from stocker.domain.errors import RateLimited
 from stocker.domain.exchanges import load_exchange_table
 from stocker.domain.types import SymbolInfo
 from stocker.providers.health import Health
+from stocker.services.calendars import ExchangeStatus
 from stocker.services.instruments import ensure_instrument
 from stocker.services.provider_config import write_health
 
@@ -455,6 +457,63 @@ def test_exchanges_lists_the_table(run: CliRunner) -> None:
     code, out, err = run(["exchanges"])
     assert code == 0 and err == ""
     (tokyo,) = [line for line in out.splitlines() if line.startswith("XTKS  ")]
-    assert "Asia/Tokyo" in tokyo and "JPY" in tokyo and "opening hours known" in tokyo
+    assert "Asia/Tokyo" in tokyo and "JPY" in tokyo and "unknown" not in tokyo
     (munich,) = [line for line in out.splitlines() if line.startswith("XMUN  ")]
-    assert munich.endswith("opening hours unknown")
+    assert munich.endswith("opening hours unknown (stocker has no calendar for this exchange)")
+    assert len(out.splitlines()) == len(load_exchange_table().all())
+
+
+def state_of(out: str, mic: str) -> str:
+    """What ``stocker exchanges`` says after the currency on the line of ``mic``."""
+    (line,) = [line for line in out.splitlines() if line.startswith(f"{mic}  ")]
+    return line.rsplit("  ", 1)[1]
+
+
+def test_exchanges_shows_each_exchanges_state_and_next_change(run: CliRunner) -> None:
+    # A Monday. Each time is in the exchange's own zone.
+    with time_machine.travel(datetime(2026, 3, 2, 3, 0, tzinfo=UTC), tick=False):
+        code, out, err = run(["exchanges"])
+    assert code == 0 and err == ""
+    assert state_of(out, "XTKS") == "on its lunch break until 2 Mar 2026, 12:30 +0900"
+    assert state_of(out, "XHKG") == "open until 2 Mar 2026, 12:00 +0800"
+    assert state_of(out, "XLON") == "closed until 2 Mar 2026, 08:00 GMT"
+    # Sunday evening in New York.
+    assert state_of(out, "XNYS") == "closed until 2 Mar 2026, 09:30 Eastern Standard Time"
+    assert state_of(out, "XASX") == "open until 2 Mar 2026, 16:00 +1100"
+    # The 2nd of March is a holiday in Seoul, in place of the 1st, a Sunday.
+    assert state_of(out, "XKRX") == "closed for a holiday until 3 Mar 2026, 09:00 +0900"
+    assert state_of(out, "ASEX") == (
+        "opening hours unknown (the calendar of this exchange could not be read)"
+    )
+    assert state_of(out, "XMUN") == (
+        "opening hours unknown (stocker has no calendar for this exchange)"
+    )
+
+
+def test_exchanges_says_when_a_day_ends_early(run: CliRunner) -> None:
+    # The day after Thanksgiving, when New York closes at 13:00.
+    with time_machine.travel(datetime(2025, 11, 28, 17, 0, tzinfo=UTC), tick=False):
+        code, out, _err = run(["exchanges"])
+    assert code == 0
+    assert (
+        state_of(out, "XNYS")
+        == "open until 28 Nov 2025, 13:00 Eastern Standard Time, earlier than usual"
+    )
+
+
+def test_exchanges_says_when_the_calendar_has_run_out(run: CliRunner) -> None:
+    def a_year_on(data: DataLayer) -> None:
+        # The calendars were built for the day the app started, and it is left running.
+        late = data.calendars.status
+
+        def status(mic: str, at: datetime | None = None) -> ExchangeStatus:
+            return late(mic, datetime(2031, 1, 6, 15, 0, tzinfo=UTC))
+
+        data.calendars.status = status  # type: ignore[method-assign]
+
+    run.on_build.append(a_year_on)
+    code, out, _err = run(["exchanges"])
+    assert code == 0
+    assert state_of(out, "XNYS") == (
+        "opening hours unknown (the calendar of this exchange ends before now)"
+    )

@@ -6,7 +6,8 @@ limiter, the health board, the router and the services that keep what was fetche
 (quotes, price history, splits and dividends, exchange rates) around them, the one
 that applies splits to alerts and stored history, the guard that has a stock's splits
 fetched before an alert on it fires, the one that keeps each portfolio's dividend
-entries, and the one that works holdings and gains out from those.
+entries, the one that works holdings and gains out from those, and the one that says
+whether an exchange is open.
 """
 
 import asyncio
@@ -36,6 +37,7 @@ from stocker.providers.registry import (
     load_registry,
 )
 from stocker.providers.router import ProviderRouter
+from stocker.services.calendars import CalendarService
 from stocker.services.corporate_actions import CorporateActionsService
 from stocker.services.dividends import DividendService
 from stocker.services.fx import FxService
@@ -147,6 +149,9 @@ class DataLayer:
     # Keeps each portfolio's dividend entries, and adds up what was received.
     dividends: DividendService
     holdings: HoldingsService
+    # Whether an exchange is open. Its first answer for a calendar takes a second: ask it
+    # from a worker thread.
+    calendars: CalendarService
     # Set only when ``Settings.provider`` is ``fake``.
     fake: FakeProvider | None
     _settings: Settings = field(repr=False)
@@ -265,6 +270,7 @@ def build_data_layer(
         fx=fx,
         dividends=dividends,
         holdings=HoldingsService(session_factory, quotes, fx, dividends, clock),
+        calendars=CalendarService(exchanges, settings.data_dir, clock),
         fake=fake,
         _settings=settings,
         _clock=clock,

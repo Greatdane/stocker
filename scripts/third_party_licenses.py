@@ -12,6 +12,10 @@ wheels, which is where the licence files of compiled-in libraries are:
 
 Every licence, notice and authors file a package ships is copied in. The part
 of the file from the "Bundled assets" heading on is written by hand and kept.
+
+A package whose wheel ships no licence file stops the script. Copy the licence
+file out of that package's source archive, at the version uv.lock names, into
+scripts/licences/<the package's name as uv.lock writes it>/ and run it again.
 """
 
 import re
@@ -49,6 +53,8 @@ Python packages
 # Packages whose metadata names no licence, or no address; read from their licence files.
 LICENCE_WHEN_UNNAMED = {"peewee": "MIT"}
 LICENCE_FILE_NAMES = re.compile(r"(?i)^(licen[cs]e|copying|notice|authors)")
+# The licence files of packages whose wheels ship none, one directory to a package.
+NOT_SHIPPED = Path(__file__).parent / "licences"
 URL_LABELS = ("homepage", "source", "source code", "repository", "github", "documentation")
 
 
@@ -84,7 +90,10 @@ def project_url(dist: Distribution) -> str:
 
 
 def licence_files(dist: Distribution) -> list[tuple[str, str]]:
-    """(name, text) of each licence file in the package's .dist-info directory."""
+    """(name, text) of each licence file in the package's .dist-info directory.
+
+    For a package that ships none there, the files kept for it in ``NOT_SHIPPED``.
+    """
     found = []
     for file in dist.files or []:
         parts = file.parts
@@ -95,13 +104,22 @@ def licence_files(dist: Distribution) -> list[tuple[str, str]]:
             shown = "/".join(inside[1:] if inside[0] == "licenses" else inside)
             text = Path(str(dist.locate_file(file))).read_text(encoding="utf-8", errors="replace")
             found.append((shown, text.strip("\n")))
+    if not found:
+        kept = NOT_SHIPPED / canonical(dist.metadata["Name"])
+        for path in kept.glob("*") if kept.is_dir() else ():
+            text = path.read_text(encoding="utf-8", errors="replace")
+            found.append((path.name, text.strip("\n")))
     return sorted(found)
 
 
 def entry(dist: Distribution) -> str:
     files = licence_files(dist)
     if not files:
-        raise SystemExit(f"{dist.metadata['Name']} ships no licence file: add it by hand.")
+        name = canonical(dist.metadata["Name"])
+        raise SystemExit(
+            f"{name} ships no licence file: copy it from the package's source archive "
+            f"into {NOT_SHIPPED.relative_to(OUTPUT.parent)}/{name}/."
+        )
     lines = [
         f"Name: {canonical(dist.metadata['Name'])}",
         f"Version: {dist.version}",

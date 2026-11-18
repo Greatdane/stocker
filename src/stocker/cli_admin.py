@@ -10,6 +10,7 @@ A change made here is read by a running ``stocker serve`` when it next starts.
 """
 
 import argparse
+import asyncio
 import getpass
 import sys
 from collections.abc import Awaitable, Callable, Iterable
@@ -29,6 +30,7 @@ from stocker.i18n import _, format_number, format_when
 from stocker.providers.base import KeyCheck, ProbeOutcome, Provider
 from stocker.providers.health import Health
 from stocker.providers.registry import ProviderSpec, UnknownProvider
+from stocker.services.calendars import ExchangeStatus
 from stocker.services.instruments import (
     find_instrument,
     link_symbol,
@@ -521,16 +523,47 @@ async def run_instruments_link(data: DataLayer, args: argparse.Namespace, out: T
 
 
 async def run_exchanges(data: DataLayer, args: argparse.Namespace, out: TextIO) -> int:
-    for exchange in data.exchanges.all():
-        parts = {
-            "mic": exchange.mic,
-            "name": exchange.name,
-            "timezone": exchange.timezone,
-            "currency": exchange.currency,
-        }
-        if exchange.calendar is None:
-            line = _("{mic}  {name}  {timezone}  {currency}  opening hours unknown")
-        else:
-            line = _("{mic}  {name}  {timezone}  {currency}  opening hours known")
-        print(line.format(**parts), file=out)
+    exchanges = data.exchanges.all()
+    now = data.clock.now()
+    # Reading the calendars takes a few seconds, the first time each is asked for.
+    statuses = await asyncio.to_thread(
+        lambda: [data.calendars.status(exchange.mic, now) for exchange in exchanges]
+    )
+    for exchange, status in zip(exchanges, statuses, strict=True):
+        print(
+            _("{mic}  {name}  {timezone}  {currency}  {state}").format(
+                mic=exchange.mic,
+                name=exchange.name,
+                timezone=exchange.timezone,
+                currency=exchange.currency,
+                state=_exchange_state(status, data.settings.locale, exchange.timezone),
+            ),
+            file=out,
+        )
     return OK
+
+
+def _exchange_state(status: ExchangeStatus, locale: str, zone: str) -> str:
+    """What an exchange is doing, and until when, in the exchange's own time."""
+    if status.unknown == "no_calendar":
+        return _("opening hours unknown (stocker has no calendar for this exchange)")
+    if status.unknown == "calendar_failed":
+        return _("opening hours unknown (the calendar of this exchange could not be read)")
+    if status.state == "unknown":
+        return _("opening hours unknown (the calendar of this exchange ends before now)")
+    if status.next_change is None:
+        return {
+            "open": _("open"),
+            "break": _("on its lunch break"),
+            "closed": _("closed"),
+            "holiday": _("closed for a holiday"),
+        }[status.state]
+    time = format_when(status.next_change, locale, zone)
+    if status.state == "open" and status.closes_early:
+        return _("open until {time}, earlier than usual").format(time=time)
+    return {
+        "open": _("open until {time}"),
+        "break": _("on its lunch break until {time}"),
+        "closed": _("closed until {time}"),
+        "holiday": _("closed for a holiday until {time}"),
+    }[status.state].format(time=time)

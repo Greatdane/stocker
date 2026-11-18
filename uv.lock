@@ -979,6 +979,7 @@ dependencies = [
     { name = "apscheduler" },
     { name = "babel" },
     { name = "cryptography" },
+    { name = "exchange-calendars" },
     { name = "fastapi" },
     { name = "httpx" },
     { name = "jinja2" },
@@ -991,7 +992,6 @@ dependencies = [
 
 [package.dev-dependencies]
 dev = [
-    { name = "exchange-calendars" },
     { name = "mypy" },
     { name = "pytest" },
     { name = "pytest-asyncio" },
@@ -1006,6 +1006,7 @@ requires-dist = [
     { name = "apscheduler", specifier = ">=3.10,<4" },
     { name = "babel" },
     { name = "cryptography" },
+    { name = "exchange-calendars" },
     { name = "fastapi" },
     { name = "httpx" },
     { name = "jinja2" },
@@ -1018,7 +1019,6 @@ requires-dist = [
 
 [package.metadata.requires-dev]
 dev = [
-    { name = "exchange-calendars" },
     { name = "mypy" },
     { name = "pytest" },
     { name = "pytest-asyncio" },

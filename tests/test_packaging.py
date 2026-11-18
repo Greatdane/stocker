@@ -81,6 +81,19 @@ def test_every_installed_package_has_a_licence_entry_at_its_locked_version() -> 
         assert entries.get(name) == version, f"{name} {version}"
 
 
+def test_the_calendar_library_ships_with_the_app() -> None:
+    pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text())
+    assert "exchange-calendars" in runtime_dependency_names()
+    for requirement in pyproject["dependency-groups"]["dev"]:
+        assert not requirement.startswith("exchange-calendars")
+    # It, and what only it brings in, are installed in the image and have their licences.
+    locked = locked_runtime_packages()
+    entries = licence_entries()
+    for name in ("exchange-calendars", "korean-lunar-calendar", "pyluach", "toolz"):
+        assert name in locked, name
+        assert entries.get(name) == locked[name], name
+
+
 def test_every_licence_entry_names_a_licence_and_carries_text() -> None:
     text = (ROOT / "THIRD_PARTY_LICENSES").read_text()
     # An entry starts with a name and a version; a licence text may hold other "Name:" lines.
