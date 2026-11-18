@@ -1,0 +1,12 @@
+{
+  "name": "stocker-echarts-build",
+  "description": "Remakes src/stocker/web/static/vendor/echarts.custom.min.js. Not part of stocker itself.",
+  "private": true,
+  "license": "MIT",
+  "dependencies": {
+    "echarts": "6.1.0"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2"
+  }
+}

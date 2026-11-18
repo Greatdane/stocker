@@ -444,3 +444,9 @@ stocker is released under the MIT licence: see [LICENSE](LICENSE).
 
 It is built on other people's work. The licences of everything that ships in
 the image are in [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES).
+
+The scripts and fonts stocker serves are kept in this repository, under
+`src/stocker/web/static/`, each with its sha256 in a `CHECKSUMS` file beside
+it; no page loads anything from another site. The chart library is a cut-down
+build of Apache ECharts made by `scripts/echarts/build.sh`. Node is needed only
+to remake that file, never to build, test or run stocker.
