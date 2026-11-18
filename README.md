@@ -238,12 +238,13 @@ pair or from two others.
 
 A split is stored once and applied each time a figure is worked out: trades stay
 as they were traded. An alert's target is a price per share, so a split scales
-it, once, and the target as you typed it is kept. A split is written new shares
-for old: `3-for-1`, or `1-for-10` for a consolidation. One you add, correct,
-ignore or restore stays as you left it, whatever a provider reports later, and
-the stored price history of the instrument is fetched again. Ignoring or
-correcting a split does not undo what it already did to an alert's target:
-check the alerts on that instrument afterwards.
+it, and the target as you typed it is kept. A split is written new shares for
+old: `3-for-1`, or `1-for-10` for a consolidation. One you add, correct, ignore
+or restore stays as you left it, whatever a provider reports later, and the
+stored price history of the instrument is fetched again. After each such change
+the alert targets of the instrument are worked out again, from each target as
+you typed it and the splits that now apply: ignoring a split takes it out of
+them, and correcting one puts the corrected ratio in.
 
 An API key is never given as an argument, where the shell's history and other
 users of the machine could read it. `stocker providers key` asks for it without

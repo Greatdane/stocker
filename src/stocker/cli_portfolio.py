@@ -18,8 +18,9 @@ rates its figures need, and stores no figure. Nothing else here asks a provider 
 
 ``split`` works on stored instruments only, and stores none. A split that is added,
 corrected, ignored or restored changes what every holding of the instrument comes to
-from then on, and no trade. Ignoring or correcting one leaves alert targets it has
-already scaled as they are, and the command says so.
+from then on, and no trade. Each alert target of the instrument is worked out again
+from the target as typed and the splits that now apply, and the command says how many
+changed.
 
 A figure ``holdings`` works out is rounded to its currency's decimals only as it is
 printed. A gain and its two parts are rounded together, so that the parts printed
@@ -779,9 +780,6 @@ async def run_split(data: DataLayer, args: argparse.Namespace, out: TextIO) -> i
         return await _sync_splits(data, canonical, instrument_id, out)
 
     where = {"id": canonical, "date": format_date(args.date, locale)}
-    left_as_they_are = _(
-        "Alerts already rescaled for this split are left as they are. Check the alerts on {id}."
-    ).format(id=canonical)
     try:
         if args.action in ("add", "correct"):
             ratio_from, ratio_to = args.ratio
@@ -798,21 +796,21 @@ async def run_split(data: DataLayer, args: argparse.Namespace, out: TextIO) -> i
                     _scaled_line(data, scaled),
                 ]
             else:
-                await data.splits.correct(instrument_id, args.date, ratio_from, ratio_to)
+                scaled = await data.splits.correct(instrument_id, args.date, ratio_from, ratio_to)
                 lines = [
                     _("The split of {id} on {date} is now {new} for {old}.").format(
                         **where, **ratio
                     ),
-                    left_as_they_are,
+                    _scaled_line(data, scaled),
                 ]
         elif args.action == "ignore":
-            await data.splits.ignore(instrument_id, args.date)
+            scaled = await data.splits.ignore(instrument_id, args.date)
             lines = [
                 _(
                     "The split of {id} on {date} is ignored: its holdings are worked out "
                     "without it."
                 ).format(**where),
-                left_as_they_are,
+                _scaled_line(data, scaled),
             ]
         else:
             scaled = await data.splits.restore(instrument_id, args.date)
@@ -835,9 +833,10 @@ def _stored_id(data: DataLayer, canonical: str) -> int | None:
 
 
 def _scaled_line(data: DataLayer, count: int) -> str:
-    return _("Alert targets scaled by it: {count}. Each keeps the target as it was typed.").format(
-        count=_whole(count, data)
-    )
+    return _(
+        "Alert targets changed: {count}. Each is worked out from the target as it was "
+        "typed and the splits that now apply."
+    ).format(count=_whole(count, data))
 
 
 async def _sync_splits(data: DataLayer, canonical: str, instrument_id: int, out: TextIO) -> int:
@@ -857,7 +856,8 @@ async def _sync_splits(data: DataLayer, canonical: str, instrument_id: int, out:
     result = synced.result
     print(
         _(
-            "{id}  New splits: {splits}  New dividends: {dividends}  Alert targets scaled: {alerts}"
+            "{id}  New splits: {splits}  New dividends: {dividends}  "
+            "Alert targets changed: {alerts}"
         ).format(
             id=canonical,
             splits=_whole(len(result.new_splits), data),

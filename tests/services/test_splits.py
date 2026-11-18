@@ -352,6 +352,56 @@ def test_another_instruments_alerts_are_left_alone(
     assert alert.threshold == D("900")
 
 
+def test_a_target_is_always_worked_out_from_the_one_typed(
+    session: Session, instrument: Instrument
+) -> None:
+    # No command leaves an alert so, but whatever the target is, it is not what is scaled.
+    alert = add_alert(session, instrument.id, "900")
+    alert.threshold = D("123")
+    assert rescale_alerts(session, instrument.id, [SPLIT], UTC) == 1
+    assert (alert.threshold, alert.original_threshold) == (D("300"), D("900"))
+
+
+def test_a_split_that_no_longer_applies_no_longer_counts(
+    session: Session, instrument: Instrument
+) -> None:
+    alert = add_alert(session, instrument.id, "900")
+    later = Split(ex_date=date(2024, 6, 10), ratio_from=1, ratio_to=2, source=MAIN)
+    rescale_alerts(session, instrument.id, [SPLIT, later], UTC)
+    assert rescale_alerts(session, instrument.id, [SPLIT], UTC) == 1
+    assert (alert.threshold, alert.split_adjusted_through) == (D("300"), SPLIT.ex_date)
+    assert rescale_alerts(session, instrument.id, [], UTC) == 1
+    assert (alert.threshold, alert.original_threshold, alert.split_adjusted_through) == (
+        D("900"),
+        D("900"),
+        None,
+    )
+    assert rescale_alerts(session, instrument.id, [], UTC) == 0
+
+
+def test_a_split_behind_the_one_already_worked_in_is_not_missed(
+    session: Session, instrument: Instrument
+) -> None:
+    alert = add_alert(session, instrument.id, "900", datetime(2020, 3, 2, 12, 0, tzinfo=UTC))
+    later = Split(ex_date=date(2024, 6, 10), ratio_from=1, ratio_to=2, source=MAIN)
+    assert rescale_alerts(session, instrument.id, [later], UTC) == 1
+    assert rescale_alerts(session, instrument.id, [SPLIT, later], UTC) == 1
+    assert (alert.threshold, alert.split_adjusted_through) == (D("150"), date(2024, 6, 10))
+
+
+def test_a_target_is_never_rounded_to_nothing(session: Session, instrument: Instrument) -> None:
+    # 0.001 after 10,000 for 1 is 0.0000001: a target of zero would be met by any price.
+    alert = add_alert(session, instrument.id, "0.001")
+    huge = Split(ex_date=date(2022, 8, 25), ratio_from=1, ratio_to=10_000, source=MAIN)
+    assert rescale_alerts(session, instrument.id, [huge], UTC) == 1
+    assert (alert.threshold, alert.original_threshold) == (D("0.000001"), D("0.001"))
+    assert rescale_alerts(session, instrument.id, [huge], UTC) == 0
+    # Half a millionth rounds to nothing as well, and is kept above it too.
+    other = add_alert(session, instrument.id, "0.005")
+    rescale_alerts(session, instrument.id, [huge], UTC)
+    assert other.threshold == D("0.000001")
+
+
 # --- a sync --------------------------------------------------------------------------------
 
 
@@ -648,20 +698,114 @@ async def test_a_sync_never_changes_a_split_the_user_decided_about(
     ]
 
 
-async def test_ignoring_or_correcting_a_split_leaves_alerts_as_they_are(
+async def test_ignoring_or_correcting_a_split_works_the_alert_targets_out_again(
     splits: SplitsService, session_factory: sessionmaker[Session], ref: InstrumentRef
 ) -> None:
     alert_id = stored_alert(session_factory, ref.instrument_id, "900")
-    await splits.add_manual(ref.instrument_id, SPLIT.ex_date, 1, 3)
-    after = (D("300"), D("900"), SPLIT.ex_date)
+    assert await splits.add_manual(ref.instrument_id, SPLIT.ex_date, 1, 3) == 1
+    assert target(session_factory, alert_id) == (D("300"), D("900"), SPLIT.ex_date)
 
-    await splits.correct(ref.instrument_id, SPLIT.ex_date, 1, 2)
-    assert target(session_factory, alert_id) == after
+    # Corrected: from what was typed and the new ratio, not from 300.
+    assert await splits.correct(ref.instrument_id, SPLIT.ex_date, 1, 2) == 1
+    assert target(session_factory, alert_id) == (D("450"), D("900"), SPLIT.ex_date)
+    # Ignored: as typed, and adjusted through nothing.
+    assert await splits.ignore(ref.instrument_id, SPLIT.ex_date) == 1
+    assert target(session_factory, alert_id) == (D("900"), D("900"), None)
+    assert await splits.restore(ref.instrument_id, SPLIT.ex_date) == 1
+    assert target(session_factory, alert_id) == (D("450"), D("900"), SPLIT.ex_date)
+    # Ignored and restored again: scaled once, never twice.
     await splits.ignore(ref.instrument_id, SPLIT.ex_date)
-    assert target(session_factory, alert_id) == after
-    # Restored: it was worked into the alert once already, and is not again.
-    assert await splits.restore(ref.instrument_id, SPLIT.ex_date) == 0
-    assert target(session_factory, alert_id) == after
+    await splits.restore(ref.instrument_id, SPLIT.ex_date)
+    assert target(session_factory, alert_id) == (D("450"), D("900"), SPLIT.ex_date)
+
+
+async def test_a_manual_split_dated_before_one_already_applied_is_not_missed(
+    splits: SplitsService, session_factory: sessionmaker[Session], ref: InstrumentRef
+) -> None:
+    alert_id = stored_alert(
+        session_factory, ref.instrument_id, "900", datetime(2020, 3, 2, 12, 0, tzinfo=UTC)
+    )
+    later = date(2024, 6, 10)
+    await splits.add_manual(ref.instrument_id, later, 1, 2)
+    assert target(session_factory, alert_id) == (D("450"), D("900"), later)
+
+    # A split of 2022 that was missed, added after the one of 2024 was worked in.
+    assert await splits.add_manual(ref.instrument_id, SPLIT.ex_date, 1, 3) == 1
+    assert target(session_factory, alert_id) == (D("150"), D("900"), later)
+
+
+async def test_an_older_split_a_provider_reports_late_is_not_missed(
+    splits: SplitsService,
+    fake: Breakable,
+    session_factory: sessionmaker[Session],
+    ref: InstrumentRef,
+) -> None:
+    alert_id = stored_alert(
+        session_factory, ref.instrument_id, "900", datetime(2020, 3, 2, 12, 0, tzinfo=UTC)
+    )
+    later = Split(ex_date=date(2024, 6, 10), ratio_from=1, ratio_to=2, source=MAIN)
+    fake.set_splits(SYMBOL, [later])
+    assert (await splits.sync(ref)).alerts_rescaled == 1
+    fake.set_splits(SYMBOL, [SPLIT, later])
+    synced = await splits.sync(ref)
+    assert synced.result.new_splits == (SPLIT,) and synced.alerts_rescaled == 1
+    assert target(session_factory, alert_id) == (D("150"), D("900"), later.ex_date)
+    assert (await splits.sync(ref)).alerts_rescaled == 0
+
+
+async def test_nothing_is_written_when_the_history_cannot_be_discarded(
+    splits: SplitsService,
+    history: HistoryService,
+    session_factory: sessionmaker[Session],
+    ref: InstrumentRef,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    alert_id = stored_alert(session_factory, ref.instrument_id, "900")
+    store_split(session_factory, ref.instrument_id)
+    before = split_rows(session_factory, ref.instrument_id)
+
+    async def broken(instrument_id: int) -> None:
+        raise OSError("disk")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(history, "discard", broken)
+        with pytest.raises(OSError):
+            await splits.add_manual(ref.instrument_id, A_MANUAL_DAY, 1, 2)
+        with pytest.raises(OSError):
+            await splits.correct(ref.instrument_id, SPLIT.ex_date, 1, 4)
+        with pytest.raises(OSError):
+            await splits.ignore(ref.instrument_id, SPLIT.ex_date)
+    assert split_rows(session_factory, ref.instrument_id) == before
+    assert target(session_factory, alert_id) == (D("900"), D("900"), None)
+
+    # The same request can be made again.
+    await splits.ignore(ref.instrument_id, SPLIT.ex_date)
+    with monkeypatch.context() as patched:
+        patched.setattr(history, "discard", broken)
+        with pytest.raises(OSError):
+            await splits.restore(ref.instrument_id, SPLIT.ex_date)
+    assert split_rows(session_factory, ref.instrument_id)[0][4] == "ignored"
+    assert await splits.restore(ref.instrument_id, SPLIT.ex_date) == 1
+
+
+async def test_a_refused_change_discards_no_history(
+    splits: SplitsService,
+    fake: Breakable,
+    history: HistoryService,
+    session_factory: sessionmaker[Session],
+    ref: InstrumentRef,
+) -> None:
+    store_split(session_factory, ref.instrument_id)
+    await store_history(history, fake, ref)
+    with pytest.raises(SplitError):
+        await splits.add_manual(ref.instrument_id, SPLIT.ex_date, 1, 2)
+    with pytest.raises(SplitError):
+        await splits.restore(ref.instrument_id, SPLIT.ex_date)
+    with pytest.raises(SplitError):
+        await splits.ignore(ref.instrument_id, A_MANUAL_DAY)
+    with pytest.raises(SplitError):
+        await splits.add_manual(ref.instrument_id, NOON.date() + timedelta(days=1), 1, 2)
+    assert history_rows(session_factory) == (2, 1)
 
 
 async def test_restoring_a_split_ignored_before_it_was_ever_applied_rescales(

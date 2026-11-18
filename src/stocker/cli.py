@@ -338,8 +338,9 @@ def _split_commands(
         description=_(
             "The stored splits of an instrument are what its holdings and its alert "
             "targets are scaled by. A split you add, correct, ignore or restore stays "
-            "as you left it: nothing fetched later changes it. Ignoring or correcting "
-            "a split leaves alert targets it has already scaled as they are."
+            "as you left it: nothing fetched later changes it. After each change the "
+            "alert targets of the instrument are worked out again, from each target as "
+            "it was typed and the splits that now apply."
         ),
     )
     split.set_defaults(run=cli_portfolio.run_split)

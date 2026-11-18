@@ -3,10 +3,12 @@
 Trades are stored as traded and scaled by the stored splits each time a holding is
 worked out, so nothing of them is touched here. Two things are:
 
-An alert's target is a price per share, so a split scales it. It is scaled once for a
-split, however often this runs: each alert keeps the ex-date of the latest split worked
-into its target, and only a split after that date, and after the day the alert was
-typed, scales it again. What was typed (``original_threshold``) is never written.
+An alert's target is a price per share, so a split scales it. The target is not
+scaled step by step: each time, it is worked out afresh from the target as typed
+(``original_threshold``, which is never written) and every split that applies now and
+came after the day the alert was typed. So running it again changes nothing, a split
+stored late or behind a later one is not missed, and a split that is ignored or
+corrected stops counting, or counts as corrected, for the alerts as for the holdings.
 
 Stored price history is on the basis of the splits known when it was fetched, so it is
 discarded when a split is stored, changed, ignored or restored, and each time the
@@ -15,17 +17,16 @@ after a split before it has adjusted the older days for it, and a series fetched
 is on two bases until it is fetched again.
 
 A split the user typed, corrected, ignored or restored is the user's from then on: a
-sync never changes it. Ignoring or correcting a split does not undo what it already did
-to an alert's target. Only the user knows what the target was meant to be.
+sync never changes it.
 """
 
 import asyncio
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, tzinfo
 from decimal import Decimal
-from typing import Final, Literal
+from typing import Concatenate, Final, Literal
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import select, text
@@ -66,44 +67,60 @@ class SplitError(ValueError):
 def rescale_alerts(
     session: Session, instrument_id: int, splits: Sequence[Split], zone: tzinfo
 ) -> int:
-    """Scale each alert target of the instrument by the splits not yet worked into it.
+    """Work out each alert target of the instrument again, from what was typed.
 
-    ``splits`` are the ones that apply, in any order. For each alert, whatever its
+    ``splits`` are the ones that apply now, in any order. For each alert, whatever its
     status, the ones that count have their ex-date after the day the alert was typed
-    (the day in ``zone``, the instrument's exchange) and after the alert's
-    ``split_adjusted_through``. An alert typed on an ex-date was typed against the new
-    prices, and that split does not count. The target is multiplied by the old shares
-    and divided by the new ones of every split that counts, and rounded to
-    ``ALERT_PLACES``; ``split_adjusted_through`` becomes the latest of their ex-dates.
-    ``original_threshold`` is never written.
+    (``created_at`` as a day in ``zone``, the instrument's exchange). An alert typed on
+    an ex-date was typed against the new prices, and that split does not count. The
+    target becomes ``original_threshold`` multiplied by the old shares and divided by
+    the new ones of every split that counts, rounded once to ``ALERT_PLACES``, and
+    never to nothing: a target above zero stays at least ``ALERT_PLACES``, since a
+    target of zero would be met by any price. ``split_adjusted_through`` becomes the
+    latest of their ex-dates, or None when none counts. ``original_threshold`` is never
+    written.
 
-    So this can be run any number of times with the same splits: the second time none
-    counts. Returns how many alerts were changed. The caller commits.
+    It is a recomputation, so it can be run any number of times, after any change to
+    the stored splits: a second run changes nothing, and a split that no longer applies
+    no longer counts. Returns how many alerts had their target changed. The caller
+    commits.
+
+    The target as typed and the day it was typed go together. When an alert's target
+    can be edited, the edit must set ``original_threshold`` and the day the splits are
+    compared with at the same moment, or a split before the edit would scale a target
+    typed after it.
     """
     changed = 0
     for alert in session.scalars(select(Alert).where(Alert.instrument_id == instrument_id)):
-        after = alert.created_at.astimezone(zone).date()
-        if alert.split_adjusted_through is not None:
-            after = max(after, alert.split_adjusted_through)
-        counting = [split for split in splits if split.ex_date > after]
-        if not counting:
-            continue
+        typed = alert.created_at.astimezone(zone).date()
+        counting = [split for split in splits if split.ex_date > typed]
         old_shares, new_shares = 1, 1
         for split in counting:
             old_shares *= split.ratio_from
             new_shares *= split.ratio_to
-        alert.threshold = _rounded(
-            divide(alert.threshold * Decimal(old_shares), Decimal(new_shares))
+        target = _rounded(
+            divide(alert.original_threshold * Decimal(old_shares), Decimal(new_shares)),
+            above_zero=alert.original_threshold > 0,
         )
-        alert.split_adjusted_through = max(split.ex_date for split in counting)
-        changed += 1
+        through = max((split.ex_date for split in counting), default=None)
+        if alert.split_adjusted_through != through:
+            alert.split_adjusted_through = through
+        if alert.threshold != target:
+            alert.threshold = target
+            changed += 1
     return changed
 
 
-def _rounded(target: Decimal) -> Decimal:
-    """``target`` to ``ALERT_PLACES``, written without zeros at its end."""
+def _rounded(target: Decimal, *, above_zero: bool) -> Decimal:
+    """``target`` to ``ALERT_PLACES``, written without zeros at its end.
+
+    With ``above_zero``, one that would round to nothing is ``ALERT_PLACES``.
+    """
     with maths():
-        rounded = target.quantize(ALERT_PLACES).normalize()
+        rounded = target.quantize(ALERT_PLACES)
+        if above_zero and rounded <= 0:
+            return ALERT_PLACES
+        rounded = rounded.normalize()
         # 3E+2 is written 300.
         exponent = rounded.as_tuple().exponent
         whole = isinstance(exponent, int) and exponent > 0
@@ -121,16 +138,20 @@ class SplitSync:
 
 
 @contextmanager
-def _writing(session_factory: sessionmaker[Session]) -> Iterator[Session]:
+def _writing(session_factory: sessionmaker[Session], *, write: bool = True) -> Iterator[Session]:
     """A session that holds the write lock from the start, and commits at the end.
 
     So what was read is still so when it is written. Nothing is committed if the block
-    raises.
+    raises, or when ``write`` is False: the block is then a rehearsal, run for what it
+    refuses.
     """
     with session_factory() as session:
         session.execute(text("BEGIN IMMEDIATE"))
         yield session
-        session.commit()
+        if write:
+            session.commit()
+        else:
+            session.rollback()
 
 
 class SplitsService:
@@ -209,41 +230,50 @@ class SplitsService:
         """Store a split no provider reported: ``ratio_to`` new shares for ``ratio_from`` old.
 
         Raises ``SplitError`` when a split is already stored on that date, whatever its
-        status. Returns how many alert targets were scaled by it.
+        status. Returns how many alert targets changed.
         """
-        async with self._lock(instrument_id):
-            await asyncio.to_thread(self._add, instrument_id, ex_date, ratio_from, ratio_to)
-            await self._history.discard(instrument_id)
-            return await asyncio.to_thread(self._rescale, instrument_id)
+        return await self._change(instrument_id, self._add, ex_date, ratio_from, ratio_to)
 
     async def correct(
         self, instrument_id: int, ex_date: date, ratio_from: int, ratio_to: int
-    ) -> None:
+    ) -> int:
         """Change the ratio of the stored split on ``ex_date``. It is the user's from then on.
 
-        Alert targets already scaled by the split as it was are left as they are.
+        Returns how many alert targets changed: each is worked out with the new ratio.
         """
-        async with self._lock(instrument_id):
-            await asyncio.to_thread(self._correct, instrument_id, ex_date, ratio_from, ratio_to)
-            await self._history.discard(instrument_id)
+        return await self._change(instrument_id, self._correct, ex_date, ratio_from, ratio_to)
 
-    async def ignore(self, instrument_id: int, ex_date: date) -> None:
+    async def ignore(self, instrument_id: int, ex_date: date) -> int:
         """Stop the stored split on ``ex_date`` from applying to anything.
 
-        Alert targets already scaled by it are left as they are.
+        Returns how many alert targets changed: each is worked out without the split.
         """
-        async with self._lock(instrument_id):
-            await asyncio.to_thread(self._set_status, instrument_id, ex_date, "ignored")
-            await self._history.discard(instrument_id)
+        return await self._change(instrument_id, self._set_status, ex_date, "ignored")
 
     async def restore(self, instrument_id: int, ex_date: date) -> int:
-        """Make an ignored split apply again. Returns how many alert targets it scaled.
+        """Make an ignored split apply again. Returns how many alert targets changed."""
+        return await self._change(instrument_id, self._set_status, ex_date, MANUAL)
 
-        An alert it had scaled before it was ignored is not scaled again.
+    async def _change[**P](
+        self,
+        instrument_id: int,
+        change: "Callable[Concatenate[int, bool, P], None]",
+        *args: P.args,
+        **kwargs: P.kwargs,
+    ) -> int:
+        """Make one change to the stored splits, and apply it. Returns the alerts changed.
+
+        The change is rehearsed first, so that whatever is refused is refused before
+        anything is touched. Then the stored price history is discarded, and only then
+        is the change written: were it written and the discard then to fail, nothing
+        later would know the bars are on the old basis. A discard that fails leaves
+        nothing written, and the same request can be made again. A manual row on a
+        provider's own date is never new to a sync, so nothing else would discard.
         """
         async with self._lock(instrument_id):
-            await asyncio.to_thread(self._set_status, instrument_id, ex_date, MANUAL)
+            await asyncio.to_thread(change, instrument_id, False, *args, **kwargs)
             await self._history.discard(instrument_id)
+            await asyncio.to_thread(change, instrument_id, True, *args, **kwargs)
             return await asyncio.to_thread(self._rescale, instrument_id)
 
     # --- one at a time ----------------------------------------------------------------------
@@ -270,7 +300,7 @@ class SplitsService:
     def _rescale(self, instrument_id: int) -> int:
         with _writing(self._session_factory) as session:
             instrument = session.get(Instrument, instrument_id)
-            if instrument is None:
+            if instrument is None or instrument.kind not in SPLITTABLE:
                 return 0
             return rescale_alerts(
                 session,
@@ -334,9 +364,11 @@ class SplitsService:
     def _date(self, day: date) -> str:
         return format_date(day, self._settings.locale)
 
-    def _add(self, instrument_id: int, ex_date: date, ratio_from: int, ratio_to: int) -> None:
+    def _add(
+        self, instrument_id: int, write: bool, ex_date: date, ratio_from: int, ratio_to: int
+    ) -> None:
         self._checked_ratio(ratio_from, ratio_to)
-        with _writing(self._session_factory) as session:
+        with _writing(self._session_factory, write=write) as session:
             instrument = self._instrument(session, instrument_id)
             if ex_date > self._today(instrument):
                 raise SplitError(
@@ -362,18 +394,24 @@ class SplitsService:
                 )
             )
 
-    def _correct(self, instrument_id: int, ex_date: date, ratio_from: int, ratio_to: int) -> None:
+    def _correct(
+        self, instrument_id: int, write: bool, ex_date: date, ratio_from: int, ratio_to: int
+    ) -> None:
         self._checked_ratio(ratio_from, ratio_to)
-        with _writing(self._session_factory) as session:
+        with _writing(self._session_factory, write=write) as session:
             row = self._split(session, self._instrument(session, instrument_id), ex_date)
             row.ratio_from = ratio_from
             row.ratio_to = ratio_to
             row.status = MANUAL
 
     def _set_status(
-        self, instrument_id: int, ex_date: date, status: Literal["ignored", "manual"]
+        self,
+        instrument_id: int,
+        write: bool,
+        ex_date: date,
+        status: Literal["ignored", "manual"],
     ) -> None:
-        with _writing(self._session_factory) as session:
+        with _writing(self._session_factory, write=write) as session:
             instrument = self._instrument(session, instrument_id)
             row = self._split(session, instrument, ex_date)
             where = {"id": _written(instrument), "date": self._date(ex_date)}

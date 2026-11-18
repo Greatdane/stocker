@@ -643,9 +643,14 @@ def test_counting_dividends_is_switched_on_and_off(run: CliRunner) -> None:
 
 # A made-up split of DEMO.A that no provider reports, after the buy of ``BUY``.
 SPLIT_DAY = "2025-08-04"
-LEFT_AS_THEY_ARE = (
-    "Alerts already rescaled for this split are left as they are. Check the alerts on FAKE:DEMO.A."
-)
+
+
+def changed(count: int) -> str:
+    """The line that says how many alert targets a change to the splits changed."""
+    return (
+        f"Alert targets changed: {count}. Each is worked out from the target as it was "
+        "typed and the splits that now apply."
+    )
 
 
 def held(run: CliRunner) -> str:
@@ -703,7 +708,7 @@ def test_split_add_says_what_it_did_and_the_holding_follows(
     assert code == 0 and err == ""
     first, second = out.splitlines()
     assert "FAKE:DEMO.A" in first and "3 for 1" in first and "4 Aug 2025" in first
-    assert "1" in second and "alert" in second.lower() and "typed" in second
+    assert second == changed(1)
     assert "30" in held(broker)
     assert split_rows(tmp_path)[-1] == (date(2025, 8, 4), 1, 3, "manual", "manual")
     # The target follows the split, and what was typed is kept.
@@ -795,7 +800,7 @@ def test_a_trade_is_stored_even_when_the_splits_cannot_be_fetched(
     assert code == 0 and err == "" and note not in out
 
 
-def test_split_ignore_says_that_alerts_are_left_as_they_are(
+def test_split_ignore_takes_the_split_out_of_alert_targets_and_says_how_many(
     broker: CliRunner, tmp_path: Path
 ) -> None:
     broker(BUY)
@@ -807,32 +812,35 @@ def test_split_ignore_says_that_alerts_are_left_as_they_are(
     assert code == 0 and err == ""
     first, second = out.splitlines()
     assert "FAKE:DEMO.A" in first and "4 Aug 2025" in first and "ignored" in first
-    assert second == LEFT_AS_THEY_ARE
+    assert second == changed(1)
     assert "10" in held(broker)
     assert split_rows(tmp_path)[-1][4] == "ignored"
-    assert targets(tmp_path) == [("30", "90")]
+    # The alert is back at the target as typed, as the holding is back at ten.
+    assert targets(tmp_path) == [("90", "90")]
 
     code, out, err = broker(["split", "restore", "FAKE:DEMO.A", SPLIT_DAY])
-    assert code == 0 and err == "" and "applies again" in out
+    assert code == 0 and err == "" and "applies again" in out and changed(1) in out
     assert "30" in held(broker)
-    # Not scaled a second time by the split it was scaled by before.
     assert targets(tmp_path) == [("30", "90")]
 
 
-def test_split_correct_changes_the_ratio_and_says_that_alerts_are_left_as_they_are(
+def test_split_correct_changes_the_ratio_and_the_alert_targets_with_it(
     broker: CliRunner, tmp_path: Path
 ) -> None:
     broker(BUY)
+    add_alert(tmp_path, "90", datetime(2025, 7, 15, 12, 0, tzinfo=UTC))
     broker(["split", "add", "FAKE:DEMO.A", SPLIT_DAY, "3-for-1"])
     code, out, err = broker(["split", "correct", "FAKE:DEMO.A", SPLIT_DAY, "4-for-1"])
     assert code == 0 and err == ""
     first, second = out.splitlines()
-    assert "4 for 1" in first and second == LEFT_AS_THEY_ARE
+    assert "4 for 1" in first and second == changed(1)
     assert "40" in held(broker)
+    assert targets(tmp_path) == [("22.5", "90")]
 
     # The provider's own split can be corrected too, and is the user's from then on.
     code, out, err = broker(["split", "correct", "FAKE:DEMO.A", "2025-06-02", "3-for-2"])
-    assert code == 0
+    # The alert was typed after that split: its target does not change.
+    assert code == 0 and changed(0) in out
     assert split_rows(tmp_path)[0] == (date(2025, 6, 2), 2, 3, "fake", "manual")
     broker(["split", "sync", "FAKE:DEMO.A"])
     assert split_rows(tmp_path)[0] == (date(2025, 6, 2), 2, 3, "fake", "manual")
@@ -852,12 +860,12 @@ def test_split_sync_says_what_it_found(run: CliRunner, tmp_path: Path) -> None:
 
     code, out, err = run(["split", "sync", "FAKE:DEMO.A"])
     assert code == 0 and err == ""
-    assert "FAKE:DEMO.A" in out and "New splits: 1" in out and "Alert targets scaled: 1" in out
+    assert "FAKE:DEMO.A" in out and "New splits: 1" in out and "Alert targets changed: 1" in out
     assert "price history" in out
     assert targets(tmp_path) == [("45", "90")]
 
     code, out, err = run(["split", "sync", "FAKE:DEMO.A"])
-    assert code == 0 and "New splits: 0" in out and "Alert targets scaled: 0" in out
+    assert code == 0 and "New splits: 0" in out and "Alert targets changed: 0" in out
     assert "price history" not in out
     assert targets(tmp_path) == [("45", "90")]
 
@@ -913,8 +921,8 @@ def test_every_split_sentence_is_extractable() -> None:
         )
     }
     assert (
-        "Alerts already rescaled for this split are left as they are. Check the alerts on {id}."
-        in found
+        "Alert targets changed: {count}. Each is worked out from the target as it was "
+        "typed and the splits that now apply." in found
     )
     assert (
         "The splits and dividends of {id} could not be fetched just now. "
