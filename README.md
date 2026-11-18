@@ -11,9 +11,11 @@ The code lives at <https://github.com/Greatdane/stocker>.
 
 ## Status
 
-Early: price alerts, and a data layer you can query from the command line
-(prices, price history, splits, dividends and exchange rates). Portfolios,
-charts, watchlists and the rest are planned and not built yet.
+Early. Price alerts have pages in the browser. Everything else so far is
+worked from the command line: portfolios and their trades, holdings and gains
+in any currency, splits, dividends, watchlists, the opening hours of exchanges,
+and the data behind them (prices, price history and exchange rates). The pages
+for these, and charts, are planned and not built yet.
 
 ## Run it
 
@@ -235,6 +237,26 @@ exactly as one provider writes it goes under that provider's name in capitals:
 | `stocker watchlist drop NAME CANONICAL` | Take an instrument off a watchlist; it stays stored | `stocker watchlist drop Tech XNAS:AAPL` |
 | `stocker watchlist show [NAME]` | What is on one watchlist, or on any of them (each instrument once), each with its price now | `stocker watchlist show Tech` |
 
+### Portfolios and trades
+
+A portfolio is a named set of trades, for example one for each broker. You
+type in what you bought, sold and received, and stocker works out what you
+hold, what it cost and what it has gained:
+
+```bash
+stocker portfolio add "Broker A"
+stocker trade add "Broker A" XLON:VOD buy 2026-11-06 100 0.7256 --fees 5
+stocker trade add "Broker A" XETR:SAP buy 2026-11-06 4 210 --paid-currency GBP --paid-total 745.50
+stocker holdings "Broker A" --in GBP
+```
+
+[docs/money.md](docs/money.md) explains every figure these commands print,
+with a worked example each: what a cost is and when it is exact or estimated,
+how a gain divides into what came from the share price and what came from
+exchange rates, the two ways of working out the cost of shares you sold, how
+splits and dividends are applied, what each mark beside a figure means, and
+where a figure can be wrong.
+
 A quantity, a price or an amount given to `stocker trade add` is written with a
 full stop and no grouping (`1234.56`), whatever the locale, and is stored as
 typed: up to 18 decimal places, never rounded. A price is in the major unit of
@@ -394,6 +416,8 @@ each source you use.
   terms, the exchanges stocker knows, and how to add a source.
 - [docs/polling.md](docs/polling.md): how often stocker asks, and how to
   change it.
+- [docs/money.md](docs/money.md): how cost, gains, splits and dividends are
+  worked out.
 
 stocker is not financial or tax advice and never places trades.
 

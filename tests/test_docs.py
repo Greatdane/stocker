@@ -4,18 +4,23 @@ import dataclasses
 import io
 import re
 import tokenize
+from datetime import timedelta
 from pathlib import Path
 
 from stocker.config import Settings
+from stocker.domain import dividend_maths, exact
 from stocker.domain.exchanges import load_exchange_table
 from stocker.providers.market import finnhub_provider
 from stocker.providers.registry import ProviderSpec, load_registry
+from stocker.scheduler import runner
+from stocker.services import dividends, splits
 
 ROOT = Path(__file__).parent.parent
 SOURCE = ROOT / "src" / "stocker"
 POLLING = ROOT / "docs" / "polling.md"
 GUIDE = ROOT / "docs" / "providers.md"
 README = ROOT / "README.md"
+MONEY = ROOT / "docs" / "money.md"
 
 # Every setting a result of the reliability test, or what the log shows afterwards, can
 # be a reason to change. The rest of ``Settings`` says where stocker runs, not how often
@@ -244,3 +249,173 @@ def test_polling_doc_states_what_five_minutes_comes_to_in_a_month() -> None:
     # The memory is one process's, and only a stored instrument's.
     assert "new process with no memory" in text
     assert "A coin that is not stored yet is never remembered." in text
+
+
+# --- how the money figures are described ---------------------------------------------------
+
+# "First in, first out" and "average cost" are ways of working out cost. Nothing that is
+# shipped or published presents either as any country's tax method, names a tax rule or
+# a tax authority, or speaks of a "tax lot". The first group is matched whatever the
+# capitals; the second is initials, which only mean an authority or a method in capitals.
+NOT_SAID = [
+    re.compile(pattern, re.IGNORECASE)
+    for pattern in (
+        r"Section 104",
+        r"S104",
+        r"tax method",
+        r"tax lot",
+        r"tax year",
+        r"HMRC",
+        r"capital gains tax",
+        r"tax rule",
+        r"tax purposes",
+        r"tax return",
+        r"tax basis",
+        r"\btaxable\b",
+        r"Internal Revenue",
+        r"Revenue (and|&) Customs",
+        r"wash sale",
+        r"bed and breakfast",
+    )
+]
+NOT_SAID += [re.compile(r"\bIRS\b"), re.compile(r"\bACB\b")]
+
+
+def presented_as_tax(text: str) -> list[str]:
+    """Every phrase in ``text`` that the wording rule refuses, however its lines are broken."""
+    flowing = " ".join(text.split())
+    return [found[0] for pattern in NOT_SAID for found in pattern.finditer(flowing)]
+
+
+def wording_is_checked_in() -> list[Path]:
+    """The README, the documents at the top of ``docs/`` and everything the package ships.
+
+    Only the top of ``docs/``: the folders under it hold working papers that are not
+    published, and that say what was taken out and why.
+    """
+    documents = sorted((ROOT / "docs").glob("*.md"))
+    shipped = sorted(path for kind in ("*.py", "*.html") for path in SOURCE.rglob(kind))
+    return [README, *documents, *shipped]
+
+
+def test_cost_methods_are_never_presented_as_a_tax_method() -> None:
+    paths = wording_is_checked_in()
+    assert MONEY in paths and POLLING in paths and SOURCE / "domain" / "lots.py" in paths
+    assert any(path.suffix == ".html" for path in paths)
+    assert all(
+        path.parent == ROOT / "docs" for path in paths if path.suffix == ".md" and path != README
+    )
+    for path in paths:
+        assert presented_as_tax(path.read_text()) == [], path.relative_to(ROOT)
+
+
+def test_the_wording_rule_allows_the_tax_a_broker_withheld_and_nothing_more() -> None:
+    # The dividend field, in each of the ways it is written, and the README's disclaimer.
+    for allowed in (
+        "tax withheld {amount}",
+        "tax_withheld=args.tax",
+        "[--tax N] [--paid YYYY-MM-DD]",
+        "`--tax` records the tax withheld, for your own reference",
+        "stocker is not financial or tax advice and never places trades.",
+        "Average cost: a sell takes the same part of every purchase you still hold.",
+        "the oldest acquisition still held, the first slice of it",
+    ):
+        assert presented_as_tax(allowed) == [], allowed
+    # A method presented as a tax method, a rule or an authority named, and the words
+    # themselves, whatever the capitals and wherever the line breaks.
+    for refused in (
+        "Average cost is the tax method in some countries.",
+        "the FIFO tax\nmethod",
+        "each tax lot is matched in turn",
+        "Tax Lots",
+        "This is Section 104 pooling.",
+        "the s104 pool",
+        "as HMRC requires",
+        "what the IRS calls first in, first out",
+        "the ACB of a holding",
+        "gains for the tax year",
+        "your capital gains tax",
+        "for tax purposes",
+        "a taxable gain",
+        "the Internal Revenue Service",
+        "the 30-day bed and breakfast rule",
+    ):
+        assert presented_as_tax(refused) != [], refused
+    # And the field is really there to be allowed.
+    assert "tax withheld" in (SOURCE / "cli_portfolio.py").read_text()
+    assert "tax withheld" in MONEY.read_text() and "--tax" in README.read_text()
+
+
+def test_the_money_doc_names_both_methods_as_ways_of_working_out_cost() -> None:
+    text = MONEY.read_text()
+    assert "First in, first out" in text and "Average cost" in text
+    assert "changes the gains already shown for shares you sold" in " ".join(text.split())
+    assert "two ways of calculating" in text
+
+
+def test_the_money_doc_explains_every_mark_the_commands_print() -> None:
+    text = MONEY.read_text()
+    said = " ".join(text.split()).lower()
+    for mark in (
+        "estimated",
+        "today's rate, not final",
+        "check this amount",
+        "left out",
+        "your real rate",
+    ):
+        assert mark in said, mark
+    # Each is a mark the commands really print, word for word.
+    printed = (SOURCE / "cli_portfolio.py").read_text()
+    for mark in (
+        "(estimated)",
+        "(today's rate, not final)",
+        "(estimated; today's rate, not final)",
+        "check this amount: it is unusually small for the share price",
+        "your real rate: 1 {quote} = {rate} {paid}",
+        "From shares you sold",
+        "Dividends received",
+    ):
+        assert mark in printed, mark
+    for mark in (
+        "(estimated)",
+        "(estimated; today's rate, not final)",
+        "check this amount: it is unusually small for the share price",
+        "your real rate: 1 EUR = 0.86 GBP",
+        "From shares you sold",
+        "Dividends received",
+    ):
+        assert mark in text, mark
+
+
+def test_the_money_doc_states_the_limits_the_code_has() -> None:
+    said = " ".join(MONEY.read_text().split())
+    # Each number in the document is the one in the code.
+    assert f"{dividend_maths.YIELD_FLOOR * 100:f}".rstrip("0") + "%" in said
+    assert f"{dividend_maths.YIELD_CEILING * 100:f}".rstrip("0").rstrip(".") + "%" in said
+    assert f"{splits.SPLIT_GUARD_MOVE * 100:f}".rstrip("0").rstrip(".") + "%" in said
+    assert f"{splits.ALERT_PLACES:f}" in said and "six decimal places" in said
+    assert f"{-exact.EXACT.adjusted()} decimal places" in said
+    assert f"{exact.MAX_PLACES} decimal places" in said
+    assert f"{runner.DAILY_RETRY_DELAY // timedelta(minutes=1)} minutes" in said
+    assert f"every {Settings.model_fields['daily_sync_hours'].default} hours" in said
+    assert Settings.model_fields["fx_final_after_days"].default == 2 and "two days past" in said
+    assert dividends.CLOSE_REACH.days == 7 and "in the week before it" in said
+    # What is known to go wrong is said, not left to be found out.
+    for known in (
+        "lists it a day late",
+        "100 times too small",
+        "second process",
+        "31 December 2026",
+        "Athens and Bucharest",
+    ):
+        assert known in said, known
+
+
+def test_the_readme_links_the_money_doc() -> None:
+    readme = README.read_text()
+    assert "(docs/money.md)" in readme
+    assert "### Portfolios and trades" in readme
+    # What is built is said to be built.
+    status = readme.split("## Status", 1)[1].split("\n## ", 1)[0]
+    assert "not built yet" in status and "portfolios" in status and "watchlists" in status
+    assert "Portfolios," not in status
