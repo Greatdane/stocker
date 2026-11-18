@@ -1,0 +1,209 @@
+"""A description is read from that same call, asked about one symbol, and its
+second way is ``Ticker.info``. A search is yfinance's own public ``Search``.
+What a search finds is text Yahoo wrote: it is passed on as plain strings,
+for whatever shows it to escape.
+"""
+
+import asyncio
+from collections.abc import Mapping
+from decimal import Decimal
+from typing import Any
+
+from stocker.domain.errors import ProviderUnavailable, RateLimited, SymbolNotSupported
+from stocker.domain.minor_units import to_major
+from stocker.domain.types import InstrumentKind, SearchHit, SymbolInfo
+from stocker.providers.market.yahoo_numbers import currency_code
+from stocker.providers.market.yahoo_session import (
+    _CURRENCY_LENGTH,
+    _FX_MARK,
+    _FX_UNNAMED_BASE,
+    YahooSession,
+    _BatchCallChanged,
+    _classify,
+    _forget_fetched_answers,
+    _row_for,
+    _text,
+    _unavailable,
+    _warn_of_fallback_once,
+)
+
+# Yahoo's ``quoteType`` -> our kind. A type that is not listed is not supported.
+KINDS: dict[str, InstrumentKind] = {
+    "EQUITY": "share",
+    "ETF": "etf",
+    "MUTUALFUND": "fund",
+    "CRYPTOCURRENCY": "crypto",
+    "INDEX": "index",
+    "CURRENCY": "fx",
+}
+
+
+def _fetch_info(symbol: str) -> Mapping[str, Any]:
+    """Read Yahoo's description of ``symbol`` the slow way: two requests or more. Blocking."""
+    import yfinance
+
+    info: Mapping[str, Any] = yfinance.Ticker(symbol).info
+    return info
+
+
+class _NoSearchAnswer(Exception):
+    """Yahoo answered a search with something that is not an answer to it."""
+
+
+_NOT_KEPT: Any = object()
+
+
+def _fetch_search(query: str, limit: int) -> object:
+    """Read what Yahoo finds for ``query``, and nothing else it would send along. Blocking.
+
+    Raises ``_NoSearchAnswer`` if what Yahoo sent is not an answer to a search.
+    yfinance does not raise for that itself (it has an argument that reads as if it
+    would, which it ignores): of an error page it keeps an empty body, of an error in
+    JSON it keeps the error, and it reports that nothing was found. So the body it
+    kept is looked at here: an answer has ``quotes``, a list, also when nothing was
+    found. This reads only the one object just made and changes no setting of
+    yfinance, so searches on other threads do not touch each other. If a later
+    yfinance keeps no body, the two cannot be told apart and what it reports stands.
+    """
+    import yfinance
+
+    _forget_fetched_answers()
+    found = yfinance.Search(
+        query,
+        max_results=limit,
+        news_count=0,
+        lists_count=0,
+        include_cb=False,
+        recommended=0,
+        enable_fuzzy_query=False,
+    )
+    body = getattr(found, "response", _NOT_KEPT)
+    if body is not _NOT_KEPT and not (
+        isinstance(body, Mapping) and isinstance(body.get("quotes"), list)
+    ):
+        raise _NoSearchAnswer("the answer has no list of results")
+    return found.quotes
+
+
+def _fx_base(symbol: str) -> str | None:
+    """The currency a Yahoo currency-pair symbol prices, or None if it is not written as one."""
+    if not symbol.endswith(_FX_MARK):
+        return None
+    pair = symbol.removesuffix(_FX_MARK)
+    if len(pair) == _CURRENCY_LENGTH:
+        return _FX_UNNAMED_BASE
+    if len(pair) != 2 * _CURRENCY_LENGTH:
+        return None
+    return currency_code(pair[:_CURRENCY_LENGTH])
+
+
+# What stands between the two sides of a crypto pair in its symbol: ZZZ-USD.
+_CRYPTO_MARK = "-"
+
+
+def _base_asset(kind: InstrumentKind, symbol: str, info: Mapping[str, Any]) -> str | None:
+    if kind == "crypto":
+        # Yahoo's own word for it when it gives one; else the symbol up to its last dash,
+        # in capitals, which is how Yahoo writes it whatever it was asked in.
+        named = _text(info.get("fromCurrency"))
+        return named or symbol.rpartition(_CRYPTO_MARK)[0].upper() or None
+    if kind == "fx":
+        return _fx_base(symbol)
+    return None
+
+
+def _described(symbol: str, info: Mapping[str, Any], source: str) -> SymbolInfo:
+    """What Yahoo's ``info`` says ``symbol`` is. The batched call and ``Ticker.info``
+    name these fields alike."""
+    quote_type = info.get("quoteType")
+    kind = KINDS.get(quote_type) if isinstance(quote_type, str) else None
+    quoted_currency = currency_code(info.get("currency"))
+    if kind is None or quoted_currency is None:
+        raise SymbolNotSupported(symbol)
+    currency, _one, scale = to_major(quoted_currency, Decimal(1))
+    return SymbolInfo(
+        symbol=symbol,
+        # The long name is the company's; the short one is cut off and often in capitals.
+        name=_text(info.get("longName")) or _text(info.get("shortName")) or symbol,
+        kind=kind,
+        currency=currency,
+        unit_scale=scale,
+        exchange_code=_text(info.get("exchange")),
+        base_asset=_base_asset(kind, symbol, info),
+        source=source,
+    )
+
+
+def _search_hit(found: object, source: str) -> SearchHit | None:
+    """One thing a search found, or None if it is of no kind Stocker handles."""
+    if not isinstance(found, Mapping):
+        return None
+    symbol = _text(found.get("symbol"))
+    quote_type = found.get("quoteType")
+    kind = KINDS.get(quote_type) if isinstance(quote_type, str) else None
+    if symbol is None or kind is None:
+        return None
+    return SearchHit(
+        # Exactly as Yahoo wrote it: it is the symbol to ask Yahoo about afterwards.
+        symbol=symbol,
+        name=_text(found.get("longname")) or _text(found.get("shortname")) or symbol,
+        kind=kind,
+        exchange_code=_text(found.get("exchange")),
+        exchange_name=_text(found.get("exchDisp")),
+        source=source,
+    )
+
+
+class YahooLookup(YahooSession):
+    """The half of ``YFinanceProvider`` that says what a symbol is and finds symbols.
+    That is the only class this is for."""
+
+    async def describe(self, symbol: str) -> SymbolInfo:
+        """What ``symbol`` is, for one request to Yahoo.
+
+        Raises ``SymbolNotSupported`` if Yahoo does not know it, or says it is of a
+        kind or in a currency Stocker does not handle.
+        """
+        try:
+            by_symbol = await self._batch_rows([symbol])
+        except _BatchCallChanged as changed:
+            _warn_of_fallback_once(changed)
+            return _described(symbol, await self._slow_info(symbol), self.id)
+        found = _row_for(by_symbol, symbol)
+        if found is None:
+            raise SymbolNotSupported(symbol)
+        return _described(symbol, found, self.id)
+
+    async def _slow_info(self, symbol: str) -> Mapping[str, Any]:
+        """The same description by ``Ticker.info``: the way round the batched call."""
+        await self._wait_my_turn()
+        try:
+            return await asyncio.to_thread(_fetch_info, symbol)
+        except Exception as error:
+            raise _classify(symbol, error) from error
+
+    async def search(self, query: str, limit: int = 10) -> list[SearchHit]:
+        """Up to ``limit`` things Yahoo finds for ``query`` that Stocker handles, in
+        Yahoo's order, for one request. A blank query finds nothing and asks nothing.
+
+        Empty only when Yahoo answered and found nothing. Raises ``RateLimited`` if it
+        refuses and ``ProviderUnavailable`` if it cannot be reached or sends something
+        that is not an answer, so that another source can be asked.
+        """
+        from yfinance.exceptions import YFRateLimitError
+
+        wanted = query.strip()
+        if not wanted or limit < 1:
+            return []
+        await self._wait_my_turn()
+        try:
+            found = await asyncio.to_thread(_fetch_search, wanted, limit)
+        except YFRateLimitError as error:
+            raise RateLimited(self.id) from error
+        except Exception as error:
+            # Never "no such symbol", whatever was raised: no symbol was asked about.
+            raise _unavailable("a search", error) from error
+        if not isinstance(found, list):
+            raise ProviderUnavailable("a search: the answer is not a list of results")
+        hits = (_search_hit(item, self.id) for item in found)
+        return [hit for hit in hits if hit is not None][:limit]

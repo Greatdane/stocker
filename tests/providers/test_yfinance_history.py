@@ -31,7 +31,7 @@ from stocker.providers.base import (
     SplitsProvider,
     SymbolNotSupported,
 )
-from stocker.providers.market import yfinance_provider
+from stocker.providers.market import yahoo_session, yfinance_provider
 from stocker.providers.market.yfinance_provider import (
     ACTIONS_KEPT,
     INTRADAY_REACH,
@@ -100,8 +100,8 @@ def clock() -> FixedClock:
 def provider(
     clock: FixedClock, throttle: CountingThrottle, stub: Stub, monkeypatch: pytest.MonkeyPatch
 ) -> YFinanceProvider:
-    monkeypatch.setattr(yfinance_provider, "_fallback_warned", False)
-    monkeypatch.setattr(yfinance_provider, "_frame_warned", False)
+    monkeypatch.setattr(yahoo_session, "_fallback_warned", False)
+    monkeypatch.setattr(yahoo_session, "_frame_warned", False)
     return YFinanceProvider(clock, throttle, batch_size=BATCH_SIZE)
 
 

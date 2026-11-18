@@ -24,7 +24,7 @@ from stocker.providers.fx.fawazahmed0 import Fawazahmed0Provider
 from stocker.providers.fx.frankfurter import FrankfurterProvider
 from stocker.providers.fx.open_er_api import OpenErApiProvider
 from stocker.providers.http import JsonClient
-from stocker.providers.market import yfinance_provider
+from stocker.providers.market import yahoo_session
 from stocker.providers.market.yfinance_provider import YFinanceProvider
 from stocker.providers.ratelimit import Limits, LocallyThrottled
 from stocker.providers.registry import PROVIDER_MODULES, Credit, load_registry
@@ -82,7 +82,7 @@ def stub(monkeypatch: pytest.MonkeyPatch) -> Stub:
 
 @pytest.fixture
 def provider(served: Served, monkeypatch: pytest.MonkeyPatch) -> YFinanceProvider:
-    monkeypatch.setattr(yfinance_provider, "_fallback_warned", False)
+    monkeypatch.setattr(yahoo_session, "_fallback_warned", False)
     return YFinanceProvider(FixedClock(), served.throttle, batch_size=50)
 
 

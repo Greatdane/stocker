@@ -51,7 +51,7 @@ from stocker.providers.base import (
     SymbolNotSupported,
 )
 from stocker.providers.fake import FakeProvider
-from stocker.providers.market import yfinance_provider
+from stocker.providers.market import yahoo_session, yfinance_provider
 from stocker.providers.market.yfinance_provider import SPEC, YFinanceProvider
 from stocker.providers.ratelimit import LocallyThrottled
 from stocker.providers.registry import ProviderContext
@@ -130,7 +130,7 @@ def provider(
     clock: FixedClock, throttle: CountingThrottle, monkeypatch: pytest.MonkeyPatch
 ) -> YFinanceProvider:
     # Each test starts as a new process does: nothing has been warned of yet.
-    monkeypatch.setattr(yfinance_provider, "_fallback_warned", False)
+    monkeypatch.setattr(yahoo_session, "_fallback_warned", False)
     return YFinanceProvider(clock, throttle, batch_size=BATCH_SIZE)
 
 
@@ -845,7 +845,7 @@ async def test_a_chart_symbol_the_throttle_holds_back_is_a_failure_of_its_own(
         if turns > 1:
             raise LocallyThrottled("yfinance: the next request is 20 seconds away")
 
-    monkeypatch.setattr(yfinance_provider, "_fallback_warned", True)
+    monkeypatch.setattr(yahoo_session, "_fallback_warned", True)
     yahoo.remove()
     stub.add("AAA", last_price=10.0, currency="USD")
     stub.add("BBB", last_price=11.0, currency="USD")
@@ -1130,7 +1130,7 @@ class SomeAtATime:
 async def test_in_fallback_every_symbol_is_priced_in_turn(
     yahoo: StubYahoo, stub: Stub, monkeypatch: pytest.MonkeyPatch, symbols: int, admitted: int
 ) -> None:
-    monkeypatch.setattr(yfinance_provider, "_fallback_warned", True)
+    monkeypatch.setattr(yahoo_session, "_fallback_warned", True)
     yahoo.remove()
     for n in range(symbols):
         stub.add(f"ZZ{n}", last_price=10.0 + n, currency="USD")
@@ -1155,7 +1155,7 @@ async def test_without_rotation_the_same_symbols_would_be_priced_every_time(
     yahoo: StubYahoo, stub: Stub, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # What the rotation is for: two calls in a row do not price the same two symbols.
-    monkeypatch.setattr(yfinance_provider, "_fallback_warned", True)
+    monkeypatch.setattr(yahoo_session, "_fallback_warned", True)
     yahoo.remove()
     for n in range(6):
         stub.add(f"ZZ{n}", last_price=10.0, currency="USD")
@@ -2449,6 +2449,10 @@ def test_yfinance_is_not_imported_until_it_is_used() -> None:
     code = (
         "import sys\n"
         "import stocker.providers.market\n"
+        "import stocker.providers.market.yahoo_session\n"
+        "import stocker.providers.market.yahoo_quotes\n"
+        "import stocker.providers.market.yahoo_history\n"
+        "import stocker.providers.market.yahoo_lookup\n"
         "import stocker.providers.market.yfinance_provider\n"
         "sys.exit(1 if 'yfinance' in sys.modules else 0)\n"
     )
