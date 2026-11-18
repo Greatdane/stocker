@@ -1,0 +1,312 @@
+"""The commands that change settings: providers, instruments, exchanges."""
+
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import httpx
+import pytest
+from sqlalchemy import select
+
+from cli_runner import CliRunner
+from stocker.config import Settings
+from stocker.datalayer import DataLayer
+from stocker.db.models import InstrumentSymbol, ProviderSetting
+from stocker.db.session import make_engine, make_session_factory
+from stocker.domain.errors import RateLimited
+from stocker.domain.exchanges import load_exchange_table
+from stocker.domain.types import SymbolInfo
+from stocker.providers.health import Health
+from stocker.services.instruments import ensure_instrument
+from stocker.services.provider_config import write_health
+
+# Made up, and plainly so: nothing a service would issue.
+FINNHUB_KEY = "madeupmadeup5678"
+COINGECKO_KEY = "upmadeupmade4321"
+
+
+@pytest.fixture
+def real(run: CliRunner, monkeypatch: pytest.MonkeyPatch) -> CliRunner:
+    """The registered providers instead of the fake one. Nothing here asks Yahoo anything."""
+    monkeypatch.setenv("STOCKER_PROVIDER", "yfinance")
+    return run
+
+
+def in_database(tmp_path: Path):  # type: ignore[no-untyped-def]
+    return make_engine(Settings(data_dir=tmp_path / "data"))
+
+
+def line_of(out: str, provider_id: str) -> str:
+    (line,) = [line for line in out.splitlines() if line.startswith(provider_id + "  ")]
+    return line
+
+
+# --- providers ---------------------------------------------------------------------------
+
+
+def test_providers_lists_state_and_masks_keys(real: CliRunner) -> None:
+    code, out, err = real(["providers", "key", "finnhub"], stdin=FINNHUB_KEY + "\n")
+    assert code == 0 and "Saved the key for Finnhub. It can do: " in out
+    assert "quote" in out and FINNHUB_KEY not in out + err
+    # The key was tried, against the stand-in service and nowhere else.
+    assert real.requests
+    assert all(request.url.host == "finnhub.io" for request in real.requests)
+    assert {request.headers["X-Finnhub-Token"] for request in real.requests} == {FINNHUB_KEY}
+
+    real(["providers", "enable", "open_er_api"])
+    real(["providers", "key", "coingecko"], stdin=COINGECKO_KEY + "\n")
+    code, out, err = real(["providers"])
+    assert code == 0
+    assert "finnhub" in out and "…5678" in out and "madeupmadeup" not in out + err
+    assert "…4321" in out and "upmadeupmade" not in out + err
+    assert "Price data by CoinGecko" in out and "Rates By Exchange Rate API" in out
+    assert "key not needed" in line_of(out, "yfinance") and "  ok  " in line_of(out, "yfinance")
+    assert "fx_live" in line_of(out, "frankfurter")
+
+
+def test_providers_credits_only_a_source_that_is_in_use(real: CliRunner) -> None:
+    code, out, _err = real(["providers"])
+    assert code == 0
+    assert "Price data by CoinGecko" not in out and "Rates By Exchange Rate API" not in out
+    assert "needs a key" in line_of(out, "coingecko") and "key none" in line_of(out, "coingecko")
+    assert "switched off" in line_of(out, "open_er_api")
+
+
+def test_a_key_is_stored_sealed_and_can_be_forgotten(
+    real: CliRunner, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("STOCKER_SECRET_KEY", "a passphrase for this test")
+    real(["providers", "key", "coingecko"], stdin=COINGECKO_KEY + "\n")
+    engine = in_database(tmp_path)
+    try:
+        with make_session_factory(engine)() as session:
+            sealed = session.scalars(select(ProviderSetting.api_key_sealed)).one()
+    finally:
+        engine.dispose()
+    assert sealed is not None and COINGECKO_KEY not in sealed
+    code, out, _err = real(["providers", "key", "coingecko", "--clear"])
+    assert code == 0 and "CoinGecko" in out
+    _code, out, _err = real(["providers"])
+    assert "key none" in line_of(out, "coingecko")
+
+
+def test_a_key_given_as_an_argument_is_refused(real: CliRunner) -> None:
+    for argv in (
+        ["providers", "key", "finnhub", FINNHUB_KEY],
+        ["providers", "key", "finnhub", "--key", FINNHUB_KEY],
+        ["providers", "key", "finnhub", f"--key={FINNHUB_KEY}"],
+    ):
+        code, out, err = real(argv)
+        assert code == 2 and out == ""
+        assert FINNHUB_KEY not in err and "standard input" in err
+    assert real.requests == []
+    _code, out, _err = real(["providers"])
+    assert "key none" in line_of(out, "finnhub")
+
+
+def test_a_key_the_service_refuses_is_reported_and_no_key_is_shown(real: CliRunner) -> None:
+    real.respond = lambda _request: httpx.Response(401, json={"error": "Invalid API key"})
+    code, out, err = real(["providers", "key", "finnhub"], stdin=FINNHUB_KEY + "\n")
+    assert code == 1 and "refused" in err and FINNHUB_KEY not in out + err
+
+
+def test_key_refuses_no_key_an_unknown_provider_and_one_that_needs_none(real: CliRunner) -> None:
+    code, _out, err = real(["providers", "key", "finnhub"], stdin="\n")
+    assert code == 1 and "standard input" in err
+    code, _out, err = real(["providers", "key", "nosuch"], stdin="x\n")
+    assert code == 1 and "nosuch" in err
+    code, _out, err = real(["providers", "key", "yfinance"], stdin="x\n")
+    assert code == 1 and "Yahoo" in err
+
+
+def test_enable_and_disable(real: CliRunner) -> None:
+    code, out, _err = real(["providers", "disable", "frankfurter"])
+    assert code == 0 and "Frankfurter" in out and "off" in out
+    assert "switched off" in line_of(real(["providers"])[1], "frankfurter")
+    code, out, _err = real(["providers", "enable", "frankfurter"])
+    assert code == 0 and "Frankfurter" in out and " on" in out
+    assert "  ok  " in line_of(real(["providers"])[1], "frankfurter")
+    code, _out, err = real(["providers", "enable", "nosuch"])
+    assert code == 1 and "nosuch" in err
+
+
+def test_chain_and_limits_are_saved_and_shown(real: CliRunner) -> None:
+    code, out, _err = real(["providers", "chain", "fx_live", "frankfurter", "yfinance"])
+    assert code == 0 and out == "fx_live: frankfurter, yfinance\n"
+    assert real(["providers", "chain", "fx_live"])[1] == "fx_live: frankfurter, yfinance\n"
+    code, out, _err = real(["providers", "chain", "quote", "yfinance", "--exchange", "xlon"])
+    assert code == 0 and out == "quote on XLON: yfinance\n"
+    code, out, _err = real(["providers", "chain", "quote", "yfinance", "--kind", "crypto"])
+    assert code == 0 and out == "quote for crypto: yfinance\n"
+
+    code, out, _err = real(["providers", "limits", "yfinance"])
+    assert code == 0 and out == "Yahoo: 30 requests a minute, bursts of 10\n"
+    code, out, _err = real(["providers", "limits", "yfinance", "--per-minute", "12"])
+    assert code == 0 and out == "Yahoo: 12 requests a minute, bursts of 10\n"
+    code, out, _err = real(["providers", "limits", "yfinance", "--burst", "3"])
+    assert out == "Yahoo: 12 requests a minute, bursts of 3\n"
+    assert real(["providers", "limits", "yfinance"])[1] == out
+    assert real(["providers", "limits", "yfinance", "--burst", "0"])[0] == 2
+
+
+def test_a_saved_chain_can_be_put_back_to_the_default(real: CliRunner) -> None:
+    real(["providers", "chain", "fx_live", "frankfurter"])
+    real(["providers", "chain", "fx_live", "fawazahmed0", "--kind", "fx"])
+    code, out, _err = real(["providers", "chain", "fx_live", "--reset"])
+    assert code == 0 and out == "fx_live: yfinance, frankfurter, fawazahmed0\n"
+    # The chain for the kind is another one, and is still there.
+    assert real(["providers", "chain", "fx_live", "--kind", "fx"])[1] == (
+        "fx_live for fx: fawazahmed0\n"
+    )
+    real(["providers", "chain", "fx_live", "--kind", "fx", "--reset"])
+    assert real(["providers", "chain", "fx_live", "--kind", "fx"])[1] == (
+        "fx_live for fx: yfinance, frankfurter, fawazahmed0\n"
+    )
+    assert real(["providers", "chain", "fx_live", "frankfurter", "--reset"])[0] == 2
+
+
+def test_chain_with_an_unknown_provider_is_refused(real: CliRunner) -> None:
+    code, out, err = real(["providers", "chain", "quote", "yfinance", "nosuch"])
+    assert code == 1 and out == "" and "nosuch" in err
+    assert real(["providers", "chain", "quote"])[1] == "quote: yfinance\n"
+    code, out, err = real(["providers", "chain", "quote", "frankfurter"])
+    assert code == 1 and "Frankfurter" in err and "quote" in err
+    code, out, err = real(["providers", "chain", "quote", "yfinance", "yfinance"])
+    assert code == 1 and "twice" in err
+    code, out, err = real(["providers", "chain", "quote", "yfinance", "--exchange", "XQQQ"])
+    assert code == 1 and "doesn't know the exchange XQQQ" in err
+    assert real(["providers", "chain", "prices", "yfinance"])[0] == 2
+    assert real(["providers", "limits", "nosuch"])[0] == 1
+
+
+def test_a_provider_rested_after_a_refusal_shows_until_when_and_no_longer(
+    run: CliRunner, tmp_path: Path
+) -> None:
+    def health(until: datetime) -> Health:
+        return Health(
+            state="backing_off",
+            consecutive_failures=0,
+            last_success_at=None,
+            last_failure_at=None,
+            last_error="RateLimited",
+            blocked_until=until,
+        )
+
+    def store_health(until: datetime) -> None:
+        engine = in_database(tmp_path)
+        try:
+            with make_session_factory(engine).begin() as session:
+                write_health(session, "fake", health(until))
+        finally:
+            engine.dispose()
+
+    run(["providers"])
+    now = datetime.now(UTC)
+    store_health(now + timedelta(hours=2))
+    assert "resting until" in line_of(run(["providers"])[1], "fake")
+    store_health(now - timedelta(hours=2))
+    assert "  ok  " in line_of(run(["providers"])[1], "fake")
+
+
+def test_providers_test_reports_by_capability(real: CliRunner) -> None:
+    real.respond = lambda request: httpx.Response(
+        403 if request.url.path.endswith("/stock/candle") else 200, json=[]
+    )
+    real(["providers", "key", "finnhub"], stdin=FINNHUB_KEY + "\n")
+    code, out, err = real(["providers", "test", "finnhub"])
+    assert code == 0 and FINNHUB_KEY not in out + err
+    assert "quote: works" in out and "history_daily: not for this key" in out
+    code, _out, err = real(["providers", "test", "coingecko"])
+    assert code == 1 and "CoinGecko" in err and "not in use" in err
+
+
+def test_providers_test_without_a_probe_describes_the_symbol_given(run: CliRunner) -> None:
+    code, out, _err = run(["providers", "test", "fake", "DEMO.A"])
+    assert code == 0 and "describe: works" in out and "Made-up Company A" in out
+    code, out, err = run(["providers", "test", "fake", "NOSUCH"])
+    assert code == 1 and out == "" and "NOSUCH" in err
+    code, out, err = run(["providers", "test", "fake"])
+    assert code == 2 and "SYMBOL" in err
+
+    def refuse(data: DataLayer) -> None:
+        assert data.fake is not None
+        data.fake.fail_all(RateLimited("x"))
+
+    run.on_build.append(refuse)
+    code, out, err = run(["providers", "test", "fake", "DEMO.A"])
+    assert code == 1 and "Try again later" in err
+
+
+# --- instruments -------------------------------------------------------------------------
+
+
+def store(tmp_path: Path, symbol: str, kind: str, currency: str) -> None:
+    info = SymbolInfo(
+        symbol=symbol,
+        name="Stored",
+        kind=kind,  # type: ignore[arg-type]
+        currency=currency,
+        unit_scale=1,
+        exchange_code=None,
+        base_asset=None,
+    )
+    settings = Settings(data_dir=tmp_path / "data")
+    engine = make_engine(settings)
+    try:
+        with make_session_factory(engine).begin() as session:
+            exchanges = load_exchange_table(settings.data_dir)
+            ensure_instrument(session, info, "fake", exchanges, datetime.now(UTC))
+    finally:
+        engine.dispose()
+
+
+def test_instruments_repair_reports_counts(run: CliRunner, tmp_path: Path) -> None:
+    code, out, _err = run(["instruments", "repair"])
+    assert code == 0 and out == "Repaired 0, could not repair 0.\n"
+    store(tmp_path, "DEMO-USD", "crypto", "USD")
+    store(tmp_path, "GONE", "crypto", "USD")
+    code, out, _err = run(["instruments", "repair", "--all"])
+    assert code == 1 and out == "Repaired 1, could not repair 1.\n"
+
+
+def test_link_refuses_a_symbol_of_another_kind(run: CliRunner, tmp_path: Path) -> None:
+    run(["exchanges"])
+    store(tmp_path, "DEMO.A", "share", "EUR")
+    code, out, err = run(["instruments", "link", "FAKE:DEMO.A", "fake", "DEMO-USD"])
+    assert code == 1 and out == "" and "crypto" in err and "share" in err
+    code, out, err = run(["instruments", "link", "FAKE:DEMO.A", "fake", "DEMO.B"])
+    assert code == 1 and out == "" and "GBP" in err and "EUR" in err
+    code, out, err = run(["instruments", "link", "FAKE:DEMO.A", "fake", "NOSUCH"])
+    assert code == 1 and "NOSUCH" in err
+    code, out, err = run(["instruments", "link", "FAKE:DEMO.B", "fake", "DEMO.B"])
+    assert code == 1 and "FAKE:DEMO.B" in err and "not stored" in err
+    code, out, err = run(["instruments", "link", "FAKE:DEMO.A", "nosuch", "DEMO.A"])
+    assert code == 1 and "nosuch" in err
+
+    engine = in_database(tmp_path)
+    try:
+        with make_session_factory(engine)() as session:
+            assert session.scalars(select(InstrumentSymbol.symbol)).all() == ["DEMO.A"]
+    finally:
+        engine.dispose()
+
+
+def test_link_gives_a_stored_instrument_the_symbol(run: CliRunner, tmp_path: Path) -> None:
+    run(["exchanges"])
+    store(tmp_path, "OLD.A", "share", "EUR")
+    code, out, err = run(["instruments", "link", "FAKE:OLD.A", "fake", "DEMO.A"])
+    assert code == 0 and err == "" and "FAKE:OLD.A" in out and "DEMO.A" in out
+    # The stored instrument is now priced under the new symbol.
+    code, out, _err = run(["quote", "FAKE:OLD.A"])
+    assert code == 0 and "€100.00" in out
+
+
+# --- exchanges ---------------------------------------------------------------------------
+
+
+def test_exchanges_lists_the_table(run: CliRunner) -> None:
+    code, out, err = run(["exchanges"])
+    assert code == 0 and err == ""
+    (tokyo,) = [line for line in out.splitlines() if line.startswith("XTKS  ")]
+    assert "Asia/Tokyo" in tokyo and "JPY" in tokyo and "opening hours known" in tokyo
+    (berlin,) = [line for line in out.splitlines() if line.startswith("XBER  ")]
+    assert berlin.endswith("opening hours unknown")

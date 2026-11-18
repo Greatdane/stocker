@@ -28,6 +28,7 @@ from stocker.services.provider_config import (
     api_key,
     api_key_variable,
     clear_api_key,
+    clear_chain,
     is_enabled,
     limits_for,
     load_chains,
@@ -752,3 +753,31 @@ def test_a_stored_state_outside_the_vocabulary_is_left_out_with_a_warning(
     assert health.keys() == {"made_up_main"}
     (warning,) = caplog.records
     assert "made_up_keyed" in warning.getMessage() and "resting" in warning.getMessage()
+
+
+def test_clearing_a_chain_brings_back_the_default_and_leaves_the_others(
+    session: Session, registry: Registry
+) -> None:
+    ids = [spec.id for spec in registry.all()]
+    save_chain(session, registry, "quote", ids[:1])
+    save_chain(session, registry, "describe", ids[:1])
+    save_chain(session, registry, "quote", ids[:1], mic="XLON")
+    save_chain(session, registry, "quote", ids[:1], kind="crypto")
+    before = load_chains(session, registry)
+
+    clear_chain(session, "quote")
+    chains = load_chains(session, registry)
+    assert chains.default["quote"] == DEFAULT_CHAINS["quote"]
+    assert chains.default["describe"] == before.default["describe"]
+    assert chains.per_exchange == before.per_exchange and chains.per_kind == before.per_kind
+
+    clear_chain(session, "quote", mic="XLON")
+    clear_chain(session, "quote", kind="crypto")
+    chains = load_chains(session, registry)
+    assert chains.per_exchange == {} and chains.per_kind == {}
+    # Nothing saved, nothing to clear.
+    clear_chain(session, "splits")
+    clear_chain(session, "splits", mic="XTKS")
+    assert load_chains(session, registry) == chains
+    with pytest.raises(ValueError):
+        clear_chain(session, "quote", mic="XLON", kind="crypto")

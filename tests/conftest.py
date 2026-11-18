@@ -1,3 +1,4 @@
+import os
 from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
 
@@ -7,6 +8,8 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy import Engine
 from sqlalchemy.orm import Session, sessionmaker
 
+from cli_runner import CliRunner
+from stocker import cli_admin
 from stocker.config import Settings
 from stocker.db.session import make_engine, make_session_factory, run_migrations
 from stocker.main import create_app
@@ -58,3 +61,17 @@ def fake_provider(app: FastAPI) -> FakeProvider:
 async def client(app: FastAPI) -> AsyncIterator[AsyncClient]:
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://localhost") as c:
         yield c
+
+
+@pytest.fixture
+def run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> CliRunner:
+    for name in list(os.environ):
+        if name.startswith("STOCKER_"):
+            monkeypatch.delenv(name)
+    monkeypatch.setenv("STOCKER_PROVIDER", "fake")
+    monkeypatch.setenv("STOCKER_DATA_DIR", str(tmp_path / "data"))
+    runner = CliRunner(monkeypatch, capsys)
+    monkeypatch.setattr(cli_admin, "make_data_layer", runner.build)
+    return runner

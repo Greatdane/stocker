@@ -21,6 +21,8 @@ from stocker.db.models import Instrument, InstrumentSymbol
 from stocker.domain.errors import ProviderError
 from stocker.domain.exchanges import ExchangeTable
 from stocker.domain.types import InstrumentKind, SymbolInfo
+from stocker.i18n import _
+from stocker.providers.registry import Registry
 from stocker.providers.router import InstrumentRef
 
 logger = logging.getLogger(__name__)
@@ -34,6 +36,8 @@ PSEUDO_VENUES: dict[InstrumentKind, str] = {
 }
 _SEPARATOR = ":"
 _INDEX_MARK = "^"
+# Where the ticker goes in ``ProviderSpec.pseudo_formats``.
+_TICKER = "{ticker}"
 
 
 @dataclass(frozen=True)
@@ -138,6 +142,77 @@ def instrument_refs(session: Session, instrument_ids: Collection[int]) -> dict[i
             )
         )
     }
+
+
+def unknown_exchange(venue: str) -> str:
+    """What to tell somebody who named an exchange the table does not have."""
+    return _(
+        "stocker doesn't know the exchange {venue}. "
+        "Run `stocker exchanges` to see the ones it knows."
+    ).format(venue=venue)
+
+
+def ref_for_canonical(
+    session: Session,
+    canonical_id: str,
+    registry: Registry,
+    exchanges: ExchangeTable,
+    *,
+    unsaved_id: int = -1,
+) -> InstrumentRef:
+    """The instrument somebody wrote as ``VENUE:TICKER``, as the router needs it.
+
+    A stored instrument comes back with its id and the symbols it is stored under.
+    One that is not stored gets ``unsaved_id``, which must be negative and is the
+    caller's way of telling several such refs apart in one call, and the symbol each
+    provider of ``registry`` would write for it:
+
+    * on an exchange the table knows, the table's way of writing it for that provider
+      (kind ``share``);
+    * under a pseudo-venue (``CRYPTO``, ``FX``, ``INDEX``, ``FUND``), the format the
+      provider's spec gives for it;
+    * under a provider's id in capitals, that provider's own symbol, as typed (kind
+      ``share``): how a listing the exchange table cannot place is addressed.
+
+    Nothing is asked of any provider: a ref is no promise that the instrument exists.
+    Raises ``LookupError``, with a message for the user, for text that is not
+    ``VENUE:TICKER`` or names a venue that is none of these.
+    """
+    if unsaved_id >= 0:
+        raise ValueError(f"the id of an unsaved instrument must be negative, not {unsaved_id}")
+    try:
+        venue, ticker = parse_canonical(canonical_id)
+    except ValueError:
+        raise LookupError(
+            _(
+                "{text} is not an instrument stocker can look up. "
+                "Write the exchange, a colon and the ticker, like XLON:VOD."
+            ).format(text=canonical_id)
+        ) from None
+    stored = find_instrument(session, venue + _SEPARATOR + ticker)
+    if stored is not None:
+        return instrument_refs(session, [stored.id])[stored.id]
+
+    specs = registry.all()
+    for spec in specs:
+        if venue == spec.id.upper():
+            return InstrumentRef(unsaved_id, "share", None, {spec.id: ticker})
+    for kind, pseudo_venue in PSEUDO_VENUES.items():
+        if venue == pseudo_venue:
+            symbols = {
+                spec.id: spec.pseudo_formats[venue].replace(_TICKER, ticker)
+                for spec in specs
+                if venue in spec.pseudo_formats
+            }
+            return InstrumentRef(unsaved_id, kind, None, symbols)
+    if exchanges.get(venue) is None:
+        raise LookupError(unknown_exchange(venue))
+    symbols = {}
+    for spec in specs:
+        symbol = exchanges.to_symbol(spec.id, venue, ticker)
+        if symbol is not None:
+            symbols[spec.id] = symbol
+    return InstrumentRef(unsaved_id, "share", venue, symbols)
 
 
 def create_instrument(

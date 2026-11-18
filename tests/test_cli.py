@@ -122,3 +122,14 @@ def test_serve_does_not_build_the_stylesheet(
     (empty_checkout / "bin" / "tailwindcss").touch()
     cli.main(["serve"])
     assert tailwind_calls == []
+
+
+def test_an_argument_no_command_takes_is_a_usage_error(
+    uvicorn_calls: list[tuple[tuple[Any, ...], dict[str, Any]]],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with pytest.raises(SystemExit) as exit_:
+        cli.main(["serve", "--loudly"])
+    assert exit_.value.code == 2
+    assert "--loudly" in capsys.readouterr().err
+    assert uvicorn_calls == []

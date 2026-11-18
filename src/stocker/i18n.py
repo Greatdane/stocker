@@ -8,7 +8,7 @@ template), and every number, money amount, percentage and date through the
 import unicodedata
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal, localcontext
 from pathlib import Path
 
@@ -115,6 +115,11 @@ def format_when(moment: datetime, locale: str, tz: str) -> str:
     # The locale's own way of joining a date and a time: "{1}, {0}" in English.
     joined = str(dates.get_datetime_format("medium", locale=locale)).replace("'", "")
     return joined.replace("{0}", time).replace("{1}", date)
+
+
+def format_date(day: date, locale: str) -> str:
+    """Format a calendar day the way ``format_when`` writes its date ("13 Nov 2026")."""
+    return dates.format_date(day, format="medium", locale=locale)
 
 
 def parse_price(text: str, locale: str) -> Decimal:

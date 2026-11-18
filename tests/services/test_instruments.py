@@ -19,6 +19,8 @@ from stocker.db.session import ensure_local_user
 from stocker.domain.errors import ProviderUnavailable, SymbolNotSupported
 from stocker.domain.exchanges import ExchangeTable, load_exchange_table
 from stocker.domain.types import InstrumentKind, SymbolInfo
+from stocker.providers.fake import FakeProvider
+from stocker.providers.registry import fake_registry, load_registry
 from stocker.providers.router import InstrumentRef
 from stocker.services.instruments import (
     PSEUDO_VENUES,
@@ -34,6 +36,7 @@ from stocker.services.instruments import (
     instrument_to_join,
     link_symbol,
     parse_canonical,
+    ref_for_canonical,
     repair_identities,
     resolve_identity,
 )
@@ -714,3 +717,57 @@ def test_instrument_refs_carry_every_symbol_an_instrument_is_stored_under(
         bare.id: InstrumentRef(bare.id, "share", None, {}),
     }
     assert instrument_refs(session, []) == {}
+
+
+# --- a ref for what somebody typed -------------------------------------------------------
+
+
+def test_a_ref_for_a_stored_instrument_carries_its_stored_symbols(session: Session) -> None:
+    stored = create_instrument(session, info("VOD.L", code="LSE"), "yfinance", EXCHANGES, NOW)
+    ref = ref_for_canonical(session, "xlon:VOD", load_registry(), EXCHANGES)
+    assert ref == InstrumentRef(stored.id, "share", "XLON", {"yfinance": "VOD.L"})
+
+
+def test_a_ref_for_an_exchange_listing_writes_the_symbol_each_provider_would(
+    session: Session,
+) -> None:
+    ref = ref_for_canonical(session, "XLON:VOD", load_registry(), EXCHANGES)
+    assert (ref.instrument_id, ref.kind, ref.mic) == (-1, "share", "XLON")
+    assert ref.symbols["yfinance"] == "VOD.L"
+    # Only providers the exchange table has a way of writing for.
+    assert "frankfurter" not in ref.symbols
+    assert ref_for_canonical(session, "XLON:VOD", fake_registry(FakeProvider()), EXCHANGES) == (
+        InstrumentRef(-1, "share", "XLON", {})
+    )
+
+
+@pytest.mark.parametrize(
+    ("canonical_id", "kind", "symbol"),
+    [
+        ("INDEX:FTSE", "index", "^FTSE"),
+        ("FX:GBPJPY", "fx", "GBPJPY=X"),
+        ("CRYPTO:BTC-USD", "crypto", "BTC-USD"),
+        ("FUND:VFIAX", "fund", "VFIAX"),
+    ],
+)
+def test_a_ref_for_what_trades_on_no_exchange_follows_each_providers_format(
+    session: Session, canonical_id: str, kind: InstrumentKind, symbol: str
+) -> None:
+    ref = ref_for_canonical(session, canonical_id, load_registry(), EXCHANGES, unsaved_id=-7)
+    assert ref == InstrumentRef(-7, kind, None, {"yfinance": symbol})
+
+
+def test_a_ref_under_a_providers_own_name_is_that_providers_symbol(session: Session) -> None:
+    ref = ref_for_canonical(session, "YFINANCE:ABC.QQ", load_registry(), EXCHANGES)
+    assert ref == InstrumentRef(-1, "share", None, {"yfinance": "ABC.QQ"})
+    fake = ref_for_canonical(session, "FAKE:DEMO.A", fake_registry(FakeProvider()), EXCHANGES)
+    assert fake.symbols == {"fake": "DEMO.A"}
+
+
+def test_a_ref_is_refused_with_words_for_the_user(session: Session) -> None:
+    with pytest.raises(LookupError, match="doesn't know the exchange XQQQ"):
+        ref_for_canonical(session, "XQQQ:ABC", load_registry(), EXCHANGES)
+    with pytest.raises(LookupError, match="7203"):
+        ref_for_canonical(session, "7203", load_registry(), EXCHANGES)
+    with pytest.raises(ValueError, match="unsaved"):
+        ref_for_canonical(session, "XLON:VOD", load_registry(), EXCHANGES, unsaved_id=1)

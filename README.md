@@ -169,6 +169,50 @@ Keep the key somewhere safe. If you change or lose it, stocker can no longer
 read the addresses and API keys it encrypted, and you will have to enter them
 again.
 
+## Command line
+
+Besides `stocker serve`, the `stocker` command can show what the data providers
+say and set them up. Each command does one thing and exits: with 0 when it
+worked, with 1 when something could not be had (the reason is one sentence on
+standard error), with 2 when it was mistyped. It can run beside a running
+stocker. In the container, put `docker compose exec stocker` in front.
+
+An instrument is written as its exchange's market identifier code, a colon and
+the ticker: `XTKS:7203`, `XLON:VOD`. What trades on no exchange has a venue of
+its own: `CRYPTO:BTC-USD`, `FX:GBPJPY`, `INDEX:FTSE`, `FUND:VFIAX`. A symbol
+exactly as one provider writes it goes under that provider's name in capitals:
+`YFINANCE:VOD.L`.
+
+| Command | What it does | Example |
+|---|---|---|
+| `stocker quote CANONICAL…` | The current price of each instrument, with its time and source | `stocker quote XLON:VOD CRYPTO:BTC-USD` |
+| `stocker fx BASE QUOTE [--on YYYY-MM-DD]` | An exchange rate, now or for a day, with the day it is from | `stocker fx GBP JPY --on 2026-11-06` |
+| `stocker history CANONICAL [--interval 1d\|30m\|5m] [--days N]` | Price history, split-adjusted (30 days of daily prices unless told) | `stocker history XETR:SAP --days 5` |
+| `stocker splits CANONICAL` | Share splits | `stocker splits XNAS:TSLA` |
+| `stocker dividends CANONICAL` | Dividends per share, as paid | `stocker dividends XLON:VOD` |
+| `stocker search QUERY [--limit N]` | Instruments by name or ticker, each with the way to write it | `stocker search toyota` |
+| `stocker providers` | Every provider: whether it is in use, its key (masked), what it can do | `stocker providers` |
+| `stocker providers key ID [--clear]` | Save a provider's API key and try it, or forget it | `stocker providers key finnhub` |
+| `stocker providers enable\|disable ID` | Switch a provider on or off | `stocker providers enable open_er_api` |
+| `stocker providers chain CAPABILITY [ID…] [--exchange MIC \| --kind KIND] [--reset]` | Show, save or put back to the default which providers are asked, in order | `stocker providers chain fx_live frankfurter yfinance` |
+| `stocker providers limits ID [--per-minute N] [--burst N]` | Show or set how often a provider may be asked | `stocker providers limits yfinance --per-minute 20` |
+| `stocker providers test ID [SYMBOL]` | Try a provider and say what works | `stocker providers test yfinance VOD.L` |
+| `stocker instruments repair [--all]` | Work out the exchange and ticker of stored instruments that lack them | `stocker instruments repair` |
+| `stocker instruments link CANONICAL PROVIDER SYMBOL` | Tell stocker what a provider calls a stored instrument | `stocker instruments link XLON:VOD finnhub VOD.L` |
+| `stocker exchanges` | The exchanges stocker knows | `stocker exchanges` |
+
+An API key is never given as an argument, where the shell's history and other
+users of the machine could read it. `stocker providers key` asks for it without
+showing what you type, or reads it from a pipe:
+`stocker providers key finnhub < key.txt`. Afterwards only its last four
+characters are ever shown.
+
+A search that finds nothing is not proof that there is nothing: providers
+sometimes come back empty. Try again, or another spelling.
+
+Where a source's terms ask for a credit, it is printed under the figures that
+source gave. A running stocker reads a changed setting when it next starts.
+
 ## Where the prices come from
 
 Prices come from Yahoo Finance through the unofficial yfinance library. They are for your personal use, may be delayed or wrong, and you are responsible for how you use them. stocker ships no market data.

@@ -213,6 +213,45 @@ def save_chain(
     session.flush()
 
 
+def clear_chain(
+    session: Session,
+    capability: Capability,
+    *,
+    mic: str | None = None,
+    kind: InstrumentKind | None = None,
+) -> None:
+    """Forget the chain saved for ``capability``: for one exchange, for one kind, or the
+    default one, which is then ``DEFAULT_CHAINS``' again. The other saved chains stay.
+
+    Nothing happens if no such chain is saved. Raises ``ValueError`` if the chain is
+    for both an exchange and a kind.
+    """
+    if mic is not None and kind is not None:
+        raise ValueError("a chain is for an exchange or for a kind, not for both")
+    row = session.get(Setting, (LOCAL_USER_ID, CHAINS_KEY))
+    saved = _saved_chains(session)
+    if row is None or not saved:
+        return
+
+    def without(stored: object) -> dict[str, Any]:
+        chains = stored if isinstance(stored, dict) else {}
+        return {name: chain for name, chain in chains.items() if name != capability}
+
+    if mic is None and kind is None:
+        saved[_DEFAULT] = without(saved.get(_DEFAULT))
+    else:
+        part, name = (_PER_EXCHANGE, mic) if mic is not None else (_PER_KIND, kind)
+        entries = dict(saved[part]) if isinstance(saved.get(part), dict) else {}
+        if name in entries:
+            entries[name] = without(entries[name])
+            if not entries[name]:
+                del entries[name]
+        saved[part] = entries
+    # A new value, not a changed one: a change inside stored JSON goes unnoticed.
+    row.value = saved
+    session.flush()
+
+
 def _saved_chains(session: Session) -> dict[str, Any]:
     """A copy of the stored chains that the caller may change; empty if none are usable."""
     row = session.get(Setting, (LOCAL_USER_ID, CHAINS_KEY))

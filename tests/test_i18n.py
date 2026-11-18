@@ -1,4 +1,4 @@
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
 
@@ -10,6 +10,7 @@ from stocker.config import Settings
 from stocker.i18n import (
     PriceError,
     _,
+    format_date,
     format_money,
     format_number,
     format_percent,
@@ -71,6 +72,12 @@ def test_when_follows_locale_and_timezone() -> None:
     assert format_when(moment, "en_GB", "Europe/Berlin") == "13 Nov 2026, 15:05 CET"
     assert format_when(moment, "en_US", "UTC") == f"Nov 13, 2026, 2:05{NARROW_NBSP}PM UTC"
     assert format_when(moment, "de_DE", "UTC") == "13.11.2026, 14:05 UTC"
+
+
+def test_date_follows_locale() -> None:
+    assert format_date(date(2026, 11, 7), "en_GB") == "7 Nov 2026"
+    assert format_date(date(2026, 11, 7), "en_US") == "Nov 7, 2026"
+    assert format_date(date(2026, 11, 7), "de_DE") == "07.11.2026"
 
 
 def test_when_always_names_the_zone_and_never_shows_seconds() -> None:

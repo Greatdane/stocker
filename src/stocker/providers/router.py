@@ -148,6 +148,11 @@ class ProviderRouter:
         """
         return self._registry.get(provider_id).display_name
 
+    def provider(self, provider_id: str) -> Provider | None:
+        """The provider with that id if it is in use: switched on, and holding a key if
+        it needs one. None otherwise."""
+        return self._config.providers.get(provider_id)
+
     def usable(
         self,
         capability: Capability,

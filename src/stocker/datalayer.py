@@ -145,6 +145,18 @@ class DataLayer:
     _owns_http: bool = field(repr=False)
     _recorder: _HealthRecorder = field(repr=False)
 
+    @property
+    def settings(self) -> Settings:
+        return self._settings
+
+    @property
+    def clock(self) -> Clock:
+        return self._clock
+
+    @property
+    def session_factory(self) -> sessionmaker[Session]:
+        return self._session_factory
+
     async def reload(self) -> None:
         """Rebuild the providers and the chains from what is saved now.
 
