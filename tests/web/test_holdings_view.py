@@ -166,7 +166,9 @@ async def block(
     show_sold: bool = True,
 ) -> Totals:
     summary, names = await read(data, db, display, only)
-    return totals(summary, names, show_sold=show_sold, locale=LOCALE)
+    return totals(
+        summary, names, show_sold=show_sold, credit_of=data.quotes.price_credit, locale=LOCALE
+    )
 
 
 # --- the totals ----------------------------------------------------------------------------
@@ -192,6 +194,7 @@ async def test_the_golden_totals_in_pounds(
     ]
     assert t.sold is None and t.left_out == () and t.today_left_out == ()
     assert (t.dividends, t.dividends_counted, t.unconfirmed, t.credits) == (None, False, 0, ())
+    assert t.dividends_part_counted is None
 
 
 async def test_the_golden_totals_in_dollars_are_marked(
@@ -493,7 +496,7 @@ async def test_a_holding_with_no_price_is_left_out_and_named(
     golden(db, fake_provider)
     fake_provider.fail("ZZZU", ProviderUnavailable("down"))
     summary, names = await read(data, db)
-    t = totals(summary, names, show_sold=True, locale=LOCALE)
+    t = totals(summary, names, show_sold=True, credit_of=data.quotes.price_credit, locale=LOCALE)
     table_ = await table(data, db)
     dollar = table_[2]
     assert t.worth is not None and t.worth.text == "£2,380.00"
@@ -524,7 +527,7 @@ async def test_a_holding_with_its_value_alone_keeps_the_row_and_the_total_does_n
     fake_provider.set_rate("EUR", "USD", D("1.25"))
     fake_provider.set_rate("JPY", "USD", D("0.0065"))
     summary, names = await read(data, db, "USD")
-    t = totals(summary, names, show_sold=True, locale=LOCALE)
+    t = totals(summary, names, show_sold=True, credit_of=data.quotes.price_credit, locale=LOCALE)
     euro, yen, dollar = await table(data, db, "USD")
 
     # The total is of the one holding whose gain is whole.
@@ -556,7 +559,7 @@ async def test_a_total_no_holding_contributes_to_is_not_shown(
     golden(db, fake_provider)
     fake_provider.fail_all(ProviderUnavailable("down"))
     summary, names = await read(data, db)
-    t = totals(summary, names, show_sold=True, locale=LOCALE)
+    t = totals(summary, names, show_sold=True, credit_of=data.quotes.price_credit, locale=LOCALE)
     assert (t.worth, t.cost, t.today, t.gain, t.sold, t.dividends) == (
         None,
         None,
@@ -866,3 +869,109 @@ async def test_the_names_are_those_the_summary_needs(
         ids.zzzu: "ZZZU"
     }
     assert summary.holdings[0].instrument_id == ids.zzzu
+
+
+# --- how much of the dividends is in the gains shown ---------------------------------------
+
+
+async def test_dividends_of_a_hidden_sold_line_are_not_said_to_be_counted_above(
+    data: DataLayer, db: sessionmaker[Session], fake_provider: FakeProvider
+) -> None:
+    ids = golden(db, fake_provider)
+    received(db, ids, "20")
+    # The dollar share paid 12 pounds, and is then all sold.
+    with db.begin() as session:
+        add_manual(
+            session,
+            portfolio_id=ids.b,
+            instrument_id=ids.zzzu,
+            ex_date=date(2025, 6, 2),
+            currency="GBP",
+            per_share=D("1.2"),
+            shares_held=D("10"),
+            received_total=D("12"),
+            now=NOW,
+        )
+        user_settings.set_count_dividends_in_gains(session, True)
+    trade(
+        db, ids.b, ids.zzzu, "sell", date(2025, 12, 1), "10", "120",
+        paid_currency="GBP", paid_total=D("900"),
+    )  # fmt: skip
+
+    shown = await block(data, db)
+    assert shown.dividends is not None and shown.sold is not None
+    # 20 in the gain on what is held and 12 in the gain on what was sold: all 32.
+    assert (shown.dividends.text, shown.dividends_counted) == ("£32.00", True)
+    assert shown.dividends_part_counted is None
+
+    hidden = await block(data, db, show_sold=False)
+    assert hidden.dividends is not None and hidden.sold is None
+    assert (hidden.dividends.text, hidden.dividends_counted) == ("£32.00", False)
+    # Only the 20 are in a line that is there to read.
+    assert hidden.dividends_part_counted is not None
+    assert hidden.dividends_part_counted.text == "£20.00"
+
+
+async def test_with_no_gain_shown_no_dividend_is_said_to_be_counted_above(
+    data: DataLayer, db: sessionmaker[Session], fake_provider: FakeProvider
+) -> None:
+    ids = golden(db, fake_provider)
+    received(db, ids, "20")
+    with db.begin() as session:
+        user_settings.set_count_dividends_in_gains(session, True)
+    fake_provider.fail_all(ProviderUnavailable("down"))
+    t = await block(data, db)
+    assert t.worth is None and t.gain is None and t.dividends is not None
+    assert (t.dividends.text, t.dividends_counted, t.dividends_part_counted) == (
+        "£20.00",
+        False,
+        None,
+    )
+
+
+async def test_a_holding_left_out_keeps_its_dividends_out_of_what_is_counted_above(
+    data: DataLayer, db: sessionmaker[Session], fake_provider: FakeProvider
+) -> None:
+    ids = golden(db, fake_provider)
+    received(db, ids, "20")
+    with db.begin() as session:
+        user_settings.set_count_dividends_in_gains(session, True)
+    # The share that paid them has no price: it is in neither gain.
+    fake_provider.fail("ZZZE", ProviderUnavailable("down"))
+    t = await block(data, db)
+    assert t.gain is not None and t.dividends is not None
+    assert len(t.gain.parts) == 2
+    assert (t.dividends.text, t.dividends_counted, t.dividends_part_counted) == (
+        "£20.00",
+        False,
+        None,
+    )
+
+
+async def test_each_cost_carries_its_own_mark(
+    data: DataLayer, db: sessionmaker[Session], fake_provider: FakeProvider
+) -> None:
+    golden(db, fake_provider)
+    summary, names = await read(data, db)
+    euro = summary.holdings[0]
+    assert euro.cost_in_quote is not None and euro.gain is not None
+    # What it cost in euros went through a rate of the past; what was paid in pounds
+    # was typed, and did not. No trade the checks let through comes to this alone, so
+    # the holding is made so here.
+    marked = replace(euro, cost_in_quote=replace(euro.cost_in_quote, estimated=True))
+    prices = price_views_of(summary, names, data=data, locale=LOCALE)
+
+    with_gain = replace(summary, holdings=(marked, *summary.holdings[1:]))
+    row = rows(with_gain, names, prices, {}, locale=LOCALE)[0]
+    assert row.cost is not None
+    # The mark is on the amount it is of, and not on the cost in pounds.
+    assert (row.cost.text, row.cost_marks.text) == ("£860.00", "")
+    assert row.cost_line == f"€1,000.00 (estimated), €50.00 each, {FIFO}"
+    assert row.cost_line_in_full == row.cost_line
+
+    without = replace(summary, holdings=(replace(marked, gain=None), *summary.holdings[1:]))
+    row = rows(without, names, prices, {}, locale=LOCALE)[0]
+    assert row.cost is not None
+    # With no gain the cost shown is the one in euros, and the mark is on it.
+    assert (row.cost.text, row.cost_marks.text) == ("€1,000.00", "estimated")
+    assert row.cost_line == f"€50.00 each, {FIFO}"

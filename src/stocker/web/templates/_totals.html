@@ -26,7 +26,8 @@
   {% if totals.dividends or totals.unconfirmed %}
   <div><h2>{{ _("Dividends received") }}</h2>
     {%- if totals.dividends %}<div class="fig">{{ m.marked(totals.dividends.text, totals.dividends_marks) }}</div>{% endif %}
-    {%- if totals.dividends and totals.dividends_counted %}<div class="why">{{ _("counted in the gains above") }}</div>{% endif %}
+    {%- if totals.dividends and totals.dividends_counted %}<div class="why">{{ _("counted in the gains above") }}</div>
+    {%- elif totals.dividends and totals.dividends_part_counted %}<div class="why">{% trans amount=totals.dividends_part_counted.text %}{{ amount }} of it counted in the gains above{% endtrans %}</div>{% endif %}
     {%- if totals.unconfirmed %}<div class="why">{% trans count=totals.unconfirmed %}{{ count }} estimate you have not confirmed{% pluralize %}{{ count }} estimates you have not confirmed{% endtrans %}</div>{% endif %}</div>
   {% endif %}
   {% if totals.today_left_out or totals.left_out or totals.credits %}

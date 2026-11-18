@@ -24,6 +24,7 @@ from stocker.domain.errors import ProviderUnavailable
 from stocker.providers.fake import FakeProvider
 from stocker.providers.registry import Credit
 from stocker.services import user_settings
+from stocker.services.dividends import add_manual
 
 # A Friday afternoon: New York is open, Frankfurt and Tokyo have closed.
 FRIDAY = datetime(2026, 3, 6, 16, 30, tzinfo=UTC)
@@ -332,6 +333,45 @@ async def test_what_was_sold_and_what_is_no_longer_held(
         user_settings.set_hide_sold_line(session, True)
     hidden = text_of((await client.get("/holdings")).text)
     assert "From shares you sold" not in hidden and "No longer held" in hidden
+
+
+async def test_dividends_are_said_to_be_counted_only_as_far_as_they_are_in_a_line_shown(
+    client: AsyncClient, db: sessionmaker[Session], fake_provider: FakeProvider
+) -> None:
+    ids = golden(db, fake_provider)
+    with db.begin() as session:
+        for account, stock, held, pounds in ((ids.a, ids.zzze, 20, 20), (ids.b, ids.zzzu, 10, 12)):
+            add_manual(
+                session,
+                portfolio_id=account,
+                instrument_id=stock,
+                ex_date=date(2025, 6, 2),
+                currency="GBP",
+                per_share=D(pounds) / held,
+                shares_held=D(held),
+                received_total=D(pounds),
+                now=datetime(2026, 1, 2, tzinfo=UTC),
+            )
+        user_settings.set_count_dividends_in_gains(session, True)
+        money_data.trade(
+            session,
+            session.get_one(Portfolio, ids.b),
+            session.get_one(Instrument, ids.zzzu),
+            "sell",
+            date(2025, 12, 1),
+            "10",
+            "120",
+            paid_currency="GBP",
+            paid_total=D("900"),
+        )
+    whole = text_of(part((await client.get("/holdings")).text, "totals").split("</section>")[0])
+    assert "Dividends received £32.00 counted in the gains above" in whole
+
+    with db.begin() as session:
+        user_settings.set_hide_sold_line(session, True)
+    some = text_of(part((await client.get("/holdings")).text, "totals").split("</section>")[0])
+    # The 12 of the share that was sold are in a line that is hidden.
+    assert "Dividends received £32.00 £20.00 of it counted in the gains above" in some
 
 
 async def test_the_totals_carry_the_credit_of_the_source_of_their_prices(

@@ -127,8 +127,11 @@ class Totals:
     # Every dividend received that could be counted. None when there is none.
     dividends: Money | None
     dividends_marks: Marks
-    # Whether they are part of the gains above.
+    # Whether all of them are part of the gain lines that are shown above.
     dividends_counted: bool
+    # How much of them is, when only some of them are: the rest belongs to a line that
+    # is not shown, or to a holding that is left out. None when all are, or none.
+    dividends_part_counted: Money | None
     # How many of the entries counted are estimates the user has not confirmed.
     unconfirmed: int
     # One sentence per holding a figure is left out for, then the dividend entries
@@ -209,7 +212,7 @@ def totals(
     names: Names,
     *,
     show_sold: bool,
-    credit_of: Callable[[str], Credit | None] | None = None,
+    credit_of: Callable[[str], Credit | None],
     locale: str,
 ) -> Totals:
     """What the holdings of ``summary`` come to, as ``cli_portfolio._total_lines`` has it.
@@ -219,8 +222,13 @@ def totals(
     dividends received do not depend on a price, and are there whenever there are any.
 
     ``credit_of`` gives the credit a source asks for beside its prices
-    (``QuoteService.price_credit``): with it, the totals carry the credit of every
-    source a price of these holdings came from.
+    (``QuoteService.price_credit``): the totals carry the credit of every source a
+    price of these holdings came from. It has to be given, so that no page can show
+    these figures without it.
+
+    The dividends received are said to be counted in the gains above only as far as
+    they are in a gain line that is shown: those of a hidden sold line, of a gain that
+    is not there, and of a holding that is left out are in none.
     """
     display = summary.display
     with_gain = [holding for holding in summary.holdings if holding.gain is not None]
@@ -244,6 +252,13 @@ def totals(
         sold = figures.sold_view(summary.realised, of_sold, locale=locale)
 
     received = summary.dividends
+    with maths():
+        in_lines = Decimal(0)
+        if gain is not None and summary.parts.counted:
+            in_lines += summary.parts.dividends
+        if sold is not None and of_sold is not None:
+            in_lines += of_sold.value
+    all_counted = not received.amount.is_zero() and in_lines == received.amount
     return Totals(
         worth=None if gain is None else gain.value,
         cost=None if gain is None else gain.cost,
@@ -262,7 +277,12 @@ def totals(
         dividends_marks=figures.marks(
             estimated=received.estimated, provisional=received.provisional
         ),
-        dividends_counted=summary.parts.counted,
+        dividends_counted=all_counted,
+        dividends_part_counted=(
+            None
+            if all_counted or in_lines.is_zero() or received.amount.is_zero()
+            else figures.money(in_lines, display, locale=locale)
+        ),
         unconfirmed=received.unconfirmed,
         left_out=(
             *(_left_out(holding, names, locale) for holding in summary.left_out),
@@ -353,12 +373,8 @@ def _dividends_left_out(summary: Summary, names: Names) -> tuple[str, ...]:
     )
 
 
-def _credits(
-    summary: Summary, credit_of: Callable[[str], Credit | None] | None
-) -> tuple[Credit, ...]:
+def _credits(summary: Summary, credit_of: Callable[[str], Credit | None]) -> tuple[Credit, ...]:
     """The credit of each source a price of the holdings came from, each once."""
-    if credit_of is None:
-        return ()
     sources = sorted({holding.quote.source for holding in summary.holdings if holding.quote})
     credits: list[Credit] = []
     for source in sources:
@@ -515,16 +531,20 @@ def _cost(
             holding.cost_price, q, unit_scale=instrument.quote_unit_scale, locale=locale
         )
     cost = own if gain is None else gain.cost
-    # Said once: the line names the cost in the stock's own currency only beside
-    # another.
-    beside = own.text if own is not None and gain is not None and display != q else None
-    method = method_name(holding.method)
-    marks = figures.marks(
-        estimated=(gain is not None and gain.cost_marks.estimated)
-        or (in_quote is not None and in_quote.estimated),
-        provisional=(gain is not None and gain.cost_marks.provisional)
-        or (in_quote is not None and in_quote.provisional),
+    in_quote_marks = figures.marks(
+        estimated=in_quote is not None and in_quote.estimated,
+        provisional=in_quote is not None and in_quote.provisional,
     )
+    # Each cost carries its own marks. With a gain the cost shown is the gain's, and
+    # the cost in the stock's own currency is said on the line under it, only beside
+    # another currency, with what that one is marked with.
+    marks = in_quote_marks if gain is None else gain.cost_marks
+    beside: str | None = None
+    if own is not None and gain is not None and display != q:
+        beside = own.text
+        if in_quote_marks.text:
+            beside = _("{figure} ({mark})").format(figure=own.text, mark=in_quote_marks.text)
+    method = method_name(holding.method)
     return (
         cost,
         marks,
