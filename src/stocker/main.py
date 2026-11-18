@@ -25,6 +25,7 @@ from stocker.web import (
     routes_search,
     routes_stock,
     routes_trades,
+    routes_watchlists,
 )
 from stocker.web.pages import STATIC_DIR
 from stocker.web.security import HostOriginMiddleware
@@ -167,6 +168,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(routes_search.router)
     app.include_router(routes_stock.router)
     app.include_router(routes_trades.router)
+    app.include_router(routes_watchlists.router)
 
     @app.get("/healthz")
     async def healthz() -> dict[str, str]:

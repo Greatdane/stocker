@@ -89,6 +89,18 @@ def markets(
     ]
 
 
+def state_words(status: ExchangeStatus, exchanges: ExchangeTable) -> str:
+    """The exchange and its state, with no time in it: "Frankfurt (Xetra) closed".
+
+    For a place that is not asked for again each minute, where a countdown would go
+    stale.
+    """
+    exchange = _name(status.mic, exchanges)
+    if status.state == "unknown":
+        return _("{exchange}: opening hours unknown").format(exchange=exchange)
+    return _state_alone(status).format(exchange=exchange)
+
+
 def _name(mic: str, exchanges: ExchangeTable) -> str:
     exchange = exchanges.get(mic)
     if exchange is None:

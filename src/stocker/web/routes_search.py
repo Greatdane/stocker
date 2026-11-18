@@ -3,6 +3,10 @@
 While somebody types, only the stored instruments are looked through: no source is
 asked. A source is asked when the form is sent, once. What it finds that is not stored
 is stored when it is opened, since a stock's history can only be kept for a stored one.
+
+A search can be made for somewhere a pick is to go (``then``). For a watchlist, a pick
+changes what is stored: so a stored match is then a form and not a link, and a hit is
+stored and put on the list in one transaction.
 """
 
 import asyncio
@@ -21,8 +25,17 @@ from stocker.domain.errors import ProviderError, SymbolNotSupported
 from stocker.domain.types import SearchHit, SymbolInfo
 from stocker.i18n import _
 from stocker.services.instruments import display_symbol, ensure_instrument, instrument_for_symbol
+from stocker.services.watchlists import WatchlistError, add_item
 from stocker.web.chart_data import compare_url
-from stocker.web.pages import data_of, is_htmx, render, see_other, writing
+from stocker.web.pages import (
+    data_of,
+    is_htmx,
+    items_url,
+    render,
+    see_other,
+    watchlist_url,
+    writing,
+)
 from stocker.web.stock_view import stock_url
 
 router = APIRouter()
@@ -48,6 +61,9 @@ class Stored:
     url: str
     name: str
     ticker: str
+    # Where picking it is sent, as a form with its ``instrument_id``, when picking it
+    # changes something: a link must change nothing. None: ``url`` is followed.
+    add_to: str | None = None
 
 
 @dataclass(frozen=True)
@@ -84,11 +100,17 @@ def _compared_on(then: str) -> int | None:
     return int(instrument_id) if kind == "compare" else None
 
 
+def _watchlist(then: str) -> int | None:
+    """The watchlist a pick is to be put on, when ``then`` names one."""
+    kind, _colon, watchlist_id = then.partition(":")
+    return int(watchlist_id) if kind == "watchlist" else None
+
+
 def _after(then: str, instrument_id: int) -> str:
     """Where the browser goes for a stored instrument that was picked: the chart it was
     picked to be compared on, with it laid over, the form that adds a trade in it when
-    it was picked for one, and otherwise its own page. The tasks
-    that add pins and watchlists send it on from here."""
+    it was picked for one, the watchlist it was put on, and otherwise its own page.
+    The task that adds pins sends it on from here."""
     on = _compared_on(then)
     if on is not None and on != instrument_id:
         return compare_url(on, instrument_id)
@@ -96,15 +118,20 @@ def _after(then: str, instrument_id: int) -> str:
     if kind == "trade":
         chosen = f"&portfolio={portfolio}" if portfolio else ""
         return f"/trades/new?instrument={instrument_id}{chosen}"
+    watchlist_id = _watchlist(then)
+    if watchlist_id is not None:
+        return watchlist_url(watchlist_id)
     return stock_url(instrument_id)
 
 
 def _stored(instrument: Instrument, then: str = "") -> Stored:
+    watchlist_id = _watchlist(then)
     return Stored(
         instrument_id=instrument.id,
         url=_after(then, instrument.id),
         name=instrument.name,
         ticker=display_symbol(instrument),
+        add_to=None if watchlist_id is None else items_url(watchlist_id),
     )
 
 
@@ -184,15 +211,28 @@ def _stored_id(session_factory: sessionmaker[Session], provider_id: str, symbol:
         return None if instrument is None else instrument.id
 
 
-def _store(request: Request, info: SymbolInfo, provider_id: str) -> int:
-    """Store what was described, or find it stored, in one transaction. For a worker thread."""
+def _store(request: Request, info: SymbolInfo, provider_id: str, watchlist_id: int | None) -> int:
+    """Store what was described, or find it stored, and put it on the watchlist when
+    one is named: in one transaction. For a worker thread.
+
+    Raises ``WatchlistError`` for a watchlist that is not there: nothing is then stored.
+    """
     data = data_of(request)
     with writing(request) as session:
         # The one stored under another of the provider's symbols, or a new one.
         instrument = ensure_instrument(
             session, info, info.source or provider_id, data.exchanges, data.clock.now()
         )
+        if watchlist_id is not None:
+            add_item(session, watchlist_id, instrument.id, now=data.clock.now())
         return instrument.id
+
+
+def _watch(request: Request, watchlist_id: int, instrument_id: int) -> None:
+    """Put a stored instrument on the watchlist: one already on it stays as it is.
+    For a worker thread. Raises ``WatchlistError`` for a watchlist that is not there."""
+    with writing(request) as session:
+        add_item(session, watchlist_id, instrument_id, now=data_of(request).clock.now())
 
 
 @router.post("/stocks/open")
@@ -202,7 +242,10 @@ async def open_stock(
     symbol: Annotated[str, Form()] = "",
     then: Annotated[str, Form()] = "",
 ) -> Response:
-    """Store the instrument a source calls ``symbol``, if it is not stored, and go to it."""
+    """Store the instrument a source calls ``symbol``, if it is not stored, and go to it.
+
+    Picked for a watchlist, it is put on that list too, and the list is where to go.
+    """
     data = data_of(request)
     symbol = symbol.strip()
     if (
@@ -213,9 +256,15 @@ async def open_stock(
     ):
         raise HTTPException(status_code=422)
     then = known_then(then)
+    watchlist_id = _watchlist(then)
     instrument_id = await asyncio.to_thread(
         _stored_id, request.app.state.session_factory, provider, symbol
     )
+    if instrument_id is not None and watchlist_id is not None:
+        try:
+            await asyncio.to_thread(_watch, request, watchlist_id, instrument_id)
+        except WatchlistError as error:
+            return _page(request, Results(q=symbol, message=error.message), 404)
     if instrument_id is None:
         # Asked first, then written in one go: nothing is awaited while the lock is held.
         try:
@@ -228,5 +277,9 @@ async def open_stock(
         except ProviderError:
             later = _("It could not be opened just now. Try again in a minute.")
             return _page(request, Results(q=symbol, then=then, message=later), 503)
-        instrument_id = await asyncio.to_thread(_store, request, info, provider)
+        try:
+            instrument_id = await asyncio.to_thread(_store, request, info, provider, watchlist_id)
+        except WatchlistError as error:
+            # The list is gone: nothing was stored, and nothing is left to pick for.
+            return _page(request, Results(q=symbol, message=error.message), 404)
     return see_other(_after(then, instrument_id))

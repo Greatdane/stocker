@@ -1263,6 +1263,36 @@
     --tone: 0.16;
   }
 
+  /* ---- The Watchlists page: a row for each stock watched ---- */
+  /* The last closes, drawn small. Its line is in the colour of the words around it:
+     that of a rise or a fall when the closes rose or fell (.up, .down). */
+  .spark {
+    display: inline-block;
+    max-inline-size: 100%;
+    block-size: auto;
+    vertical-align: middle;
+  }
+  .spark polyline {
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.5;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+  }
+  .spark.flat {
+    color: var(--color-soft);
+  }
+  /* What moves a stock or takes it off: side by side, at the far end of its row. */
+  .watching .held .acts {
+    justify-content: flex-end;
+    margin-block-start: 0;
+  }
+  /* The search that puts a stock on the list: a smaller heading than the page's. */
+  .head h2 {
+    font-size: var(--text-row);
+    font-weight: 600;
+  }
+
   /* The one width at which a single column becomes columns side by side. */
   @media (min-width: 47.5rem) {
     .nav {
@@ -1389,6 +1419,15 @@
     }
     .held > .group th {
       padding-block: 0.5rem;
+    }
+    /* A watched stock is one row, with nothing under it: the room is below the row itself. */
+    .watching .held > tbody > tr > th,
+    .watching .held > tbody > tr > td {
+      padding-block-end: 0.625rem;
+    }
+    .watching .held .acts {
+      flex-wrap: nowrap;
+      white-space: nowrap;
     }
     .donut {
       grid-template-columns: auto minmax(0, 32rem);

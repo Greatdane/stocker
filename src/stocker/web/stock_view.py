@@ -921,9 +921,7 @@ def alert_lines(
             AlertLine(
                 label=alert_label(row.direction, held),
                 sentence=_target(row.direction).format(price=target),
-                away=None
-                if price is None
-                else _away(row.threshold, price, currency, scale, locale),
+                away=None if price is None else away(row.threshold, price, currency, scale, locale),
                 status=_status(row, zone, locale),
             )
         )
@@ -936,8 +934,12 @@ def _target(direction: AlertDirection) -> str:
     return _("when it falls to {price}")
 
 
-def _away(target: Decimal, price: Decimal, currency: str, scale: int, locale: str) -> str:
-    """How far the price is from a target, and what part of the price that is."""
+def away(target: Decimal, price: Decimal, currency: str, scale: int, locale: str) -> str:
+    """How far the price is from a target, and what part of the price that is.
+
+    Never rounded to the currency's decimals, and in pence for a share quoted in pence.
+    The watchlists say it with this too, so that a distance reads the same everywhere.
+    """
     with maths():
         distance = target - price
     change = figures.price_change(distance, currency, scale, of=price, locale=locale)

@@ -1,0 +1,590 @@
+"""The Watchlists page: which list, a row for each stock on it, and the lists themselves.
+
+Every symbol, name, price and rate is made up. Times are in UTC.
+"""
+
+import re
+from collections.abc import Callable
+from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal as D
+from html import unescape
+
+import money_data
+import time_machine
+from httpx import AsyncClient
+from sqlalchemy import select
+from sqlalchemy.orm import Session, sessionmaker
+
+from stocker.datalayer import DataLayer
+from stocker.db.models import Alert, Instrument, Portfolio, Watchlist
+from stocker.domain.errors import ProviderUnavailable
+from stocker.domain.types import Bar, BarSeries, SearchHit
+from stocker.providers.fake import FakeProvider
+from stocker.services import user_settings, watchlists
+from stocker.services.history import DAILY_START
+from stocker.services.instruments import instrument_refs
+
+# A Friday afternoon: New York is open, Frankfurt has closed.
+FRIDAY = datetime(2026, 3, 6, 16, 30, tzinfo=UTC)
+SATURDAY = datetime(2026, 3, 7, 12, 0, tzinfo=UTC)
+HX = {"HX-Request": "true"}
+PAGE = "#watchlists-page"
+
+AddStock = Callable[..., Instrument]
+
+
+def text_of(html: str) -> str:
+    """What a page says, with its tags taken out and its spaces brought together."""
+    return re.sub(r"\s+", " ", unescape(re.sub(r"<[^>]+>", " ", html)))
+
+
+def make_list(db: sessionmaker[Session], name: str, *stocks: Instrument) -> int:
+    with db.begin() as session:
+        made = watchlists.create_watchlist(session, name, now=FRIDAY)
+        for stock in stocks:
+            watchlists.add_item(session, made.id, stock.id, now=FRIDAY)
+        return made.id
+
+
+def lists(db: sessionmaker[Session]) -> list[str]:
+    with db() as session:
+        return [row.name for row in session.scalars(select(Watchlist).order_by(Watchlist.id))]
+
+
+def on(db: sessionmaker[Session], watchlist_id: int) -> list[str]:
+    """The tickers on a list, in its order."""
+    with db() as session:
+        return [each.ticker for each in watchlists.items(session, watchlist_id)]
+
+
+def row_of(html: str, instrument_id: int) -> str:
+    """The part of a page that is one stock's own row."""
+    opening = f'<tbody id="watch-{instrument_id}">'
+    assert opening in html
+    return html.split(opening, 1)[1].split("</tbody>", 1)[0]
+
+
+def rows_in(html: str) -> list[int]:
+    """The stocks a page has a row for, in the order of the rows."""
+    return [int(found) for found in re.findall(r'<tbody id="watch-([0-9]+)">', html)]
+
+
+async def store_closes(
+    data: DataLayer, db: sessionmaker[Session], fake: FakeProvider, stock: Instrument, *closes: str
+) -> None:
+    """Daily closes of the stock, the last of them yesterday's, as the application stores them."""
+    now = datetime.now(UTC)
+    days = [now.date() - timedelta(days=len(closes) - n) for n in range(len(closes))]
+    fake.set_history(
+        stock.ticker,
+        BarSeries(
+            symbol=stock.ticker,
+            interval="1d",
+            currency=stock.quote_currency,
+            bars=tuple(
+                Bar(
+                    ts=datetime(day.year, day.month, day.day, tzinfo=UTC),
+                    open=D(close),
+                    high=D(close),
+                    low=D(close),
+                    close=D(close),
+                    volume=1000,
+                )
+                for day, close in zip(days, closes, strict=True)
+            ),
+            adjusted_through=now.date(),
+            source="fake",
+        ),
+    )
+    with db() as session:
+        ref = instrument_refs(session, [stock.id])[stock.id]
+    await data.history.get(ref, "1d", DAILY_START, now)
+
+
+def alert(db: sessionmaker[Session], instrument_id: int, direction: str, threshold: str) -> None:
+    with db.begin() as session:
+        session.add(
+            Alert(
+                user_id=1,
+                instrument_id=instrument_id,
+                direction=direction,
+                threshold=D(threshold),
+                original_threshold=D(threshold),
+                created_at=FRIDAY,
+            )
+        )
+
+
+# --- no list yet ---------------------------------------------------------------------------
+
+
+async def test_no_lists_says_how_to_start(client: AsyncClient) -> None:
+    r = await client.get("/watchlists")
+    assert r.status_code == 200
+    assert "Make a list to start watching stocks." in r.text
+    # The form is there, and open: it is the page's whole point.
+    assert 'hx-post="/watchlists"' in r.text and 'action="/watchlists"' in r.text
+    assert '<details id="watchlist-add" open>' in r.text
+    assert 'id="watchlist-table"' not in r.text and 'name="then"' not in r.text
+    assert 'href="/watchlists" class="here" aria-current="page"' in r.text
+
+
+# --- the lists themselves ------------------------------------------------------------------
+
+
+async def test_lists_can_be_made_renamed_and_deleted_and_the_stocks_stay(
+    client: AsyncClient, db: sessionmaker[Session], add_stock: AddStock
+) -> None:
+    r = await client.post("/watchlists", data={"name": "  Makers "}, headers=HX)
+    assert r.status_code == 200 and lists(db) == ["Makers"]
+    # The page's own part, on the new list, which can now be added to.
+    assert r.text.lstrip().startswith('<div id="watchlists-page"') and "<html" not in r.text
+    assert r.headers["HX-Push-Url"] == "/watchlists?list=1"
+    assert '<a href="/watchlists?list=1" class="on" aria-current="true">Makers (0)</a>' in r.text
+    assert "Nothing is on this list yet." in r.text
+    assert '<input type="hidden" name="then" value="watchlist:1">' in r.text
+
+    # The same name in other capitals: refused beside the field, and what was typed is kept.
+    r = await client.post("/watchlists", data={"name": "makers"}, headers=HX)
+    assert r.status_code == 422 and "There is already a watchlist called Makers." in r.text
+    assert 'value="makers"' in r.text and 'aria-invalid="true"' in r.text
+    assert "HX-Push-Url" not in r.headers
+    r = await client.post("/watchlists", data={"name": "   "}, headers=HX)
+    assert r.status_code == 422 and "A watchlist needs a name." in r.text
+    assert lists(db) == ["Makers"]
+
+    stock = add_stock("ZZZA", "Made-up Maker")
+    other = make_list(db, "Others", stock)
+    with db.begin() as session:
+        watchlists.add_item(session, 1, stock.id, now=FRIDAY)
+
+    r = await client.post("/watchlists/1", data={"name": "Bakers", "list": "1"}, headers=HX)
+    assert r.status_code == 200 and lists(db) == ["Bakers", "Others"]
+    assert '<a href="/watchlists?list=1" class="on" aria-current="true">Bakers (1)</a>' in r.text
+    r = await client.post("/watchlists/1", data={"name": "others", "list": "1"}, headers=HX)
+    assert r.status_code == 422 and "There is already a watchlist called Others." in r.text
+    assert 'value="others"' in r.text and lists(db) == ["Bakers", "Others"]
+    # A list deleted in another tab: said with 422, the one refusal HTMX puts on the page.
+    r = await client.post("/watchlists/99", data={"name": "Nobody"}, headers=HX)
+    assert r.status_code == 422 and "That watchlist is no longer there." in r.text
+
+    # Deleting is asked about first, by the browser, in a sentence a translator sees.
+    page = (await client.get("/watchlists?list=1")).text
+    assert 'hx-delete="/watchlists/1?list=1"' in page
+    assert (
+        'hx-confirm="Delete Bakers? The stocks on it stay stored, and stay on your other lists."'
+        in page
+    )
+    r = await client.delete("/watchlists/1?list=1", headers=HX)
+    assert r.status_code == 200 and lists(db) == ["Others"]
+    # The list that was shown is gone: the page is of all of them, and so is the address.
+    assert r.headers["HX-Push-Url"] == "/watchlists"
+    assert "Bakers" not in r.text
+    # The stock is stored still, and is where it was on the other list.
+    with db() as session:
+        assert session.get(Instrument, stock.id) is not None
+    assert on(db, other) == ["ZZZA"] and rows_in(r.text) == [stock.id]
+    assert (await client.delete("/watchlists/1", headers=HX)).status_code == 404
+
+
+async def test_without_scripts_a_form_is_answered_with_the_page(
+    client: AsyncClient, db: sessionmaker[Session], add_stock: AddStock
+) -> None:
+    r = await client.post("/watchlists", data={"name": "Makers"})
+    assert (r.status_code, r.headers["location"]) == (303, "/watchlists?list=1")
+    r = await client.post("/watchlists", data={"name": "Makers"})
+    assert r.status_code == 422 and "<html" in r.text
+    assert "There is already a watchlist called Makers." in r.text
+    r = await client.post("/watchlists/1", data={"name": "Bakers", "list": "1", "sort": "name"})
+    assert (r.status_code, r.headers["location"]) == (303, "/watchlists?list=1&sort=name")
+    assert lists(db) == ["Bakers"]
+    stock = add_stock("ZZZA")
+    r = await client.post("/watchlists/1/items", data={"instrument_id": str(stock.id)})
+    assert (r.status_code, r.headers["location"]) == (303, "/watchlists?list=1")
+    assert on(db, 1) == ["ZZZA"]
+
+
+async def test_a_list_that_is_not_there_is_not_found(client: AsyncClient) -> None:
+    assert (await client.get("/watchlists?list=7")).status_code == 404
+
+
+# --- what is on a list ---------------------------------------------------------------------
+
+
+async def test_a_stock_can_be_on_two_lists_and_all_shows_it_once(
+    client: AsyncClient, db: sessionmaker[Session], add_stock: AddStock
+) -> None:
+    a, b, c = (add_stock(f"ZZZ{letter}", f"Made-up {letter}") for letter in "ABC")
+    first = make_list(db, "First", b, a)
+    second = make_list(db, "Second", a, c)
+
+    everything = (await client.get("/watchlists")).text
+    # In the order of the lists, each where it first comes.
+    assert rows_in(everything) == [b.id, a.id, c.id]
+    assert '<a href="/watchlists" class="on" aria-current="true">All</a>' in everything
+    assert f'<a href="/watchlists?list={first}">First (2)</a>' in everything
+    assert f'<a href="/watchlists?list={second}">Second (2)</a>' in everything
+    # Nothing is moved or removed from all of the lists at once.
+    assert "Move earlier" not in everything and "Remove" not in text_of(everything)
+
+    assert rows_in((await client.get(f"/watchlists?list={second}")).text) == [a.id, c.id]
+
+
+async def test_adding_from_search_stores_the_stock_and_puts_it_on_the_list(
+    client: AsyncClient, db: sessionmaker[Session], vow: FakeProvider, add_stock: AddStock
+) -> None:
+    stored = add_stock("ZZZA", "Made-up Maker")
+    makers = make_list(db, "Makers")
+    vow.set_search(
+        "volks",
+        [
+            SearchHit(
+                symbol="VOW3.DE",
+                name="Volkswagen AG",
+                kind="share",
+                exchange_code=None,
+                exchange_name="Made-up Exchange",
+                source="fake",
+            )
+        ],
+    )
+    then = f"watchlist:{makers}"
+
+    # The page of a list has the search in it, which carries where a pick is to go.
+    page = (await client.get(f"/watchlists?list={makers}")).text
+    assert f'<input type="hidden" name="then" value="{then}">' in page
+    assert 'hx-get="/search"' in page and '<div id="results">' in page
+
+    # A hit that is not stored is stored and put on the list in one go.
+    r = await client.get("/search", params={"q": "volks", "then": then})
+    assert f'<input type="hidden" name="then" value="{then}">' in r.text
+    sent = {"provider": "fake", "symbol": "VOW3.DE", "then": then}
+    r = await client.post("/stocks/open", data=sent)
+    assert (r.status_code, r.headers["location"]) == (303, f"/watchlists?list={makers}")
+    assert on(db, makers) == ["VOW3.DE"]
+
+    # One that is stored is not a link, which could change nothing: it is a form.
+    r = await client.get("/search", params={"q": "maker", "then": then, "local": "1"}, headers=HX)
+    assert f'<form method="post" action="/watchlists/{makers}/items">' in r.text
+    assert f'<input type="hidden" name="instrument_id" value="{stored.id}">' in r.text
+    assert f'href="/stocks/{stored.id}"' not in r.text
+    r = await client.post(f"/watchlists/{makers}/items", data={"instrument_id": str(stored.id)})
+    assert (r.status_code, r.headers["location"]) == (303, f"/watchlists?list={makers}")
+    assert on(db, makers) == ["VOW3.DE", "ZZZA"]
+
+    # A stock already on the list changes nothing, by either way.
+    r = await client.post("/stocks/open", data=sent)
+    assert (r.status_code, r.headers["location"]) == (303, f"/watchlists?list={makers}")
+    r = await client.post(
+        f"/watchlists/{makers}/items", data={"instrument_id": str(stored.id)}, headers=HX
+    )
+    assert r.status_code == 200 and on(db, makers) == ["VOW3.DE", "ZZZA"]
+    # Without the list, a match is a link to its own page, as before.
+    r = await client.get("/search", params={"q": "maker"})
+    assert f'href="/stocks/{stored.id}"' in r.text and "/items" not in r.text
+
+
+async def test_nothing_is_stored_for_a_list_that_is_not_there(
+    client: AsyncClient, db: sessionmaker[Session], vow: FakeProvider, add_stock: AddStock
+) -> None:
+    sent = {"provider": "fake", "symbol": "VOW3.DE", "then": "watchlist:5"}
+    r = await client.post("/stocks/open", data=sent)
+    assert r.status_code == 404 and "That watchlist is no longer there." in r.text
+    with db() as session:
+        assert session.scalars(select(Instrument)).all() == []
+
+    stock = add_stock("ZZZA")
+    makers = make_list(db, "Makers")
+    r = await client.post("/watchlists/5/items", data={"instrument_id": str(stock.id)}, headers=HX)
+    assert r.status_code == 422 and "That watchlist is no longer there." in r.text
+    r = await client.post(f"/watchlists/{makers}/items", data={"instrument_id": "99"}, headers=HX)
+    assert r.status_code == 422 and "That instrument is not stored." in r.text
+    long = {"instrument_id": str(stock.id), "note": "x" * 201}
+    r = await client.post(f"/watchlists/{makers}/items", data=long, headers=HX)
+    assert r.status_code == 422 and "Keep the note to 200 characters or fewer." in r.text
+    assert on(db, makers) == []
+
+
+async def test_a_note_is_kept_with_the_stock_and_shown_in_its_row(
+    client: AsyncClient, db: sessionmaker[Session], add_stock: AddStock
+) -> None:
+    stock = add_stock("ZZZA")
+    makers = make_list(db, "Makers")
+    sent = {"instrument_id": str(stock.id), "note": " wait for <90> "}
+    r = await client.post(f"/watchlists/{makers}/items", data=sent, headers=HX)
+    assert r.status_code == 200
+    assert "wait for &lt;90&gt;" in row_of(r.text, stock.id)
+
+
+async def test_removing_a_stock_removes_it_from_this_list_only_and_stays_removed(
+    client: AsyncClient, db: sessionmaker[Session], add_stock: AddStock
+) -> None:
+    a, b = add_stock("ZZZA", "Made-up Maker"), add_stock("ZZZB", "Made-up Baker")
+    first = make_list(db, "First", a, b)
+    second = make_list(db, "Second", a)
+
+    page = (await client.get(f"/watchlists?list={first}")).text
+    assert f'hx-delete="/watchlists/{first}/items/{a.id}"' in row_of(page, a.id)
+    assert 'aria-label="Remove Made-up Maker from First"' in row_of(page, a.id)
+
+    r = await client.delete(f"/watchlists/{first}/items/{a.id}", headers=HX)
+    assert r.status_code == 200 and rows_in(r.text) == [b.id]
+    assert r.text.lstrip().startswith('<div id="watchlists-page"')
+    # Read again, it is still gone: from this list, and from no other.
+    assert rows_in((await client.get(f"/watchlists?list={first}")).text) == [b.id]
+    assert on(db, first) == ["ZZZB"] and on(db, second) == ["ZZZA"]
+    with db() as session:
+        assert session.get(Instrument, a.id) is not None
+
+    # Asked for twice: it says so, and nothing else changes.
+    r = await client.delete(f"/watchlists/{first}/items/{a.id}", headers=HX)
+    assert r.status_code == 422 and "ZZZA is not on First." in r.text
+    assert on(db, first) == ["ZZZB"]
+
+
+async def test_a_stock_moves_earlier_and_later_on_its_list(
+    client: AsyncClient, db: sessionmaker[Session], add_stock: AddStock
+) -> None:
+    a, b, c = (add_stock(f"ZZZ{letter}", f"Made-up {letter}") for letter in "ABC")
+    first = make_list(db, "First", a, b, c)
+
+    page = (await client.get(f"/watchlists?list={first}")).text
+    move = f"/watchlists/{first}/items/{b.id}/move"
+    middle = row_of(page, b.id)
+    assert f'hx-post="{move}"' in middle and f'action="{move}"' in middle
+    assert "Move earlier" in middle and "Move later" in middle
+    # The first cannot go earlier, nor the last later.
+    assert "Move earlier" not in row_of(page, a.id) and "Move later" in row_of(page, a.id)
+    assert "Move later" not in row_of(page, c.id) and "Move earlier" in row_of(page, c.id)
+
+    r = await client.post(move, data={"by": "-1"}, headers=HX)
+    assert r.status_code == 200 and rows_in(r.text) == [b.id, a.id, c.id]
+    r = await client.post(move, data={"by": "1"})
+    assert (r.status_code, r.headers["location"]) == (303, f"/watchlists?list={first}")
+    r = await client.post(f"/watchlists/{first}/items/{c.id}/move", data={"by": "-1"}, headers=HX)
+    assert on(db, first) == ["ZZZA", "ZZZC", "ZZZB"]
+
+    for wrong in ("0", "2", "", "earlier"):
+        r = await client.post(move, data={"by": wrong}, headers=HX)
+        assert r.status_code == 422, wrong
+    assert on(db, first) == ["ZZZA", "ZZZC", "ZZZB"]
+
+    # Sorted another way, the places of the list are not what is shown: no moving.
+    by_name = (await client.get(f"/watchlists?list={first}&sort=name")).text
+    assert "Move earlier" not in by_name and "Remove" in text_of(by_name)
+
+
+# --- a row ---------------------------------------------------------------------------------
+
+
+async def test_a_row_shows_both_currencies_the_change_and_the_source(
+    client: AsyncClient,
+    db: sessionmaker[Session],
+    data: DataLayer,
+    add_stock: AddStock,
+    fake_provider: FakeProvider,
+) -> None:
+    with db.begin() as session:
+        user_settings.set_display_currency(session, "GBP")
+    stock = add_stock("ZZZV.DE", "Made-up Wagen", mic="XETR")
+    makers = make_list(db, "Makers", stock)
+    with time_machine.travel(FRIDAY, tick=False):
+        fake_provider.set_quote("ZZZV.DE", D("69.36"), "EUR", prev_close=D("68.00"))
+        fake_provider.set_rate("EUR", "GBP", D("0.84"))
+        await store_closes(data, db, fake_provider, stock, "60", "70", "65")
+        alert(db, stock.id, "rises_to", "76")
+        asked_before = len(fake_provider.calls)
+        r = await client.get(f"/watchlists?list={makers}")
+        row = row_of(r.text, stock.id)
+    said = text_of(row)
+    assert f'<a href="/stocks/{stock.id}">Made-up Wagen</a>' in row and "ZZZV.DE" in said
+    # Frankfurt has just closed: its dot is not filled in, and the words say so too.
+    assert '<i class="dot"></i>' in row and "Frankfurt (Xetra) closed" in said
+    # Its own currency first, the display currency beside it, then whose price it is.
+    assert "€69.36" in said and "≈ £58.26" in said
+    assert "at 17:30 CET, from Fake" in said
+    # The day's change: as a chip, its percentage alone.
+    assert re.search(r'<span class="chip up">.*?2%</span>', row, re.DOTALL)
+    assert "€1.36 (2%)" in said
+    # The last closes, drawn in the colour of a rise: the last is above the first.
+    assert '<svg class="spark up"' in row
+    assert '<polyline points="0.0,34.0 55.0,2.0 110.0,18.0"' in row
+    # Nothing held, and the target is above the price: a level to watch for.
+    assert "Watch €76.00" in said and "€6.64 away (9.57%)" in said
+    # The small chart cost no request: only the quote and the rate were asked for.
+    asked = [name for name, _args in fake_provider.calls[asked_before:]]
+    assert "get_history" not in asked
+
+
+async def test_an_alert_on_a_stock_that_is_held_says_what_it_is_for(
+    client: AsyncClient, db: sessionmaker[Session], add_stock: AddStock, fake_provider: FakeProvider
+) -> None:
+    held, sold = add_stock("ZZZA", currency="USD"), add_stock("ZZZB", currency="USD")
+    makers = make_list(db, "Makers", held, sold)
+    with db.begin() as session:
+        account = money_data.portfolio(session)
+        for stock in (held, sold):
+            money_data.trade(
+                session,
+                account,
+                session.get_one(Instrument, stock.id),
+                "buy",
+                date(2025, 1, 10),
+                "10",
+                "100",
+            )
+        money_data.trade(
+            session,
+            session.get_one(Portfolio, account.id),
+            session.get_one(Instrument, sold.id),
+            "sell",
+            date(2025, 2, 10),
+            "10",
+            "110",
+        )
+    for stock in (held, sold):
+        fake_provider.set_quote(stock.ticker, D("120"), "USD")
+        alert(db, stock.id, "rises_to", "150")
+        alert(db, stock.id, "falls_to", "60")
+    page = (await client.get(f"/watchlists?list={makers}")).text
+    assert "Sell US$150.00" in text_of(row_of(page, held.id))
+    # All of it was sold: it is watched again, not held.
+    assert "Watch US$150.00" in text_of(row_of(page, sold.id))
+
+
+async def test_a_stock_with_no_price_and_no_history_still_has_its_row(
+    client: AsyncClient, db: sessionmaker[Session], add_stock: AddStock, fake_provider: FakeProvider
+) -> None:
+    stock = add_stock("ZZZA", "Made-up Maker")
+    makers = make_list(db, "Makers", stock)
+    fake_provider.fail("ZZZA", ProviderUnavailable("down"))
+    alert(db, stock.id, "rises_to", "76")
+    r = await client.get(f"/watchlists?list={makers}")
+    assert r.status_code == 200
+    row = row_of(r.text, stock.id)
+    assert "Made-up Maker" in row and "No price could be had for it just now." in row
+    # No chart, no chip and no distance: nothing stands in for what is not known.
+    assert "<svg" not in row and "chip" not in row and "away" not in row
+    assert not re.search(r"[€£$]\s?0", text_of(row))
+
+
+async def test_one_close_is_not_a_chart_and_a_fall_is_in_the_colour_of_a_fall(
+    client: AsyncClient,
+    db: sessionmaker[Session],
+    data: DataLayer,
+    add_stock: AddStock,
+    fake_provider: FakeProvider,
+) -> None:
+    one, falling, level = add_stock("ZZZA"), add_stock("ZZZB"), add_stock("ZZZC")
+    makers = make_list(db, "Makers", one, falling, level)
+    await store_closes(data, db, fake_provider, one, "10")
+    # More closes than are drawn: the last thirty are, and the first of those is 39.
+    await store_closes(data, db, fake_provider, falling, "5", *(str(40 - n) for n in range(1, 31)))
+    await store_closes(data, db, fake_provider, level, "7", "7")
+    page = (await client.get(f"/watchlists?list={makers}")).text
+    assert "<svg" not in row_of(page, one.id)
+    fall = row_of(page, falling.id)
+    assert '<svg class="spark down"' in fall
+    (points,) = re.findall(r'<polyline points="([^"]*)"', fall)
+    assert points.startswith("0.0,2.0 ") and len(points.split()) == 30
+    assert '<svg class="spark flat"' in row_of(page, level.id)
+    assert '<polyline points="0.0,18.0 110.0,18.0"' in row_of(page, level.id)
+
+
+async def test_an_index_can_be_watched_and_a_coin_has_no_exchange_dot(
+    client: AsyncClient, db: sessionmaker[Session], add_stock: AddStock, fake_provider: FakeProvider
+) -> None:
+    index = add_stock("^ZZZX", "Made-up 100", currency="USD", mic="XNYS", kind="index")
+    coin = add_stock("ZZZ-USD", "Made-up coin", currency="USD", mic="XNYS", kind="crypto")
+    makers = make_list(db, "Makers", index, coin)
+    fake_provider.set_quote("^ZZZX", D("5120.25"), "USD")
+    fake_provider.set_quote("ZZZ-USD", D("64000.5"), "USD")
+    with time_machine.travel(FRIDAY, tick=False):
+        page = (await client.get(f"/watchlists?list={makers}")).text
+    first = row_of(page, index.id)
+    assert '<i class="dot open"></i>' in first and "New York open" in text_of(first)
+    assert "US$5,120.25" in text_of(first)
+    # A coin trades on no exchange, whatever it was stored with.
+    second = row_of(page, coin.id)
+    assert "dot" not in second and "New York" not in second
+    assert "US$64,000.50" in text_of(second)
+
+
+# --- the order -----------------------------------------------------------------------------
+
+
+async def test_the_rows_can_be_sorted_by_name_change_and_distance(
+    client: AsyncClient, db: sessionmaker[Session], add_stock: AddStock, fake_provider: FakeProvider
+) -> None:
+    c, a, b, d = (
+        add_stock(f"ZZZ{letter}", f"Made-up {letter}", currency="USD") for letter in "CABD"
+    )
+    makers = make_list(db, "Makers", c, a, b, d)
+    fake_provider.set_quote("ZZZC", D("100"), "USD", prev_close=D("101"))
+    fake_provider.set_quote("ZZZA", D("100"), "USD", prev_close=D("90"))
+    fake_provider.set_quote("ZZZB", D("100"), "USD", prev_close=D("99"))
+    # No price for the fourth: it has no change and no distance, and comes last.
+    fake_provider.fail("ZZZD", ProviderUnavailable("down"))
+    alert(db, c.id, "rises_to", "101")
+    alert(db, a.id, "falls_to", "70")
+    alert(db, d.id, "falls_to", "70")
+
+    async def order(sort: str) -> list[int]:
+        return rows_in((await client.get(f"/watchlists?list={makers}{sort}")).text)
+
+    assert await order("") == [c.id, a.id, b.id, d.id]
+    assert await order("&sort=name") == [a.id, b.id, c.id, d.id]
+    # The biggest rise first, the biggest fall last of those that moved.
+    assert await order("&sort=change") == [a.id, b.id, c.id, d.id]
+    # The nearest to its alert first; those with none after, as the list has them.
+    assert await order("&sort=away") == [c.id, a.id, b.id, d.id]
+    # What is not a way of sorting is the list's own order.
+    assert await order("&sort=price") == [c.id, a.id, b.id, d.id]
+
+    page = unescape((await client.get(f"/watchlists?list={makers}&sort=change")).text)
+    assert f'<a href="/watchlists?list={makers}&sort=name">By name</a>' in page
+    assert (
+        f'<a href="/watchlists?list={makers}&sort=change" class="on" aria-current="true">'
+        "By the day's change</a>"
+    ) in page
+    assert f'<a href="/watchlists?list={makers}">In the list\'s order</a>' in page
+
+
+# --- asking again --------------------------------------------------------------------------
+
+
+async def test_the_table_refreshes_only_while_something_can_move(
+    client: AsyncClient, db: sessionmaker[Session], add_stock: AddStock, fake_provider: FakeProvider
+) -> None:
+    new_york = add_stock("ZZZN", currency="USD", mic="XNYS")
+    frankfurt = add_stock("ZZZF.DE", mic="XETR")
+    coin = add_stock("ZZZ-USD", currency="USD", kind="crypto")
+    open_ = make_list(db, "Open", new_york, frankfurt)
+    quiet = make_list(db, "Quiet", frankfurt)
+    coins = make_list(db, "Coins", coin)
+    make_list(db, "Empty")
+    with time_machine.travel(FRIDAY, tick=False):
+        page = (await client.get(f"/watchlists?list={open_}&sort=name")).text
+        # New York is open: the page's default, 120 seconds.
+        assert (
+            f'<section id="watchlist-table" class="sheet holdings watching" '
+            f'hx-get="/watchlists?list={open_}&amp;sort=name" hx-trigger="every 120s" '
+            'hx-swap="outerHTML">'
+        ) in page
+        # Frankfurt has closed: its price will not change.
+        assert 'hx-trigger="every' not in (await client.get(f"/watchlists?list={quiet}")).text
+        assert 'hx-trigger="every 120s"' in (await client.get("/watchlists")).text
+
+        # What the table asks for is the table alone.
+        asked = {**HX, "HX-Target": "watchlist-table"}
+        r = await client.get(f"/watchlists?list={open_}&sort=name", headers=asked)
+        assert r.text.lstrip().startswith('<section id="watchlist-table"')
+        assert 'id="watchlists-page"' not in r.text and rows_in(r.text) == [
+            frankfurt.id,
+            new_york.id,
+        ]
+    with time_machine.travel(SATURDAY, tick=False):
+        assert 'hx-trigger="every' not in (await client.get(f"/watchlists?list={open_}")).text
+        # A coin trades at every hour.
+        assert 'hx-trigger="every 120s"' in (await client.get(f"/watchlists?list={coins}")).text
+        assert 'hx-trigger="every' not in (await client.get("/watchlists?list=4")).text

@@ -23,6 +23,7 @@ from stocker.services.watchlists import (
     find_watchlist,
     items,
     list_watchlists,
+    move_item,
     remove_item,
     rename_watchlist,
     watched_instrument_ids,
@@ -210,3 +211,54 @@ def test_what_is_no_longer_there_is_refused_in_a_sentence(session: Session) -> N
             refused_call()
         assert refused.value.message.endswith(".")
     assert count(session, WatchlistItem) == 0
+
+
+def test_moving_an_item_swaps_it_with_its_neighbour(session: Session) -> None:
+    watchlist = create_watchlist(session, "Made-up list", now=NOW)
+    a, b, c = (money_data.instrument(session, ticker=ticker) for ticker in ("ZZZA", "ZZZB", "ZZZC"))
+    for each in (a, b, c):
+        add_item(session, watchlist.id, each.id, now=NOW)
+    # The same three, the other way round, on a list whose order must not change.
+    other = create_watchlist(session, "Another", now=NOW)
+    for each in (c, b, a):
+        add_item(session, other.id, each.id, now=NOW)
+
+    move_item(session, watchlist.id, c.id, -1)
+    assert tickers(items(session, watchlist.id)) == ["ZZZA", "ZZZC", "ZZZB"]
+    move_item(session, watchlist.id, a.id, 1)
+    assert tickers(items(session, watchlist.id)) == ["ZZZC", "ZZZA", "ZZZB"]
+    # At an end already: it stays where it is, and that is no error.
+    move_item(session, watchlist.id, c.id, -1)
+    move_item(session, watchlist.id, b.id, 1)
+    assert tickers(items(session, watchlist.id)) == ["ZZZC", "ZZZA", "ZZZB"]
+    assert tickers(items(session, other.id)) == ["ZZZC", "ZZZB", "ZZZA"]
+
+
+def test_moving_gives_every_item_a_place_of_its_own(session: Session) -> None:
+    watchlist = create_watchlist(session, "Made-up list", now=NOW)
+    a, b, c = (money_data.instrument(session, ticker=ticker) for ticker in ("ZZZA", "ZZZB", "ZZZC"))
+    for n, each in enumerate((a, b, c)):
+        # Later ones were added later, and all three share one place.
+        item = add_item(session, watchlist.id, each.id, now=NOW + timedelta(minutes=n))
+        item.sort_order = 7
+    session.flush()
+    move_item(session, watchlist.id, b.id, -1)
+    assert tickers(items(session, watchlist.id)) == ["ZZZB", "ZZZA", "ZZZC"]
+    orders = session.scalars(
+        select(WatchlistItem.sort_order).where(WatchlistItem.watchlist_id == watchlist.id)
+    )
+    assert sorted(orders) == [0, 1, 2]
+
+
+def test_what_is_not_on_a_list_cannot_be_moved(session: Session) -> None:
+    watchlist = create_watchlist(session, "Made-up list", now=NOW)
+    share = money_data.instrument(session)
+    with pytest.raises(WatchlistError) as caught:
+        move_item(session, watchlist.id, share.id, 1)
+    assert caught.value.message == f"{share.canonical_id} is not on Made-up list."
+    with pytest.raises(WatchlistError) as caught:
+        move_item(session, watchlist.id, 99, 1)
+    assert caught.value.message == "That instrument is not stored."
+    with pytest.raises(WatchlistError) as caught:
+        move_item(session, watchlist.id + 1, share.id, 1)
+    assert caught.value.message == "That watchlist is no longer there."

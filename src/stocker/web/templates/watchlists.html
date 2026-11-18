@@ -1,0 +1,9 @@
+{#
+  The Watchlists page. All of it depends on the lists, so all of it is one part
+  (_watchlists_page.html), which is also what a change to a list is answered with.
+#}
+{% extends "base.html" %}
+{% block title %}{{ _("Watchlists") }}{% endblock %}
+{% block content %}
+{% include "_watchlists_page.html" %}
+{% endblock %}

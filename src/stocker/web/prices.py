@@ -150,8 +150,19 @@ async def price_views(
     The quotes are asked for in one call, and each current rate once. Never raises for
     a price or a rate that cannot be had: the view says so.
     """
+    return (await quotes_and_views(data, instruments, display, locale=locale))[1]
+
+
+async def quotes_and_views(
+    data: DataLayer, instruments: Sequence[Instrument], display: str, *, locale: str
+) -> tuple[dict[int, Quote], dict[int, PriceView | NoPrice]]:
+    """What ``price_views`` says, and the quotes it was written from, each by its id.
+
+    For a page that also measures something from the prices it shows: the quotes are
+    asked for once. An instrument no price could be had for has a view and no quote.
+    """
     if not instruments:
-        return {}
+        return {}, {}
     refs = await asyncio.to_thread(
         _refs, data.session_factory, [instrument.id for instrument in instruments]
     )
@@ -166,7 +177,7 @@ async def price_views(
         and quotes[instrument.id].currency == instrument.quote_currency
     }
     await book.load(sorted(needed, key=lambda pair: pair[0]))
-    return {
+    views = {
         instrument.id: price_view(
             quotes.get(instrument.id),
             instrument,
@@ -179,6 +190,7 @@ async def price_views(
         )
         for instrument in instruments
     }
+    return dict(quotes), views
 
 
 async def quote_and_rate(

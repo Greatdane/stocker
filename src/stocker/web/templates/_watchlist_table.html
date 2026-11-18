@@ -1,0 +1,87 @@
+{#
+  A row for each stock on the list shown, or on all of them. Every figure comes worked
+  out and written (web/dashboard_view.py): nothing is added up, compared or rounded
+  here. What could not be had leaves its place empty: no price, no chart and no
+  distance is ever a nought that stands for "not known".
+
+  Every price is printed by the one macro that prints prices, with its source and its
+  credit. The dot says whether the exchange is trading, and the words beside it say
+  the same. The small chart is drawn by the server from the closes that are stored;
+  its colour is that of a rise or a fall, and the words for it are in its label.
+
+  While a market is open this part asks for itself again, and is put in the place of
+  the old one. On a named list in its own order a stock can be moved one place; on any
+  named list it can be taken off. Each is sent and answered with the page's whole part.
+
+  On a phone a row is a block, and each figure carries the name of its column.
+#}
+{% import "_macros.html" as m %}
+
+{# One figure of a row. Nothing at all is in it when there is nothing to say. #}
+{% macro cell(label) -%}
+{% set inside = caller()|trim -%}
+<td data-label="{{ label }}">{% if inside %}<div>{{ inside }}</div>{% endif %}</td>
+{%- endmacro %}
+
+<section id="watchlist-table" class="sheet holdings watching"{% if refresh %} hx-get="{{ address(list_id, sort) }}" hx-trigger="every {{ refresh }}s" hx-swap="outerHTML"{% endif %}>
+  <div class="title">
+    <h2>{% if shown %}{{ shown.name }}{% else %}{{ _("Every stock you watch") }}{% endif %}</h2>
+    <nav class="choice" aria-label="{{ _('How the rows are sorted') }}">
+      <a href="{{ address(list_id, '') }}"{% if not sort %} class="on" aria-current="true"{% endif %}>{% if shown %}{{ _("In the list's order") }}{% else %}{{ _("In the lists' order") }}{% endif %}</a>
+      <a href="{{ address(list_id, 'name') }}"{% if sort == "name" %} class="on" aria-current="true"{% endif %}>{{ _("By name") }}</a>
+      <a href="{{ address(list_id, 'change') }}"{% if sort == "change" %} class="on" aria-current="true"{% endif %}>{{ _("By the day's change") }}</a>
+      <a href="{{ address(list_id, 'away') }}"{% if sort == "away" %} class="on" aria-current="true"{% endif %}>{{ _("By how near an alert is") }}</a>
+    </nav>
+  </div>
+  <div class="wide">
+    <table class="held">
+      <thead>
+        <tr>
+          <th scope="col">{{ _("Stock") }}</th>
+          <th scope="col">{{ _("Exchange") }}</th>
+          <th scope="col">{{ _("Price") }}</th>
+          <th scope="col">{{ _("Today") }}</th>
+          <th scope="col">{{ _("Last closes") }}</th>
+          <th scope="col">{{ _("Nearest alert") }}</th>
+          <th scope="col">{{ _("Note") }}</th>
+          {% if shown %}<th scope="col"><span class="sr-only">{{ _("Change the list") }}</span></th>{% endif %}
+        </tr>
+      </thead>
+      {% for row in rows %}
+      <tbody id="watch-{{ row.instrument_id }}">
+        <tr>
+          <th scope="row"><a href="{{ row.url }}">{{ row.name }}</a> <span class="tick">{{ row.ticker }}</span></th>
+          {% call cell(_("Exchange")) %}{% if row.state %}<i class="dot{% if row.open %} open{% endif %}"></i>{{ row.state }}{% endif %}{% endcall %}
+          {% call cell(_("Price")) %}{{ m.price(row.price) }}{% endcall %}
+          {% call cell(_("Today")) %}{% if row.price.change %}{{ m.chip(row.price.change) }}{% endif %}{% endcall %}
+          {% call cell(_("Last closes")) %}
+            {%- if row.spark %}<svg class="spark {{ row.direction }}" viewBox="0 0 {{ spark_width }} {{ spark_height }}" width="{{ spark_width }}" height="{{ spark_height }}" role="img" aria-label="{{ row.spark_says }}"><polyline points="{{ row.spark }}"/></svg>{% endif %}
+          {%- endcall %}
+          {% call cell(_("Nearest alert")) %}
+            {%- if row.alert %}{% trans label=row.alert.label, target=row.alert.target %}{{ label }} {{ target }}{% endtrans %}<small>{{ row.alert.away }}</small>{% endif %}
+          {%- endcall %}
+          {% call cell(_("Note")) %}{% if row.note %}<span class="note">{{ row.note }}</span>{% endif %}{% endcall %}
+          {% if shown %}
+          {% set one = "/watchlists/%d/items/%d"|format(shown.id, row.instrument_id) %}
+          <td data-label="{{ _('Change the list') }}"><div class="acts">
+            {% if movable and not loop.first %}
+            <form method="post" action="{{ one }}/move" hx-post="{{ one }}/move" hx-target="#watchlists-page" hx-swap="outerHTML">
+              <input type="hidden" name="by" value="-1">
+              <button class="act" aria-label="{% trans name=row.name %}Move {{ name }} earlier{% endtrans %}">{{ _("Move earlier") }}</button>
+            </form>
+            {% endif %}
+            {% if movable and not loop.last %}
+            <form method="post" action="{{ one }}/move" hx-post="{{ one }}/move" hx-target="#watchlists-page" hx-swap="outerHTML">
+              <input type="hidden" name="by" value="1">
+              <button class="act" aria-label="{% trans name=row.name %}Move {{ name }} later{% endtrans %}">{{ _("Move later") }}</button>
+            </form>
+            {% endif %}
+            <button type="button" class="act" hx-delete="{{ one }}{% if sort %}?sort={{ sort }}{% endif %}" hx-target="#watchlists-page" hx-swap="outerHTML" aria-label="{% trans name=row.name, list=shown.name %}Remove {{ name }} from {{ list }}{% endtrans %}">{{ _("Remove") }}</button>
+          </div></td>
+          {% endif %}
+        </tr>
+      </tbody>
+      {% endfor %}
+    </table>
+  </div>
+</section>

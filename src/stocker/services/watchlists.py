@@ -11,6 +11,7 @@ written. Deleting a list deletes what was on it and no instrument.
 """
 
 from datetime import datetime
+from typing import Literal
 
 from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
@@ -116,18 +117,27 @@ def remove_item(session: Session, watchlist_id: int, instrument_id: int) -> None
     Raises ``WatchlistError`` when the watchlist is not stored, or the instrument is
     not on it.
     """
-    watchlist = _stored(session, watchlist_id)
-    item = session.get(WatchlistItem, (watchlist_id, instrument_id))
-    if item is None:
-        instrument = session.get(Instrument, instrument_id)
-        if instrument is None:
-            raise WatchlistError(_("That instrument is not stored."))
-        raise WatchlistError(
-            _("{instrument} is not on {name}.").format(
-                instrument=instrument.canonical_id or instrument.ticker, name=watchlist.name
-            )
-        )
-    session.delete(item)
+    session.delete(_item(session, watchlist_id, instrument_id))
+    session.flush()
+
+
+def move_item(session: Session, watchlist_id: int, instrument_id: int, by: Literal[-1, 1]) -> None:
+    """Move the instrument one place on the watchlist: earlier with -1, later with 1.
+
+    It changes places with its neighbour. One that is at that end already stays
+    where it is: that is no error. No other list's order changes. Raises
+    ``WatchlistError`` when the watchlist is not stored, or the instrument is not on it.
+    """
+    _item(session, watchlist_id, instrument_id)
+    on_it = items_of(session, watchlist_id)
+    place = next(n for n, item in enumerate(on_it) if item.instrument_id == instrument_id)
+    other = place + (1 if by > 0 else -1)
+    if not 0 <= other < len(on_it):
+        return
+    on_it[place], on_it[other] = on_it[other], on_it[place]
+    # Every place is written anew, so two items that shared one no longer do.
+    for n, item in enumerate(on_it):
+        item.sort_order = n
     session.flush()
 
 
@@ -166,6 +176,22 @@ def items(session: Session, watchlist_id: int | None = None) -> list[Instrument]
 def watched_instrument_ids(session: Session) -> set[int]:
     """Every instrument that is on any watchlist."""
     return set(session.scalars(select(WatchlistItem.instrument_id).distinct()))
+
+
+def _item(session: Session, watchlist_id: int, instrument_id: int) -> WatchlistItem:
+    """The instrument's place on the watchlist, or a ``WatchlistError`` saying what is missing."""
+    watchlist = _stored(session, watchlist_id)
+    item = session.get(WatchlistItem, (watchlist_id, instrument_id))
+    if item is None:
+        instrument = session.get(Instrument, instrument_id)
+        if instrument is None:
+            raise WatchlistError(_("That instrument is not stored."))
+        raise WatchlistError(
+            _("{instrument} is not on {name}.").format(
+                instrument=instrument.canonical_id or instrument.ticker, name=watchlist.name
+            )
+        )
+    return item
 
 
 def _stored(session: Session, watchlist_id: int) -> Watchlist:

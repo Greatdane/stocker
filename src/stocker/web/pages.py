@@ -36,6 +36,16 @@ def stock_url(instrument_id: int) -> str:
     return f"/stocks/{instrument_id}"
 
 
+def watchlist_url(watchlist_id: int) -> str:
+    """Where the page of one watchlist is, in the list's own order."""
+    return f"/watchlists?list={watchlist_id}"
+
+
+def items_url(watchlist_id: int) -> str:
+    """Where a stock is sent to be put on a watchlist."""
+    return f"/watchlists/{watchlist_id}/items"
+
+
 def locale_of(request: Request) -> str:
     """The locale every figure, date and time on the pages is written in."""
     locale: str = request.app.state.settings.locale

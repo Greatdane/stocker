@@ -3,7 +3,18 @@
   {% if results.stored or results.hits %}
   <ul class="list results">
     {% for match in results.stored %}
+    {% if match.add_to %}
+    {# Picking it changes what is stored: a form, which a link must never be. #}
+    <li>
+      <form method="post" action="{{ match.add_to }}">
+        <input type="hidden" name="instrument_id" value="{{ match.instrument_id }}">
+        <button class="act">{{ match.name }}</button>
+      </form>
+      <span class="tick">{{ match.ticker }}</span>
+    </li>
+    {% else %}
     <li><a class="act" href="{{ match.url }}">{{ match.name }}</a><span class="tick">{{ match.ticker }}</span></li>
+    {% endif %}
     {% endfor %}
     {# Not stored yet: opening it stores it. #}
     {% for hit in results.hits %}

@@ -1,0 +1,107 @@
+{#
+  The Watchlists page's own part: which list, the lists themselves, the search that
+  puts a stock on the list shown, then a row for each stock (_watchlist_table.html).
+
+  Which list is shown is the address's to say, so each choice is a link. "All" is
+  every list's stocks, each once: nothing is put on it, moved on it or taken off it.
+
+  The lists are kept here: one is made, renamed or deleted. Each is a form that is
+  sent and answered with this whole part, read again, and nothing changes before the
+  server has said what it did. Deleting a list is asked about first, and deletes no
+  stock. showing is what the page shows, for a form to say with what it sends.
+#}
+{% import "_macros.html" as m %}
+<div id="watchlists-page" class="parts">
+<div class="sheet">
+  <div class="head">
+    <h1>{{ _("Watchlists") }}</h1>
+    {% if lines %}
+    <nav class="choice" aria-label="{{ _('Which list is shown') }}">
+      <a href="{{ address(none, sort) }}"{% if list_id is none %} class="on" aria-current="true"{% endif %}>{{ _("All") }}</a>
+      {% for line in lines -%}
+      <a href="{{ address(line.id, sort) }}"{% if line.id == list_id %} class="on" aria-current="true"{% endif %}>{% trans name=line.name, count=line.count %}{{ name }} ({{ count }}){% endtrans %}</a>
+      {% endfor %}
+    </nav>
+    {% endif %}
+  </div>
+  {% if not lines %}{{ m.empty(_("Make a list to start watching stocks.")) }}{% endif %}
+  <section id="watchlists" class="portfolios">
+    <details{% if managing %} open{% endif %}>
+      <summary class="act">{{ _("Your lists") }}</summary>
+      {% if lines %}
+      <ul>
+        {% for line in lines %}
+        {% set one = "/watchlists/%d"|format(line.id) %}
+        <li class="row portfolio-row" id="watchlist-{{ line.id }}">
+          <span class="who">{{ line.name }}</span>
+          <span class="status">{{ line.holds }}</span>
+          <span class="acts">
+            <details{% if line.error %} open{% endif %}>
+              <summary class="act">{{ _("Rename") }}</summary>
+              <form class="form" method="post" action="{{ one }}" hx-post="{{ one }}" hx-target="#watchlists-page" hx-swap="outerHTML" novalidate>
+                <input type="hidden" name="list" value="{{ '' if list_id is none else list_id }}">
+                <input type="hidden" name="sort" value="{{ sort }}">
+                <div class="field">
+                  <label for="watchlist-{{ line.id }}-name">{{ _("Name") }}</label>
+                  <input class="input" id="watchlist-{{ line.id }}-name" name="name" type="text" value="{{ line.typed_name }}" maxlength="{{ max_name }}" autocomplete="off"
+                         {% if line.error %}aria-invalid="true" aria-describedby="watchlist-{{ line.id }}-name-error"{% endif %}>
+                  {% if line.error %}<p class="error" id="watchlist-{{ line.id }}-name-error">{{ line.error }}</p>{% endif %}
+                </div>
+                <button class="btn">{{ _("Save the name") }}</button>
+              </form>
+            </details>
+            <button type="button" class="act" hx-delete="{{ one }}?{{ showing }}" hx-target="#watchlists-page" hx-swap="outerHTML" hx-confirm="{% trans name=line.name %}Delete {{ name }}? The stocks on it stay stored, and stay on your other lists.{% endtrans %}">{{ _("Delete") }}</button>
+          </span>
+        </li>
+        {% endfor %}
+      </ul>
+      {% endif %}
+      <div class="adder">
+        <details id="watchlist-add"{% if not lines or form.error %} open{% endif %}>
+          <summary class="act add">{{ _("Make a list") }}</summary>
+          <form class="form" method="post" action="/watchlists" hx-post="/watchlists" hx-target="#watchlists-page" hx-swap="outerHTML" novalidate>
+            <input type="hidden" name="list" value="{{ '' if list_id is none else list_id }}">
+            <input type="hidden" name="sort" value="{{ sort }}">
+            <div class="field">
+              <label for="watchlist-add-name">{{ _("Name") }}</label>
+              <input class="input" id="watchlist-add-name" name="name" type="text" value="{{ form.name }}" maxlength="{{ max_name }}" autocomplete="off"
+                     aria-describedby="watchlist-add-name-hint{% if form.error %} watchlist-add-name-error{% endif %}"{% if form.error %} aria-invalid="true"{% endif %}>
+              <p class="hint" id="watchlist-add-name-hint">{{ _("A stock can be on as many lists as you like.") }}</p>
+              {% if form.error %}<p class="error" id="watchlist-add-name-error">{{ form.error }}</p>{% endif %}
+            </div>
+            <button class="btn">{{ _("Make the list") }}</button>
+          </form>
+        </details>
+      </div>
+    </details>
+  </section>
+</div>
+{# A change that was not made, and why. #}
+{% if problem %}
+<p class="said error" role="alert">{{ problem }}</p>
+{% endif %}
+{% if shown %}
+{# The search, told the list: what is picked from it is put on the list, and comes back here. #}
+<section class="sheet" id="watchlist-search">
+  <div class="head">
+    <h2>{% trans name=shown.name %}Add a stock to {{ name }}{% endtrans %}</h2>
+    <p class="lede">{{ _("Find it by its name or its ticker. The stocks already here show as you type; press Enter to look further.") }}</p>
+    <form class="search" action="/search" method="get">
+      <label class="sr-only" for="watchlist-q">{{ _("Name or ticker") }}</label>
+      <input class="input" id="watchlist-q" name="q" type="search" autocomplete="off" spellcheck="false"
+             hx-get="/search" hx-trigger="keyup changed delay:400ms" hx-target="#results" hx-swap="outerHTML" hx-vals='{"local": "1"}' hx-include="closest form">
+      <input type="hidden" name="then" value="watchlist:{{ shown.id }}">
+      <button class="btn">{{ _("Search") }}</button>
+    </form>
+  </div>
+  <div id="results"></div>
+</section>
+{% endif %}
+{% if rows %}
+{% include "_watchlist_table.html" %}
+{% elif shown %}
+<div class="sheet">{{ m.empty(_("Nothing is on this list yet.")) }}</div>
+{% elif lines %}
+<div class="sheet">{{ m.empty(_("Nothing is on any list yet. Choose a list to add a stock to it.")) }}</div>
+{% endif %}
+</div>

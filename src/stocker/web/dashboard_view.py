@@ -1,0 +1,300 @@
+"""What the watchlists and the dashboard show of a stock that is followed: its price, a
+small chart of its last closes, whether its exchange is open, and the alert its price
+is nearest to.
+
+Nothing here is worked out that a service has not worked out already: the price is the
+quote's, the closes are the stored ones, and the state is the calendar's. A view only
+arranges them, and says what it cannot show by leaving it out.
+
+The small chart never costs a request. It is drawn from the daily closes that are
+stored (``HistoryService.stored_bars``), which the daily job keeps filled for what is
+followed: a stock with nothing stored has no chart, and no error. All the stored bars of
+a series are on one share basis, so the shape they draw is right whatever that basis is.
+"""
+
+import asyncio
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from decimal import Decimal
+
+from sqlalchemy import select
+
+from stocker.datalayer import DataLayer
+from stocker.db.models import Alert, Instrument
+from stocker.domain.exact import divide, maths
+from stocker.domain.types import Quote
+from stocker.i18n import _
+from stocker.services.calendars import ExchangeStatus
+from stocker.services.instruments import display_symbol
+from stocker.services.trades import held_instrument_ids
+from stocker.web import figures
+from stocker.web.chart_data import alert_label
+from stocker.web.chrome import state_words
+from stocker.web.figures import Direction
+from stocker.web.pages import stock_url
+from stocker.web.prices import NoPrice, PriceView, quotes_and_views
+from stocker.web.stock_view import away
+
+# The room a small chart is drawn in, and how far its line stays from the top and bottom.
+SPARK_WIDTH = 110
+SPARK_HEIGHT = 36
+_SPARK_MARGIN = Decimal(2)
+_TENTH = Decimal("0.1")
+# How many daily closes a small chart shows, and how far back they are looked for:
+# thirty days of trading take six weeks, and more over a holiday.
+SPARK_CLOSES = 30
+_SPARK_LOOK_BACK = timedelta(days=60)
+# The states of an exchange in which a price of it can still change today, or may.
+_MAY_CHANGE = frozenset({"open", "break", "unknown"})
+
+
+def sparkline(
+    closes: Sequence[Decimal], *, width: int = SPARK_WIDTH, height: int = SPARK_HEIGHT
+) -> str | None:
+    """The points of a line through ``closes``, for an SVG ``polyline``: "0.0,34.0 55.0,2.0".
+
+    The first close is at the left edge and the last at the right. The highest is two
+    pixels below the top and the lowest two above the bottom. Each number has one
+    decimal. Closes that are all the same are a level line through the middle. None
+    with fewer than two closes: one point is no line.
+    """
+    if len(closes) < 2:
+        return None
+    low, high = min(closes), max(closes)
+    points = []
+    with maths():
+        step = Decimal(width) / (len(closes) - 1)
+        room = Decimal(height) - 2 * _SPARK_MARGIN
+        for n, close in enumerate(closes):
+            x = step * n
+            if high == low:
+                y = Decimal(height) / 2
+            else:
+                y = _SPARK_MARGIN + (high - close) / (high - low) * room
+            points.append(f"{x.quantize(_TENTH)},{y.quantize(_TENTH)}")
+    return " ".join(points)
+
+
+@dataclass(frozen=True)
+class NearAlert:
+    # What the alert is for: "Sell", "Watch", "Buy", "Warn me".
+    label: str
+    # Its target, as the stock's page writes it: "€76.00", "80p".
+    target: str
+    # "€6.64 away (9.57%)", "5.8p away (7.82%)".
+    away: str
+    # The distance as a part of the price, never signed: what "nearest" is sorted by.
+    # None when the price is nothing.
+    fraction: Decimal | None
+
+
+def nearest_alert(
+    alerts: Sequence[Alert], quote: Quote | None, held: bool, unit_scale: int, *, locale: str
+) -> NearAlert | None:
+    """The active price alert whose target the price is nearest to, and how far that is.
+
+    ``alerts`` are those of one instrument, and ``quote`` its price, in the currency
+    the targets are in. ``held`` is whether any of the stock is held, which says what
+    an alert is for, and ``unit_scale`` the instrument's ``quote_unit_scale``: a share
+    quoted in pence has its target and its distance in pence. Of two as near as each
+    other, the one made first.
+
+    None with no active alert, and with no price: there is nothing to be near to.
+    """
+    if quote is None:
+        return None
+    waiting = [alert for alert in alerts if alert.status == "active" and alert.kind == "price"]
+    if not waiting:
+        return None
+    with maths():
+        nearest = min(waiting, key=lambda alert: (abs(alert.threshold - quote.price), alert.id))
+        distance = abs(nearest.threshold - quote.price)
+    return NearAlert(
+        label=alert_label(nearest.direction, held),
+        # Never rounded to the currency's decimals: a target a split made has more.
+        target=figures.per_share(
+            nearest.threshold, quote.currency, unit_scale=unit_scale, locale=locale
+        )[0],
+        away=away(nearest.threshold, quote.price, quote.currency, unit_scale, locale),
+        fraction=None if quote.price.is_zero() else divide(distance, quote.price),
+    )
+
+
+@dataclass(frozen=True)
+class WatchRow:
+    instrument_id: int
+    name: str
+    ticker: str
+    url: str
+    # The exchange it trades on, as the row of markets calls it. None for a coin, and
+    # for what was stored with no exchange.
+    market: str | None
+    # For the dot: True only when the exchange is trading, not on its break. None
+    # where ``market`` is.
+    open: bool | None
+    # The exchange and its state in words: "Frankfurt (Xetra) closed". None where
+    # ``market`` is.
+    state: str | None
+    price: PriceView | NoPrice
+    # The points of the small chart. None with fewer than two closes stored.
+    spark: str | None
+    # Of the closes drawn, the last against the first. "flat" with no chart too.
+    direction: Direction
+    # What the small chart shows, for whoever cannot see it. None with no chart.
+    spark_says: str | None
+    alert: NearAlert | None
+    note: str
+    # Whether its price can still change today: its exchange is open, on its break or
+    # of unknown hours, or it trades on none.
+    moving: bool
+    # What the price did since the previous close, as a part of that close, signed.
+    # None with no price or no previous close. Only for putting rows in order.
+    day_move: Decimal | None
+
+
+@dataclass(frozen=True)
+class _Known:
+    """What is read before anything is asked for."""
+
+    # The state of each instrument's exchange, by the instrument's id. None for what
+    # trades on none.
+    statuses: Mapping[int, ExchangeStatus | None]
+    # The last daily closes stored for each instrument, oldest first.
+    closes: Mapping[int, Sequence[Decimal]]
+    # The active price alerts of each instrument, in the order they were made.
+    alerts: Mapping[int, Sequence[Alert]]
+    # Those of the instruments that any portfolio has a trade in.
+    traded: frozenset[int]
+
+
+def _read(data: DataLayer, instruments: Sequence[Instrument], now: datetime) -> _Known:
+    """For a worker thread: it reads the database, and the first reading of a calendar
+    takes seconds. No source is asked for anything."""
+    ids = [instrument.id for instrument in instruments]
+    alerts: dict[int, list[Alert]] = {}
+    with data.session_factory() as session:
+        waiting = session.scalars(
+            select(Alert)
+            .where(Alert.instrument_id.in_(ids), Alert.kind == "price", Alert.status == "active")
+            .order_by(Alert.id)
+        )
+        for alert in waiting:
+            alerts.setdefault(alert.instrument_id, []).append(alert)
+        traded = frozenset(held_instrument_ids(session) & set(ids))
+    by_mic: dict[str, ExchangeStatus] = {}
+    statuses: dict[int, ExchangeStatus | None] = {}
+    closes: dict[int, list[Decimal]] = {}
+    for instrument in instruments:
+        status = None
+        if instrument.kind != "crypto" and instrument.mic is not None:
+            status = by_mic.get(instrument.mic)
+            if status is None:
+                status = by_mic[instrument.mic] = data.calendars.status(instrument.mic, now)
+        statuses[instrument.id] = status
+        # One instrument after another: each is one short read of what is stored.
+        bars = data.history.stored_bars(instrument.id, "1d", now - _SPARK_LOOK_BACK, now)
+        closes[instrument.id] = [bar.close for bar in bars][-SPARK_CLOSES:]
+    return _Known(statuses, closes, alerts, traded)
+
+
+async def _held(data: DataLayer, traded: frozenset[int], display: str) -> set[int]:
+    """Those of ``traded`` that are held now, as the stock's own page tells it: by what
+    the holdings come to. Nothing is asked for when none of them has a trade."""
+    if not traded:
+        return set()
+    summary = await data.holdings.summary(display)
+    return {
+        holding.instrument_id
+        for holding in summary.holdings
+        if holding.instrument_id in traded and holding.quantity > 0
+    }
+
+
+async def watch_rows(
+    data: DataLayer,
+    instruments: Sequence[Instrument],
+    notes: Mapping[int, str],
+    display: str,
+    *,
+    locale: str,
+) -> list[WatchRow]:
+    """A row for each of ``instruments``, in their order, with prices beside ``display``.
+
+    ``notes`` has the note kept with an instrument, by its id, for those that have one.
+    The quotes are asked for in one call and each rate once. The closes, the alerts and
+    the exchanges' states are read on a worker thread, and no source is asked for a
+    price history. Never raises for a price, a rate or a history that cannot be had:
+    the row leaves out what it cannot show.
+    """
+    if not instruments:
+        return []
+    known = await asyncio.to_thread(_read, data, instruments, data.clock.now())
+    held = await _held(data, known.traded, display)
+    quotes, views = await quotes_and_views(data, instruments, display, locale=locale)
+    rows = []
+    for instrument in instruments:
+        quote = quotes.get(instrument.id)
+        if quote is not None and quote.currency != instrument.quote_currency:
+            # A price in another currency is not shown, and nothing is measured from it.
+            quote = None
+        status = known.statuses[instrument.id]
+        closes = known.closes[instrument.id]
+        spark = sparkline(closes)
+        direction = _drawn(closes) if spark is not None else "flat"
+        rows.append(
+            WatchRow(
+                instrument_id=instrument.id,
+                name=instrument.name,
+                ticker=display_symbol(instrument),
+                url=stock_url(instrument.id),
+                market=None if status is None else _market(data, status),
+                open=None if status is None else status.state == "open",
+                state=None if status is None else state_words(status, data.exchanges),
+                price=views[instrument.id],
+                spark=spark,
+                direction=direction,
+                spark_says=None if spark is None else _spark_says(direction),
+                alert=nearest_alert(
+                    known.alerts.get(instrument.id, ()),
+                    quote,
+                    instrument.id in held,
+                    instrument.quote_unit_scale,
+                    locale=locale,
+                ),
+                note=notes.get(instrument.id, ""),
+                moving=status is None or status.state in _MAY_CHANGE,
+                day_move=_day_move(quote),
+            )
+        )
+    return rows
+
+
+def _market(data: DataLayer, status: ExchangeStatus) -> str:
+    exchange = data.exchanges.get(status.mic)
+    if exchange is None:
+        return status.mic
+    return exchange.short_name or exchange.name
+
+
+def _drawn(closes: Sequence[Decimal]) -> Direction:
+    """Which way the closes went: the last against the first."""
+    if closes[-1] > closes[0]:
+        return "up"
+    return "down" if closes[-1] < closes[0] else "flat"
+
+
+def _spark_says(direction: Direction) -> str:
+    if direction == "up":
+        return _("Its last daily closes: it ended higher than it began.")
+    if direction == "down":
+        return _("Its last daily closes: it ended lower than it began.")
+    return _("Its last daily closes: it ended where it began.")
+
+
+def _day_move(quote: Quote | None) -> Decimal | None:
+    if quote is None or quote.prev_close is None or quote.prev_close.is_zero():
+        return None
+    with maths():
+        moved = quote.price - quote.prev_close
+    return divide(moved, quote.prev_close)
