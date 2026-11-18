@@ -35,6 +35,37 @@ def in_database(tmp_path: Path):  # type: ignore[no-untyped-def]
     return make_engine(Settings(data_dir=tmp_path / "data"))
 
 
+def finnhub_answers(request: httpx.Request) -> httpx.Response:
+    """Made-up answers of the shape each of Finnhub's paths gives."""
+    path = request.url.path.removeprefix("/api/v1")
+    if path == "/stock/symbol":
+        listed = {"symbol": "ZZZT", "description": "MADE-UP ZZZT", "displaySymbol": "ZZZT"}
+        return httpx.Response(
+            200, json=[{**listed, "currency": "USD", "mic": "XMAD", "type": "Common Stock"}]
+        )
+    if path == "/quote":
+        return httpx.Response(200, json={"c": 12.34, "pc": 12.0, "t": 1770000000})
+    if path == "/search":
+        return httpx.Response(200, json={"count": 0, "result": []})
+    if path == "/stock/candle":
+        return httpx.Response(200, json={"s": "no_data"})
+    return httpx.Response(200, json=[])
+
+
+def unreachable(request: httpx.Request) -> httpx.Response:
+    raise httpx.ConnectError("made-up outage", request=request)
+
+
+def saved_capabilities(tmp_path: Path, provider_id: str) -> list[str] | None:
+    engine = in_database(tmp_path)
+    try:
+        with make_session_factory(engine)() as session:
+            row = session.get(ProviderSetting, provider_id)
+            return None if row is None else row.capabilities
+    finally:
+        engine.dispose()
+
+
 def line_of(out: str, provider_id: str) -> str:
     (line,) = [line for line in out.splitlines() if line.startswith(provider_id + "  ")]
     return line
@@ -44,9 +75,12 @@ def line_of(out: str, provider_id: str) -> str:
 
 
 def test_providers_lists_state_and_masks_keys(real: CliRunner) -> None:
+    real.respond = finnhub_answers
     code, out, err = real(["providers", "key", "finnhub"], stdin=FINNHUB_KEY + "\n")
-    assert code == 0 and "Saved the key for Finnhub. It can do: " in out
-    assert "quote" in out and FINNHUB_KEY not in out + err
+    assert code == 0 and FINNHUB_KEY not in out + err
+    assert out == (
+        "Saved the key for Finnhub. It can do: describe, history_daily, quote, search, splits.\n"
+    )
     # The key was tried, against the stand-in service and nowhere else.
     assert real.requests
     assert all(request.url.host == "finnhub.io" for request in real.requests)
@@ -113,7 +147,7 @@ def test_key_refuses_no_key_an_unknown_provider_and_one_that_needs_none(real: Cl
     code, _out, err = real(["providers", "key", "finnhub"], stdin="\n")
     assert code == 1 and "standard input" in err
     code, _out, err = real(["providers", "key", "nosuch"], stdin="x\n")
-    assert code == 1 and "nosuch" in err
+    assert code == 1 and "no such provider" in err and "finnhub, coingecko" in err
     code, _out, err = real(["providers", "key", "yfinance"], stdin="x\n")
     assert code == 1 and "Yahoo" in err
 
@@ -208,15 +242,129 @@ def test_a_provider_rested_after_a_refusal_shows_until_when_and_no_longer(
 
 
 def test_providers_test_reports_by_capability(real: CliRunner) -> None:
-    real.respond = lambda request: httpx.Response(
-        403 if request.url.path.endswith("/stock/candle") else 200, json=[]
-    )
+    real.respond = finnhub_answers
     real(["providers", "key", "finnhub"], stdin=FINNHUB_KEY + "\n")
+
+    def some(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/stock/candle"):
+            return httpx.Response(403, json={})
+        if request.url.path.endswith("/search"):
+            return httpx.Response(500, json={})
+        return finnhub_answers(request)
+
+    real.respond = some
     code, out, err = real(["providers", "test", "finnhub"])
-    assert code == 0 and FINNHUB_KEY not in out + err
-    assert "quote: works" in out and "history_daily: not for this key" in out
+    assert code == 0 and err == "" and FINNHUB_KEY not in out
+    assert out.splitlines() == [
+        "describe: works",
+        "history_daily: not allowed with this key",
+        "quote: works",
+        "search: could not be checked just now",
+        "splits: works",
+    ]
     code, _out, err = real(["providers", "test", "coingecko"])
     assert code == 1 and "CoinGecko" in err and "not in use" in err
+
+
+def test_providers_test_during_an_outage_calls_nothing_working(real: CliRunner) -> None:
+    real.respond = finnhub_answers
+    real(["providers", "key", "finnhub"], stdin=FINNHUB_KEY + "\n")
+    real.respond = unreachable
+    code, out, err = real(["providers", "test", "finnhub"])
+    assert code == 1 and "works" not in out and FINNHUB_KEY not in out + err
+    assert out.count("could not be checked just now") == 5
+
+    real.respond = lambda _request: httpx.Response(401, json={"error": "made-up refusal"})
+    code, out, err = real(["providers", "test", "finnhub"])
+    assert code == 1 and out == "" and "refused the key" in err
+
+
+def test_a_key_saved_during_an_outage_is_kept_and_nothing_is_called_working(
+    real: CliRunner, tmp_path: Path
+) -> None:
+    real.respond = unreachable
+    code, out, err = real(["providers", "key", "finnhub"], stdin=FINNHUB_KEY + "\n")
+    assert code == 0 and FINNHUB_KEY not in out + err
+    assert "Saved the key for Finnhub. Nothing could be checked just now" in out
+    assert "It can do" not in out
+    # Nothing is held against the key because the network was down.
+    assert saved_capabilities(tmp_path, "finnhub") == [
+        "describe",
+        "history_daily",
+        "quote",
+        "search",
+        "splits",
+    ]
+    assert "…5678" in line_of(real(["providers"])[1], "finnhub")
+
+
+def test_a_key_is_saved_with_what_was_confirmed_and_what_could_not_be_checked(
+    real: CliRunner, tmp_path: Path
+) -> None:
+    def some(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/stock/candle"):
+            return httpx.Response(403, json={})
+        if request.url.path.endswith("/search"):
+            return httpx.Response(500, json={})
+        return finnhub_answers(request)
+
+    real.respond = some
+    code, out, _err = real(["providers", "key", "finnhub"], stdin=FINNHUB_KEY + "\n")
+    assert code == 0
+    assert out.splitlines() == [
+        "Saved the key for Finnhub. It can do: describe, quote, splits.",
+        "Not allowed with this key: history_daily.",
+        "Could not be checked just now: search.",
+    ]
+    assert saved_capabilities(tmp_path, "finnhub") == ["describe", "quote", "search", "splits"]
+
+
+def test_a_key_for_a_provider_that_cannot_check_itself_is_tried_on_one_describe(
+    real: CliRunner,
+) -> None:
+    real.respond = lambda _request: httpx.Response(200, json={"name": "Made-up", "symbol": "zzz"})
+    code, out, err = real(["providers", "key", "coingecko"], stdin=COINGECKO_KEY + "\n")
+    assert code == 0 and COINGECKO_KEY not in out + err
+    assert out.splitlines() == [
+        "Saved the key for CoinGecko. It can do: describe.",
+        "Could not be checked just now: quote, search.",
+    ]
+    (request,) = real.requests
+    assert request.url.host == "api.coingecko.com" and request.url.path.endswith("/coins/bitcoin")
+    code, out, _err = real(["providers", "test", "coingecko"])
+    assert code == 0 and out == "describe: works (bitcoin:usd is Made-up)\n"
+
+    real.respond = unreachable
+    code, out, _err = real(["providers", "key", "coingecko"], stdin=COINGECKO_KEY + "\n")
+    assert code == 0 and "Nothing could be checked just now" in out and "It can do" not in out
+
+    real.respond = lambda _request: httpx.Response(401, json={})
+    code, out, err = real(["providers", "key", "coingecko"], stdin=COINGECKO_KEY + "\n")
+    assert code == 1 and out == "" and "refused it" in err and COINGECKO_KEY not in err
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        # The id left out, so the key stands where the id belongs.
+        ["providers", "key", FINNHUB_KEY],
+        ["providers", f"--key={FINNHUB_KEY}"],
+        ["providers", "--key", FINNHUB_KEY],
+        ["providers", FINNHUB_KEY],
+        ["providers", "key", "finnhub", "--clear", FINNHUB_KEY],
+        ["providers", "enable", "finnhub", f"--key={FINNHUB_KEY}"],
+        ["providers", "limits", "finnhub", "--burst", FINNHUB_KEY],
+        ["providers", "chain", FINNHUB_KEY],
+        ["providers", "test", "finnhub", "ZZZT", FINNHUB_KEY],
+    ],
+)
+def test_nothing_typed_by_mistake_under_providers_is_ever_repeated(
+    real: CliRunner, argv: list[str]
+) -> None:
+    code, out, err = real(argv, stdin="\n")
+    assert code in (1, 2) and out == ""
+    assert FINNHUB_KEY not in out + err and "5678" not in out + err
+    assert err.strip()
 
 
 def test_providers_test_without_a_probe_describes_the_symbol_given(run: CliRunner) -> None:

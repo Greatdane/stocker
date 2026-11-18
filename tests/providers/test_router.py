@@ -1579,3 +1579,26 @@ async def test_history_splits_and_dividends_of_a_ref_nobody_has_a_symbol_for(
     limiter.refused(B)
     with pytest.raises(SymbolNotSupported):
         await router.splits(ref(1))
+
+
+async def test_fx_live_tells_who_could_not_answer_from_who_has_no_such_pair(
+    router: ProviderRouter, a: FakeProvider, b: FakeProvider
+) -> None:
+    failures: list[ProviderError] = []
+    assert await router.fx_live("GBP", ["JPY"], failures=failures) == {}
+    # Both answered, without the pair.
+    assert failures == []
+
+    b.fail_all(ProviderUnavailable("down"))
+    assert await router.fx_live("GBP", ["JPY"], failures=failures) == {}
+    assert [type(error) for error in failures] == [ProviderUnavailable]
+
+    failures.clear()
+    b.fail_all(SymbolNotSupported("no such pair"))
+    a.fail_all(RateLimited("made-up refusal"))
+    await router.fx_live("GBP", ["JPY"], failures=failures)
+    assert [type(error) for error in failures] == [RateLimited]
+    # Left alone after the refusal: still no answer about the pair.
+    failures.clear()
+    await router.fx_live("GBP", ["JPY"], failures=failures)
+    assert [type(error) for error in failures] == [LocallyThrottled]

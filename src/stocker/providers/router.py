@@ -511,6 +511,7 @@ class ProviderRouter:
         quotes: list[str],
         *,
         accept: Callable[[FxRate], bool] | None = None,
+        failures: list[ProviderError] | None = None,
     ) -> dict[str, FxRate]:
         """The current rate from ``base`` to each of ``quotes`` that any provider has.
 
@@ -519,18 +520,32 @@ class ProviderRouter:
 
         A rate that ``accept`` turns down is left out, and its quote stays missing for
         the next provider.
+
+        ``failures``, when given, is added to: one error for each provider that was to
+        be asked for a quote and could not answer (an outage, a refusal, being left alone
+        after one), and ``ProviderUnavailable`` if no provider is in use for this at
+        all. A provider that answered without the pair, or said it has none, adds
+        nothing. So a quote that is missing with nothing added is one nobody carries.
         """
         config = self._config
         missing = list(dict.fromkeys(quotes))
         found: dict[str, FxRate] = {}
-        for provider_id in self._usable(config, "fx_live"):
+        usable = self._usable(config, "fx_live")
+        if not usable and failures is not None:
+            failures.append(_no_provider())
+        for provider_id in usable:
             if not missing:
                 break
-            if self._held_back(provider_id) is not None:
+            held_back = self._held_back(provider_id)
+            if held_back is not None:
+                if failures is not None:
+                    failures.append(held_back)
                 continue
             try:
                 rates: list[FxRate] = await self._ask(config, provider_id, "fx_live", base, missing)
-            except ProviderError:
+            except ProviderError as error:
+                if failures is not None and not isinstance(error, _ABOUT_THE_REQUEST):
+                    failures.append(error)
                 continue
             for rate in rates:
                 if rate.base != base or rate.quote not in missing:

@@ -554,6 +554,39 @@ async def test_probe_does_not_take_an_outage_for_a_missing_capability(
     assert await finnhub.probe() == SPEC.capabilities
 
 
+async def test_check_tells_what_worked_from_what_was_refused_and_what_was_not_tried(
+    finnhub: Any, served: Served
+) -> None:
+    serve_everything(served)
+    served.answer("/stock/candle", "{}", status=403)
+    served.answer("/search", "{}", status=500)
+    served.answer("/stock/split", "{}", status=429)
+    check = await finnhub.check()
+    assert not check.key_refused
+    assert check.outcomes == {
+        "quote": "confirmed",
+        "describe": "confirmed",
+        "search": "unchecked",
+        "splits": "unchecked",
+        "history_daily": "refused",
+    }
+
+
+async def test_check_with_nothing_reachable_confirms_nothing(finnhub: Any, served: Served) -> None:
+    served.everything = httpx.Response(503, content=b"{}")
+    check = await finnhub.check()
+    assert not check.key_refused
+    assert set(check.outcomes.values()) == {"unchecked"}
+    assert set(check.outcomes) == SPEC.capabilities
+
+
+async def test_check_with_a_bad_key_says_the_key_was_refused(finnhub: Any, served: Served) -> None:
+    served.everything = httpx.Response(401, content=b'{"error":"made-up refusal"}')
+    check = await finnhub.check()
+    assert check.key_refused and set(check.outcomes.values()) == {"refused"}
+    assert len(served.requests) == 1
+
+
 # --- what it declares ---------------------------------------------------------------
 
 

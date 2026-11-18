@@ -207,11 +207,39 @@ def test_fx_of_a_currency_to_itself_names_no_source(run: CliRunner) -> None:
     assert run(["fx", "GBP", "GBP"]) == (0, "1 GBP = 1 GBP\n", "")
 
 
-def test_fx_for_a_pair_nobody_has_says_so(run: CliRunner) -> None:
+def test_fx_for_a_pair_nobody_carries_says_so_and_blames_no_connection(run: CliRunner) -> None:
     code, out, err = run(["fx", "GBP", "JPY"])
-    assert code == 1 and out == "" and "GBP" in err and "JPY" in err
+    assert code == 1 and out == ""
+    assert "There is no rate from GBP to JPY" in err and "connection" not in err
     code, out, err = run(["fx", "GBP", "NOPE"])
     assert code == 1 and out == "" and "currency" in err
+
+
+def test_fx_when_the_provider_cannot_be_reached_or_refuses_says_that(run: CliRunner) -> None:
+    fail_everything(run, ProviderUnavailable(SECRET))
+    code, out, err = run(["fx", "EUR", "GBP"])
+    assert code == 1 and out == "" and "could answer" in err and "connection" in err
+    assert "There is no rate" not in err and SECRET not in err
+    run.on_build.clear()
+    fail_everything(run, RateLimited(SECRET))
+    code, out, err = run(["fx", "EUR", "GBP"])
+    assert code == 1 and "Try again later" in err and SECRET not in err
+
+
+@pytest.mark.parametrize(("days_ago", "provisional"), [(0, True), (1, True), (10, False)])
+def test_fx_marks_a_rate_for_a_day_not_yet_final_as_provisional(
+    run: CliRunner, days_ago: int, provisional: bool
+) -> None:
+    on = datetime.now(UTC).date() - timedelta(days=days_ago)
+    code, out, _err = run(["fx", "EUR", "GBP", "--on", on.isoformat()])
+    assert code == 0 and out.startswith("1 EUR = 0.85 GBP, rate of ")
+    if provisional:
+        assert out.endswith("from Fake (not live, provisional)\n")
+    else:
+        assert out.endswith("from Fake (not live)\n")
+    # Today's rate, asked for as today's, is not a dated one.
+    assert "provisional" not in run(["fx", "EUR", "GBP"])[1]
+    assert run(["fx", "GBP", "GBP", "--on", on.isoformat()])[1] == "1 GBP = 1 GBP\n"
 
 
 def test_fx_refuses_a_day_that_has_not_come_and_a_date_it_cannot_read(run: CliRunner) -> None:

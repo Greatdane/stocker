@@ -33,7 +33,12 @@ from sqlalchemy.orm import Session, sessionmaker
 from stocker.clock import Clock
 from stocker.config import Settings
 from stocker.db.models import FxRateRow
-from stocker.domain.errors import ProviderUnavailable, SymbolNotSupported
+from stocker.domain.errors import (
+    ProviderError,
+    ProviderUnavailable,
+    RateLimited,
+    SymbolNotSupported,
+)
 from stocker.domain.minor_units import major_currency_or_none
 from stocker.domain.types import FxRate
 from stocker.providers.router import ProviderRouter
@@ -92,14 +97,26 @@ class FxService:
         ``live_many``).
 
         Raises ``SymbolNotSupported``, with nothing asked, if either is not a currency
-        in its major unit. Raises ``ProviderUnavailable`` if no provider has the pair
-        and no rate recent enough is stored.
+        in its major unit. With no provider's rate and none recent enough stored, raises:
+
+        * ``SymbolNotSupported`` if every provider answered and none carries the pair;
+        * ``RateLimited`` if the first provider that could not answer refused the
+          request, or is being left alone after a refusal;
+        * ``ProviderUnavailable`` if a provider could not be reached, or none is in use.
+
+        One provider that could not answer is enough for the last two: it may be the
+        one that carries the pair.
         """
-        rates = await self.live_many(base, [quote])
+        failures: list[ProviderError] = []
+        rates = await self._live_many(base, [quote], failures)
         rate = rates.get(quote)
         if rate is not None:
             return rate
         _refuse_unless_currencies(base, quote)
+        if not failures:
+            raise SymbolNotSupported(f"no provider carries a rate from {base} to {quote}")
+        if isinstance(failures[0], RateLimited):
+            raise failures[0]
         raise ProviderUnavailable(f"no exchange rate from {base} to {quote} is to be had")
 
     async def live_many(self, base: str, quotes: list[str]) -> dict[str, FxRate]:
@@ -117,6 +134,12 @@ class FxService:
         used, whether a provider gave it or the database. A quote with no rate, or that
         is not a currency in its major unit, is left out. Never raises a ``ProviderError``.
         """
+        return await self._live_many(base, quotes, [])
+
+    async def _live_many(
+        self, base: str, quotes: list[str], failures: list[ProviderError]
+    ) -> dict[str, FxRate]:
+        """``live_many``, adding to ``failures`` as ``ProviderRouter.fx_live`` does."""
         now = self._clock.now()
         today = _day(now)
         found: dict[str, FxRate] = {}
@@ -143,7 +166,10 @@ class FxService:
                 return found
 
             fetched = await self._router.fx_live(
-                base, to_fetch, accept=lambda rate: rate.rate_date >= earliest
+                base,
+                to_fetch,
+                accept=lambda rate: rate.rate_date >= earliest,
+                failures=failures,
             )
             if fetched:
                 fetched_at = self._clock.now()
@@ -187,7 +213,6 @@ class FxService:
         be asked. Nothing is stored or remembered then.
         """
         now = self._clock.now()
-        today = _day(now)
         if on > _day(now + _FURTHEST_AHEAD_OF_UTC):
             raise ValueError(f"{on.isoformat()} is in the future: it has no exchange rate yet")
         if base == quote:
@@ -209,11 +234,17 @@ class FxService:
             )
             if rate.live:
                 rate = rate.model_copy(update={"live": False})
-            if on <= today - self._final_after:
+            if self.is_final(on):
                 self._not_final.pop((base, quote, on), None)
                 return await asyncio.to_thread(self._store_daily, rate, on)
             self._remember_not_final((base, quote, on), rate)
             return rate
+
+    def is_final(self, on: date) -> bool:
+        """Whether the rates for the day ``on`` are settled: it is at least
+        ``Settings.fx_final_after_days`` days past, in UTC. Until then a rate
+        ``historical`` gives for it is provisional, and its source may still change it."""
+        return on <= _day(self._clock.now()) - self._final_after
 
     def _remember_not_final(self, key: tuple[str, str, date], rate: FxRate) -> None:
         now = self._clock.now()

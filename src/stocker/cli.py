@@ -12,7 +12,7 @@ import sys
 from collections.abc import Awaitable, Callable, Sequence
 from datetime import date
 from pathlib import Path
-from typing import TextIO, get_args
+from typing import NoReturn, TextIO, get_args
 
 import uvicorn
 
@@ -90,8 +90,34 @@ def _at_least_one(text: str) -> int:
     return number
 
 
-def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="stocker")
+class _Parser(argparse.ArgumentParser):
+    """A parser that can be told never to repeat what was typed when it refuses it.
+
+    ``silent`` is set for ``stocker providers`` and everything under it: anything typed
+    there by mistake may be an API key, and the parser's own complaints quote what they
+    complain about.
+    """
+
+    silent = False
+
+    def error(self, message: str) -> NoReturn:
+        if not self.silent:
+            super().error(message)
+        self.refuse(
+            _(
+                "That is not how this command is written. What was typed is not repeated "
+                "here, in case it is a key: see `{command} --help`."
+            ).format(command=self.prog)
+        )
+
+    def refuse(self, sentence: str) -> NoReturn:
+        """End with a usage error that says ``sentence``, which holds nothing typed."""
+        super().error(sentence)
+
+
+def _parser() -> _Parser:
+    # Every command's parser is a ``_Parser`` too: subparsers are of their parent's class.
+    parser = _Parser(prog="stocker")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("serve", help=_("Run stocker."))
     commands.add_parser("dev", help=_("Run stocker for working on it, restarting on a change."))
@@ -159,7 +185,7 @@ def _parser() -> argparse.ArgumentParser:
     search.set_defaults(run=cli_data.run_search)
 
     providers = commands.add_parser("providers", help=_("Show and set up the data providers."))
-    providers.set_defaults(run=cli_admin.run_providers)
+    providers.set_defaults(run=cli_admin.run_providers, silent=providers)
     actions = providers.add_subparsers(dest="action")
 
     def provider(command: argparse.ArgumentParser) -> None:
@@ -220,6 +246,10 @@ def _parser() -> argparse.ArgumentParser:
         help=_("A symbol as the provider writes it, for a provider that is tried on one."),
     )
     test.set_defaults(run=cli_admin.run_providers_test)
+
+    for silent in (providers, *actions.choices.values()):
+        assert isinstance(silent, _Parser)
+        silent.silent = True
 
     instruments = commands.add_parser("instruments", help=_("Look after the stored instruments."))
     jobs = instruments.add_subparsers(dest="action", required=True)
@@ -283,14 +313,17 @@ def main(argv: Sequence[str] | None = None) -> None:
     # Unknown arguments are taken in, not left to the parser to refuse: it would print
     # them, and one of them may be a key.
     args, unknown = parser.parse_known_args(argv)
-    refuser: argparse.ArgumentParser | None = getattr(args, "refuse_arguments", None)
-    if refuser is not None and (unknown or args.on_the_command_line):
-        refuser.error(
+    silent: _Parser | None = getattr(args, "silent", None)
+    key_parser: _Parser | None = getattr(args, "refuse_arguments", None)
+    if key_parser is not None and (unknown or args.on_the_command_line):
+        key_parser.refuse(
             _(
                 "A key is never given on the command line, where others could read it. "
                 "Give it on standard input: type it when asked, or pipe it in."
             )
         )
+    if unknown and silent is not None:
+        silent.error("")
     if unknown:
         parser.error(_("unrecognized arguments: {arguments}").format(arguments=" ".join(unknown)))
 

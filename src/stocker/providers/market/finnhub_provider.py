@@ -61,6 +61,7 @@ from stocker.domain.types import (
     Split,
     SymbolInfo,
 )
+from stocker.providers.base import KeyCheck, ProbeOutcome
 from stocker.providers.fx import day_in, usable_rate
 from stocker.providers.http import JsonClient
 from stocker.providers.ratelimit import Limits, LocallyThrottled
@@ -437,12 +438,21 @@ class FinnhubProvider:
     # --- what the key can do ------------------------------------------------------
 
     async def probe(self) -> frozenset[Capability]:
-        """The capabilities this key was let use: one request for each, about
-        ``PROBE_SYMBOL``.
+        """The capabilities this key was not refused: see ``check``, which also tells
+        the ones that were seen to work from the ones that could not be tried.
 
         Only a refusal of the key (401) or of the capability (403) counts against one.
         An outage or a refusal for rate says nothing about the key, so it does not.
-        Once the key itself is refused nothing more is asked, and it can do nothing.
+        """
+        outcomes = (await self.check()).outcomes
+        return frozenset(c for c, outcome in outcomes.items() if outcome != "refused")
+
+    async def check(self) -> KeyCheck:
+        """What one request for each capability, about ``PROBE_SYMBOL``, showed.
+
+        ``confirmed`` when the request was answered, ``refused`` on a 403, and
+        ``unchecked`` when it failed any other way, which says nothing about the key.
+        Once the key itself is refused (401) nothing more is asked.
         """
         now = self._clock.now()
         days = {
@@ -461,7 +471,7 @@ class FinnhubProvider:
             "splits": ("/stock/split", {**symbol, **days}),
             "history_daily": ("/stock/candle", {**symbol, "resolution": "D", **seconds}),
         }
-        able: set[Capability] = set()
+        outcomes: dict[Capability, ProbeOutcome] = {}
         for capability, (path, params) in asks.items():
             if capability not in SPEC.capabilities:
                 continue
@@ -472,13 +482,15 @@ class FinnhubProvider:
                 else:
                     await self._get(path, params)
             except AuthError:
-                return frozenset()
+                return KeyCheck(key_refused=True, outcomes=dict.fromkeys(asks, "refused"))
             except CapabilityNotSupported:
-                continue
+                outcomes[capability] = "refused"
             except ProviderError as error:
                 logger.debug("%s: %s could not be tried: %s", self.id, capability, error)
-            able.add(capability)
-        return frozenset(able)
+                outcomes[capability] = "unchecked"
+            else:
+                outcomes[capability] = "confirmed"
+        return KeyCheck(key_refused=False, outcomes=outcomes)
 
 
 def _major(code: str) -> str | None:

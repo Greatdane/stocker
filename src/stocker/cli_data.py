@@ -240,6 +240,9 @@ async def run_fx(data: DataLayer, args: argparse.Namespace, out: TextIO) -> int:
     parts["source"] = source_name(data, rate.source)
     if rate.live:
         line = _("1 {base} = {rate} {quote}, rate of {date} from {source}")
+    elif args.on is not None and not data.fx.is_final(args.on):
+        # The day asked for is too recent for its rates to be settled.
+        line = _("1 {base} = {rate} {quote}, rate of {date} from {source} (not live, provisional)")
     else:
         line = _("1 {base} = {rate} {quote}, rate of {date} from {source} (not live)")
     print(line.format(**parts), file=out)

@@ -5,8 +5,10 @@ here for each. ``tests/providers/contract.py`` holds the rules every one of
 them keeps.
 """
 
+from collections.abc import Mapping
+from dataclasses import dataclass
 from datetime import date, datetime
-from typing import ClassVar, Protocol
+from typing import ClassVar, Literal, Protocol
 
 from stocker.domain.errors import (
     AuthError,
@@ -34,14 +36,17 @@ __all__ = [
     "METHOD_FOR",
     "AuthError",
     "CapabilityNotSupported",
+    "Checking",
     "DeliveryError",
     "DescribeProvider",
     "DividendsProvider",
     "FxHistoricalProvider",
     "FxLiveProvider",
     "HistoryProvider",
+    "KeyCheck",
     "MarketDataProvider",
     "Notifier",
+    "ProbeOutcome",
     "Probing",
     "Provider",
     "ProviderError",
@@ -136,6 +141,28 @@ class Probing(Protocol):
 
     async def probe(self) -> frozenset[Capability]:
         """Find out which capabilities this key can use."""
+        ...
+
+
+# What trying one capability with a key showed: a call went through; the key or its
+# plan does not allow it; or nothing was learnt (an outage, a refusal for rate).
+ProbeOutcome = Literal["confirmed", "refused", "unchecked"]
+
+
+@dataclass(frozen=True)
+class KeyCheck:
+    """What trying a key showed, capability by capability."""
+
+    # The service refused the key itself. Every outcome is then ``refused``.
+    key_refused: bool
+    outcomes: Mapping[Capability, ProbeOutcome]
+
+
+class Checking(Protocol):
+    """Optional: a provider that can say what trying its key showed, and what it did not."""
+
+    async def check(self) -> KeyCheck:
+        """Try each capability once and say how each try ended."""
         ...
 
 

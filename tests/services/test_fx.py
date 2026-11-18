@@ -379,7 +379,7 @@ async def test_a_pair_is_asked_as_given_never_turned_round_or_put_together(
         provider.set_rate("USD", "JPY", Decimal("146"))
         provider.set_historical_rate("JPY", "GBP", SATURDAY, Decimal("0.0052"))
 
-    with pytest.raises(ProviderUnavailable):
+    with pytest.raises(SymbolNotSupported):
         await fx.live("GBP", "JPY")
     with pytest.raises(SymbolNotSupported):
         await fx.historical("GBP", "JPY", SATURDAY)
@@ -657,3 +657,66 @@ async def test_a_rate_is_a_decimal_from_end_to_end(fx: FxService, a: Breakable) 
         assert isinstance(rate, FxRate)
         assert type(rate.rate) is Decimal
         assert rate.rate == RATE
+
+
+# --- a pair nobody carries is not an outage --------------------------------------------------
+
+
+async def test_a_pair_no_provider_carries_is_not_known_and_that_is_no_outage(
+    fx: FxService, a: Breakable, b: Breakable
+) -> None:
+    a.set_rate("GBP", "USD", RATE)
+
+    with pytest.raises(SymbolNotSupported):
+        await fx.live("GBP", "JPY")
+    # Both answered: they were asked, and neither has it.
+    assert [call[0] for call in a.calls + b.calls] == ["get_rates", "get_rates"]
+    assert await fx.live_many("GBP", ["JPY"]) == {}
+
+
+async def test_a_pair_one_provider_lacks_while_the_other_is_down_is_an_outage(
+    fx: FxService, a: Breakable, b: Breakable
+) -> None:
+    b.fail_all(down())
+    with pytest.raises(ProviderUnavailable):
+        await fx.live("GBP", "JPY")
+
+    b.fail_all(None)
+    a.fail_all(down())
+    with pytest.raises(ProviderUnavailable):
+        await fx.live("GBP", "JPY")
+
+
+async def test_a_refusal_stays_a_refusal_when_no_rate_is_to_be_had(
+    fx: FxService, a: Breakable, b: Breakable, clock: ManualClock
+) -> None:
+    a.fail_all(RateLimited("made-up refusal"))
+    with pytest.raises(RateLimited):
+        await fx.live("GBP", "JPY")
+    # Now ``a`` is being left alone, which is no answer about the pair either.
+    a.fail_all(None)
+    with pytest.raises(RateLimited):
+        await fx.live("GBP", "JPY")
+
+
+async def test_a_stored_rate_still_stands_in_for_a_pair_nobody_answers_for(
+    fx: FxService, a: Breakable, b: Breakable, session_factory: sessionmaker[Session]
+) -> None:
+    add_row(session_factory, "daily", FRIDAY, OTHER)
+    rate = await fx.live("GBP", "JPY")
+    assert (rate.rate, rate.live) == (OTHER, False)
+
+
+async def test_no_provider_in_use_for_rates_is_an_outage(
+    session_factory: sessionmaker[Session], settings: Settings, clock: ManualClock
+) -> None:
+    with pytest.raises(ProviderUnavailable):
+        await service(session_factory, settings, clock, []).live("GBP", "JPY")
+
+
+def test_a_day_is_final_once_it_is_far_enough_past(fx: FxService) -> None:
+    assert not fx.is_final(TODAY + timedelta(days=1))
+    assert not fx.is_final(TODAY)
+    assert not fx.is_final(TODAY - timedelta(days=1))
+    assert fx.is_final(TODAY - timedelta(days=2))
+    assert fx.is_final(TODAY - timedelta(days=10))

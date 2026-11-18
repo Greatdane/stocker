@@ -101,6 +101,8 @@ def _plan_restricted(body: object) -> bool:
 class CoinGeckoProvider:
     id: ClassVar[str] = "coingecko"
     display_name: ClassVar[str] = "CoinGecko"
+    # A coin that is always there, for trying a key on: one ``describe`` of it.
+    probe_symbol: ClassVar[str] = "bitcoin:usd"
     requires_api_key: ClassVar[bool] = True
 
     def __init__(self, client: JsonClient, clock: Clock) -> None:
