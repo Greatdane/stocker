@@ -79,8 +79,21 @@ class _Config:
     probed: Mapping[str, frozenset[Capability]]
 
 
+# What the error says when nobody is in use for what was asked.
+_NO_PROVIDER = "no provider"
+
+
 def _no_provider() -> ProviderUnavailable:
-    return ProviderUnavailable("no provider")
+    return ProviderUnavailable(_NO_PROVIDER)
+
+
+def nobody_to_ask(error: ProviderError) -> bool:
+    """Whether ``error`` is the router's own, for a question no provider is in use for.
+
+    Nobody was asked and nobody failed: asking again later gets the same answer, until
+    the providers in use or their chains are changed.
+    """
+    return isinstance(error, ProviderUnavailable) and error.args == (_NO_PROVIDER,)
 
 
 def _no_symbol(ref: InstrumentRef) -> SymbolNotSupported:

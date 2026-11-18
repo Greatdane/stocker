@@ -12,7 +12,7 @@ from stocker.clock import SystemClock
 from stocker.config import Settings
 from stocker.db.models import Alert, Instrument, InstrumentSymbol, NotificationLog
 from stocker.domain.errors import ProviderUnavailable
-from stocker.domain.types import InstrumentKind, SymbolInfo
+from stocker.domain.types import InstrumentKind, Split, SymbolInfo
 from stocker.main import create_app
 from stocker.providers.fake import FakeProvider
 from stocker.scheduler.runner import (
@@ -165,6 +165,53 @@ async def test_scheduled_job_checks_alerts_against_the_app_database(
     with app.state.session_factory() as session:
         assert session.scalars(select(Alert.status)).all() == ["fired"]
         assert session.scalars(select(NotificationLog.channel)).all() == ["in_app"]
+
+
+async def test_scheduled_job_fetches_a_stocks_splits_before_it_fires_an_alert_on_it(
+    app: FastAPI, enabled: Settings, fake_provider: FakeProvider
+) -> None:
+    now = datetime.now(UTC)
+    with app.state.session_factory.begin() as session:
+        instrument = Instrument(
+            kind="share",
+            ticker="ZZZT",
+            name="Made-up plc",
+            quote_currency="EUR",
+            quote_unit_scale=1,
+            created_at=now,
+        )
+        session.add(instrument)
+        session.flush()
+        session.add(InstrumentSymbol(instrument_id=instrument.id, provider="fake", symbol="ZZZT"))
+        session.add(
+            Alert(
+                user_id=1,
+                instrument_id=instrument.id,
+                direction="falls_to",
+                threshold=Decimal("300"),
+                original_threshold=Decimal("300"),
+                created_at=now - timedelta(days=8),
+            )
+        )
+    # A 3 for 1 split takes effect today: the price is a third of yesterday's close.
+    fake_provider.set_splits(
+        "ZZZT", [Split(ex_date=now.date(), ratio_from=1, ratio_to=3, source="fake")]
+    )
+    fake_provider.set_quote("ZZZT", Decimal("295"), "EUR", prev_close=Decimal("885"))
+    scheduler = start_scheduler(app.state, enabled, app.state.data, SystemClock())
+    try:
+        await scheduler.get_job(ALERT_JOB_ID).func()
+    finally:
+        await stop_scheduler(app.state)
+
+    with app.state.session_factory() as session:
+        alert = session.scalars(select(Alert)).one()
+        assert (alert.threshold, alert.original_threshold, alert.status) == (
+            Decimal("100"),
+            Decimal("300"),
+            "active",
+        )
+        assert session.scalars(select(NotificationLog)).all() == []
 
 
 async def test_app_runs_the_scheduler_while_it_is_up_and_releases_the_lock_after(

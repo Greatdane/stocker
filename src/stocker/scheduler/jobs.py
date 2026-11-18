@@ -1,5 +1,6 @@
 """One pass over the active alerts: fetch prices, fire what is due, send the messages."""
 
+import asyncio
 import logging
 from collections.abc import Collection
 from dataclasses import dataclass
@@ -12,7 +13,7 @@ from stocker.clock import Clock
 from stocker.config import Settings
 from stocker.db.models import Alert, Instrument
 from stocker.domain.errors import ProviderError, RateLimited, SymbolNotSupported
-from stocker.domain.types import QuoteBatch
+from stocker.domain.types import Quote, QuoteBatch
 from stocker.providers.base import Notifier
 from stocker.providers.registry import Credit
 from stocker.providers.router import InstrumentRef
@@ -26,6 +27,7 @@ from stocker.services.alert_dispatch import (
 from stocker.services.alert_eval import AlertView, Fire, evaluate
 from stocker.services.instruments import instrument_refs
 from stocker.services.quotes import QuoteService
+from stocker.services.splits import SplitCheck, SplitGuard
 
 logger = logging.getLogger(__name__)
 
@@ -89,18 +91,59 @@ def _load_active_alerts(session: Session) -> list[_ActiveAlert]:
         .order_by(Alert.id)
     ).all()
     return [
-        _ActiveAlert(
-            view=AlertView(
-                id=alert.id,
-                direction=alert.direction,
-                threshold=alert.threshold,
-                status=alert.status,
-            ),
-            instrument_id=alert.instrument_id,
-            currency=currency,
-        )
+        _ActiveAlert(view=_view(alert), instrument_id=alert.instrument_id, currency=currency)
         for alert, currency in rows
     ]
+
+
+def _view(alert: Alert) -> AlertView:
+    return AlertView(
+        id=alert.id, direction=alert.direction, threshold=alert.threshold, status=alert.status
+    )
+
+
+def _stored_view(session_factory: sessionmaker[Session], alert_id: int) -> AlertView | None:
+    """The alert as it is stored now. None if it is no longer there. Reads the database."""
+    with session_factory() as session:
+        alert = session.get(Alert, alert_id)
+        return None if alert is None else _view(alert)
+
+
+def _splits_subject(symbol: str) -> str:
+    """What the log calls the splits of a stock, when they cannot be checked."""
+    return f"Splits of {symbol}"
+
+
+class _SplitChecks:
+    """The split guard of one run: each instrument's splits are asked for once at most.
+
+    However many alerts on it are due, and whatever the answer was.
+    """
+
+    def __init__(self, guard: SplitGuard | None, failure_log: FailureLog) -> None:
+        self._guard = guard
+        self._failure_log = failure_log
+        self._answers: dict[int, SplitCheck] = {}
+
+    async def before_firing(
+        self, ref: InstrumentRef, quote: Quote, symbol: str
+    ) -> SplitCheck | None:
+        """What came of asking for the splits of ``ref`` in this run.
+
+        None when they were not asked for: there is no guard, or it did not want them.
+        """
+        answer = self._answers.get(ref.instrument_id)
+        if answer is not None or self._guard is None or not self._guard.wanted(ref, quote):
+            return answer
+        answer = self._answers[ref.instrument_id] = await self._guard.check(ref)
+        if answer == "cannot_know":
+            self._failure_log.failing(
+                _splits_subject(symbol),
+                "cannot be checked by any provider in use; alerts fire on price alone",
+            )
+        elif answer == "checked":
+            self._failure_log.working(_splits_subject(symbol))
+        return answer
 
 
 class _Notifiers:
@@ -168,8 +211,18 @@ async def check_alerts_once(
     notifiers: list[Notifier] | None = None,
     *,
     failure_log: FailureLog | None = None,
+    guard: SplitGuard | None = None,
 ) -> CheckResult:
     """Check every active alert once. ``notifiers=None`` uses the saved notifiers.
+
+    With a ``guard``, an alert whose target the price has met is not fired at once when
+    the guard wants the stock's splits fetched first: on the day a split takes effect
+    the price falls to a fraction, and the target has to be scaled before the two are
+    compared. Then the alert is read again and judged again on the same price, and
+    fires only if it is still due. If the splits cannot be fetched this time, the
+    alert is held back, counted as not checked, and the next run tries again. If no
+    provider in use has the stock's splits at all, the alert fires on the price alone,
+    and that is logged once for the stock. Without a guard, nothing asks about splits.
 
     Whatever cannot be checked is logged through ``failure_log``. Pass the same
     one to every run and a lasting failure is logged once; without one, each
@@ -236,6 +289,9 @@ async def check_alerts_once(
             failure_log.working(prices_subject)
 
     for instrument_id, symbol in symbols.items():
+        if guard is not None:
+            # Known for as long as the stock is watched, not only while an alert is due.
+            current.add(_splits_subject(symbol))
         subject = f"Price of {symbol}"
         current.add(subject)
         if outage:
@@ -251,6 +307,7 @@ async def check_alerts_once(
 
     now = clock.now()
     run_notifiers = _Notifiers(notifiers, settings)
+    split_checks = _SplitChecks(guard, failure_log)
     checked = fired = failures = 0
     for alert in alerts:
         subject = f"Alert {alert.view.id}"
@@ -277,6 +334,21 @@ async def check_alerts_once(
             continue
         try:
             fire = evaluate(alert.view, quote, now)
+            if fire is not None:
+                symbol = symbols[alert.instrument_id]
+                splits = await split_checks.before_firing(asked[alert.instrument_id], quote, symbol)
+                if splits == "try_later":
+                    failures += 1
+                    failure_log.failing(
+                        subject, f"held back, the splits of {symbol} could not be checked"
+                    )
+                    continue
+                if splits is not None:
+                    # The sync may have scaled the target, and took a while: the alert
+                    # is judged as it is stored now, on the price it was due on, and by
+                    # the time it is now, so a price that grew too old meanwhile fires nothing.
+                    view = await asyncio.to_thread(_stored_view, session_factory, alert.view.id)
+                    fire = None if view is None else evaluate(view, quote, clock.now())
             if fire is not None and await _fire(
                 session_factory,
                 fire,

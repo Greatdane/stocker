@@ -179,6 +179,32 @@ async def test_the_layer_gives_exchange_rates_that_carry_their_date(
         await data.aclose()
 
 
+async def test_the_layers_split_guard_syncs_through_the_layers_splits(
+    settings: Settings, session_factory: sessionmaker[Session], clock: FixedClock
+) -> None:
+    data = build_data_layer(settings, clock, session_factory)
+    try:
+        with session_factory.begin() as session:
+            instrument = Instrument(
+                kind="share",
+                ticker="DEMO.A",
+                name="Made-up plc",
+                quote_currency="GBP",
+                quote_unit_scale=1,
+                created_at=NOON,
+            )
+            session.add(instrument)
+            session.flush()
+            ref = InstrumentRef(instrument.id, "share", None, {"fake": "DEMO.A"})
+
+        assert data.splits.synced_at(ref.instrument_id) is None
+        assert await data.split_guard.check(ref) == "checked"
+        assert data.splits.synced_at(ref.instrument_id) == clock.now()
+        assert len(data.actions.splits(ref.instrument_id)) == 1
+    finally:
+        await data.aclose()
+
+
 async def test_the_layer_keeps_history_and_actions_for_a_stored_instrument(
     settings: Settings, session_factory: sessionmaker[Session], clock: FixedClock
 ) -> None:

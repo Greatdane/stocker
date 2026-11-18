@@ -4,8 +4,9 @@
 keys, limits and chains), builds each provider that can be used, and wires the rate
 limiter, the health board, the router and the services that keep what was fetched
 (quotes, price history, splits and dividends, exchange rates) around them, the one
-that applies splits to alerts and stored history, and the one that works holdings and
-gains out from those.
+that applies splits to alerts and stored history, the guard that has a stock's splits
+fetched before an alert on it fires, and the one that works holdings and gains out
+from those.
 """
 
 import asyncio
@@ -49,7 +50,7 @@ from stocker.services.provider_config import (
     write_health,
 )
 from stocker.services.quotes import QuoteService
-from stocker.services.splits import SplitsService
+from stocker.services.splits import SplitGuard, SplitsService
 
 logger = logging.getLogger(__name__)
 
@@ -139,6 +140,8 @@ class DataLayer:
     history: HistoryService
     actions: CorporateActionsService
     splits: SplitsService
+    # Asked by the alert check before an alert fires: have the stock's splits been fetched?
+    split_guard: SplitGuard
     fx: FxService
     holdings: HoldingsService
     # Set only when ``Settings.provider`` is ``fake``.
@@ -243,6 +246,7 @@ def build_data_layer(
     quotes = QuoteService(router, session_factory, registry, settings, clock)
     fx = FxService(router, session_factory, settings, clock)
     actions = CorporateActionsService(router, session_factory, history, clock)
+    splits = SplitsService(session_factory, actions, history, exchanges, settings, clock)
     return DataLayer(
         registry=registry,
         exchanges=exchanges,
@@ -252,7 +256,8 @@ def build_data_layer(
         quotes=quotes,
         history=history,
         actions=actions,
-        splits=SplitsService(session_factory, actions, history, exchanges, settings, clock),
+        splits=splits,
+        split_guard=SplitGuard(splits, exchanges, settings, clock),
         fx=fx,
         holdings=HoldingsService(session_factory, quotes, fx, clock),
         fake=fake,

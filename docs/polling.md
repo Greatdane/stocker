@@ -85,6 +85,7 @@ All of these are environment variables. None needs a change to the code.
 | `STOCKER_HISTORY_REFETCH_DAYS` | `7` | Stored price history last fetched whole more than this many days ago is fetched whole again. | Longer: fewer large requests, and a late correction by the source is picked up later. | History requests are refused: raise it. |
 | `STOCKER_HISTORY_INTRADAY_DAYS` | `10` | How many days of 30-minute and 5-minute prices are fetched and kept. At least 1. | More: larger requests and a larger database. | History requests are slow or time out: lower it. |
 | `STOCKER_HISTORY_RECHECK_MINUTES` | `30` | No stored price history is asked for more often than this. | Longer: fewer requests, and charts that lag by up to that much. | History requests are refused: raise it. |
+| `STOCKER_SPLIT_GUARD_MINUTES` | `30` | Before an alert fires on a price more than 40% from the previous close, or with no previous close, the stock's splits are fetched again if they were last fetched longer ago than this. They are always fetched before the first alert of a stock's day fires. At least 1. | Longer: fewer requests for splits while a price stays far from its previous close, and a split reported late in the day is noticed later. | Requests for splits are refused while a stock you watch swings widely: raise it. |
 
 Each source also has its own limit, which stocker keeps to by itself. It is
 two numbers: how many requests a minute it may send over time, and how many it

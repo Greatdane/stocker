@@ -88,7 +88,12 @@ def start_scheduler(
 
     async def check_alerts() -> None:
         result = await check_alerts_once(
-            app_state.session_factory, data.quotes, settings, clock, failure_log=failure_log
+            app_state.session_factory,
+            data.quotes,
+            settings,
+            clock,
+            failure_log=failure_log,
+            guard=data.split_guard,
         )
         logger.info(
             "Alert check: %d checked, %d fired, %d could not be checked",

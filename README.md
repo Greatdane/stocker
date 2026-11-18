@@ -141,6 +141,7 @@ stocker is set up with environment variables. All of them are optional.
 | `STOCKER_HISTORY_REFETCH_DAYS` | `7` | Stored prices, daily ones and those within the day alike, that were last fetched whole more than this many days ago are fetched whole again instead of being added to. |
 | `STOCKER_HISTORY_INTRADAY_DAYS` | `10` | How many days of 30-minute and 5-minute prices stocker fetches and keeps. Older ones are deleted as newer ones arrive. The least it can be is `1`. |
 | `STOCKER_HISTORY_RECHECK_MINUTES` | `30` | Stored 30-minute and 5-minute prices whose newest bar is older than this many minutes are brought up to date before they are used. No stored price history, daily prices included, is asked for more often than this. `0` asks every time. |
+| `STOCKER_SPLIT_GUARD_MINUTES` | `30` | Before an alert fires on a price more than 40% away from the previous close, or on one whose previous close is not known, the stock's splits are fetched again if they were last fetched more than this many minutes ago. Whatever this is, they are fetched before the first alert of each day at the stock's exchange fires. The least it can be is `1`. |
 
 With Docker Compose, put `STOCKER_ALLOWED_HOSTS` and `STOCKER_SECRET_KEY` in a
 file named `.env` beside `docker-compose.yml`:
@@ -245,6 +246,15 @@ stored price history of the instrument is fetched again. After each such change
 the alert targets of the instrument are worked out again, from each target as
 you typed it and the splits that now apply: ignoring a split takes it out of
 them, and correcting one puts the corrected ratio in.
+
+On the day a split takes effect the price falls to a fraction of what it was,
+which would set off an alert that waits for a fall. So before an alert on a
+share or a fund fires, stocker fetches its splits if it has not done so yet
+that day at the stock's exchange, or if the price is more than 40% away from the
+previous close. The target is scaled first, and the alert fires only if the
+price still meets it. If the splits cannot be fetched just then, the alert is
+held back and tried again at the next check. If no source in use has the
+stock's splits at all, the alert fires on the price alone, and the log says so.
 
 An API key is never given as an argument, where the shell's history and other
 users of the machine could read it. `stocker providers key` asks for it without

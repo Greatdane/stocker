@@ -38,7 +38,7 @@ from stocker.providers.fake import FakeProvider
 from stocker.providers.health import HealthBoard
 from stocker.providers.ratelimit import Limits, LocallyThrottled, RateLimiter
 from stocker.providers.registry import ProviderSpec, Registry, UnknownProvider
-from stocker.providers.router import InstrumentRef, ProviderRouter
+from stocker.providers.router import InstrumentRef, ProviderRouter, nobody_to_ask
 from stocker.services.provider_config import Chains
 
 START = datetime(2026, 3, 4, 12, 0, tzinfo=UTC)
@@ -1034,6 +1034,22 @@ async def test_with_no_provider_in_use_nothing_can_be_had(
     with pytest.raises(ProviderUnavailable, match="no provider"):
         await router.history(ref(1, a="A1"), "1d", START, START)
     assert health.snapshot() == {}
+
+
+async def test_the_error_for_nobody_in_use_can_be_told_from_a_provider_that_is_down(
+    registry: Registry, limiter: RateLimiter, health: HealthBoard, a: FakeProvider
+) -> None:
+    nobody = ProviderRouter({}, registry, chains(A), limiter, health, batch_size=BATCH)
+    with pytest.raises(ProviderUnavailable) as none_in_use:
+        await nobody.splits(ref(1, a="A1"))
+    assert nobody_to_ask(none_in_use.value)
+
+    a.fail_all(ProviderUnavailable("down"))
+    router = ProviderRouter({A: a}, registry, chains(A), limiter, health, batch_size=BATCH)
+    with pytest.raises(ProviderUnavailable) as down:
+        await router.splits(ref(1, a="A1"))
+    assert not nobody_to_ask(down.value)
+    assert not nobody_to_ask(SymbolNotSupported("A1"))
 
 
 async def test_reconfigure_replaces_providers_chains_and_probed(

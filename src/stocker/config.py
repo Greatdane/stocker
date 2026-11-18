@@ -55,6 +55,11 @@ class Settings(BaseSettings):
     # Stored 30-minute and 5-minute prices whose newest bar is older than this are brought
     # up to date before they are used, and no stored series is asked for more often.
     history_recheck_minutes: int = Field(default=30, ge=0)
+    # Before an alert fires on a price that has moved far from the previous close, or
+    # on one whose previous close is not known, the stock's splits are fetched again if
+    # they were last fetched more than this many minutes ago. Whatever this is, they are
+    # fetched before the first alert of each day at the stock's exchange fires.
+    split_guard_minutes: int = Field(default=30, ge=1)
 
     @field_validator("allowed_hosts", mode="before")
     @classmethod

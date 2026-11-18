@@ -2,7 +2,8 @@ import asyncio
 import dataclasses
 import logging
 import threading
-from datetime import UTC, datetime, timedelta
+from collections.abc import Callable
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from typing import Literal, get_args
 
@@ -15,25 +16,39 @@ from stocker.db.models import Alert, Instrument, InstrumentSymbol, NotificationL
 from stocker.db.models import Notifier as NotifierRow
 from stocker.db.session import ensure_local_user
 from stocker.domain.errors import (
+    CapabilityNotSupported,
     DeliveryError,
+    ProviderError,
     ProviderUnavailable,
     RateLimited,
     SymbolNotSupported,
 )
-from stocker.domain.types import Capability, QuoteBatch, QuoteRequest
+from stocker.domain.exchanges import load_exchange_table
+from stocker.domain.types import (
+    Capability,
+    Dividend,
+    InstrumentKind,
+    Quote,
+    QuoteBatch,
+    QuoteRequest,
+    Split,
+)
 from stocker.providers.fake import FAKE_LIMITS, FakeNotifier, FakeProvider, fake_spec
 from stocker.providers.health import HealthBoard
 from stocker.providers.notify.apprise_notifier import AppriseNotifier
 from stocker.providers.ratelimit import RateLimiter
 from stocker.providers.registry import Credit, Registry
-from stocker.providers.router import ProviderRouter
+from stocker.providers.router import InstrumentRef, ProviderRouter
 from stocker.scheduler import jobs
 from stocker.scheduler.jobs import CheckResult, FailureLog, check_alerts_once
 from stocker.secrets import seal
 from stocker.services.alert_dispatch import AlreadyFired, record_fire
 from stocker.services.alert_eval import Fire
+from stocker.services.corporate_actions import CorporateActionsService
+from stocker.services.history import HistoryService
 from stocker.services.provider_config import Chains
 from stocker.services.quotes import QuoteService
+from stocker.services.splits import SplitCheck, SplitGuard, SplitsService
 
 NOW = datetime(2026, 3, 4, 12, 0, tzinfo=UTC)
 SECRET_ADDRESS = "ntfy://ntfy.example/quiet-topic"
@@ -70,20 +85,16 @@ def fake_provider(clock: FixedClock) -> RecordingProvider:
     return RecordingProvider(clock)
 
 
-def service_over(
-    session_factory: sessionmaker[Session],
+def router_over(
     settings: Settings,
     clock: FixedClock,
     *providers: FakeProvider,
     credits: dict[str, Credit] | None = None,
-) -> QuoteService:
-    """A quote service whose router asks ``providers``, in that order, and nobody else.
+) -> tuple[ProviderRouter, Registry]:
+    """A router that asks ``providers``, in that order, and nobody else, and its registry.
 
-    It remembers no quote from one call to the next, so each check sees the price as the
-    test last set it. What is remembered, and for how long, is tested with the service.
     ``credits`` is the credit on the spec of each provider that has one, by provider id.
     """
-    settings = settings.model_copy(update={"quote_cache_seconds": 0})
     registry = Registry(
         [
             dataclasses.replace(fake_spec(provider), credit=(credits or {}).get(provider.id))
@@ -107,7 +118,40 @@ def service_over(
         HealthBoard(clock),
         batch_size=settings.quote_batch_size,
     )
+    return router, registry
+
+
+def service_over(
+    session_factory: sessionmaker[Session],
+    settings: Settings,
+    clock: FixedClock,
+    *providers: FakeProvider,
+    credits: dict[str, Credit] | None = None,
+) -> QuoteService:
+    """A quote service whose router asks ``providers``, in that order, and nobody else.
+
+    It remembers no quote from one call to the next, so each check sees the price as the
+    test last set it. What is remembered, and for how long, is tested with the service.
+    ``credits`` is the credit on the spec of each provider that has one, by provider id.
+    """
+    settings = settings.model_copy(update={"quote_cache_seconds": 0})
+    router, registry = router_over(settings, clock, *providers, credits=credits)
     return QuoteService(router, session_factory, registry, settings, clock)
+
+
+def guard_over(
+    session_factory: sessionmaker[Session],
+    settings: Settings,
+    clock: FixedClock,
+    *providers: FakeProvider,
+) -> SplitGuard:
+    """A split guard whose splits come from ``providers``, in that order."""
+    router, registry = router_over(settings, clock, *providers)
+    exchanges = load_exchange_table(settings.data_dir)
+    history = HistoryService(router, session_factory, registry, settings, clock)
+    actions = CorporateActionsService(router, session_factory, history, clock)
+    splits = SplitsService(session_factory, actions, history, exchanges, settings, clock)
+    return SplitGuard(splits, exchanges, settings, clock)
 
 
 @pytest.fixture
@@ -137,10 +181,11 @@ def add_instrument(
     symbol: str | None,
     currency: str = "EUR",
     provider: str = "fake",
+    kind: InstrumentKind = "share",
 ) -> int:
     with session_factory.begin() as session:
         instrument = Instrument(
-            kind="share",
+            kind=kind,
             ticker=(symbol or "NONE").split(".")[0],
             name=f"{symbol} plc",
             quote_currency=currency,
@@ -163,6 +208,7 @@ def add_alert(
     direction: Literal["rises_to", "falls_to"] = "rises_to",
     status: Literal["active", "paused", "fired"] = "active",
     after_fire: Literal["spend", "keep"] = "spend",
+    created: datetime = NOW,
 ) -> int:
     with session_factory.begin() as session:
         alert = Alert(
@@ -173,7 +219,7 @@ def add_alert(
             original_threshold=Decimal(threshold),
             status=status,
             after_fire=after_fire,
-            created_at=NOW,
+            created_at=created,
         )
         session.add(alert)
         session.flush()
@@ -1263,3 +1309,610 @@ async def test_a_whole_back_off_is_one_warning_and_one_recovery(
 
     assert len(messages(caplog, logging.WARNING)) == 1
     assert messages(caplog, logging.INFO) == ["Prices from Fake: working again"]
+
+
+# --- the split guard: a split-day drop fires nothing (design 13, step 4) -------------------
+
+# The day a made-up 3 for 1 split takes effect, and a week before, when the alert was typed.
+SPLIT_DAY = datetime(2026, 3, 10, 15, 0, tzinfo=UTC)
+TYPED = datetime(2026, 3, 2, 15, 0, tzinfo=UTC)
+THREE_FOR_ONE = Split(ex_date=date(2026, 3, 10), ratio_from=1, ratio_to=3, source="fake")
+
+
+class SplittingProvider(RecordingProvider):
+    """A fake whose splits, or splits and dividends, can be made to fail on their own."""
+
+    def __init__(self, clock: FixedClock) -> None:
+        super().__init__(clock)
+        self.splits_error: ProviderError | None = None
+        self.dividends_error: ProviderError | None = None
+
+    async def get_splits(self, symbol: str, since: date | None = None) -> list[Split]:
+        if self.splits_error is not None:
+            self.calls.append(("get_splits", (symbol, since)))
+            raise self.splits_error
+        return await super().get_splits(symbol, since)
+
+    async def get_dividends(self, symbol: str, since: date | None = None) -> list[Dividend]:
+        if self.dividends_error is not None:
+            self.calls.append(("get_dividends", (symbol, since)))
+            raise self.dividends_error
+        return await super().get_dividends(symbol, since)
+
+    def asked_for_splits(self) -> int:
+        return sum(method == "get_splits" for method, _args in self.calls)
+
+
+@pytest.fixture
+def split_day(clock: FixedClock) -> FixedClock:
+    clock.moment = SPLIT_DAY
+    return clock
+
+
+@pytest.fixture
+def stock(split_day: FixedClock) -> SplittingProvider:
+    """The provider on the split day: it reports the split, and no price yet."""
+    provider = SplittingProvider(split_day)
+    provider.set_splits("ZZZT", [THREE_FOR_ONE])
+    return provider
+
+
+@pytest.fixture
+def stock_quotes(
+    session_factory: sessionmaker[Session],
+    settings: Settings,
+    split_day: FixedClock,
+    stock: SplittingProvider,
+) -> QuoteService:
+    return service_over(session_factory, settings, split_day, stock)
+
+
+@pytest.fixture
+def guard(
+    session_factory: sessionmaker[Session],
+    settings: Settings,
+    split_day: FixedClock,
+    stock: SplittingProvider,
+) -> SplitGuard:
+    return guard_over(session_factory, settings, split_day, stock)
+
+
+def job_messages(caplog: pytest.LogCaptureFixture, level: int) -> list[str]:
+    """What the alert job itself logged at ``level``, without what the services said."""
+    return [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno == level and record.name == "stocker.scheduler.jobs"
+    ]
+
+
+def target_of(
+    session_factory: sessionmaker[Session], alert_id: int
+) -> tuple[Decimal, Decimal, str]:
+    """The alert's target now, the one typed, and its status."""
+    with session_factory() as session:
+        alert = session.get_one(Alert, alert_id)
+        return alert.threshold, alert.original_threshold, alert.status
+
+
+def typed_before_the_split(
+    session_factory: sessionmaker[Session],
+    threshold: str = "300",
+    direction: Literal["rises_to", "falls_to"] = "falls_to",
+    instrument_id: int | None = None,
+) -> int:
+    """An alert typed a week before the split, while the stock stood near 900."""
+    if instrument_id is None:
+        instrument_id = add_instrument(session_factory, "ZZZT")
+    return add_alert(session_factory, instrument_id, threshold, direction, created=TYPED)
+
+
+async def test_a_split_day_drop_does_not_fire_a_falls_to_alert(
+    session_factory: sessionmaker[Session],
+    stock: SplittingProvider,
+    stock_quotes: QuoteService,
+    guard: SplitGuard,
+    settings: Settings,
+    split_day: FixedClock,
+    phone: FakeNotifier,
+) -> None:
+    alert_id = typed_before_the_split(session_factory)
+    # A third of yesterday's 885: the previous close is still on the old share basis.
+    stock.set_quote("ZZZT", Decimal("295"), "EUR", prev_close=Decimal("885"))
+
+    result = await check_alerts_once(
+        session_factory, stock_quotes, settings, split_day, [phone], guard=guard
+    )
+
+    assert result == CheckResult(checked=1, fired=0, failures=0)
+    assert target_of(session_factory, alert_id) == (Decimal("100"), Decimal("300"), "active")
+    assert phone.sent == []
+    assert log_rows(session_factory) == []
+
+
+async def test_it_does_not_fire_either_when_the_previous_close_is_already_on_the_new_basis(
+    session_factory: sessionmaker[Session],
+    stock: SplittingProvider,
+    stock_quotes: QuoteService,
+    guard: SplitGuard,
+    settings: Settings,
+    split_day: FixedClock,
+    phone: FakeNotifier,
+) -> None:
+    alert_id = typed_before_the_split(session_factory)
+    # No large move to be seen: the splits are fetched on the first fire of the day all the same.
+    stock.set_quote("ZZZT", Decimal("295"), "EUR", prev_close=Decimal("298"))
+
+    result = await check_alerts_once(
+        session_factory, stock_quotes, settings, split_day, [phone], guard=guard
+    )
+
+    assert result == CheckResult(checked=1, fired=0, failures=0)
+    assert target_of(session_factory, alert_id) == (Decimal("100"), Decimal("300"), "active")
+    assert phone.sent == []
+
+
+async def test_after_the_rescale_it_fires_at_the_new_target(
+    session_factory: sessionmaker[Session],
+    stock: SplittingProvider,
+    stock_quotes: QuoteService,
+    guard: SplitGuard,
+    settings: Settings,
+    split_day: FixedClock,
+    phone: FakeNotifier,
+) -> None:
+    alert_id = typed_before_the_split(session_factory)
+
+    async def check() -> CheckResult:
+        return await check_alerts_once(
+            session_factory, stock_quotes, settings, split_day, [phone], guard=guard
+        )
+
+    stock.set_quote("ZZZT", Decimal("295"), "EUR", prev_close=Decimal("885"))
+    assert (await check()).fired == 0
+
+    split_day.moment += timedelta(hours=1)
+    stock.set_quote("ZZZT", Decimal("99"), "EUR", prev_close=Decimal("885"))
+    assert await check() == CheckResult(checked=1, fired=1, failures=0)
+    assert await check() == CheckResult(checked=0, fired=0, failures=0)
+
+    assert target_of(session_factory, alert_id) == (Decimal("100"), Decimal("300"), "fired")
+    assert [body for _title, body, _url in phone.sent] == [
+        "ZZZT fell to €99.00, at or below your target of €100.00. "
+        "Price from Fake at 10 Mar 2026, 16:00 UTC."
+    ]
+
+
+async def test_a_rises_to_alert_is_rescaled_and_still_fires_if_still_met(
+    session_factory: sessionmaker[Session],
+    stock: SplittingProvider,
+    stock_quotes: QuoteService,
+    guard: SplitGuard,
+    settings: Settings,
+    split_day: FixedClock,
+    phone: FakeNotifier,
+) -> None:
+    alert_id = typed_before_the_split(session_factory, direction="rises_to")
+    stock.set_quote("ZZZT", Decimal("310"), "EUR", prev_close=Decimal("885"))
+
+    result = await check_alerts_once(
+        session_factory, stock_quotes, settings, split_day, [phone], guard=guard
+    )
+
+    assert result == CheckResult(checked=1, fired=1, failures=0)
+    assert target_of(session_factory, alert_id) == (Decimal("100"), Decimal("300"), "fired")
+    # Judged against the target after the split, and says so.
+    assert "rose to €310.00, at or above your target of €100.00" in phone.sent[0][1]
+
+
+async def test_when_the_splits_cannot_be_fetched_the_alert_is_held_and_tried_again(
+    session_factory: sessionmaker[Session],
+    stock: SplittingProvider,
+    stock_quotes: QuoteService,
+    guard: SplitGuard,
+    settings: Settings,
+    split_day: FixedClock,
+    phone: FakeNotifier,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    alert_id = typed_before_the_split(session_factory)
+    stock.set_quote("ZZZT", Decimal("295"), "EUR", prev_close=Decimal("885"))
+    stock.splits_error = ProviderUnavailable("down")
+    failure_log = FailureLog()
+
+    async def check() -> CheckResult:
+        return await check_alerts_once(
+            session_factory,
+            stock_quotes,
+            settings,
+            split_day,
+            [phone],
+            failure_log=failure_log,
+            guard=guard,
+        )
+
+    with caplog.at_level(logging.INFO, logger="stocker.scheduler.jobs"):
+        assert await check() == CheckResult(checked=0, fired=0, failures=1)
+        assert await check() == CheckResult(checked=0, fired=0, failures=1)
+        assert target_of(session_factory, alert_id) == (Decimal("300"), Decimal("300"), "active")
+        assert phone.sent == []
+
+        # The provider answers again: the alert is judged then, against the new target.
+        stock.splits_error = None
+        assert await check() == CheckResult(checked=1, fired=0, failures=0)
+
+    assert target_of(session_factory, alert_id) == (Decimal("100"), Decimal("300"), "active")
+    assert phone.sent == []
+    held = f"Alert {alert_id}: held back, the splits of ZZZT could not be checked"
+    assert job_messages(caplog, logging.WARNING) == [held]
+    assert job_messages(caplog, logging.INFO) == [f"Alert {alert_id}: working again"]
+
+
+async def test_a_whole_provider_failure_while_the_splits_are_fetched_holds_the_alert(
+    session_factory: sessionmaker[Session],
+    stock: SplittingProvider,
+    stock_quotes: QuoteService,
+    guard: SplitGuard,
+    settings: Settings,
+    split_day: FixedClock,
+    phone: FakeNotifier,
+) -> None:
+    typed_before_the_split(session_factory)
+    stock.set_quote("ZZZT", Decimal("295"), "EUR", prev_close=Decimal("885"))
+    # Neither the splits nor the dividends: the sync raises.
+    stock.splits_error = RateLimited("slow down")
+    stock.dividends_error = RateLimited("slow down")
+
+    result = await check_alerts_once(
+        session_factory, stock_quotes, settings, split_day, [phone], guard=guard
+    )
+
+    assert result == CheckResult(checked=0, fired=0, failures=1)
+    assert phone.sent == []
+
+
+@pytest.mark.parametrize("error", [SymbolNotSupported("ZZZT"), CapabilityNotSupported("splits")])
+@pytest.mark.parametrize("dividends_too", [False, True])
+async def test_a_stock_no_provider_has_splits_for_still_fires(
+    session_factory: sessionmaker[Session],
+    stock: SplittingProvider,
+    stock_quotes: QuoteService,
+    guard: SplitGuard,
+    settings: Settings,
+    split_day: FixedClock,
+    phone: FakeNotifier,
+    caplog: pytest.LogCaptureFixture,
+    error: ProviderError,
+    dividends_too: bool,
+) -> None:
+    instrument_id = add_instrument(session_factory, "ZZZT")
+    first = typed_before_the_split(session_factory, instrument_id=instrument_id)
+    second = typed_before_the_split(session_factory, "310", instrument_id=instrument_id)
+    stock.set_quote("ZZZT", Decimal("295"), "EUR", prev_close=Decimal("298"))
+    stock.splits_error = error
+    if dividends_too:
+        stock.dividends_error = error
+
+    with caplog.at_level(logging.WARNING, logger="stocker.scheduler.jobs"):
+        result = await check_alerts_once(
+            session_factory, stock_quotes, settings, split_day, [phone], guard=guard
+        )
+
+    # Nobody can say whether it split, now or later: the price alone decides.
+    assert result == CheckResult(checked=2, fired=2, failures=0)
+    assert status_of(session_factory, first) == status_of(session_factory, second) == "fired"
+    assert len(phone.sent) == 2
+    # Said once for the stock, not once for each alert on it.
+    assert job_messages(caplog, logging.WARNING) == [
+        "Splits of ZZZT: cannot be checked by any provider in use; alerts fire on price alone"
+    ]
+    assert stock.asked_for_splits() == 1
+
+
+async def test_a_stock_whose_splits_cannot_be_known_is_said_once_while_it_lasts(
+    session_factory: sessionmaker[Session],
+    stock: SplittingProvider,
+    stock_quotes: QuoteService,
+    guard: SplitGuard,
+    settings: Settings,
+    split_day: FixedClock,
+    phone: FakeNotifier,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    instrument_id = add_instrument(session_factory, "ZZZT")
+    typed_before_the_split(session_factory, instrument_id=instrument_id)
+    stock.set_quote("ZZZT", Decimal("295"), "EUR", prev_close=Decimal("298"))
+    stock.splits_error = SymbolNotSupported("ZZZT")
+    failure_log = FailureLog()
+
+    async def check() -> CheckResult:
+        return await check_alerts_once(
+            session_factory,
+            stock_quotes,
+            settings,
+            split_day,
+            [phone],
+            failure_log=failure_log,
+            guard=guard,
+        )
+
+    # One that is never due keeps the stock watched from run to run.
+    add_alert(session_factory, instrument_id, "10000", created=TYPED)
+
+    with caplog.at_level(logging.INFO, logger="stocker.scheduler.jobs"):
+        assert (await check()).fired == 1
+        assert await check() == CheckResult(checked=1, fired=0, failures=0)
+        # Another alert on the same stock, due two runs later.
+        typed_before_the_split(session_factory, "310", instrument_id=instrument_id)
+        assert (await check()).fired == 1
+        # A provider that has its splits after all, and reports none: that is said too.
+        stock.splits_error = None
+        stock.set_splits("ZZZT", [])
+        typed_before_the_split(session_factory, "99", instrument_id=instrument_id)
+        stock.set_quote("ZZZT", Decimal("98"), "EUR", prev_close=Decimal("99"))
+        assert (await check()).fired == 1
+
+    assert job_messages(caplog, logging.WARNING) == [
+        "Splits of ZZZT: cannot be checked by any provider in use; alerts fire on price alone"
+    ]
+    assert job_messages(caplog, logging.INFO) == ["Splits of ZZZT: working again"]
+
+
+async def test_the_guard_asks_once_for_a_stock_with_several_alerts(
+    session_factory: sessionmaker[Session],
+    stock: SplittingProvider,
+    stock_quotes: QuoteService,
+    guard: SplitGuard,
+    settings: Settings,
+    split_day: FixedClock,
+    phone: FakeNotifier,
+) -> None:
+    instrument_id = add_instrument(session_factory, "ZZZT")
+    for threshold in ("300", "310", "320"):
+        typed_before_the_split(session_factory, threshold, instrument_id=instrument_id)
+    stock.set_quote("ZZZT", Decimal("295"), "EUR", prev_close=Decimal("885"))
+
+    result = await check_alerts_once(
+        session_factory, stock_quotes, settings, split_day, [phone], guard=guard
+    )
+
+    assert result == CheckResult(checked=3, fired=0, failures=0)
+    assert stock.asked_for_splits() == 1
+
+
+async def test_the_guard_asks_once_for_a_stock_whose_splits_cannot_be_fetched(
+    session_factory: sessionmaker[Session],
+    stock: SplittingProvider,
+    stock_quotes: QuoteService,
+    guard: SplitGuard,
+    settings: Settings,
+    split_day: FixedClock,
+    phone: FakeNotifier,
+) -> None:
+    instrument_id = add_instrument(session_factory, "ZZZT")
+    for threshold in ("300", "310", "320"):
+        typed_before_the_split(session_factory, threshold, instrument_id=instrument_id)
+    stock.set_quote("ZZZT", Decimal("295"), "EUR", prev_close=Decimal("885"))
+    stock.splits_error = ProviderUnavailable("down")
+
+    result = await check_alerts_once(
+        session_factory, stock_quotes, settings, split_day, [phone], guard=guard
+    )
+
+    # Every alert on it is held, on the one answer.
+    assert result == CheckResult(checked=0, fired=0, failures=3)
+    assert stock.asked_for_splits() == 1
+    assert phone.sent == []
+
+
+async def test_an_alert_that_is_not_due_costs_no_sync(
+    session_factory: sessionmaker[Session],
+    stock: SplittingProvider,
+    stock_quotes: QuoteService,
+    guard: SplitGuard,
+    settings: Settings,
+    split_day: FixedClock,
+    phone: FakeNotifier,
+) -> None:
+    alert_id = typed_before_the_split(session_factory, "200")
+    # Never synced, and a move of two thirds: but nothing is about to fire.
+    stock.set_quote("ZZZT", Decimal("295"), "EUR", prev_close=Decimal("885"))
+
+    result = await check_alerts_once(
+        session_factory, stock_quotes, settings, split_day, [phone], guard=guard
+    )
+
+    assert result == CheckResult(checked=1, fired=0, failures=0)
+    assert stock.asked_for_splits() == 0
+    assert target_of(session_factory, alert_id)[0] == Decimal("200")
+
+
+async def test_a_price_too_old_to_act_on_costs_no_sync(
+    session_factory: sessionmaker[Session],
+    stock: SplittingProvider,
+    stock_quotes: QuoteService,
+    guard: SplitGuard,
+    settings: Settings,
+    split_day: FixedClock,
+    phone: FakeNotifier,
+) -> None:
+    typed_before_the_split(session_factory)
+    stock.set_quote(
+        "ZZZT",
+        Decimal("99"),
+        "EUR",
+        as_of=SPLIT_DAY - timedelta(minutes=61),
+        prev_close=Decimal("885"),
+    )
+
+    result = await check_alerts_once(
+        session_factory, stock_quotes, settings, split_day, [phone], guard=guard
+    )
+
+    assert result == CheckResult(checked=1, fired=0, failures=0)
+    assert stock.asked_for_splits() == 0
+    assert phone.sent == []
+
+
+async def test_a_coin_that_halves_fires_without_a_sync(
+    session_factory: sessionmaker[Session],
+    stock: SplittingProvider,
+    stock_quotes: QuoteService,
+    guard: SplitGuard,
+    settings: Settings,
+    split_day: FixedClock,
+    phone: FakeNotifier,
+) -> None:
+    coin = add_instrument(session_factory, "ZZZC-EUR", kind="crypto")
+    alert_id = add_alert(session_factory, coin, "60", "falls_to", created=TYPED)
+    stock.set_quote("ZZZC-EUR", Decimal("50"), "EUR", prev_close=Decimal("100"))
+
+    result = await check_alerts_once(
+        session_factory, stock_quotes, settings, split_day, [phone], guard=guard
+    )
+
+    assert result == CheckResult(checked=1, fired=1, failures=0)
+    assert status_of(session_factory, alert_id) == "fired"
+    assert stock.asked_for_splits() == 0
+
+
+async def test_without_a_guard_the_job_is_as_it_was(
+    session_factory: sessionmaker[Session],
+    stock: SplittingProvider,
+    stock_quotes: QuoteService,
+    settings: Settings,
+    split_day: FixedClock,
+    phone: FakeNotifier,
+) -> None:
+    alert_id = typed_before_the_split(session_factory)
+    stock.set_quote("ZZZT", Decimal("295"), "EUR", prev_close=Decimal("885"))
+
+    result = await check_alerts_once(session_factory, stock_quotes, settings, split_day, [phone])
+
+    # Nothing asks about splits, and the drop of the split day fires on the price alone.
+    assert result == CheckResult(checked=1, fired=1, failures=0)
+    assert target_of(session_factory, alert_id) == (Decimal("300"), Decimal("300"), "fired")
+    assert stock.asked_for_splits() == 0
+
+
+class MeddlingGuard(SplitGuard):
+    """A guard during whose check something happens to the alert, as a user might do it."""
+
+    def __init__(self, guard: SplitGuard, meanwhile: Callable[[], None]) -> None:
+        self._guard = guard
+        self._meanwhile = meanwhile
+
+    def wanted(self, ref: InstrumentRef, quote: Quote) -> bool:
+        return self._guard.wanted(ref, quote)
+
+    async def check(self, ref: InstrumentRef) -> SplitCheck:
+        self._meanwhile()
+        return await self._guard.check(ref)
+
+
+@pytest.mark.parametrize("meanwhile", ["paused", "deleted"])
+async def test_an_alert_paused_or_deleted_while_the_splits_were_fetched_is_not_fired(
+    session_factory: sessionmaker[Session],
+    stock: SplittingProvider,
+    stock_quotes: QuoteService,
+    guard: SplitGuard,
+    settings: Settings,
+    split_day: FixedClock,
+    phone: FakeNotifier,
+    meanwhile: str,
+) -> None:
+    alert_id = typed_before_the_split(session_factory, "900")
+    stock.set_quote("ZZZT", Decimal("295"), "EUR", prev_close=Decimal("885"))
+
+    def change() -> None:
+        with session_factory.begin() as session:
+            alert = session.get_one(Alert, alert_id)
+            if meanwhile == "paused":
+                alert.status = "paused"
+            else:
+                session.delete(alert)
+
+    result = await check_alerts_once(
+        session_factory,
+        stock_quotes,
+        settings,
+        split_day,
+        [phone],
+        guard=MeddlingGuard(guard, change),
+    )
+
+    # 295 is below even the rescaled 300: only the change keeps it from firing.
+    assert result == CheckResult(checked=1, fired=0, failures=0)
+    assert phone.sent == []
+    assert log_rows(session_factory) == []
+
+
+async def test_a_price_that_grew_too_old_while_the_splits_were_fetched_fires_nothing(
+    session_factory: sessionmaker[Session],
+    stock: SplittingProvider,
+    stock_quotes: QuoteService,
+    guard: SplitGuard,
+    settings: Settings,
+    split_day: FixedClock,
+    phone: FakeNotifier,
+) -> None:
+    alert_id = typed_before_the_split(session_factory, "900")
+    stock.set_quote("ZZZT", Decimal("295"), "EUR", prev_close=Decimal("885"))
+
+    def a_long_wait() -> None:
+        split_day.moment += timedelta(minutes=61)
+
+    result = await check_alerts_once(
+        session_factory,
+        stock_quotes,
+        settings,
+        split_day,
+        [phone],
+        guard=MeddlingGuard(guard, a_long_wait),
+    )
+
+    assert result == CheckResult(checked=1, fired=0, failures=0)
+    assert status_of(session_factory, alert_id) == "active"
+    assert phone.sent == []
+
+
+async def test_a_fault_in_the_guard_does_not_stop_the_other_alerts(
+    session_factory: sessionmaker[Session],
+    stock: SplittingProvider,
+    stock_quotes: QuoteService,
+    guard: SplitGuard,
+    settings: Settings,
+    split_day: FixedClock,
+    phone: FakeNotifier,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    broken = typed_before_the_split(session_factory, "900")
+    other = add_alert(
+        session_factory, add_instrument(session_factory, "ZZZU"), "50", "falls_to", created=TYPED
+    )
+    stock.set_quote("ZZZT", Decimal("295"), "EUR", prev_close=Decimal("885"))
+    stock.set_quote("ZZZU", Decimal("40"), "EUR", prev_close=Decimal("41"))
+    calls = 0
+
+    def fault() -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise RuntimeError("a secret the log must not repeat")
+
+    with caplog.at_level(logging.WARNING, logger="stocker.scheduler.jobs"):
+        result = await check_alerts_once(
+            session_factory,
+            stock_quotes,
+            settings,
+            split_day,
+            [phone],
+            guard=MeddlingGuard(guard, fault),
+        )
+
+    assert result == CheckResult(checked=1, fired=1, failures=1)
+    assert status_of(session_factory, broken) == "active"
+    assert status_of(session_factory, other) == "fired"
+    assert job_messages(caplog, logging.WARNING) == [
+        f"Alert {broken}: could not be checked (RuntimeError)"
+    ]

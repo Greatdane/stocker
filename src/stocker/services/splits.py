@@ -18,13 +18,18 @@ is on two bases until it is fetched again.
 
 A split the user typed, corrected, ignored or restored is the user's from then on: a
 sync never changes it.
+
+On the day a split takes effect the price falls to a fraction of what it was, and an
+alert that waits for a fall would fire on it. ``SplitGuard`` is what the alert check
+asks before it fires anything: it has the splits fetched first, so the target is
+scaled before the price is compared with it.
 """
 
 import asyncio
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import UTC, date, datetime, tzinfo
+from datetime import UTC, date, datetime, timedelta, tzinfo
 from decimal import Decimal
 from typing import Concatenate, Final, Literal
 from zoneinfo import ZoneInfo
@@ -36,11 +41,12 @@ from stocker.clock import Clock
 from stocker.config import Settings
 from stocker.db.models import Alert, CorporateAction, Instrument
 from stocker.domain.actions import MAX_SPLIT_TERM
+from stocker.domain.errors import CapabilityNotSupported, ProviderError, SymbolNotSupported
 from stocker.domain.exact import divide, maths
 from stocker.domain.exchanges import ExchangeTable
-from stocker.domain.types import InstrumentKind, Split
+from stocker.domain.types import InstrumentKind, Quote, Split
 from stocker.i18n import _, format_date, format_number
-from stocker.providers.router import InstrumentRef
+from stocker.providers.router import InstrumentRef, nobody_to_ask
 from stocker.services.corporate_actions import (
     CorporateActionsService,
     SyncResult,
@@ -54,6 +60,12 @@ ALERT_PLACES = Decimal("0.000001")
 MANUAL: Final = "manual"
 # What can split or pay a dividend.
 SPLITTABLE: frozenset[InstrumentKind] = frozenset({"share", "etf", "fund"})
+# A price further than this share of the previous close from it may be a split's doing.
+SPLIT_GUARD_MOVE = Decimal("0.40")
+# What asking for an instrument's splits before an alert fires came to. ``checked``: they
+# are up to date. ``try_later``: they could not be fetched this time. ``cannot_know``: no
+# provider in use has them, now or later.
+SplitCheck = Literal["checked", "try_later", "cannot_know"]
 
 
 class SplitError(ValueError):
@@ -290,9 +302,7 @@ class SplitsService:
     # --- the tables (on a worker thread) ----------------------------------------------------
 
     def _zone(self, instrument: Instrument) -> tzinfo:
-        """The zone of the instrument's exchange. UTC for one that has no exchange."""
-        exchange = None if instrument.mic is None else self._exchanges.get(instrument.mic)
-        return UTC if exchange is None else ZoneInfo(exchange.timezone)
+        return _zone(self._exchanges, instrument.mic)
 
     def _today(self, instrument: Instrument) -> date:
         return self._clock.now().astimezone(self._zone(instrument)).date()
@@ -430,6 +440,87 @@ class SplitsService:
                         ).format(**where)
                     )
                 row.status = MANUAL
+
+
+class SplitGuard:
+    """Decides whether an instrument's splits must be fetched before an alert on it fires.
+
+    The alert check asks ``wanted`` only once a price has met an alert's target, so an
+    alert that is not due costs no request.
+    """
+
+    def __init__(
+        self, splits: SplitsService, exchanges: ExchangeTable, settings: Settings, clock: Clock
+    ) -> None:
+        self._splits = splits
+        self._exchanges = exchanges
+        self._settings = settings
+        self._clock = clock
+
+    def wanted(self, ref: InstrumentRef, quote: Quote) -> bool:
+        """Whether the splits of ``ref`` are to be fetched before an alert fires on ``quote``.
+
+        Never for what cannot split. Otherwise, when either is so:
+
+        * the splits have not been fetched, with an answer, since the day began at the
+          instrument's exchange (in UTC for one that has no exchange). So no alert
+          fires on a day whose splits were never asked for, whatever the previous close
+          says: on the day of a split a provider may give a previous close that is
+          already on the new share basis, and then no large move is to be seen;
+        * the price is further than ``SPLIT_GUARD_MOVE`` of the previous close from it,
+          or the previous close is not known or not above zero, and the splits were
+          last fetched more than ``Settings.split_guard_minutes`` ago.
+        """
+        if ref.kind not in SPLITTABLE:
+            return False
+        synced = self._splits.synced_at(ref.instrument_id)
+        if synced is None:
+            return True
+        now = self._clock.now()
+        zone = _zone(self._exchanges, ref.mic)
+        if synced.astimezone(zone).date() < now.astimezone(zone).date():
+            return True
+        if now - synced <= timedelta(minutes=self._settings.split_guard_minutes):
+            return False
+        previous = quote.prev_close
+        if previous is None or previous <= 0:
+            return True
+        with maths():
+            return abs(quote.price - previous) > SPLIT_GUARD_MOVE * previous
+
+    async def check(self, ref: InstrumentRef) -> SplitCheck:
+        """Sync the splits of ``ref`` (see ``SplitsService.sync``) and say what came of it.
+
+        ``checked`` when the splits were answered: the alert targets are scaled by them
+        now. ``try_later`` when they could not be fetched for a reason that passes: a
+        provider that is down, refuses the request or the key, or is being left alone.
+        ``cannot_know`` when no provider in use has the instrument's splits at all: none
+        knows the symbol, none can be asked for splits, or none is in use for them.
+        Waiting changes nothing about that, so an alert must not wait for it.
+
+        The answer goes by the first error the providers gave, as the router reports
+        it. Anything that is not a provider's error is raised.
+        """
+        try:
+            synced = await self._splits.sync(ref)
+        except ProviderError as error:
+            # Neither the splits nor the dividends: the error is that of the splits.
+            return _unanswered(error)
+        failed = synced.result.splits_error
+        return "checked" if failed is None else _unanswered(failed)
+
+
+def _unanswered(error: ProviderError) -> SplitCheck:
+    """What it means for an alert that the splits were not answered, because of ``error``."""
+    if isinstance(error, SymbolNotSupported | CapabilityNotSupported) or nobody_to_ask(error):
+        return "cannot_know"
+    return "try_later"
+
+
+def _zone(exchanges: ExchangeTable, mic: str | None) -> tzinfo:
+    """The zone of the exchange ``mic``. UTC for no exchange, or one that is not known."""
+    exchange = None if mic is None else exchanges.get(mic)
+    return UTC if exchange is None else ZoneInfo(exchange.timezone)
 
 
 def _written(instrument: Instrument) -> str:

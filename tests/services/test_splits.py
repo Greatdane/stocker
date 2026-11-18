@@ -31,9 +31,16 @@ from stored_data import (
 from stocker.config import Settings
 from stocker.db.models import Alert, CorporateAction, Instrument, PriceBar, PriceSeries
 from stocker.db.session import ensure_local_user
-from stocker.domain.errors import ProviderUnavailable
+from stocker.domain.errors import (
+    AuthError,
+    CapabilityNotSupported,
+    ProviderError,
+    ProviderUnavailable,
+    RateLimited,
+    SymbolNotSupported,
+)
 from stocker.domain.exchanges import load_exchange_table
-from stocker.domain.types import Split
+from stocker.domain.types import Quote, Split
 from stocker.providers.router import InstrumentRef
 from stocker.services.corporate_actions import CorporateActionsService
 from stocker.services.fx import FxService
@@ -43,8 +50,10 @@ from stocker.services.quotes import QuoteService
 from stocker.services.splits import (
     ALERT_PLACES,
     MANUAL,
+    SPLIT_GUARD_MOVE,
     SPLITTABLE,
     SplitError,
+    SplitGuard,
     SplitsService,
     rescale_alerts,
 )
@@ -934,3 +943,210 @@ async def test_holdings_follow_a_manual_split_and_an_ignored_one(
     assert await held() == 10
     await splits.restore(ref.instrument_id, A_MANUAL_DAY)
     assert await held() == 30
+
+
+# --- the guard before an alert fires ------------------------------------------------------
+
+
+@pytest.fixture
+def guard(splits: SplitsService, settings: Settings, clock: ManualClock) -> SplitGuard:
+    return SplitGuard(splits, load_exchange_table(settings.data_dir), settings, clock)
+
+
+def quote(ref: InstrumentRef, price: str, prev_close: str | None = "100") -> Quote:
+    return Quote(
+        instrument_id=ref.instrument_id,
+        price=D(price),
+        currency="EUR",
+        prev_close=None if prev_close is None else D(prev_close),
+        as_of=NOON,
+        market_state=None,
+        source=MAIN,
+    )
+
+
+def on_exchange(ref: InstrumentRef, mic: str) -> InstrumentRef:
+    return InstrumentRef(ref.instrument_id, ref.kind, mic, ref.symbols)
+
+
+def test_the_guard_acts_on_a_move_of_more_than_forty_percent() -> None:
+    assert D("0.40") == SPLIT_GUARD_MOVE
+
+
+async def test_the_guard_wants_a_sync_on_the_first_fire_of_the_exchanges_day(
+    guard: SplitGuard, clock: ManualClock, ref: InstrumentRef
+) -> None:
+    new_york = on_exchange(ref, "XNYS")
+    small = quote(ref, "101")
+    # Never synced since the app started.
+    assert guard.wanted(ref, small)
+    assert guard.wanted(new_york, small)
+
+    # Synced at half past seven in the evening of 11 March in New York.
+    clock.moment = datetime(2026, 3, 11, 23, 30, tzinfo=UTC)
+    assert await guard.check(ref) == "checked"
+    assert not guard.wanted(ref, small)
+    assert not guard.wanted(new_york, small)
+
+    # Half past midnight UTC: a new day for a stock with no exchange, not yet in New York.
+    clock.moment = datetime(2026, 3, 12, 0, 30, tzinfo=UTC)
+    assert guard.wanted(ref, small)
+    assert not guard.wanted(new_york, small)
+
+    # Half past midnight in New York.
+    clock.moment = datetime(2026, 3, 12, 4, 30, tzinfo=UTC)
+    assert guard.wanted(new_york, small)
+
+
+async def test_once_synced_today_a_small_move_needs_no_sync(
+    guard: SplitGuard, clock: ManualClock, ref: InstrumentRef
+) -> None:
+    await guard.check(ref)
+    clock.advance(minutes=600)
+    assert not guard.wanted(ref, quote(ref, "101"))
+    assert not guard.wanted(ref, quote(ref, "70"))
+
+
+async def test_a_move_past_forty_percent_wants_a_sync_again_after_the_wait(
+    guard: SplitGuard, clock: ManualClock, ref: InstrumentRef, settings: Settings
+) -> None:
+    assert settings.split_guard_minutes == 30
+    await guard.check(ref)
+    assert not guard.wanted(ref, quote(ref, "59"))
+
+    clock.advance(minutes=30)
+    assert not guard.wanted(ref, quote(ref, "59"))
+
+    clock.advance(minutes=1)
+    assert guard.wanted(ref, quote(ref, "59"))
+    assert not guard.wanted(ref, quote(ref, "61"))
+    # A consolidation moves the price the other way.
+    assert guard.wanted(ref, quote(ref, "141"))
+    assert not guard.wanted(ref, quote(ref, "139"))
+
+    # And once synced again, not until the wait is over again.
+    await guard.check(ref)
+    assert not guard.wanted(ref, quote(ref, "59"))
+
+
+async def test_the_wait_is_the_setting(
+    splits: SplitsService, settings: Settings, clock: ManualClock, ref: InstrumentRef
+) -> None:
+    patient = SplitGuard(
+        splits,
+        load_exchange_table(settings.data_dir),
+        settings.model_copy(update={"split_guard_minutes": 90}),
+        clock,
+    )
+    await patient.check(ref)
+    clock.advance(minutes=90)
+    assert not patient.wanted(ref, quote(ref, "59"))
+    clock.advance(minutes=1)
+    assert patient.wanted(ref, quote(ref, "59"))
+
+
+async def test_exactly_forty_percent_is_not_past_it(
+    guard: SplitGuard, clock: ManualClock, ref: InstrumentRef
+) -> None:
+    await guard.check(ref)
+    clock.advance(minutes=31)
+    assert not guard.wanted(ref, quote(ref, "60"))
+    assert not guard.wanted(ref, quote(ref, "140"))
+    assert guard.wanted(ref, quote(ref, "59.999999"))
+    assert guard.wanted(ref, quote(ref, "140.000001"))
+
+
+async def test_an_unknown_previous_close_counts_as_a_large_move(
+    guard: SplitGuard, clock: ManualClock, ref: InstrumentRef
+) -> None:
+    await guard.check(ref)
+    assert not guard.wanted(ref, quote(ref, "100", None))
+    clock.advance(minutes=31)
+    assert guard.wanted(ref, quote(ref, "100", None))
+    assert guard.wanted(ref, quote(ref, "100", "0"))
+    assert guard.wanted(ref, quote(ref, "100", "-1"))
+
+
+@pytest.mark.parametrize("kind", ["crypto", "index", "fx"])
+def test_crypto_is_never_guarded(
+    guard: SplitGuard, ref: InstrumentRef, kind: Literal["crypto", "index", "fx"]
+) -> None:
+    coin = InstrumentRef(ref.instrument_id, kind, None, ref.symbols)
+    # Never synced, and halved.
+    assert not guard.wanted(coin, quote(ref, "50"))
+    assert not guard.wanted(coin, quote(ref, "50", None))
+    assert set(SPLITTABLE) == {"share", "etf", "fund"}
+
+
+async def test_a_check_syncs_the_splits_and_rescales(
+    guard: SplitGuard,
+    splits: SplitsService,
+    fake: Breakable,
+    session_factory: sessionmaker[Session],
+    ref: InstrumentRef,
+) -> None:
+    alert_id = stored_alert(session_factory, ref.instrument_id, "900")
+    fake.set_splits(SYMBOL, [SPLIT])
+
+    assert await guard.check(ref) == "checked"
+
+    assert target(session_factory, alert_id) == (D("300"), D("900"), SPLIT.ex_date)
+    assert splits.synced_at(ref.instrument_id) == NOON
+
+
+@pytest.mark.parametrize(
+    "error", [ProviderUnavailable("down"), RateLimited("slow down"), AuthError("no")]
+)
+@pytest.mark.parametrize("dividends_too", [False, True])
+async def test_splits_that_could_not_be_fetched_are_tried_later(
+    guard: SplitGuard,
+    fake: Breakable,
+    ref: InstrumentRef,
+    error: ProviderError,
+    dividends_too: bool,
+) -> None:
+    fake.broken["get_splits"] = error
+    if dividends_too:
+        # Neither question could be asked: the sync raises what the splits failed with.
+        fake.broken["get_dividends"] = error
+
+    assert await guard.check(ref) == "try_later"
+    assert guard.wanted(ref, quote(ref, "101"))
+
+
+@pytest.mark.parametrize("error", [SymbolNotSupported(SYMBOL), CapabilityNotSupported("splits")])
+@pytest.mark.parametrize("dividends_too", [False, True])
+async def test_splits_no_provider_has_cannot_be_known(
+    guard: SplitGuard,
+    fake: Breakable,
+    ref: InstrumentRef,
+    error: ProviderError,
+    dividends_too: bool,
+) -> None:
+    fake.broken["get_splits"] = error
+    if dividends_too:
+        fake.broken["get_dividends"] = error
+
+    assert await guard.check(ref) == "cannot_know"
+
+
+async def test_with_no_provider_in_use_for_splits_they_cannot_be_known(
+    session_factory: sessionmaker[Session],
+    settings: Settings,
+    clock: ManualClock,
+    history: HistoryService,
+    ref: InstrumentRef,
+) -> None:
+    router, _registry = wired(settings, clock, [])
+    exchanges = load_exchange_table(settings.data_dir)
+    actions = CorporateActionsService(router, session_factory, history, clock)
+    service = SplitsService(session_factory, actions, history, exchanges, settings, clock)
+
+    assert await SplitGuard(service, exchanges, settings, clock).check(ref) == "cannot_know"
+
+
+async def test_a_fault_that_is_no_providers_answer_gets_out_of_the_check(
+    guard: SplitGuard, ref: InstrumentRef
+) -> None:
+    with pytest.raises(ValueError, match="stored instruments only"):
+        await guard.check(InstrumentRef(0, "share", None, ref.symbols))
