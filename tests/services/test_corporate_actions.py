@@ -7,7 +7,7 @@ and dividend is made up.
 import asyncio
 import logging
 import threading
-from datetime import date
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
@@ -30,17 +30,28 @@ from stored_data import (
 )
 
 from stocker.config import Settings
-from stocker.db.models import CorporateAction, CorporateActionStatus, PriceBar, PriceSeries
+from stocker.db.models import (
+    CorporateAction,
+    CorporateActionStatus,
+    Instrument,
+    PriceBar,
+    PriceSeries,
+)
 from stocker.domain.errors import (
     ProviderError,
     ProviderUnavailable,
     RateLimited,
     SymbolNotSupported,
 )
+from stocker.domain.exchanges import load_exchange_table
 from stocker.domain.types import Dividend, Split
 from stocker.providers.router import InstrumentRef
 from stocker.services import corporate_actions
-from stocker.services.corporate_actions import CorporateActionsService, SyncResult
+from stocker.services.corporate_actions import (
+    SAME_SPLIT_DAYS,
+    CorporateActionsService,
+    SyncResult,
+)
 from stocker.services.history import HistoryService
 
 SPLIT = Split(ex_date=date(2022, 8, 25), ratio_from=1, ratio_to=3, source=MAIN)
@@ -553,6 +564,160 @@ async def test_another_providers_idea_of_a_dividend_changes_nothing(
     assert rows(session_factory) == stored
     assert actions.dividends(ref.instrument_id) == [DIVIDEND]
     assert caplog.records == []
+
+
+# --- a split is not stored before its day --------------------------------------------------
+
+# The day after the clock's noon of 12 March 2026.
+TOMORROW = Split(ex_date=date(2026, 3, 13), ratio_from=1, ratio_to=3, source=MAIN)
+
+
+def split_dates(session_factory: sessionmaker[Session]) -> list[tuple[date, str, str]]:
+    """Each stored split as its ex-date, its source and its status, oldest first."""
+    with session_factory() as session:
+        return [
+            (row.ex_date, row.source, row.status)
+            for row in session.scalars(
+                select(CorporateAction)
+                .where(CorporateAction.type == "split")
+                .order_by(CorporateAction.ex_date)
+            )
+        ]
+
+
+async def test_a_split_that_has_not_happened_yet_is_not_stored_until_its_day(
+    actions: CorporateActionsService,
+    fake: Breakable,
+    history: HistoryService,
+    ref: InstrumentRef,
+    session_factory: sessionmaker[Session],
+    clock: ManualClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake.set_splits(SYMBOL, [SPLIT, TOMORROW])
+    fake.set_dividends(SYMBOL, [])
+    discards: list[int] = []
+    discard = history.discard
+
+    async def counting(instrument_id: int) -> None:
+        discards.append(instrument_id)
+        await discard(instrument_id)
+
+    monkeypatch.setattr(history, "discard", counting)
+
+    assert (await actions.sync(ref)).new_splits == (SPLIT,)
+    assert actions.splits(ref.instrument_id) == [SPLIT]
+    # Asked again the same day: it is not new yet, and no history is discarded for it.
+    assert (await actions.sync(ref)).new_splits == ()
+    assert len(discards) == 1
+
+    clock.advance(days=1)
+    assert (await actions.sync(ref)).new_splits == (TOMORROW,)
+    assert actions.splits(ref.instrument_id) == [SPLIT, TOMORROW]
+    assert len(discards) == 2
+    assert (await actions.sync(ref)).new_splits == ()
+
+
+async def test_the_day_of_a_split_is_the_day_at_its_exchange(
+    session_factory: sessionmaker[Session],
+    settings: Settings,
+    clock: ManualClock,
+    fake: Breakable,
+    history: HistoryService,
+    ref: InstrumentRef,
+) -> None:
+    router, _registry = wired(settings, clock, [fake])
+    actions = CorporateActionsService(
+        router, session_factory, history, clock, exchanges=load_exchange_table(settings.data_dir)
+    )
+    with session_factory.begin() as session:
+        session.get_one(Instrument, ref.instrument_id).mic = "XNYS"
+    new_york = InstrumentRef(ref.instrument_id, ref.kind, "XNYS", ref.symbols)
+    fake.set_splits(SYMBOL, [TOMORROW])
+    fake.set_dividends(SYMBOL, [])
+
+    # 03:00 UTC on the 13th is still the 12th in New York.
+    clock.moment = datetime(2026, 3, 13, 3, 0, tzinfo=UTC)
+    assert (await actions.sync(new_york)).new_splits == ()
+    assert rows(session_factory) == []
+
+    # Half past midnight in New York.
+    clock.moment = datetime(2026, 3, 13, 4, 30, tzinfo=UTC)
+    assert (await actions.sync(new_york)).new_splits == (TOMORROW,)
+
+
+# --- one split under two dates -------------------------------------------------------------
+
+A_DAY_LATER = Split(
+    ex_date=SPLIT.ex_date + timedelta(days=1), ratio_from=1, ratio_to=3, source=MAIN
+)
+
+
+@pytest.mark.parametrize("status", ["applied", "ignored", "manual"])
+async def test_a_split_its_source_moves_by_a_day_is_stored_once(
+    actions: CorporateActionsService,
+    fake: Breakable,
+    ref: InstrumentRef,
+    session_factory: sessionmaker[Session],
+    status: CorporateActionStatus,
+) -> None:
+    fake.set_splits(SYMBOL, [SPLIT])
+    fake.set_dividends(SYMBOL, [])
+    await actions.sync(ref)
+    with session_factory.begin() as session:
+        # What the user made of it since: left alone, ignored, or restored.
+        session.scalars(select(CorporateAction)).one().status = status
+
+    # The source has thought again about the date.
+    fake.set_splits(SYMBOL, [A_DAY_LATER])
+    assert (await actions.sync(ref)).new_splits == ()
+    assert split_dates(session_factory) == [(SPLIT.ex_date, MAIN, status)]
+
+
+async def test_a_split_another_source_dates_a_day_later_is_stored_once(
+    session_factory: sessionmaker[Session],
+    settings: Settings,
+    clock: ManualClock,
+    fake: Breakable,
+    history: HistoryService,
+) -> None:
+    second = named(SECOND, clock)
+    router, _registry = wired(settings, clock, [fake, second])
+    actions = CorporateActionsService(router, session_factory, history, clock)
+    ref = stored_ref(session_factory, providers=(MAIN, SECOND))
+    fake.set_splits(SYMBOL, [SPLIT])
+    fake.set_dividends(SYMBOL, [])
+    await actions.sync(ref)
+
+    # The first source is down, and the second gives the split another date.
+    fake.broken["get_splits"] = ProviderUnavailable("made-up outage")
+    second.set_splits(
+        SYMBOL, [Split(ex_date=A_DAY_LATER.ex_date, ratio_from=1, ratio_to=3, source=SECOND)]
+    )
+    assert (await actions.sync(ref)).new_splits == ()
+    assert split_dates(session_factory) == [(SPLIT.ex_date, MAIN, "applied")]
+
+
+async def test_two_splits_of_one_ratio_more_than_a_week_apart_are_both_stored(
+    actions: CorporateActionsService,
+    fake: Breakable,
+    ref: InstrumentRef,
+    session_factory: sessionmaker[Session],
+) -> None:
+    fake.set_splits(SYMBOL, [SPLIT])
+    fake.set_dividends(SYMBOL, [])
+    await actions.sync(ref)
+    later = Split(
+        ex_date=SPLIT.ex_date + timedelta(days=SAME_SPLIT_DAYS + 1),
+        ratio_from=1,
+        ratio_to=3,
+        source=MAIN,
+    )
+    # Another ratio is another split, however close.
+    other = Split(ex_date=A_DAY_LATER.ex_date, ratio_from=1, ratio_to=2, source=MAIN)
+    fake.set_splits(SYMBOL, [SPLIT, other, later])
+    assert (await actions.sync(ref)).new_splits == (other, later)
+    assert len(split_dates(session_factory)) == 3
 
 
 # --- two syncs at once ---------------------------------------------------------------------

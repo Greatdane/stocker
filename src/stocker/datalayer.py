@@ -253,7 +253,7 @@ def build_data_layer(
     history = HistoryService(router, session_factory, registry, settings, clock)
     quotes = QuoteService(router, session_factory, registry, settings, clock)
     fx = FxService(router, session_factory, settings, clock)
-    actions = CorporateActionsService(router, session_factory, history, clock)
+    actions = CorporateActionsService(router, session_factory, history, clock, exchanges=exchanges)
     splits = SplitsService(session_factory, actions, history, exchanges, settings, clock)
     dividends = DividendService(session_factory, actions, history, fx, clock, exchanges=exchanges)
     return DataLayer(

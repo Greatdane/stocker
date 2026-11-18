@@ -321,28 +321,36 @@ class SplitsService:
 
         A split that is new to this sync, took effect within ``SPLIT_NOTICE_DAYS`` days,
         and changed a holding or an alert target is announced: written into the app, and
-        then sent to each notifier (see ``_write_notices``). It is sent once the
-        instrument is free again, so a notifier that is slow to answer holds up nobody
-        who waits for the instrument, the check before an alert fires least of all.
+        then sent to each notifier (see ``_write_notices``). It is written as soon as
+        the targets are scaled: the split is new to this sync alone, so nothing that
+        can go wrong afterwards may come between. It is sent once the instrument is
+        free again, so a notifier that is slow to answer holds up nobody who waits for
+        the instrument, and it is sent also when the sync fails after writing it.
         Nothing about a notice fails the sync.
 
         Raises what ``CorporateActionsService.sync`` raises: the provider's error when
         neither question could be asked, and ``ValueError`` for an instrument that is
         not stored. Nothing is scaled or discarded then.
         """
-        async with self._lock(ref.instrument_id):
-            result = await self._actions.sync(ref)
-            if result.splits_error is None:
-                self._synced_at[ref.instrument_id] = self._clock.now()
-            rescaled = await asyncio.to_thread(self._rescale, ref.instrument_id)
-            recent = await self._refetch_recently_split(ref.instrument_id)
-            notices = await self._announce(ref.instrument_id, result.new_splits)
-            synced = SplitSync(
-                result=result,
-                alerts_rescaled=rescaled,
-                history_discarded=bool(result.new_splits) or recent,
-                notices=len(notices),
-            )
+        notices: list[_Notice] = []
+        try:
+            async with self._lock(ref.instrument_id):
+                result = await self._actions.sync(ref)
+                if result.splits_error is None:
+                    self._synced_at[ref.instrument_id] = self._clock.now()
+                rescaled = await asyncio.to_thread(self._rescale, ref.instrument_id)
+                notices = await self._announce(ref.instrument_id, result.new_splits)
+                recent = await self._refetch_recently_split(ref.instrument_id)
+                synced = SplitSync(
+                    result=result,
+                    alerts_rescaled=rescaled,
+                    history_discarded=bool(result.new_splits) or recent,
+                    notices=len(notices),
+                )
+        except Exception:
+            # What was written is this caller's to send, and no later sync will.
+            await self._send_on(notices)
+            raise
         await self._send_on(notices)
         return synced
 
@@ -587,9 +595,15 @@ class SplitsService:
             "new": format_number(Decimal(split.ratio_to), locale, 0),
             "old": format_number(Decimal(split.ratio_from), locale, 0),
         }
+        # Translators: the title of a notice. {name} is a company, as in "Made-up plc
+        # split 3 for 1": {new} new shares for every {old} old ones.
         title = _("{name} split {new} for {old}").format(name=instrument.name, **split_as)
         # Each is in the number of its own count, which one sentence cannot be for two
         # counts at once. A translation gives each its forms and places them as it likes.
+        # Translators: a part of a sentence, put where {shares} stands in "{ticker}
+        # split {new} for {old} on {date}. {shares}." and in "... {shares}, and
+        # {moved}.". {before} and {after} are counts of shares, before and after a
+        # split; either may be a fraction, as in "Your 25 shares are now 2.5".
         shares = ngettext(
             "Your {before} share is now {after}",
             "Your {before} shares are now {after}",
@@ -598,14 +612,23 @@ class SplitsService:
             before=format_number(_without_zeros(before), locale),
             after=format_number(_without_zeros(after), locale),
         )
+        # Translators: a part of a sentence, put where {moved} stands in "{ticker} split
+        # {new} for {old} on {date}. {moved}." and in "... {shares}, and {moved}.". An
+        # alert's target is the price it waits for, which a split scales.
         moved = ngettext(
             "{count} alert target was moved", "{count} alert targets were moved", alerts
         ).format(count=format_number(Decimal(alerts), locale, 0))
         if before.is_zero():
+            # Translators: {moved} is "1 alert target was moved" or its plural, which
+            # is translated on its own. {ticker} is a stock's symbol, {date} a day.
             pattern = _("{ticker} split {new} for {old} on {date}. {moved}.")
         elif alerts == 0:
+            # Translators: {shares} is "Your 100 shares are now 300" or its singular,
+            # which is translated on its own. {ticker} is a stock's symbol.
             pattern = _("{ticker} split {new} for {old} on {date}. {shares}.")
         else:
+            # Translators: {shares} is "Your 100 shares are now 300" and {moved} is "1
+            # alert target was moved", each translated on its own, in its own number.
             pattern = _("{ticker} split {new} for {old} on {date}. {shares}, and {moved}.")
         body = pattern.format(
             ticker=instrument.ticker,

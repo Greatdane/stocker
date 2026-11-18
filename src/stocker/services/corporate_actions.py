@@ -1,6 +1,9 @@
 """Splits and dividends: fetched through the router and kept in ``corporate_actions``.
 
-A sync adds what a provider reports and is not yet stored. It deletes nothing. It never
+A sync adds what a provider reports and is not yet stored. It deletes nothing.
+A split is stored from its ex-date on and not before: a stored split applies to
+holdings and to alert targets at once, and one that has not happened must not. And a
+split is stored once: the same split under an ex-date a few days off is not another. It never
 changes a row the user has decided about (``ignored`` or ``manual``), and it never
 changes a stored split: holdings and alerts are scaled by a split once, by the ratio
 stored then.
@@ -18,14 +21,16 @@ import asyncio
 import logging
 from collections.abc import Awaitable, Iterable, Sequence
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import UTC, date, datetime
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session, sessionmaker
 
 from stocker.clock import Clock
-from stocker.db.models import CorporateAction
+from stocker.db.models import CorporateAction, Instrument
 from stocker.domain.errors import ProviderError
+from stocker.domain.exchanges import ExchangeTable
 from stocker.domain.types import Dividend, Split
 from stocker.providers.router import InstrumentRef, ProviderRouter
 from stocker.services.history import HistoryService
@@ -43,7 +48,8 @@ class SyncResult:
     """What one sync added.
 
     ``new_splits`` are the splits stored by this sync that apply, oldest first. On the first sync
-    of an instrument that is every split it ever had, however long ago.
+    of an instrument that is every split it ever had, however long ago. One whose ex-date
+    has not come yet is not among them: it is new to the first sync on or after its day.
 
     When one of the two questions could not be asked, the other's answer is stored all
     the same and the error is here: None means the provider answered, so an empty
@@ -61,6 +67,9 @@ class CorporateActionsService:
 
     A ref whose id is zero or negative stands for an instrument that is not saved, and
     is refused with ``ValueError``.
+
+    ``exchanges`` tells which day it is where an instrument trades. Without it, and for
+    an instrument with no exchange or one that is not known, the day is that of UTC.
     """
 
     def __init__(
@@ -69,11 +78,13 @@ class CorporateActionsService:
         session_factory: sessionmaker[Session],
         history: HistoryService,
         clock: Clock,
+        exchanges: ExchangeTable | None = None,
     ) -> None:
         self._router = router
         self._session_factory = session_factory
         self._history = history
         self._clock = clock
+        self._exchanges = exchanges
         # The stored splits already reported as differing from the provider's, by
         # instrument and ex-date, so that each is said once and not at every sync.
         self._reported: set[tuple[int, date]] = set()
@@ -82,11 +93,20 @@ class CorporateActionsService:
     async def sync(self, ref: InstrumentRef) -> SyncResult:
         """Fetch the splits and dividends of ``ref`` and store those not yet stored.
 
-        An action is new when no row has its instrument, type and ex-date. A new one is
-        stored as ``applied``, but for a split within ``SAME_SPLIT_DAYS`` days of one of
-        the same ratio that the user keeps (``manual``): that is taken for the same split
-        under another date, stored as ``ignored`` so that nothing is scaled by it twice,
-        logged, and left out of ``new_splits``. The user can restore it.
+        An action is new when no row has its instrument, type and ex-date. Two kinds of
+        split are passed over, as if they had not been reported:
+
+        * one whose ex-date is after today at the instrument's exchange. It is stored,
+          as new, by the first sync on or after its day;
+        * one within ``SAME_SPLIT_DAYS`` days of a stored split of the same ratio that a
+          provider reported, whatever the status of that one: it is the same split
+          under another date, from the same provider or from the next one in line.
+
+        A new one is stored as ``applied``, but for a split within ``SAME_SPLIT_DAYS``
+        days of one of the same ratio that the user typed and keeps (``manual``): that
+        is taken for the same split under another date, stored as ``ignored`` so that
+        nothing is scaled by it twice, logged, and left out of ``new_splits``. The user
+        can restore it.
 
         A stored split is never changed, whatever the provider says now. A stored
         dividend is changed only when its status is ``applied``, the answer comes from
@@ -194,12 +214,22 @@ class CorporateActionsService:
         with self._session_factory() as session:
             return _applying(session, instrument_id, type_)
 
+    def _today(self, session: Session, instrument_id: int) -> date:
+        """The day it is at the instrument's exchange: in UTC when that cannot be told."""
+        exchange = None
+        mic = session.scalar(select(Instrument.mic).where(Instrument.id == instrument_id))
+        if self._exchanges is not None and mic is not None:
+            exchange = self._exchanges.get(mic)
+        zone = UTC if exchange is None else ZoneInfo(exchange.timezone)
+        return self._clock.now().astimezone(zone).date()
+
     def _any_new(self, instrument_id: int, splits: list[Split]) -> bool:
         if not splits:
             return False
         with self._session_factory() as session:
             stored = _stored(session, instrument_id)
-        return any(("split", split.ex_date) not in stored for split in splits)
+            today = self._today(session, instrument_id)
+        return any(_to_be_stored(stored, split, today) for split in splits)
 
     def _store(
         self,
@@ -220,9 +250,12 @@ class CorporateActionsService:
         with self._session_factory() as session:
             session.execute(text("BEGIN IMMEDIATE"))
             stored = _stored(session, instrument_id)
+            today = self._today(session, instrument_id)
             for split in splits:
                 row = stored.get(("split", split.ex_date))
                 if row is None:
+                    if not _to_be_stored(stored, split, today):
+                        continue
                     typed = _typed_already(stored.values(), split)
                     session.add(
                         CorporateAction(
@@ -349,6 +382,24 @@ def same_split(row: CorporateAction, ex_date: date, ratio_from: int, ratio_to: i
         and row.ratio_to is not None
         and row.ratio_from * ratio_to == row.ratio_to * ratio_from
         and abs((row.ex_date - ex_date).days) <= SAME_SPLIT_DAYS
+    )
+
+
+def _to_be_stored(
+    stored: dict[tuple[str, date], CorporateAction], split: Split, today: date
+) -> bool:
+    """Whether ``split``, as a provider reports it, is one to store now.
+
+    Not when a split is stored on its ex-date already, not before its ex-date, and not
+    when a provider's split of the same ratio is stored within ``SAME_SPLIT_DAYS`` days
+    (see ``same_split``), whatever was made of that one since: it is the one meant.
+    """
+    if ("split", split.ex_date) in stored or split.ex_date > today:
+        return False
+    return not any(
+        # A split the user typed has "manual" for its source, and is ``_typed_already``'s.
+        row.source != "manual" and same_split(row, split.ex_date, split.ratio_from, split.ratio_to)
+        for row in stored.values()
     )
 
 

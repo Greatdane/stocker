@@ -188,7 +188,7 @@ def guard_over(
     router, registry = router_over(settings, clock, *providers)
     exchanges = load_exchange_table(settings.data_dir)
     history = HistoryService(router, session_factory, registry, settings, clock)
-    actions = CorporateActionsService(router, session_factory, history, clock)
+    actions = CorporateActionsService(router, session_factory, history, clock, exchanges=exchanges)
     splits = SplitsService(session_factory, actions, history, exchanges, settings, clock)
     return SplitGuard(splits, exchanges, settings, clock)
 
@@ -1471,6 +1471,35 @@ async def test_a_split_day_drop_does_not_fire_a_falls_to_alert(
     (notice,) = log_rows(session_factory)
     assert (notice.cause, notice.channel, notice.alert_id) == (SPLIT_CAUSE, "in_app", None)
     assert notice.body.endswith("1 alert target was moved.")
+
+
+async def test_a_split_announced_for_tomorrow_moves_no_target_and_fires_nothing_today(
+    session_factory: sessionmaker[Session],
+    stock: SplittingProvider,
+    stock_quotes: QuoteService,
+    guard: SplitGuard,
+    settings: Settings,
+    split_day: FixedClock,
+    phone: FakeNotifier,
+) -> None:
+    # The day before: the source already lists the split, and the price is the old one.
+    split_day.moment = SPLIT_DAY - timedelta(days=1)
+    alert_id = typed_before_the_split(session_factory, "900", "rises_to")
+    stock.set_quote("ZZZT", Decimal("885"), "EUR", prev_close=Decimal("880"))
+
+    # The splits are fetched by the daily job, and nothing of tomorrow's is taken in.
+    with session_factory() as session:
+        (instrument_id,) = session.scalars(select(Instrument.id))
+        ref = jobs.instrument_refs(session, [instrument_id])[instrument_id]
+    assert await guard.check(ref) == "checked"
+    result = await check_alerts_once(
+        session_factory, stock_quotes, settings, split_day, [phone], guard=guard
+    )
+
+    # A target of 300 would be met by 885. It is still 900.
+    assert result == CheckResult(checked=1, fired=0, failures=0)
+    assert target_of(session_factory, alert_id) == (Decimal("900"), Decimal("900"), "active")
+    assert phone.sent == [] and log_rows(session_factory) == []
 
 
 async def test_it_does_not_fire_either_when_the_previous_close_is_already_on_the_new_basis(

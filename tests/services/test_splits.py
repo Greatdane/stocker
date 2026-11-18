@@ -1969,6 +1969,72 @@ async def test_the_push_is_sent_once_the_instrument_is_free_again(
     assert (locked_while_sending, written_before_sending) == ([False], [1])
 
 
+async def test_a_split_that_has_not_happened_yet_changes_nothing_until_its_day(
+    splits: SplitsService,
+    holdings: HoldingsService,
+    fake: Breakable,
+    session_factory: sessionmaker[Session],
+    ref: InstrumentRef,
+    clock: ManualClock,
+    phone: FakeNotifier,
+) -> None:
+    buy(session_factory, ref, 100)
+    alert_id = stored_alert(session_factory, ref.instrument_id, "900", LAST_MONTH)
+    tomorrow = Split(ex_date=date(2026, 3, 13), ratio_from=1, ratio_to=3, source=MAIN)
+    fake.set_splits(SYMBOL, [tomorrow])
+
+    early = await splits.sync(ref)
+
+    assert (early.result.new_splits, early.alerts_rescaled, early.notices) == ((), 0, 0)
+    assert target(session_factory, alert_id) == (D("900"), D("900"), None)
+    assert await held(holdings) == D("100")
+    assert log_rows(session_factory) == [] and phone.sent == []
+
+    clock.advance(days=1)
+    on_the_day = await splits.sync(ref)
+
+    assert (on_the_day.result.new_splits, on_the_day.alerts_rescaled) == ((tomorrow,), 1)
+    assert on_the_day.notices == 1
+    assert target(session_factory, alert_id) == (D("300"), D("900"), tomorrow.ex_date)
+    assert await held(holdings) == D("300")
+    assert bodies(session_factory) == [
+        "ZZZT split 3 for 1 on 13 Mar 2026. Your 100 shares are now 300, "
+        "and 1 alert target was moved."
+    ]
+    assert (await splits.sync(ref)).notices == 0 and len(phone.sent) == 1
+
+
+async def test_a_split_is_announced_before_its_history_is_fetched_again(
+    splits: SplitsService,
+    history: HistoryService,
+    fake: Breakable,
+    session_factory: sessionmaker[Session],
+    ref: InstrumentRef,
+    phone: FakeNotifier,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Were the app to stop after the split is stored, it is never new again: so the
+    notice is written as soon as the targets are, and is sent whatever comes after."""
+    buy(session_factory, ref, 100)
+    fake.set_splits(SYMBOL, [NEW_SPLIT])
+    discard = history.discard
+    calls: list[int] = []
+
+    async def failing_the_second_time(instrument_id: int) -> None:
+        calls.append(instrument_id)
+        if len(calls) == 2:
+            raise RuntimeError("made-up")
+        await discard(instrument_id)
+
+    monkeypatch.setattr(history, "discard", failing_the_second_time)
+
+    with pytest.raises(RuntimeError):
+        await splits.sync(ref)
+
+    assert bodies(session_factory) == [BODY]
+    assert phone.sent == [(TITLE, BODY, None)]
+
+
 def test_a_split_ignored_since_it_was_stored_is_not_announced(
     splits: SplitsService, session_factory: sessionmaker[Session], ref: InstrumentRef
 ) -> None:

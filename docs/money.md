@@ -213,9 +213,18 @@ One split is counted once. Two splits of the same ratio no more than 7 days
 apart are taken for one split under two dates, since the date in an
 announcement is often not the day the split takes effect. So `stocker split
 add` refuses a split within 7 days of one of the same ratio that already
-applies, and names it. And when a source reports a split within 7 days of one
-of the same ratio that you typed or corrected, the source's is stored as
-ignored, so that yours goes on applying and nothing is scaled twice.
+applies, and names it. When a source reports a split within 7 days of one
+of the same ratio that you typed, the source's is stored as ignored, so that
+yours goes on applying and nothing is scaled twice. And when a source reports
+a split within 7 days of one of the same ratio that a source reported before,
+it is the same split with its date moved, by that source or by the next one
+asked: nothing more is stored, and the stored one stays as it is, also when
+you ignored or corrected it.
+
+A split is stored from the day it takes effect at the stock's exchange, and not
+before, even when a source lists it earlier: a stored split scales holdings and
+alert targets at once, and an alert must not be measured against tomorrow's
+price today.
 
 `stocker split restore` and `stocker split correct` keep to the same rule. Each
 refuses to make a split apply within 7 days of another of the same ratio that
