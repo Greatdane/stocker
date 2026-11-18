@@ -133,8 +133,19 @@ PROOF: tuple[ProofTicker, ...] = (
 FURTHER_SPELLINGS: tuple[tuple[str, str], ...] = (("XLON:SMSN", "SMSN.IL"),)
 
 # Exchanges in the table for which no ticker passes the proof, and why (2026-11-18).
+# Berlin and the Philippines, where Yahoo listed nothing at all, were taken out.
 UNPROVEN: dict[str, str] = {
-    "XBER": "Yahoo knew none of seven large German shares under the .BE suffix",
-    "XPHS": "Yahoo knew none of ten large Philippine shares under the .PS suffix",
-    "XCAI": "Yahoo calls every Cairo share asked about (.CA) a mutual fund, not a share",
+    "XCAI": (
+        "Yahoo's symbols made of a Cairo ticker (.CA) have had no price since 2024-07-23 "
+        "and are called mutual funds; the ones made of an ISIN are current but come "
+        "with no currency"
+    ),
+}
+
+# Exchanges proved by a ticker here, with one thing in their entry that no ticker
+# could confirm, and what it is.
+PARTLY_UNPROVEN: dict[str, str] = {
+    "XTSX": "the class separator: no class share was found to try it on",
+    "XCNQ": "the class separator: no class share was found to try it on",
+    "NEOE": "the class separator: no class share was found to try it on",
 }

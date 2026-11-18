@@ -23,10 +23,12 @@ LARGEST_25 = {
     *("XMAD", "XSES", "XMIL"),
 }
 # Calendars exchange_calendars has for venues Yahoo does not list: derivatives,
-# always-open, and seven small markets.
+# always-open, and some small markets.
 NOT_ON_YAHOO = {
     *("24/5", "24/7", "us_futures", "CMES", "IEPA", "XCBF", "XEEE", "XEUR", "AIXK", "XBDA"),
     *("XBEL", "XBRA", "XCYS", "XKAR", "XLIM", "XLJU", "XLUX", "XMOS", "XZAG"),
+    # Yahoo listed nothing on it when the proof ran (2026-11-18).
+    "XPHS",
 }
 
 A_VALID_ENTRY = '[XZZZ]\nname = "Z"\ncountry = "ZZ"\ntimezone = "UTC"\ncurrency = "USD"\n'

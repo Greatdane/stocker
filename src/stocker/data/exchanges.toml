@@ -16,6 +16,9 @@
 # To add or change an exchange, put an entry of the same shape in a file named
 # exchanges.toml in the data directory. It replaces the whole entry here that
 # has the same MIC.
+#
+# Berlin (XBER) and the Philippines (XPHS) are left out because Yahoo lists
+# nothing on them; either can be added in that file.
 
 [XNYS]
 name = "New York Stock Exchange"
@@ -363,17 +366,6 @@ format = "{ticker}.DU"
 exchange_codes = ["DUS"]
 [XDUS.symbols.finnhub]
 format = "{ticker}.DU"
-
-[XBER]
-name = "Berlin"
-country = "DE"
-timezone = "Europe/Berlin"
-currency = "EUR"
-[XBER.symbols.yfinance]
-format = "{ticker}.BE"
-exchange_codes = ["BER"]
-[XBER.symbols.finnhub]
-format = "{ticker}.BE"
 
 [XMUN]
 name = "Munich"
@@ -756,18 +748,6 @@ format = "{ticker}.BK"
 exchange_codes = ["SET"]
 [XBKK.symbols.finnhub]
 format = "{ticker}.BK"
-
-[XPHS]
-name = "Philippines"
-country = "PH"
-timezone = "Asia/Manila"
-currency = "PHP"
-calendar = "XPHS"
-[XPHS.symbols.yfinance]
-format = "{ticker}.PS"
-exchange_codes = ["PHS"]
-[XPHS.symbols.finnhub]
-format = "{ticker}.PS"
 
 [XSTC]
 name = "Ho Chi Minh"

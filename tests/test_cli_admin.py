@@ -308,5 +308,5 @@ def test_exchanges_lists_the_table(run: CliRunner) -> None:
     assert code == 0 and err == ""
     (tokyo,) = [line for line in out.splitlines() if line.startswith("XTKS  ")]
     assert "Asia/Tokyo" in tokyo and "JPY" in tokyo and "opening hours known" in tokyo
-    (berlin,) = [line for line in out.splitlines() if line.startswith("XBER  ")]
-    assert berlin.endswith("opening hours unknown")
+    (munich,) = [line for line in out.splitlines() if line.startswith("XMUN  ")]
+    assert munich.endswith("opening hours unknown")

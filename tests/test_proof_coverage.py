@@ -3,7 +3,7 @@
 Nothing here asks a provider anything: it checks the list against the exchange table.
 """
 
-from live.proof_tickers import FURTHER_SPELLINGS, PROOF, UNPROVEN
+from live.proof_tickers import FURTHER_SPELLINGS, PARTLY_UNPROVEN, PROOF, UNPROVEN
 from stocker.domain.exchanges import load_exchange_table
 from stocker.domain.minor_units import MINOR_UNITS, is_currency
 from stocker.services.instruments import parse_canonical
@@ -22,6 +22,9 @@ def test_every_exchange_in_the_table_has_a_proof_ticker_or_a_reason_for_none() -
     assert not proven & set(UNPROVEN)
     assert set(UNPROVEN) <= in_the_table
     assert all(reason.strip() for reason in UNPROVEN.values())
+    # What is only partly proved is proved, and says which part is not.
+    assert set(PARTLY_UNPROVEN) <= proven
+    assert all(reason.strip() for reason in PARTLY_UNPROVEN.values())
 
 
 def test_the_proof_covers_the_required_cases() -> None:
