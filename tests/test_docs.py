@@ -384,6 +384,8 @@ def test_the_money_doc_explains_every_mark_the_commands_print() -> None:
         "check this amount",
         "left out",
         "your real rate",
+        "today",
+        "worth",
     ):
         assert mark in said, mark
     # Each is a mark the commands really print, word for word.
@@ -441,3 +443,63 @@ def test_the_readme_links_the_money_doc() -> None:
     status = readme.split("## Status", 1)[1].split("\n## ", 1)[0]
     assert "not built yet" in status and "portfolios" in status and "watchlists" in status
     assert "Portfolios," not in status
+
+
+def test_the_money_doc_says_what_the_pages_add() -> None:
+    text = MONEY.read_text()
+    said = " ".join(text.split())
+    assert "\n## On the pages\n" in text
+    pages = said.split("## On the pages", 1)[1].split(" ## ", 1)[0]
+    # The pages print what the command prints, marked the same way.
+    assert "`stocker holdings`" in pages and "the same marks" in pages
+    for known in (
+        # Today: what is in it, what is not, and when it can be wrong.
+        "previous close",
+        "the day's movement of the exchange rate is not in it",
+        "on the old basis",
+        "CoinGecko",
+        # A holding with a value and nothing more.
+        "its value alone",
+        # A per-share cost, cut for reading and held in full.
+        "held in full",
+        # The yield, from stored dividends over a year.
+        "365 days",
+        "trailing dividend yield",
+        # Weights and allocation, rounded together.
+        "by largest remainder",
+        # The pence view, and the trade form's question.
+        "74.2p",
+        "£0.742",
+        "a hundred times",
+        # Market value and price to earnings: the source's own, at most once a day.
+        "market value and price to earnings",
+        "once a day",
+        "not worked out by stocker",
+        # The markets row.
+        "short city names",
+    ):
+        assert known in said, known
+    splits_part = said.split("## Splits", 1)[1].split(" ## ", 1)[0]
+    # Announced once, in the app and to each notifier; a failure is logged, not retried.
+    assert "announced once" in splits_part
+    assert "logged, not retried" in splits_part
+    assert "--two-splits" in splits_part
+
+
+def test_the_readme_describes_the_pages_and_the_new_settings() -> None:
+    readme = README.read_text()
+    assert "\n## The pages\n" in readme
+    pages = " ".join(readme.split("\n## The pages\n", 1)[1].split("\n## ", 1)[0].split())
+    for page in ("Dashboard", "Holdings", "Watchlists", "Alerts", "A stock's page"):
+        assert f"**{page}**" in pages, page
+    assert "STOCKER_PROVIDER=fake" in pages and "screenshots" in pages
+    for command in (
+        "`stocker settings theme light\\|dark\\|system`",
+        "`stocker settings colours green-up\\|red-up`",
+        "`stocker settings time-zone ZONE`",
+    ):
+        assert command in readme, command
+    assert "`STOCKER_PAGE_REFRESH_SECONDS`" in readme
+    # Nothing of anybody's own machine or money.
+    for private in ("/Users/", "/home/", "C:\\"):
+        assert private not in readme, private

@@ -11,12 +11,13 @@ The code lives at <https://github.com/Greatdane/stocker>.
 
 ## Status
 
-Early. Price alerts, the search and a stock's own page, with its price and its
-chart, have pages in the browser. Everything else so far is worked from the
-command line: portfolios and their trades, holdings and gains in any currency,
-splits, dividends, watchlists, the opening hours of exchanges, and the data
-behind them (prices, price history and exchange rates). The pages for these
-are planned and not built yet.
+Early. The main screens are built: a dashboard, a stock's own page with its
+chart, the holdings of your portfolios, watchlists and price alerts, described
+in "The pages" below. Your portfolios and their trades, splits and dividends
+can be kept from the pages or from the command line. The rest of the settings
+(the theme, the colours, the time zone, the data sources, the opening hours of
+exchanges) are set from the command line, and the pages for them are planned
+and not built yet.
 
 ## Run it
 
@@ -117,6 +118,56 @@ again: it fires on the first fresh price that meets it, not on the last price
 of the day before.
 
 Times in notifications and on the pages are in UTC, and say so.
+
+## The pages
+
+Every page has the same top: a row of the markets you follow and whether each
+is open, a notice when a source is not answering or a split changed something
+of yours, the bell of notifications, and a switch for the currency figures are
+shown in. Every price says where it came from and when.
+
+**Dashboard** (`/`) is what your holdings are worth, what they did today and
+since you bought, and where that came from (share prices or exchange rates).
+Under it are the stocks you have pinned, the alerts closest to firing and those
+fired lately, the biggest movers on your watchlists, and each portfolio. "Edit
+dashboard" hides a part you do not want and brings it back.
+
+**A stock's page** (`/stocks/…`, opened from the search box at the top of every
+page) has its price in its own currency and in yours, its chart over eight
+ranges as a line or as candles, with your trades, your cost and your alerts
+drawn on it, another stock to compare it with and its volume if you ask, and
+its key figures. Under the chart are what you hold of it and what it has
+gained, its alerts, your trades in it, its splits and its dividends. Trades
+are added, changed and deleted here, and a split or a dividend is confirmed,
+corrected or ignored here.
+
+**Holdings** (`/holdings`) is every holding of one portfolio or of all of them:
+what each cost, what it is worth, and its gain, divided into what the share
+price and what the exchange rate did, with its gain in the currency you paid in
+if you ask for that column. Beside the table is the allocation, by market or by
+currency. Portfolios are added, renamed, deleted and given their way of working
+out cost here. [docs/money.md](docs/money.md) says how every figure comes
+about.
+
+**Watchlists** (`/watchlists`) are named lists of stocks you follow without
+holding them, each with its price, its change today, a small chart and how
+near its nearest alert is, in an order of your own or sorted.
+
+**Alerts** (`/alerts`) are the prices you want to be told about, and
+`/settings/notifications` is where you say how: the services a notification is
+sent to beside the app.
+
+To try them without your own data or a real price source, start stocker with
+`STOCKER_PROVIDER=fake` (in `.env` beside `docker-compose.yml`, or with `-e` for
+plain Docker), search for `demo`, and open one of the three made-up stocks it
+finds. Any screenshots of stocker are made this way: from the fake provider,
+with made-up stocks and made-up trades only.
+
+The look of the pages is set from the command line until it has a page of its
+own: `stocker settings theme`, `stocker settings colours` (red for a rise, as
+some markets show it) and `stocker settings time-zone`. An open page asks for
+its prices again every `STOCKER_PAGE_REFRESH_SECONDS` while a market it shows
+is open, or may be.
 
 ## Settings
 

@@ -348,9 +348,9 @@ uv run pytest -q && uv run ruff check . && uv run ruff format --check . && uv ru
     list while the source is in use; and, for a credit declared
     `"beside_prices"`, in every alert notification and in-app notification
     whose price came from that source, and beside the alerts page's
-    question about a price that has already reached the target. The
-    dashboard and stock pages do not exist yet. Whoever builds them has to
-    show the credit there too;
+    question about a price that has already reached the target; and on
+    the pages, beside every price that source gave and under every total
+    worked out from one;
   - a source whose terms forbid passing data on declares
     `redistributable=False`.
 - **Conservative limits.** stocker is one home user's program. Set `limits`
@@ -501,8 +501,8 @@ uv run pytest -q && uv run ruff check . && uv run ruff format --check . && uv ru
 - "Price data by CoinGecko", with the address of its site, is shown with
   every price it gave, wherever stocker shows a price today: on the command
   line, in alert notifications and the in-app list, and beside the alerts
-  page's question about a price that has already reached the target. The
-  dashboard and stock pages do not exist yet.
+  page's question about a price that has already reached the target, and
+  on the pages, beside each price it gave and under the totals that use one.
 - **The explicit link step.** A CoinGecko symbol is a coin's id and a
   currency, such as `bitcoin:usd`. Two coins can share a ticker, so stocker
   never works a coin out from a ticker. You attach it to a stored

@@ -3,7 +3,8 @@
 This page says, in plain words and with a worked example each, how every money
 figure of `stocker holdings`, `stocker trade list` and `stocker dividend list`
 comes about, what the marks beside a figure mean, and where a figure can be
-wrong. The shares and the numbers in the examples are made up.
+wrong. The pages in the browser show the same figures; what they add is in
+"On the pages". The shares and the numbers in the examples are made up.
 
 Nothing here is stored. Each time you ask, the figures are worked out afresh
 from four things: your trades as you typed them, the splits, the price now, and
@@ -239,7 +240,17 @@ stocker split correct XETR:ZZZE 2026-03-05 3-for-1 --two-splits
 ```
 
 Ignoring a split is never refused, and neither is correcting a split that
-applies to the ratio it already has.
+applies to the ratio it already has. On a stock's page the same refusal names
+the other split and offers a button that says they are two splits.
+
+A split that a sync has just stored, and that changed something of yours (the
+shares you held when it took effect, or the target of an alert), is announced
+once: in the app, as a notice at the top of every page, and once to each
+notifier you have saved, as an alert is sent. A notice that fails to reach a
+notifier is logged, not retried, again as an alert's is: the app still shows it.
+A split more than 30 days old when it is first stored is not announced, and
+neither is one you typed, corrected, ignored or restored yourself, since the
+page or the command that did it said what changed.
 
 ### Alerts and splits
 
@@ -405,6 +416,141 @@ cut short is tried again no sooner than 30 minutes after it began. A share that
 no source in use can answer for is skipped, not counted as a failure.
 `stocker sync` does the same at once, whenever it was last done. Coins have no
 splits and no dividends: only their prices are fetched.
+
+## On the pages
+
+The pages in the browser show the figures of `stocker holdings`, worked out by
+the same code, with the same marks: `estimated`, `a recent day's rate, not
+final`, `check this amount` and the sentences of what is left out. What is
+printed adds up as printed on every page, as in "Rounding": the value shown
+less the cost shown is the gain shown. A figure that cannot be worked out is
+left out and said to be, never shown as zero. The pages also show some figures
+the command does not, and they are these.
+
+### Today
+
+Beside the gain since you bought, the totals, each portfolio and each holding
+show **Today**: what the move of the share price since the previous close did
+to what you hold. For one holding it is the shares held, times the price now
+less the previous close, at the exchange rate now:
+
+| | |
+|---|---|
+| The euro share above | 20 × (€60.00 − €59.40) × 0.90 = £10.80 |
+| Its percentage | £10.80 of the £1,069.20 it was worth at the previous close: 1.01% |
+
+The previous close is the one the price's source gives with the price. Only the
+share price moves Today: the day's movement of the exchange rate is not in it.
+It carries no mark, since no rate of a trade's day is in it.
+
+Today is the Today of the holdings that are in the gain since you bought, and
+of no others. A holding whose price came with no previous close is left out of
+Today alone, and a line under it names that holding. A coin's previous close
+is the one its source gives; CoinGecko gives none, so a coin priced by
+CoinGecko is always left out of Today and named.
+
+On the day a split takes effect Today can be wrong: if the source's previous
+close is still on the old basis, of before the split, the fall of the price to
+a fraction of it shows as a loss. It is right again from the next day.
+
+### Worth something, with no gain
+
+A holding can have a price and an exchange rate for now but no rate for the
+day of one of its trades, so that its cost in the currency shown, and its
+gain, cannot be worked out. Its value can, from the price and today's rate
+alone, and the pages show its value alone, on its own row and its own page.
+It stays out of the totals, as it does in `stocker holdings`, so that the
+value printed less the cost printed is still the gain printed. The line under
+the totals that names it says what it is worth: "It is worth £1,080.00 at
+today's price, which is not in the total."
+
+### A cost per share
+
+A cost per share is cut for reading and held in full. On the page it is shown
+to the currency's decimals and two more, and never fewer than four, when it is
+1 or more, and to six significant digits when it is less: the 13.333… of
+"Splits" above shows as `US$13.3333`, and £20 as `£20.00`. Zeros at the end
+beyond the currency's decimals are dropped. The full figure, to 18 decimal
+places, is in the cell's tooltip, and it is the full figure, never the cut
+one, that every total is worked out from.
+
+### Weights and the allocation
+
+The weight of each holding, and the allocation by market or by currency, are
+each a share of the value of the holdings in the total. They
+are rounded together, to one decimal place, by largest remainder, so that they
+add up to 100% as printed: each share is rounded down to a tenth, and the
+tenths still missing go one at a time to the shares that lost most in the
+rounding. Three holdings worth £1,080.00, £1,300.00 and £900.00 are 32.926…%, 39.634…% and 27.439…%. Rounded down they come to
+99.9%, and the tenth goes to the third, which lost most: 32.9%, 39.6% and
+27.5%. A holding left out of the totals has no weight.
+
+### Shares quoted in pence
+
+Some markets quote a share in a smaller unit than its currency: London in
+pence, Johannesburg in cents. Every price per share of such a share is shown
+as its market quotes it, and every total stays in the currency itself. A share
+whose price is £0.742 is `74.2p`, with `£0.742` beside it; in another display
+currency the second figure is that currency's, after `≈`. Its day's change, its
+key figures, a trade's price, a cost per share, a dividend per share received
+in pounds and an alert's target and distance are in pence too. Its cost, its
+value, its gains, its dividends received and its market value are in pounds:
+2,500 of the shares above are worth `£1,855.00`, not 185,500p.
+
+The trade form takes the price in the currency itself, as every trade is
+stored: £0.742, not 74.2. A price that looks typed in pence (at least half of a
+hundred times the share's close on the trade's day, or its latest price when
+no close of that day is stored) is asked about before anything is stored:
+"Did you mean £0.742?", with a button for each answer. Only a share quoted in a
+smaller unit is asked about.
+
+### Key figures
+
+A stock's page shows its key figures beside its price. They are worked out
+from the stored daily prices, and from nothing a source has not given:
+
+- the open, the previous close and the day's range. While the market is open,
+  and after it closes until the day's whole prices are stored, the range is
+  widened by the price shown and the volume is left out. The range is called
+  today's only when it is of today at the exchange; otherwise it names its day;
+- the range of the last 365 days, today included;
+- the **trailing dividend yield**: every dividend with an ex-date in the last
+  365 days, today included, as one share held today received it, over the
+  price now. It is worked out from the stored dividends, not taken from a
+  source. Each dividend is first checked against its ex-date's close, as in
+  "Check this amount", and with any that does not pass there is no yield.
+  It leaves out a dividend not yet stored, a special dividend is counted like
+  any other, and a company that has changed how often it pays shows a year
+  that is not typical.
+
+The **market value and price to earnings** are the source's own figures, with
+the day they are from and the source's name under them, and are not worked out
+by stocker. They are asked for at most once a day for each stock, when its page
+is opened (`STOCKER_FUNDAMENTALS_REFRESH_HOURS`), and the page never waits for
+them. A pence share's market value is in pounds. A market value more than ten
+times away from the price times the number of shares in the same answer is
+left out.
+
+### The chart
+
+The chart is drawn as shares are counted today. Until the stored prices are
+fetched again after a split, the bars are divided by the split, so that the
+whole chart is on today's basis. The lines of your cost and your alerts are
+your own figures, as they apply today.
+
+### Dividends received
+
+"Counted in the gains above" is said under the dividends received only when
+every one of them is in a gain line that is shown. When some are not (those of
+a hidden "From shares you sold" line, or of a holding that is left out) the
+line says how much is: "£20.00 of it counted in the gains above".
+
+### The markets row
+
+The row of markets at the top of every page uses short city names for the
+exchanges ("New York", "Tokyo"), and says whether each is open. It is no money
+figure, and is here only so that the names it uses are not taken for a
+different exchange.
 
 ## What can go wrong
 

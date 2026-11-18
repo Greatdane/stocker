@@ -706,8 +706,11 @@
     color: var(--color-soft);
     font-size: var(--text-small);
   }
-  /* A table wider than a phone is moved sideways within its own place. */
+  /* A table wider than a phone is moved sideways within its own place. Positioned, so
+     that a heading read only aloud (.sr-only) stays in that place too, and does not
+     make the page wider than the phone. */
   .ledger .wide {
+    position: relative;
     overflow-x: auto;
   }
   .more {
