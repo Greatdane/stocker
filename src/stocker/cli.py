@@ -524,6 +524,15 @@ def _split_commands(
     for command in (ignore, restore):
         instrument(command)
         day(command)
+    for command in (correct, restore):
+        command.add_argument(
+            "--two-splits",
+            action="store_true",
+            help=_(
+                "Apply it although a split of the same ratio already applies within a "
+                "few days of it: they really are two splits, not one under two dates."
+            ),
+        )
     sync = actions.add_parser(
         "sync", help=_("Fetch the splits and dividends of a stored instrument now.")
     )

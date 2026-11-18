@@ -53,10 +53,12 @@ from stocker.services.splits import (
     MANUAL,
     SPLIT_GUARD_MOVE,
     SPLITTABLE,
+    NearbySplit,
     SplitError,
     SplitGuard,
     SplitsService,
     rescale_alerts,
+    stored_splits,
 )
 
 D = Decimal
@@ -841,7 +843,8 @@ async def test_a_second_split_on_one_date_is_refused(
     await splits.add_manual(ref.instrument_id, A_MANUAL_DAY, 1, 3)
     with pytest.raises(SplitError) as refused:
         await splits.add_manual(ref.instrument_id, A_MANUAL_DAY, 1, 2)
-    assert "split correct" in refused.value.message
+    assert "stocker" not in refused.value.message
+    assert refused.value.hint is not None and "split correct" in refused.value.hint
     # An ignored one is still one stored on that date.
     await splits.ignore(ref.instrument_id, A_MANUAL_DAY)
     with pytest.raises(SplitError):
@@ -889,8 +892,10 @@ async def test_a_provider_split_days_off_a_manual_one_is_stored_ignored(
     said = [record for record in caplog.records if "ignored" in record.getMessage()]
     assert len(said) == 1 and str(reported) in said[0].getMessage()
 
-    # It is the user's to restore, and a sync leaves it so.
-    await splits.restore(ref.instrument_id, reported)
+    # It is the user's to restore, once told they are two splits, and a sync leaves it so.
+    with pytest.raises(NearbySplit):
+        await splits.restore(ref.instrument_id, reported)
+    await splits.restore(ref.instrument_id, reported, two_splits=True)
     await splits.sync(ref)
     assert split_rows(session_factory, ref.instrument_id)[2] == (reported, 2, 6, MAIN, MANUAL)
 
@@ -932,8 +937,11 @@ async def test_a_manual_split_days_off_a_stored_one_is_refused(
         with pytest.raises(SplitError) as refused:
             # Six for two is three for one.
             await splits.add_manual(ref.instrument_id, A_MANUAL_DAY + timedelta(days=days), 2, 6)
-        assert "split correct" in refused.value.message
         assert "2 Mar 2026" in refused.value.message
+        assert "stocker" not in refused.value.message
+        assert refused.value.hint is not None and "split correct" in refused.value.hint
+        # Adding has no way to say they are two: it is not the refusal a page offers that for.
+        assert not isinstance(refused.value, NearbySplit)
     # Nothing was written, and nothing discarded.
     assert split_rows(session_factory, ref.instrument_id) == [(A_MANUAL_DAY, 1, 3, MAIN, "applied")]
     assert history_rows(session_factory) == (2, 1)
@@ -992,7 +1000,8 @@ async def test_a_split_that_is_not_stored_cannot_be_corrected_ignored_or_restore
 ) -> None:
     with pytest.raises(SplitError) as refused:
         await splits.correct(ref.instrument_id, A_MANUAL_DAY, 1, 3)
-    assert "split add" in refused.value.message
+    assert "stocker" not in refused.value.message
+    assert refused.value.hint is not None and "split add" in refused.value.hint
     with pytest.raises(SplitError):
         await splits.ignore(ref.instrument_id, A_MANUAL_DAY)
     with pytest.raises(SplitError):
@@ -1046,6 +1055,372 @@ async def test_holdings_follow_a_manual_split_and_an_ignored_one(
     assert await held() == 10
     await splits.restore(ref.instrument_id, A_MANUAL_DAY)
     assert await held() == 30
+
+
+# --- two splits of one ratio, close together ----------------------------------------------
+
+# The day after A_MANUAL_DAY: where a source puts the split the user typed a day early.
+REPORTED_DAY = A_MANUAL_DAY + timedelta(days=1)
+
+
+def shown(session_factory: sessionmaker[Session], instrument_id: int) -> list[str]:
+    with session_factory() as session:
+        return [split.shown for split in stored_splits(session, instrument_id)]
+
+
+def bought_ten(session_factory: sessionmaker[Session], ref: InstrumentRef) -> None:
+    with session_factory.begin() as session:
+        portfolio = money_data.portfolio(session)
+        share = session.get_one(Instrument, ref.instrument_id)
+        money_data.trade(session, portfolio, share, "buy", date(2026, 2, 2), 10, 50)
+
+
+async def held(holdings: HoldingsService) -> Decimal:
+    (holding,) = (await holdings.summary("EUR")).holdings
+    return holding.quantity
+
+
+async def typed_then_reported(splits: SplitsService, fake: Breakable, ref: InstrumentRef) -> None:
+    """A 2-for-1 typed on A_MANUAL_DAY, then reported for the day after: stored ignored."""
+    await splits.add_manual(ref.instrument_id, A_MANUAL_DAY, 1, 2)
+    fake.set_splits(SYMBOL, [Split(ex_date=REPORTED_DAY, ratio_from=1, ratio_to=2, source=MAIN)])
+    await splits.sync(ref)
+
+
+def store_ignored(
+    session_factory: sessionmaker[Session], instrument_id: int, ex_date: date, ratio_to: int
+) -> None:
+    """A source's split of ``ratio_to`` for one that the user ignored."""
+    with session_factory.begin() as session:
+        session.add(
+            CorporateAction(
+                instrument_id=instrument_id,
+                type="split",
+                ex_date=ex_date,
+                ratio_from=1,
+                ratio_to=ratio_to,
+                source=MAIN,
+                status="ignored",
+                detected_at=NOON,
+            )
+        )
+
+
+async def test_restoring_an_ignored_source_split_beside_a_manual_one_is_refused(
+    splits: SplitsService,
+    holdings: HoldingsService,
+    fake: Breakable,
+    session_factory: sessionmaker[Session],
+    ref: InstrumentRef,
+) -> None:
+    bought_ten(session_factory, ref)
+    await typed_then_reported(splits, fake, ref)
+    before = split_rows(session_factory, ref.instrument_id)
+
+    with pytest.raises(NearbySplit) as caught:
+        await splits.restore(ref.instrument_id, REPORTED_DAY)
+
+    near = caught.value.near
+    assert (near.ex_date, near.ratio_from, near.ratio_to) == (A_MANUAL_DAY, 1, 2)
+    assert (near.source, near.shown, near.applies) == (MANUAL, "entered", True)
+    assert caught.value.message == (
+        f"A 2-for-1 split of {SYMBOL} already applies on 2 Mar 2026, within 7 "
+        "days of this one. Two splits of one ratio that close together are usually one "
+        "split under two dates, and it would be applied twice. If they really are two "
+        "splits, say so and it will apply as well."
+    )
+    # What the command line adds, and a page leaves out.
+    assert caught.value.hint is not None and "`--two-splits`" in caught.value.hint
+    # Newest first; nothing changed.
+    assert shown(session_factory, ref.instrument_id) == ["ignored", "entered"]
+    assert split_rows(session_factory, ref.instrument_id) == before
+    # 10 bought, doubled once.
+    assert await held(holdings) == D("20")
+
+
+async def test_ignore_manual_then_the_source_arrives_then_restore_manual_is_refused(
+    splits: SplitsService,
+    holdings: HoldingsService,
+    fake: Breakable,
+    session_factory: sessionmaker[Session],
+    ref: InstrumentRef,
+) -> None:
+    bought_ten(session_factory, ref)
+    await splits.add_manual(ref.instrument_id, A_MANUAL_DAY, 1, 2)
+    await splits.ignore(ref.instrument_id, A_MANUAL_DAY)
+    # The typed one counts for nothing now, so the source's applies.
+    fake.set_splits(SYMBOL, [Split(ex_date=REPORTED_DAY, ratio_from=1, ratio_to=2, source=MAIN)])
+    await splits.sync(ref)
+    assert shown(session_factory, ref.instrument_id) == ["applied", "ignored"]
+
+    with pytest.raises(NearbySplit) as caught:
+        await splits.restore(ref.instrument_id, A_MANUAL_DAY)
+
+    assert caught.value.near.ex_date == REPORTED_DAY
+    assert caught.value.near.shown == "applied"
+    assert shown(session_factory, ref.instrument_id) == ["applied", "ignored"]
+    assert await held(holdings) == D("20")
+
+
+async def test_correcting_a_split_to_the_ratio_of_one_nearby_is_refused(
+    splits: SplitsService,
+    holdings: HoldingsService,
+    session_factory: sessionmaker[Session],
+    ref: InstrumentRef,
+) -> None:
+    bought_ten(session_factory, ref)
+    first, second = A_MANUAL_DAY, A_MANUAL_DAY + timedelta(days=3)
+    store_split(
+        session_factory,
+        ref.instrument_id,
+        Split(ex_date=first, ratio_from=1, ratio_to=3, source=MAIN),
+    )
+    store_split(
+        session_factory,
+        ref.instrument_id,
+        Split(ex_date=second, ratio_from=1, ratio_to=2, source=MAIN),
+    )
+    before = split_rows(session_factory, ref.instrument_id)
+
+    with pytest.raises(NearbySplit) as caught:
+        # Six for two is three for one.
+        await splits.correct(ref.instrument_id, second, 2, 6)
+
+    assert caught.value.near.ex_date == first
+    assert "3-for-1 split" in caught.value.message and "2 Mar 2026" in caught.value.message
+    assert split_rows(session_factory, ref.instrument_id) == before
+    assert await held(holdings) == D("60")
+
+    # Another ratio is another split, and the row itself is never its own twin.
+    await splits.correct(ref.instrument_id, second, 1, 4)
+    await splits.correct(ref.instrument_id, first, 1, 3)
+    await splits.correct(ref.instrument_id, first, 2, 6)
+    assert await held(holdings) == D("120")
+
+    # Said to be two, both apply. Then it has that ratio already, and is not asked again.
+    await splits.correct(ref.instrument_id, second, 1, 3, two_splits=True)
+    assert await held(holdings) == D("90")
+    await splits.correct(ref.instrument_id, second, 1, 3)
+    await splits.correct(ref.instrument_id, second, 2, 6)
+    assert await held(holdings) == D("90")
+
+
+async def test_correcting_an_ignored_split_makes_it_apply_so_it_is_checked_too(
+    splits: SplitsService, session_factory: sessionmaker[Session], ref: InstrumentRef
+) -> None:
+    twin = A_MANUAL_DAY + timedelta(days=3)
+    store_split(
+        session_factory,
+        ref.instrument_id,
+        Split(ex_date=A_MANUAL_DAY, ratio_from=1, ratio_to=3, source=MAIN),
+    )
+    store_ignored(session_factory, ref.instrument_id, twin, 3)
+
+    # The ratio it already has, but it does not apply yet: correcting it makes it apply.
+    with pytest.raises(NearbySplit):
+        await splits.correct(ref.instrument_id, twin, 1, 3)
+    assert shown(session_factory, ref.instrument_id) == ["ignored", "applied"]
+
+    await splits.correct(ref.instrument_id, twin, 1, 3, two_splits=True)
+    assert shown(session_factory, ref.instrument_id) == ["changed", "applied"]
+
+
+async def test_saying_they_are_two_splits_applies_both(
+    splits: SplitsService,
+    holdings: HoldingsService,
+    fake: Breakable,
+    session_factory: sessionmaker[Session],
+    ref: InstrumentRef,
+) -> None:
+    bought_ten(session_factory, ref)
+    # Typed before both.
+    alert_id = stored_alert(session_factory, ref.instrument_id, "100", NOON - timedelta(days=30))
+    await typed_then_reported(splits, fake, ref)
+    assert target(session_factory, alert_id)[0] == D("50")
+
+    assert await splits.restore(ref.instrument_id, REPORTED_DAY, two_splits=True) == 1
+
+    assert await held(holdings) == D("40")
+    assert target(session_factory, alert_id) == (D("25"), D("100"), REPORTED_DAY)
+    assert shown(session_factory, ref.instrument_id) == ["changed", "entered"]
+    # It is the user's, and a sync leaves both applying.
+    await splits.sync(ref)
+    assert await held(holdings) == D("40")
+
+
+async def test_a_refused_restore_discards_no_history(
+    splits: SplitsService,
+    fake: Breakable,
+    history: HistoryService,
+    session_factory: sessionmaker[Session],
+    ref: InstrumentRef,
+) -> None:
+    await typed_then_reported(splits, fake, ref)
+    store_split(
+        session_factory,
+        ref.instrument_id,
+        Split(ex_date=A_MANUAL_DAY - timedelta(days=3), ratio_from=1, ratio_to=3, source=MAIN),
+    )
+    await store_history(history, fake, ref)
+    assert history_rows(session_factory) == (2, 1)
+
+    with pytest.raises(NearbySplit):
+        await splits.restore(ref.instrument_id, REPORTED_DAY)
+    with pytest.raises(NearbySplit):
+        await splits.correct(ref.instrument_id, A_MANUAL_DAY - timedelta(days=3), 1, 2)
+
+    assert history_rows(session_factory) == (2, 1)
+    # Said to be two, it is a change like any other: the bars are on the old basis.
+    await splits.restore(ref.instrument_id, REPORTED_DAY, two_splits=True)
+    assert history_rows(session_factory) == (0, 0)
+
+
+async def test_restoring_beside_a_split_of_another_ratio_or_eight_days_off_goes_through(
+    splits: SplitsService, session_factory: sessionmaker[Session], ref: InstrumentRef
+) -> None:
+    store_split(
+        session_factory,
+        ref.instrument_id,
+        Split(ex_date=A_MANUAL_DAY, ratio_from=1, ratio_to=3, source=MAIN),
+    )
+    another_ratio = A_MANUAL_DAY + timedelta(days=1)
+    eight_days_off = A_MANUAL_DAY - timedelta(days=8)
+    seven_days_off = A_MANUAL_DAY + timedelta(days=7)
+    store_ignored(session_factory, ref.instrument_id, another_ratio, 2)
+    store_ignored(session_factory, ref.instrument_id, eight_days_off, 3)
+    store_ignored(session_factory, ref.instrument_id, seven_days_off, 3)
+
+    await splits.restore(ref.instrument_id, another_ratio)
+    await splits.restore(ref.instrument_id, eight_days_off)
+    # Seven days is still close.
+    with pytest.raises(NearbySplit) as caught:
+        await splits.restore(ref.instrument_id, seven_days_off)
+
+    assert caught.value.near.ex_date == A_MANUAL_DAY
+    assert shown(session_factory, ref.instrument_id) == [
+        "ignored",
+        "changed",
+        "applied",
+        "changed",
+    ]
+
+
+async def test_restoring_beside_an_ignored_twin_goes_through(
+    splits: SplitsService, session_factory: sessionmaker[Session], ref: InstrumentRef
+) -> None:
+    store_ignored(session_factory, ref.instrument_id, A_MANUAL_DAY, 3)
+    store_ignored(session_factory, ref.instrument_id, REPORTED_DAY, 3)
+
+    # One the user ignored counts for nothing.
+    await splits.restore(ref.instrument_id, REPORTED_DAY)
+    assert shown(session_factory, ref.instrument_id) == ["changed", "ignored"]
+    # The other would now be the second of two.
+    with pytest.raises(NearbySplit) as caught:
+        await splits.restore(ref.instrument_id, A_MANUAL_DAY)
+    assert caught.value.near.ex_date == REPORTED_DAY
+
+
+async def test_ignoring_one_of_two_close_splits_is_never_refused(
+    splits: SplitsService, session_factory: sessionmaker[Session], ref: InstrumentRef
+) -> None:
+    for ex_date in (A_MANUAL_DAY, REPORTED_DAY):
+        store_split(
+            session_factory,
+            ref.instrument_id,
+            Split(ex_date=ex_date, ratio_from=1, ratio_to=3, source=MAIN),
+        )
+    await splits.ignore(ref.instrument_id, REPORTED_DAY)
+    assert shown(session_factory, ref.instrument_id) == ["ignored", "applied"]
+
+
+def test_stored_splits_lists_every_status_newest_first(
+    session: Session, instrument: Instrument
+) -> None:
+    def store(ex_date: date, ratio_to: int, source: str, status: str) -> None:
+        session.add(
+            CorporateAction(
+                instrument_id=instrument.id,
+                type="split",
+                ex_date=ex_date,
+                ratio_from=1,
+                ratio_to=ratio_to,
+                source=source,
+                status=status,
+                detected_at=NOON,
+            )
+        )
+
+    store(date(2024, 1, 15), 2, MANUAL, MANUAL)
+    store(date(2026, 3, 5), 3, MAIN, "ignored")
+    store(date(2025, 6, 2), 4, MAIN, "applied")
+    store(date(2026, 3, 2), 5, MAIN, MANUAL)
+    # A dividend is no split, and another instrument's split is not this one's.
+    session.add(
+        CorporateAction(
+            instrument_id=instrument.id,
+            type="dividend",
+            ex_date=date(2025, 9, 1),
+            amount=D("0.5"),
+            currency="USD",
+            source=MAIN,
+            status="applied",
+            detected_at=NOON,
+        )
+    )
+    other = money_data.instrument(session, ticker="ZZZO")
+    session.add(
+        CorporateAction(
+            instrument_id=other.id,
+            type="split",
+            ex_date=date(2025, 1, 6),
+            ratio_from=1,
+            ratio_to=2,
+            source=MAIN,
+            status="applied",
+            detected_at=NOON,
+        )
+    )
+    session.flush()
+
+    listed = stored_splits(session, instrument.id)
+
+    assert [(s.ex_date.isoformat(), s.shown, s.applies) for s in listed] == [
+        ("2026-03-05", "ignored", False),
+        ("2026-03-02", "changed", True),
+        ("2025-06-02", "applied", True),
+        ("2024-01-15", "entered", True),
+    ]
+    assert [(s.ratio_from, s.ratio_to, s.source) for s in listed] == [
+        (1, 3, MAIN),
+        (1, 5, MAIN),
+        (1, 4, MAIN),
+        (1, 2, MANUAL),
+    ]
+
+
+def test_a_split_the_user_typed_and_then_ignored_is_shown_as_ignored(
+    session: Session, instrument: Instrument
+) -> None:
+    session.add(
+        CorporateAction(
+            instrument_id=instrument.id,
+            type="split",
+            ex_date=A_MANUAL_DAY,
+            ratio_from=1,
+            ratio_to=2,
+            source=MANUAL,
+            status="ignored",
+            detected_at=NOON,
+        )
+    )
+    session.flush()
+    (only,) = stored_splits(session, instrument.id)
+    assert (only.shown, only.applies, only.source) == ("ignored", False, MANUAL)
+
+
+def test_a_refusal_keeps_its_command_line_apart_from_its_sentence() -> None:
+    assert SplitError("A sentence.").hint is None
+    assert SplitError("A sentence.", "A `command`.").hint == "A `command`."
 
 
 # --- the guard before an alert fires ------------------------------------------------------

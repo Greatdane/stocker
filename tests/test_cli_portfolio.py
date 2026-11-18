@@ -962,17 +962,92 @@ def test_a_split_that_cannot_be_is_refused_in_a_sentence(broker: CliRunner, tmp_
     broker(BUY)
     assert broker(["split", "add", "FAKE:DEMO.A", SPLIT_DAY, "3-for-1"])[0] == 0
     for command, words in (
-        (["split", "add", "FAKE:DEMO.A", SPLIT_DAY, "2-for-1"], "split correct"),
+        (
+            ["split", "add", "FAKE:DEMO.A", SPLIT_DAY, "2-for-1"],
+            "A split of FAKE:DEMO.A is already stored on 4 Aug 2025. Change its ratio "
+            "with `stocker split correct`.",
+        ),
+        (
+            ["split", "add", "FAKE:DEMO.A", "2025-08-06", "6-for-2"],
+            "A 3-for-1 split of FAKE:DEMO.A is already stored on 4 Aug 2025, within 7 "
+            "days of this one, and a split counted twice is applied twice. If the stored "
+            "one is wrong, change its ratio with `stocker split correct` or leave it out "
+            "with `stocker split ignore`.",
+        ),
         (["split", "add", "FAKE:DEMO.A", "2025-08-05", "1-for-1"], "have to differ"),
         (["split", "add", "FAKE:DEMO.A", "2025-08-05", "10001-for-1"], "from 1 to 10,000"),
         (["split", "add", "FAKE:DEMO.A", recent(-3), "2-for-1"], "future"),
-        (["split", "ignore", "FAKE:DEMO.A", "2025-08-05"], "No split of FAKE:DEMO.A"),
+        (
+            ["split", "ignore", "FAKE:DEMO.A", "2025-08-05"],
+            "No split of FAKE:DEMO.A is stored on 5 Aug 2025. `stocker split add` adds one.",
+        ),
         (["split", "restore", "FAKE:DEMO.A", SPLIT_DAY], "not ignored"),
     ):
         code, out, err = broker(command)
         assert code == 1 and out == "" and words in err, command
         assert len(err.splitlines()) == 1
     assert len(split_rows(tmp_path)) == 2
+
+
+# What `split restore` and `split correct` say of a twin, and how to say they are two.
+TWIN = (
+    "A 3-for-1 split of FAKE:DEMO.A already applies on 5 Aug 2025, within 7 days of this "
+    "one. Two splits of one ratio that close together are usually one split under two "
+    "dates, and it would be applied twice. If they really are two splits, say so and it "
+    "will apply as well. Add `--two-splits` to the command to say so."
+)
+
+
+def an_ignored_twin(broker: CliRunner) -> None:
+    """A 3-for-1 on SPLIT_DAY that is ignored, and one the day after that applies."""
+    broker(BUY)
+    assert broker(["split", "add", "FAKE:DEMO.A", SPLIT_DAY, "3-for-1"])[0] == 0
+    assert broker(["split", "ignore", "FAKE:DEMO.A", SPLIT_DAY])[0] == 0
+    assert broker(["split", "add", "FAKE:DEMO.A", "2025-08-05", "3-for-1"])[0] == 0
+    assert "30" in held(broker)
+
+
+def test_split_restore_beside_a_twin_is_refused_and_names_the_flag(
+    broker: CliRunner, tmp_path: Path
+) -> None:
+    an_ignored_twin(broker)
+    before = split_rows(tmp_path)
+
+    code, out, err = broker(["split", "restore", "FAKE:DEMO.A", SPLIT_DAY])
+
+    assert code == 1 and out == ""
+    assert err.splitlines() == [TWIN]
+    assert split_rows(tmp_path) == before and "30" in held(broker)
+
+
+def test_split_restore_with_two_splits_goes_through(broker: CliRunner, tmp_path: Path) -> None:
+    an_ignored_twin(broker)
+
+    code, out, err = broker(["split", "restore", "FAKE:DEMO.A", SPLIT_DAY, "--two-splits"])
+
+    assert code == 0 and err == "" and "applies again" in out
+    assert [row[4] for row in split_rows(tmp_path)[-2:]] == ["manual", "manual"]
+    assert "90" in held(broker)
+
+
+def test_split_correct_beside_a_twin_is_refused_until_told_they_are_two(
+    broker: CliRunner, tmp_path: Path
+) -> None:
+    broker(BUY)
+    broker(["split", "add", "FAKE:DEMO.A", SPLIT_DAY, "2-for-1"])
+    broker(["split", "add", "FAKE:DEMO.A", "2025-08-05", "3-for-1"])
+    assert "60" in held(broker)
+
+    code, out, err = broker(["split", "correct", "FAKE:DEMO.A", SPLIT_DAY, "3-for-1"])
+    assert code == 1 and out == ""
+    assert err.splitlines() == [TWIN]
+    assert "60" in held(broker)
+
+    code, out, err = broker(
+        ["split", "correct", "FAKE:DEMO.A", SPLIT_DAY, "3-for-1", "--two-splits"]
+    )
+    assert code == 0 and err == "" and "3 for 1" in out
+    assert "90" in held(broker)
 
 
 @pytest.mark.parametrize("written", ["3:1", "3", "3-for-", "three-for-one", "3 for 1", "3-FOR-1x"])

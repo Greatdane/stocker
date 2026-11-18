@@ -1225,7 +1225,9 @@ async def run_split(data: DataLayer, args: argparse.Namespace, out: TextIO) -> i
                     _scaled_line(data, scaled),
                 ]
             else:
-                scaled = await data.splits.correct(instrument_id, args.date, ratio_from, ratio_to)
+                scaled = await data.splits.correct(
+                    instrument_id, args.date, ratio_from, ratio_to, two_splits=args.two_splits
+                )
                 lines = [
                     _("The split of {id} on {date} is now {new} for {old}.").format(
                         **where, **ratio
@@ -1242,13 +1244,14 @@ async def run_split(data: DataLayer, args: argparse.Namespace, out: TextIO) -> i
                 _scaled_line(data, scaled),
             ]
         else:
-            scaled = await data.splits.restore(instrument_id, args.date)
+            scaled = await data.splits.restore(instrument_id, args.date, two_splits=args.two_splits)
             lines = [
                 _("The split of {id} on {date} applies again.").format(**where),
                 _scaled_line(data, scaled),
             ]
     except SplitError as error:
-        fail(error.message)
+        # The sentence a page shows too, then the command to use, which only this names.
+        fail(error.message if error.hint is None else f"{error.message} {error.hint}")
         return FAILED
     # The shares held on every later ex-date have changed with the split.
     lines += await _dividends_follow(data, None, instrument_id)

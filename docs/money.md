@@ -216,8 +216,19 @@ add` refuses a split within 7 days of one of the same ratio that already
 applies, and names it. And when a source reports a split within 7 days of one
 of the same ratio that you typed or corrected, the source's is stored as
 ignored, so that yours goes on applying and nothing is scaled twice.
-`stocker split restore` makes the source's apply as well, if they really are
-two splits.
+
+`stocker split restore` and `stocker split correct` keep to the same rule. Each
+refuses to make a split apply within 7 days of another of the same ratio that
+already applies, and names that one. If they really are two splits, say so, and
+both apply:
+
+```bash
+stocker split restore XETR:ZZZE 2026-03-03 --two-splits
+stocker split correct XETR:ZZZE 2026-03-05 3-for-1 --two-splits
+```
+
+Ignoring a split is never refused, and neither is correcting a split that
+applies to the ratio it already has.
 
 ### Alerts and splits
 
@@ -404,9 +415,7 @@ These are known, and stated so that you can allow for them.
   you typed and the same split from a source, more than 7 days apart, both
   apply: the holding is multiplied twice and alert targets divided twice.
   `stocker trade list` shows what each trade is now, after splits: if that is
-  too many shares, ignore one of the two with `stocker split ignore`. And two
-  real splits of one ratio within 7 days, which is very rare, are taken for
-  one: restore the one that was stored as ignored.
+  too many shares, ignore one of the two with `stocker split ignore`.
 - **A dividend 100 times too small is usually not caught.** A typical payment
   is a per cent or two of the share price. Stated 100 times too large it is
   over the 50% limit and is marked. Stated 100 times too small it reads about

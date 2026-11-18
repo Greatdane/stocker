@@ -68,14 +68,83 @@ SPLIT_GUARD_MOVE = Decimal("0.40")
 # are up to date. ``try_later``: they could not be fetched this time. ``cannot_know``: no
 # provider in use has them, now or later.
 SplitCheck = Literal["checked", "try_later", "cannot_know"]
+# What a stored split is shown as. ``applied``: a source's, as reported. ``entered``: typed
+# by the user. ``changed``: a source's that the user corrected or restored, which the table
+# does not tell apart. ``ignored``: left out by the user, whoever it came from.
+SplitShown = Literal["applied", "entered", "changed", "ignored"]
+
+
+@dataclass(frozen=True)
+class StoredSplit:
+    """A stored split of an instrument, whatever its status."""
+
+    ex_date: date
+    ratio_from: int
+    ratio_to: int
+    # A provider id, or "manual".
+    source: str
+    shown: SplitShown
+    # False only for one that is ignored.
+    applies: bool
 
 
 class SplitError(ValueError):
-    """A split that cannot be added or changed as asked. ``message`` is a sentence for the user."""
+    """A split that cannot be added or changed as asked.
 
-    def __init__(self, message: str) -> None:
+    ``message`` is a sentence for the user, and names no command: a page shows it as it
+    is. ``hint`` is what the command line says after it, when there is a command to name.
+    """
+
+    def __init__(self, message: str, hint: str | None = None) -> None:
         super().__init__(message)
         self.message = message
+        self.hint = hint
+
+
+class NearbySplit(SplitError):
+    """Refused because it would leave two applying splits of one ratio close together.
+
+    ``near`` is the split that applies already. The same request made with
+    ``two_splits=True`` goes through.
+    """
+
+    def __init__(self, message: str, hint: str | None, near: StoredSplit) -> None:
+        super().__init__(message, hint)
+        self.near = near
+
+
+def stored_splits(session: Session, instrument_id: int) -> list[StoredSplit]:
+    """Every stored split of the instrument, whatever its status, newest first.
+
+    Reads the database on the calling thread.
+    """
+    rows = session.scalars(
+        select(CorporateAction)
+        .where(CorporateAction.instrument_id == instrument_id, CorporateAction.type == "split")
+        .order_by(CorporateAction.ex_date.desc())
+    )
+    return [_as_stored(row) for row in rows]
+
+
+def _as_stored(row: CorporateAction) -> StoredSplit:
+    shown: SplitShown
+    if row.status == "ignored":
+        shown = "ignored"
+    elif row.source == MANUAL:
+        shown = "entered"
+    elif row.status == "applied":
+        shown = "applied"
+    else:
+        shown = "changed"
+    return StoredSplit(
+        ex_date=row.ex_date,
+        # The table's CHECK keeps both present on a split.
+        ratio_from=row.ratio_from or 0,
+        ratio_to=row.ratio_to or 0,
+        source=row.source,
+        shown=shown,
+        applies=shown != "ignored",
+    )
 
 
 def rescale_alerts(
@@ -251,13 +320,27 @@ class SplitsService:
         return await self._change(instrument_id, self._add, ex_date, ratio_from, ratio_to)
 
     async def correct(
-        self, instrument_id: int, ex_date: date, ratio_from: int, ratio_to: int
+        self,
+        instrument_id: int,
+        ex_date: date,
+        ratio_from: int,
+        ratio_to: int,
+        *,
+        two_splits: bool = False,
     ) -> int:
         """Change the ratio of the stored split on ``ex_date``. It is the user's from then on.
 
+        A corrected split applies, also one that was ignored. Raises ``NearbySplit``
+        when another split that applies has the new ratio and lies within
+        ``SAME_SPLIT_DAYS`` days: the two would be one split, applied twice. With
+        ``two_splits`` they are taken for two, and it goes through. A split that
+        applies and is given the ratio it already has is not asked about.
+
         Returns how many alert targets changed: each is worked out with the new ratio.
         """
-        return await self._change(instrument_id, self._correct, ex_date, ratio_from, ratio_to)
+        return await self._change(
+            instrument_id, self._correct, ex_date, ratio_from, ratio_to, two_splits
+        )
 
     async def ignore(self, instrument_id: int, ex_date: date) -> int:
         """Stop the stored split on ``ex_date`` from applying to anything.
@@ -266,9 +349,14 @@ class SplitsService:
         """
         return await self._change(instrument_id, self._set_status, ex_date, "ignored")
 
-    async def restore(self, instrument_id: int, ex_date: date) -> int:
-        """Make an ignored split apply again. Returns how many alert targets changed."""
-        return await self._change(instrument_id, self._set_status, ex_date, MANUAL)
+    async def restore(self, instrument_id: int, ex_date: date, *, two_splits: bool = False) -> int:
+        """Make an ignored split apply again. Returns how many alert targets changed.
+
+        Raises ``NearbySplit`` when another split of its ratio applies within
+        ``SAME_SPLIT_DAYS`` days of it: the two would be one split, applied twice. With
+        ``two_splits`` they are taken for two, and it goes through.
+        """
+        return await self._change(instrument_id, self._set_status, ex_date, MANUAL, two_splits)
 
     async def _change[**P](
         self,
@@ -369,11 +457,47 @@ class SplitsService:
         row = _stored_split(session, instrument.id, ex_date)
         if row is None:
             raise SplitError(
-                _("No split of {id} is stored on {date}. `stocker split add` adds one.").format(
+                _("No split of {id} is stored on {date}.").format(
                     id=_written(instrument), date=self._date(ex_date)
-                )
+                ),
+                _("`stocker split add` adds one."),
             )
         return row
+
+    def _not_a_twin(
+        self,
+        session: Session,
+        instrument: Instrument,
+        row: CorporateAction,
+        ratio_from: int,
+        ratio_to: int,
+    ) -> None:
+        """Refuse to make ``row`` apply with that ratio beside another that is its twin.
+
+        The check is the one ``_add`` makes, with ``row`` itself left out of the search.
+        """
+        near = _same_split_nearby(
+            session, instrument.id, row.ex_date, ratio_from, ratio_to, exclude_id=row.id
+        )
+        if near is None:
+            return
+        locale = self._settings.locale
+        raise NearbySplit(
+            _(
+                "A {new}-for-{old} split of {id} already applies on {date}, within "
+                "{days} days of this one. Two splits of one ratio that close together "
+                "are usually one split under two dates, and it would be applied twice. "
+                "If they really are two splits, say so and it will apply as well."
+            ).format(
+                new=format_number(Decimal(near.ratio_to or 0), locale, 0),
+                old=format_number(Decimal(near.ratio_from or 0), locale, 0),
+                id=_written(instrument),
+                date=self._date(near.ex_date),
+                days=format_number(Decimal(SAME_SPLIT_DAYS), locale, 0),
+            ),
+            _("Add `--two-splits` to the command to say so."),
+            _as_stored(near),
+        )
 
     def _date(self, day: date) -> str:
         return format_date(day, self._settings.locale)
@@ -390,10 +514,10 @@ class SplitsService:
                 )
             if _stored_split(session, instrument_id, ex_date) is not None:
                 raise SplitError(
-                    _(
-                        "A split of {id} is already stored on {date}. Change its ratio "
-                        "with `stocker split correct`."
-                    ).format(id=_written(instrument), date=self._date(ex_date))
+                    _("A split of {id} is already stored on {date}.").format(
+                        id=_written(instrument), date=self._date(ex_date)
+                    ),
+                    _("Change its ratio with `stocker split correct`."),
                 )
             near = _same_split_nearby(session, instrument_id, ex_date, ratio_from, ratio_to)
             if near is not None:
@@ -402,15 +526,18 @@ class SplitsService:
                     _(
                         "A {new}-for-{old} split of {id} is already stored on {date}, "
                         "within {days} days of this one, and a split counted twice is "
-                        "applied twice. If the stored one is wrong, change its ratio with "
-                        "`stocker split correct` or leave it out with `stocker split ignore`."
+                        "applied twice."
                     ).format(
                         new=format_number(Decimal(near.ratio_to or 0), locale, 0),
                         old=format_number(Decimal(near.ratio_from or 0), locale, 0),
                         id=_written(instrument),
                         date=self._date(near.ex_date),
                         days=format_number(Decimal(SAME_SPLIT_DAYS), locale, 0),
-                    )
+                    ),
+                    _(
+                        "If the stored one is wrong, change its ratio with "
+                        "`stocker split correct` or leave it out with `stocker split ignore`."
+                    ),
                 )
             session.add(
                 CorporateAction(
@@ -426,11 +553,22 @@ class SplitsService:
             )
 
     def _correct(
-        self, instrument_id: int, write: bool, ex_date: date, ratio_from: int, ratio_to: int
+        self,
+        instrument_id: int,
+        write: bool,
+        ex_date: date,
+        ratio_from: int,
+        ratio_to: int,
+        two_splits: bool,
     ) -> None:
         self._checked_ratio(ratio_from, ratio_to)
         with _writing(self._session_factory, write=write) as session:
-            row = self._split(session, self._instrument(session, instrument_id), ex_date)
+            instrument = self._instrument(session, instrument_id)
+            row = self._split(session, instrument, ex_date)
+            # One that applies with this ratio already brings nothing new beside a twin.
+            as_before = row.status != "ignored" and same_split(row, ex_date, ratio_from, ratio_to)
+            if not (two_splits or as_before):
+                self._not_a_twin(session, instrument, row, ratio_from, ratio_to)
             row.ratio_from = ratio_from
             row.ratio_to = ratio_to
             row.status = MANUAL
@@ -441,6 +579,7 @@ class SplitsService:
         write: bool,
         ex_date: date,
         status: Literal["ignored", "manual"],
+        two_splits: bool = False,
     ) -> None:
         with _writing(self._session_factory, write=write) as session:
             instrument = self._instrument(session, instrument_id)
@@ -459,6 +598,11 @@ class SplitsService:
                             "The split of {id} on {date} is not ignored, so there is "
                             "nothing to restore."
                         ).format(**where)
+                    )
+                if not two_splits:
+                    # The table's CHECK keeps both present on a split.
+                    self._not_a_twin(
+                        session, instrument, row, row.ratio_from or 0, row.ratio_to or 0
                     )
                 row.status = MANUAL
 
@@ -567,10 +711,16 @@ def _stored_split(session: Session, instrument_id: int, ex_date: date) -> Corpor
 
 
 def _same_split_nearby(
-    session: Session, instrument_id: int, ex_date: date, ratio_from: int, ratio_to: int
+    session: Session,
+    instrument_id: int,
+    ex_date: date,
+    ratio_from: int,
+    ratio_to: int,
+    exclude_id: int | None = None,
 ) -> CorporateAction | None:
     """The nearest stored split that applies and is, as likely as not, the one given
-    (see ``same_split``). One the user ignored counts for nothing, so it is not looked at."""
+    (see ``same_split``). One the user ignored counts for nothing, so it is not looked at.
+    Nor is the row ``exclude_id``: the one being changed is not its own twin."""
     rows = session.scalars(
         select(CorporateAction).where(
             CorporateAction.instrument_id == instrument_id,
@@ -578,5 +728,9 @@ def _same_split_nearby(
             CorporateAction.status.in_(("applied", MANUAL)),
         )
     )
-    near = [row for row in rows if same_split(row, ex_date, ratio_from, ratio_to)]
+    near = [
+        row
+        for row in rows
+        if row.id != exclude_id and same_split(row, ex_date, ratio_from, ratio_to)
+    ]
     return min(near, key=lambda row: abs((row.ex_date - ex_date).days), default=None)

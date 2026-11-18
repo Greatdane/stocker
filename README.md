@@ -218,9 +218,9 @@ exactly as one provider writes it goes under that provider's name in capitals:
 | `stocker settings display-currency CCY` | Choose the currency holdings and gains are shown in (US dollars until told) | `stocker settings display-currency GBP` |
 | `stocker settings count-dividends on\|off` | Count the dividends received in the gains shown, or not | `stocker settings count-dividends on` |
 | `stocker split add CANONICAL YYYY-MM-DD RATIO` | Add a split no provider reported, new shares for old | `stocker split add XNAS:TSLA 2022-08-25 3-for-1` |
-| `stocker split correct CANONICAL YYYY-MM-DD RATIO` | Change the ratio of a stored split | `stocker split correct XLON:VOD 2026-03-02 1-for-10` |
+| `stocker split correct CANONICAL YYYY-MM-DD RATIO [--two-splits]` | Change the ratio of a stored split. `--two-splits` when one of the same ratio already applies within 7 days and they really are two | `stocker split correct XLON:VOD 2026-03-02 1-for-10` |
 | `stocker split ignore CANONICAL YYYY-MM-DD` | Stop a stored split from applying, without deleting it | `stocker split ignore XNAS:TSLA 2022-08-25` |
-| `stocker split restore CANONICAL YYYY-MM-DD` | Make an ignored split apply again | `stocker split restore XNAS:TSLA 2022-08-25` |
+| `stocker split restore CANONICAL YYYY-MM-DD [--two-splits]` | Make an ignored split apply again. `--two-splits` as for `correct` | `stocker split restore XNAS:TSLA 2022-08-25` |
 | `stocker split sync CANONICAL` | Fetch and store the splits and dividends of a stored instrument now | `stocker split sync XNAS:TSLA` |
 | `stocker sync` | Do now, however lately it was last done, what stocker does by itself once a day: fetch the splits and dividends of everything you hold, watch or have an alert on, then bring its stored daily prices up to date | `stocker sync` |
 | `stocker dividend [list] [PORTFOLIO]` | Every dividend entry: what it was worked out from, what was received, and whether it is an estimate | `stocker dividend list "Broker A"` |
