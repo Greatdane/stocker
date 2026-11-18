@@ -1,0 +1,24 @@
+<div id="results">
+  {% if results.message %}<p class="empty">{{ results.message }}</p>{% endif %}
+  {% if results.stored or results.hits %}
+  <ul class="list results">
+    {% for match in results.stored %}
+    <li><a class="act" href="{{ match.url }}">{{ match.name }}</a><span class="tick">{{ match.ticker }}</span></li>
+    {% endfor %}
+    {# Not stored yet: opening it stores it. #}
+    {% for hit in results.hits %}
+    <li>
+      <form method="post" action="/stocks/open">
+        <input type="hidden" name="provider" value="{{ hit.provider }}">
+        <input type="hidden" name="symbol" value="{{ hit.symbol }}">
+        {% if results.then %}<input type="hidden" name="then" value="{{ results.then }}">{% endif %}
+        <button class="act">{{ hit.name }}</button>
+      </form>
+      <span class="tick">{{ hit.symbol }}</span>
+      {% if hit.exchange %}<small>{{ hit.exchange }}</small>{% endif %}
+    </li>
+    {% endfor %}
+  </ul>
+  {% endif %}
+  {% if results.local %}<p class="empty">{{ _("Press Enter to look further than the stocks already here.") }}</p>{% endif %}
+</div>

@@ -73,8 +73,26 @@
 {%- endif %}
 {%- endmacro %}
 
-{# A price, in the stock's own currency first. The stock page fills this in. #}
+{#
+  A PriceView: the price in the stock's own currency first and the display currency
+  beside it, the day's change, where the price came from and when, and the credit its
+  source asks for. Every price on every page is printed here, so that none can be
+  shown without its source and its credit. A NoPrice is its one sentence.
+#}
 {% macro price(p) -%}
+{% if p.sentence is defined -%}
+<span class="price none">{{ p.sentence }}</span>
+{%- else -%}
+<span class="price">
+  <span class="figures"><span class="now">{{ p.own }}</span>
+    {%- if p.converted %}<span class="mine">{% if p.same_money %}{{ p.converted }}{% else %}{% trans converted=p.converted %}≈ {{ converted }}{% endtrans %}{% endif %}</span>{% endif %}
+    {%- if p.converted_note %}<span class="note">{{ p.converted_note }}</span>{% endif %}</span>
+  <span class="age">{% if p.change %}{{ change(p.change) }} {% endif %}{{ p.source_line }}{% if p.credit %} <a class="credit" href="{{ p.credit.url }}" rel="noopener noreferrer">{{ p.credit.text }}</a>{% endif %}</span>
+  {%- if p.extended %}
+  <span class="extended">{{ p.extended }}</span>
+  {%- endif %}
+</span>
+{%- endif %}
 {%- endmacro %}
 
 {# The one sentence a list shows when there is nothing in it. #}

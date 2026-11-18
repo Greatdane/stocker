@@ -1,0 +1,8 @@
+{% import "_macros.html" as m %}
+<div class="head stock">
+  <div>
+    <h1>{{ stock.name }} <span class="tick">{{ stock.ticker }}</span></h1>
+    {% if stock.state_line %}<p class="state">{{ stock.state_line }}</p>{% endif %}
+  </div>
+  {{ m.price(stock.price) }}
+</div>

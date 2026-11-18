@@ -8,6 +8,7 @@ from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy.orm import Session, sessionmaker
 
+from stocker.datalayer import DataLayer
 from stocker.db.models import Alert, Instrument, InstrumentSymbol, NotificationLog
 from stocker.domain.types import SymbolInfo
 from stocker.providers.fake import FakeProvider
@@ -16,6 +17,7 @@ NOW = datetime(2026, 1, 2, 15, 0, tzinfo=UTC)
 
 AddAlert = Callable[..., int]
 AddEntry = Callable[..., int]
+AddStock = Callable[..., Instrument]
 
 
 @pytest.fixture
@@ -34,6 +36,49 @@ def db(app: FastAPI) -> sessionmaker[Session]:
     """The running application's own session factory."""
     factory: sessionmaker[Session] = app.state.session_factory
     return factory
+
+
+@pytest.fixture
+def data(app: FastAPI) -> DataLayer:
+    """The running application's own data layer."""
+    layer: DataLayer = app.state.data
+    return layer
+
+
+@pytest.fixture
+def add_stock(db: sessionmaker[Session]) -> AddStock:
+    """Store an instrument the fake provider knows by ``symbol``, and hand it back."""
+
+    def add(
+        symbol: str,
+        name: str = "Made-up",
+        *,
+        currency: str = "EUR",
+        scale: int = 1,
+        mic: str | None = None,
+        kind: str = "share",
+    ) -> Instrument:
+        with db.begin() as session:
+            instrument = Instrument(
+                kind=kind,
+                mic=mic,
+                ticker=symbol,
+                name=name,
+                quote_currency=currency,
+                quote_unit_scale=scale,
+                created_at=NOW,
+            )
+            session.add(instrument)
+            session.flush()
+            session.add(
+                InstrumentSymbol(instrument_id=instrument.id, provider="fake", symbol=symbol)
+            )
+            instrument_id = instrument.id
+        with db() as session:
+            # Read again, so that it can be used with no session.
+            return session.get_one(Instrument, instrument_id)
+
+    return add
 
 
 @pytest.fixture

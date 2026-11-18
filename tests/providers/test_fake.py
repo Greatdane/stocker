@@ -117,6 +117,49 @@ async def test_fake_provider_quotes_minor_units_in_the_major_unit() -> None:
     assert quote.prev_close == Decimal("0.73")
 
 
+async def test_fake_provider_can_say_where_the_market_is_in_its_day() -> None:
+    p = FakeProvider()
+    p.set_quote("AAA", Decimal("10"), market_state="closed")
+    quote = (await p.get_quotes([QuoteRequest(instrument_id=1, symbol="AAA")])).quotes[1]
+    assert quote.market_state == "closed"
+    assert quote.extended_price is None
+    assert quote.extended_as_of is None
+    assert quote.extended_session is None
+
+
+async def test_fake_provider_can_give_a_price_from_outside_regular_hours() -> None:
+    p = FakeProvider()
+    early = NOON + timedelta(hours=20)
+    p.set_quote(
+        "AAA",
+        Decimal("410"),
+        as_of=NOON,
+        market_state="pre",
+        extended_price=Decimal("412.10"),
+        extended_as_of=early,
+        extended_session="pre",
+    )
+    quote = (await p.get_quotes([QuoteRequest(instrument_id=1, symbol="AAA")])).quotes[1]
+    assert quote.market_state == "pre"
+    assert quote.extended_price == Decimal("412.10")
+    assert quote.extended_as_of == early
+    assert quote.extended_session == "pre"
+
+
+async def test_fake_provider_gives_an_extended_price_in_the_major_unit_too() -> None:
+    p = FakeProvider()
+    p.set_quote(
+        "ZZZP.L",
+        Decimal("74.2"),
+        currency="GBp",
+        extended_price=Decimal("75"),
+        extended_as_of=NOON,
+        extended_session="post",
+    )
+    quote = (await p.get_quotes([QuoteRequest(instrument_id=1, symbol="ZZZP.L")])).quotes[1]
+    assert quote.extended_price == Decimal("0.75")
+
+
 async def test_fake_provider_latest_instruction_wins() -> None:
     p = FakeProvider()
     request = [QuoteRequest(instrument_id=1, symbol="AAA")]

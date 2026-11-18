@@ -1,0 +1,210 @@
+"""Finding a stock by its name or ticker, and opening one that is not stored yet.
+
+While somebody types, only the stored instruments are looked through: no source is
+asked. A source is asked when the form is sent, once. What it finds that is not stored
+is stored when it is opened, since a stock's history can only be kept for a stored one.
+"""
+
+import asyncio
+import re
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import Annotated
+
+from fastapi import APIRouter, Form, HTTPException, Request
+from fastapi.responses import HTMLResponse, Response
+from sqlalchemy import or_, select
+from sqlalchemy.orm import Session, sessionmaker
+
+from stocker.db.models import Instrument
+from stocker.domain.errors import ProviderError, SymbolNotSupported
+from stocker.domain.types import SearchHit, SymbolInfo
+from stocker.i18n import _
+from stocker.services.instruments import display_symbol, ensure_instrument, instrument_for_symbol
+from stocker.web.pages import data_of, is_htmx, render, see_other, writing
+from stocker.web.stock_view import stock_url
+
+router = APIRouter()
+
+# A shorter text than this asks nobody, not even the database.
+MIN_LENGTH = 2
+# How many stored instruments are shown, and how many a source is asked for.
+STORED_LIMIT = 8
+SOURCE_LIMIT = 10
+# Longer than any source's symbol.
+MAX_SYMBOL_LENGTH = 64
+# Where to go once a hit is opened, when not to its page: the dashboard's pins
+# (Task 17), a watchlist (Task 15), a comparison on another stock's chart (Task 10).
+_THEN = re.compile(r"pin|watchlist:[0-9]{1,18}|compare:[0-9]{1,18}", re.ASCII)
+
+
+@dataclass(frozen=True)
+class Stored:
+    """A match that is stored: a link to its page."""
+
+    instrument_id: int
+    url: str
+    name: str
+    ticker: str
+
+
+@dataclass(frozen=True)
+class Hit:
+    """What a source found that is not stored: a form that stores it and opens it."""
+
+    provider: str
+    symbol: str
+    name: str
+    exchange: str | None
+
+
+@dataclass(frozen=True)
+class Results:
+    # What was searched for, and where a hit goes once it is opened ("" is its page).
+    q: str = ""
+    then: str = ""
+    stored: tuple[Stored, ...] = ()
+    hits: tuple[Hit, ...] = ()
+    # Why there is less here than was hoped for.
+    message: str | None = None
+    # Only the stored instruments were looked through.
+    local: bool = False
+
+
+def known_then(then: str) -> str:
+    """``then`` if it names somewhere a hit can go once opened, else nothing."""
+    return then if _THEN.fullmatch(then) else ""
+
+
+def _stored(instrument: Instrument) -> Stored:
+    return Stored(
+        instrument_id=instrument.id,
+        url=stock_url(instrument.id),
+        name=instrument.name,
+        ticker=display_symbol(instrument),
+    )
+
+
+def _stored_matches(session_factory: sessionmaker[Session], q: str) -> tuple[Stored, ...]:
+    """The stored instruments whose name or ticker contains ``q``, whatever the case.
+
+    A ``%`` or ``_`` in ``q`` stands for itself. In the order of their names.
+    """
+    with session_factory() as session:
+        found = session.scalars(
+            select(Instrument)
+            .where(
+                or_(
+                    Instrument.name.icontains(q, autoescape=True),
+                    Instrument.ticker.icontains(q, autoescape=True),
+                )
+            )
+            .order_by(Instrument.name, Instrument.id)
+            .limit(STORED_LIMIT)
+        )
+        return tuple(_stored(instrument) for instrument in found)
+
+
+def _sorted_out(
+    session_factory: sessionmaker[Session], stored: Sequence[Stored], found: Sequence[SearchHit]
+) -> tuple[tuple[Stored, ...], tuple[Hit, ...]]:
+    """``found`` set beside ``stored``: what a source found that is stored joins the
+    stored matches, each once, and the rest are hits to open."""
+    links = {match.instrument_id: match for match in stored}
+    hits: list[Hit] = []
+    with session_factory() as session:
+        for hit in found:
+            instrument = instrument_for_symbol(session, hit.source, hit.symbol)
+            if instrument is None:
+                hits.append(Hit(hit.source, hit.symbol, hit.name, hit.exchange_name))
+            else:
+                links.setdefault(instrument.id, _stored(instrument))
+    return tuple(links.values()), tuple(hits)
+
+
+def _page(request: Request, results: Results, status_code: int = 200) -> HTMLResponse:
+    template = "_search_results.html" if is_htmx(request) else "search.html"
+    return render(request, template, status_code, results=results)
+
+
+@router.get("/search")
+async def search(request: Request, q: str = "", then: str = "", local: str = "") -> HTMLResponse:
+    """The stored instruments that match and, unless ``local``, what a source finds."""
+    q = q.strip()
+    then = known_then(then)
+    if len(q) < MIN_LENGTH:
+        return _page(request, Results(q=q, then=then))
+    session_factory = request.app.state.session_factory
+    stored = await asyncio.to_thread(_stored_matches, session_factory, q)
+    if local:
+        return _page(request, Results(q=q, then=then, stored=stored, local=True))
+    try:
+        found = await data_of(request).router.search(q, limit=SOURCE_LIMIT)
+    except ProviderError:
+        message = _("The search could not be made just now. Try again in a minute.")
+        return _page(request, Results(q=q, then=then, stored=stored, message=message))
+    stored, hits = await asyncio.to_thread(_sorted_out, session_factory, stored, found)
+    nothing = None
+    if not stored and not hits:
+        nothing = _('Nothing found for "{q}". Try the ticker, or part of the name.').format(q=q)
+    return _page(request, Results(q=q, then=then, stored=stored, hits=hits, message=nothing))
+
+
+def _stored_id(session_factory: sessionmaker[Session], provider_id: str, symbol: str) -> int | None:
+    with session_factory() as session:
+        instrument = instrument_for_symbol(session, provider_id, symbol)
+        return None if instrument is None else instrument.id
+
+
+def _store(request: Request, info: SymbolInfo, provider_id: str) -> int:
+    """Store what was described, or find it stored, in one transaction. For a worker thread."""
+    data = data_of(request)
+    with writing(request) as session:
+        # The one stored under another of the provider's symbols, or a new one.
+        instrument = ensure_instrument(
+            session, info, info.source or provider_id, data.exchanges, data.clock.now()
+        )
+        return instrument.id
+
+
+def _after(then: str, instrument_id: int) -> str:
+    """Where the browser goes once the instrument is stored. Its page, as things are:
+    the tasks that add pins, watchlists and comparisons send it on from here."""
+    return stock_url(instrument_id)
+
+
+@router.post("/stocks/open")
+async def open_stock(
+    request: Request,
+    provider: Annotated[str, Form()] = "",
+    symbol: Annotated[str, Form()] = "",
+    then: Annotated[str, Form()] = "",
+) -> Response:
+    """Store the instrument a source calls ``symbol``, if it is not stored, and go to it."""
+    data = data_of(request)
+    symbol = symbol.strip()
+    if (
+        not symbol
+        or len(symbol) > MAX_SYMBOL_LENGTH
+        or not symbol.isprintable()
+        or data.router.provider(provider) is None
+    ):
+        raise HTTPException(status_code=422)
+    then = known_then(then)
+    instrument_id = await asyncio.to_thread(
+        _stored_id, request.app.state.session_factory, provider, symbol
+    )
+    if instrument_id is None:
+        # Asked first, then written in one go: nothing is awaited while the lock is held.
+        try:
+            info = await data.router.describe(symbol, provider_id=provider)
+        except SymbolNotSupported:
+            unknown = _("{source} does not know the symbol {symbol}.").format(
+                source=data.router.display_name(provider), symbol=symbol
+            )
+            return _page(request, Results(q=symbol, then=then, message=unknown), 404)
+        except ProviderError:
+            later = _("It could not be opened just now. Try again in a minute.")
+            return _page(request, Results(q=symbol, then=then, message=later), 503)
+        instrument_id = await asyncio.to_thread(_store, request, info, provider)
+    return see_other(_after(then, instrument_id))

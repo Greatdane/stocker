@@ -198,6 +198,24 @@ def format_time(moment: datetime, locale: str, tz: str) -> str:
     return dates.format_time(moment, format="short", tzinfo=dates.get_timezone(tz), locale=locale)
 
 
+def format_zone(moment: datetime, locale: str, tz: str) -> str | None:
+    """The short name ``locale`` has for the time ``tz`` keeps at ``moment``: "CET", "+0900".
+
+    It is what ``format_when`` ends with. None when the locale has nothing short and
+    would write the name out ("Eastern Standard Time" in British English): whose time
+    it is, is then better said another way.
+    """
+    local = moment.astimezone(dates.get_timezone(tz))
+    short = dates.get_timezone_name(local, width="short", locale=locale)
+    return None if short == dates.get_timezone_name(local, width="long", locale=locale) else short
+
+
+def format_weekday(moment: datetime, locale: str, tz: str) -> str:
+    """The day of the week a timezone-aware ``moment`` falls on in the ``tz`` timezone."""
+    local = moment.astimezone(dates.get_timezone(tz))
+    return dates.format_date(local, format="EEEE", locale=locale)
+
+
 _ONE_MINUTE = timedelta(minutes=1)
 
 

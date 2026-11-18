@@ -11,8 +11,11 @@ A test holds the two against each other.
 
 Two kinds of amount are kept apart. A total (a value, a cost, a gain, a day's change of
 a holding) is rounded to the decimals its currency is written with: ``money`` and
-``change``. A price per share, and any difference of two, is never rounded to them, as
-a move of 0.4p would vanish: ``per_share`` and ``price_change``.
+``change``. A cost per share, and the difference of two prices, is not rounded to them,
+as a move of 0.4p would vanish: ``per_share`` and ``price_change``. A quoted price
+itself is neither of those. ``format_quoted`` writes it (``web/prices.py``): in the
+major unit to the currency's decimals, as ``format_money`` does, since a source's price
+can carry noise beyond them; in a smaller unit, and below one, with every digit it has.
 
 Nothing here reads the database or the clock, and nothing here knows about HTML: the
 arrow, the colour and the brackets round a mark are the templates'.

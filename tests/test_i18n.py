@@ -21,7 +21,9 @@ from stocker.i18n import (
     format_percent,
     format_quoted,
     format_time,
+    format_weekday,
     format_when,
+    format_zone,
     make_jinja_env,
     parse_price,
 )
@@ -346,3 +348,30 @@ def test_a_time_of_day_is_in_the_zone_asked_for() -> None:
     assert format_time(moment, "en_GB", "Europe/London") == "17:35"
     assert format_time(moment, "en_GB", "UTC") == "16:35"
     assert format_time(moment, "en_US", "America/New_York") == f"12:35{NARROW_NBSP}PM"
+
+
+def test_a_zone_is_named_by_the_short_name_the_locale_has_for_it() -> None:
+    winter = datetime(2026, 1, 2, 16, 35, tzinfo=UTC)
+    summer = datetime(2026, 7, 2, 16, 35, tzinfo=UTC)
+    assert format_zone(winter, "en_GB", "Europe/Berlin") == "CET"
+    assert format_zone(summer, "en_GB", "Europe/Berlin") == "CEST"
+    assert format_zone(summer, "en_GB", "Europe/London") == "BST"
+    assert format_zone(winter, "en_GB", "UTC") == "UTC"
+    assert format_zone(winter, "en_GB", "Asia/Tokyo") == "+0900"
+    assert format_zone(winter, "en_US", "America/New_York") == "EST"
+    # What ``format_when`` ends with.
+    assert format_when(winter, "en_GB", "Europe/Berlin").endswith(" CET")
+
+
+def test_a_zone_the_locale_would_write_out_in_full_has_no_short_name() -> None:
+    winter = datetime(2026, 1, 2, 16, 35, tzinfo=UTC)
+    # British English has "Eastern Standard Time" and nothing shorter.
+    assert format_zone(winter, "en_GB", "America/New_York") is None
+
+
+def test_a_weekday_is_the_day_in_the_zone_asked_for() -> None:
+    # Midnight on Monday in UTC is Monday morning in Tokyo and Sunday evening in New York.
+    moment = datetime(2026, 3, 9, 0, 0, tzinfo=UTC)
+    assert format_weekday(moment, "en_GB", "Asia/Tokyo") == "Monday"
+    assert format_weekday(moment, "en_GB", "America/New_York") == "Sunday"
+    assert format_weekday(moment, "de_DE", "UTC") == "Montag"

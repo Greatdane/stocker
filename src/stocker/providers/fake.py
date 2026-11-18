@@ -17,9 +17,11 @@ from stocker.domain.types import (
     BarSeries,
     Capability,
     Dividend,
+    ExtendedSession,
     FxRate,
     InstrumentKind,
     Interval,
+    MarketState,
     Quote,
     QuoteBatch,
     QuoteRequest,
@@ -53,6 +55,11 @@ class _StoredQuote:
     # None for a price that is always current: quoted at the time it is asked for.
     as_of: datetime | None
     prev_close: Decimal | None
+    market_state: MarketState | None = None
+    # In the major unit, like ``price``.
+    extended_price: Decimal | None = None
+    extended_as_of: datetime | None = None
+    extended_session: ExtendedSession | None = None
 
 
 # What ``STOCKER_PROVIDER=fake`` offers for trying Stocker out: (symbol, name, kind,
@@ -132,12 +139,21 @@ class FakeProvider:
         currency: str = "USD",
         as_of: datetime | None = None,
         prev_close: Decimal | None = None,
+        *,
+        market_state: MarketState | None = None,
+        extended_price: Decimal | None = None,
+        extended_as_of: datetime | None = None,
+        extended_session: ExtendedSession | None = None,
     ) -> None:
         """Make ``symbol`` quote at ``price``, clearing any failure set for it.
 
         ``currency`` may be a minor unit ("GBp"); the quote is then served in
         the major unit, as a real provider must. ``as_of`` defaults to the
         clock's current time.
+
+        ``market_state`` is where the market is in its day, and the three ``extended``
+        values are a price from before the open or after the close, in the unit of
+        ``price``. All are served as they are given: nothing is worked out from them.
         """
         major, major_price, scale = to_major(currency, price)
         if as_of is None:
@@ -147,6 +163,10 @@ class FakeProvider:
             currency=major,
             as_of=as_of,
             prev_close=None if prev_close is None else prev_close / scale,
+            market_state=market_state,
+            extended_price=None if extended_price is None else extended_price / scale,
+            extended_as_of=extended_as_of,
+            extended_session=extended_session,
         )
         self._errors.pop(symbol, None)
 
@@ -306,8 +326,11 @@ class FakeProvider:
                     currency=stored.currency,
                     prev_close=stored.prev_close,
                     as_of=self._now() if stored.as_of is None else stored.as_of,
-                    market_state=None,
+                    market_state=stored.market_state,
                     source=self.id,
+                    extended_price=stored.extended_price,
+                    extended_as_of=stored.extended_as_of,
+                    extended_session=stored.extended_session,
                 )
         return QuoteBatch(quotes=quotes, failures=failures)
 

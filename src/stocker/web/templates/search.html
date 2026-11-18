@@ -1,0 +1,19 @@
+{% extends "base.html" %}
+{% block title %}{{ _("Find a stock") }}{% endblock %}
+{% block content %}
+<div class="sheet">
+  <div class="head">
+    <h1>{{ _("Find a stock") }}</h1>
+    <p class="lede">{{ _("By its name or its ticker. The stocks already here show as you type; press Enter to look further.") }}</p>
+    {# Typing looks through what is stored. Sending the form asks a source too, once. #}
+    <form class="search" action="/search" method="get">
+      <label class="sr-only" for="search-q">{{ _("Name or ticker") }}</label>
+      <input class="input" id="search-q" name="q" type="search" value="{{ results.q }}" autocomplete="off" spellcheck="false" autofocus
+             hx-get="/search" hx-trigger="keyup changed delay:400ms" hx-target="#results" hx-swap="outerHTML" hx-vals='{"local": "1"}' hx-include="closest form">
+      {% if results.then %}<input type="hidden" name="then" value="{{ results.then }}">{% endif %}
+      <button class="btn">{{ _("Search") }}</button>
+    </form>
+  </div>
+  {% include "_search_results.html" %}
+</div>
+{% endblock %}
