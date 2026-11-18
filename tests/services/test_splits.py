@@ -5,6 +5,8 @@ is made up, but for the dates and ratios of the two old splits of the golden cas
 which are public facts.
 """
 
+import asyncio
+import logging
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from typing import Literal
@@ -29,11 +31,19 @@ from stored_data import (
 )
 
 from stocker.config import Settings
-from stocker.db.models import Alert, CorporateAction, Instrument, PriceBar, PriceSeries
+from stocker.db.models import (
+    Alert,
+    CorporateAction,
+    Instrument,
+    NotificationLog,
+    PriceBar,
+    PriceSeries,
+)
 from stocker.db.session import ensure_local_user
 from stocker.domain.errors import (
     AuthError,
     CapabilityNotSupported,
+    DeliveryError,
     ProviderError,
     ProviderUnavailable,
     RateLimited,
@@ -41,17 +51,24 @@ from stocker.domain.errors import (
 )
 from stocker.domain.exchanges import load_exchange_table
 from stocker.domain.types import Quote, Split
+from stocker.providers.base import Notifier
+from stocker.providers.fake import FakeNotifier
 from stocker.providers.router import InstrumentRef
+from stocker.services import splits as splits_module
+from stocker.services.alert_dispatch import IN_APP_CHANNEL
 from stocker.services.corporate_actions import CorporateActionsService
 from stocker.services.dividends import DividendService
 from stocker.services.fx import FxService
 from stocker.services.history import HistoryService
 from stocker.services.holdings import HoldingsService
+from stocker.services.portfolios import find_portfolio
 from stocker.services.quotes import QuoteService
 from stocker.services.splits import (
     ALERT_PLACES,
     MANUAL,
+    SPLIT_CAUSE,
     SPLIT_GUARD_MOVE,
+    SPLIT_NOTICE_DAYS,
     SPLITTABLE,
     NearbySplit,
     SplitError,
@@ -188,6 +205,33 @@ def history(
     return HistoryService(router, session_factory, registry, settings, clock)
 
 
+def build_service(
+    session_factory: sessionmaker[Session],
+    settings: Settings,
+    clock: ManualClock,
+    fake: Breakable,
+    history: HistoryService,
+    notifiers: list[Notifier] | None,
+) -> SplitsService:
+    """A service of its own on the database, as a process that has just started has."""
+    router, _registry = wired(settings, clock, [fake])
+    actions = CorporateActionsService(router, session_factory, history, clock)
+    return SplitsService(
+        session_factory,
+        actions,
+        history,
+        load_exchange_table(settings.data_dir),
+        settings,
+        clock,
+        notifiers=notifiers,
+    )
+
+
+@pytest.fixture
+def phone() -> FakeNotifier:
+    return FakeNotifier(channel="phone")
+
+
 @pytest.fixture
 def splits(
     session_factory: sessionmaker[Session],
@@ -195,12 +239,9 @@ def splits(
     clock: ManualClock,
     fake: Breakable,
     history: HistoryService,
+    phone: FakeNotifier,
 ) -> SplitsService:
-    router, _registry = wired(settings, clock, [fake])
-    actions = CorporateActionsService(router, session_factory, history, clock)
-    return SplitsService(
-        session_factory, actions, history, load_exchange_table(settings.data_dir), settings, clock
-    )
+    return build_service(session_factory, settings, clock, fake, history, [phone])
 
 
 @pytest.fixture
@@ -1421,6 +1462,536 @@ def test_a_split_the_user_typed_and_then_ignored_is_shown_as_ignored(
 def test_a_refusal_keeps_its_command_line_apart_from_its_sentence() -> None:
     assert SplitError("A sentence.").hint is None
     assert SplitError("A sentence.", "A `command`.").hint == "A `command`."
+
+
+# --- the notice of a split ----------------------------------------------------------------
+
+# The day before the clock's noon of 12 March 2026.
+EX_DATE = date(2026, 3, 11)
+NEW_SPLIT = Split(ex_date=EX_DATE, ratio_from=1, ratio_to=3, source=MAIN)
+LAST_MONTH = datetime(2026, 2, 10, 12, 0, tzinfo=UTC)
+TITLE = "Made-up plc split 3 for 1"
+BODY = "ZZZT split 3 for 1 on 11 Mar 2026. Your 100 shares are now 300."
+
+
+def buy(
+    session_factory: sessionmaker[Session],
+    ref: InstrumentRef,
+    quantity: int | str,
+    on: date = date(2026, 1, 5),
+    account: str = "Broker A",
+) -> None:
+    with session_factory.begin() as session:
+        portfolio = find_portfolio(session, account) or money_data.portfolio(session, account)
+        share = session.get_one(Instrument, ref.instrument_id)
+        money_data.trade(session, portfolio, share, "buy", on, quantity, 50)
+
+
+def log_rows(
+    session_factory: sessionmaker[Session], channel: str | None = None
+) -> list[NotificationLog]:
+    """The notification log, oldest first: all of it, or what went to one channel."""
+    with session_factory() as session:
+        query = select(NotificationLog).order_by(NotificationLog.id)
+        if channel is not None:
+            query = query.where(NotificationLog.channel == channel)
+        found = list(session.scalars(query))
+        session.expunge_all()
+        return found
+
+
+def bodies(session_factory: sessionmaker[Session]) -> list[str]:
+    return [row.body for row in log_rows(session_factory, IN_APP_CHANNEL)]
+
+
+def test_a_notice_is_for_a_split_of_the_last_thirty_days() -> None:
+    assert SPLIT_NOTICE_DAYS == 30
+
+
+async def test_a_new_split_of_a_held_stock_is_announced_once(
+    splits: SplitsService,
+    fake: Breakable,
+    session_factory: sessionmaker[Session],
+    ref: InstrumentRef,
+    clock: ManualClock,
+    phone: FakeNotifier,
+) -> None:
+    buy(session_factory, ref, 100)
+    stored_alert(session_factory, ref.instrument_id, "900", LAST_MONTH)
+    fake.set_splits(SYMBOL, [NEW_SPLIT])
+
+    synced = await splits.sync(ref)
+
+    assert synced.notices == 1
+    (row,) = log_rows(session_factory, IN_APP_CHANNEL)
+    assert row.title == TITLE
+    assert row.body == (
+        "ZZZT split 3 for 1 on 11 Mar 2026. Your 100 shares are now 300, "
+        "and 1 alert target was moved."
+    )
+    assert (row.price, row.alert_id, row.read_at, row.channel) == (None, None, None, "in_app")
+    assert (row.cause, row.delivered, row.error, row.sent_at) == (SPLIT_CAUSE, True, None, NOON)
+    assert phone.sent == [(row.title, row.body, None)]
+    (pushed,) = log_rows(session_factory, phone.channel)
+    assert (pushed.title, pushed.body, pushed.cause) == (row.title, row.body, SPLIT_CAUSE)
+    assert (pushed.price, pushed.alert_id, pushed.delivered, pushed.error) == (
+        None,
+        None,
+        True,
+        None,
+    )
+
+    again = await splits.sync(ref)
+    assert again.notices == 0
+    assert len(log_rows(session_factory, IN_APP_CHANNEL)) == 1 and len(phone.sent) == 1
+
+
+async def test_the_first_sync_of_an_old_stock_announces_nothing_old(
+    splits: SplitsService,
+    fake: Breakable,
+    session_factory: sessionmaker[Session],
+    ref: InstrumentRef,
+) -> None:
+    # Held and alerted on since before both: each split is new to this sync, and old.
+    buy(session_factory, ref, 100, on=date(2019, 5, 6))
+    stored_alert(session_factory, ref.instrument_id, "900", datetime(2019, 5, 6, 12, tzinfo=UTC))
+    fake.set_splits(SYMBOL, [OLD_SPLITS[1], SPLIT])
+
+    synced = await splits.sync(ref)
+
+    assert len(synced.result.new_splits) == 2 and synced.alerts_rescaled == 1
+    assert synced.notices == 0 and log_rows(session_factory) == []
+
+
+async def test_the_first_sync_of_an_old_stock_pushes_nothing(
+    splits: SplitsService,
+    fake: Breakable,
+    session_factory: sessionmaker[Session],
+    ref: InstrumentRef,
+    phone: FakeNotifier,
+) -> None:
+    buy(session_factory, ref, 100, on=date(2019, 5, 6))
+    fake.set_splits(SYMBOL, [OLD_SPLITS[1], SPLIT])
+    await splits.sync(ref)
+    assert phone.sent == []
+
+
+@pytest.mark.parametrize(("days_ago", "announced"), [(30, 1), (31, 0), (0, 1)])
+async def test_a_split_is_announced_up_to_thirty_days_after_its_ex_date(
+    splits: SplitsService,
+    fake: Breakable,
+    session_factory: sessionmaker[Session],
+    ref: InstrumentRef,
+    phone: FakeNotifier,
+    days_ago: int,
+    announced: int,
+) -> None:
+    buy(session_factory, ref, 100)
+    ex_date = NOON.date() - timedelta(days=days_ago)
+    fake.set_splits(SYMBOL, [Split(ex_date=ex_date, ratio_from=1, ratio_to=3, source=MAIN)])
+    assert (await splits.sync(ref)).notices == announced
+    assert len(phone.sent) == announced
+
+
+async def test_the_thirty_days_are_days_at_the_instruments_exchange(
+    splits: SplitsService,
+    fake: Breakable,
+    session_factory: sessionmaker[Session],
+    ref: InstrumentRef,
+    clock: ManualClock,
+) -> None:
+    with session_factory.begin() as session:
+        session.get_one(Instrument, ref.instrument_id).mic = "XNYS"
+    buy(session_factory, ref, 100)
+    # 03:00 UTC on 11 April is still 10 April in New York: thirty days after the split.
+    clock.moment = datetime(2026, 4, 11, 3, 0, tzinfo=UTC)
+    fake.set_splits(SYMBOL, [NEW_SPLIT])
+    assert (await splits.sync(on_exchange(ref, "XNYS"))).notices == 1
+
+
+async def test_a_split_of_a_stock_only_watched_is_not_announced(
+    splits: SplitsService,
+    fake: Breakable,
+    session_factory: sessionmaker[Session],
+    ref: InstrumentRef,
+    phone: FakeNotifier,
+) -> None:
+    fake.set_splits(SYMBOL, [NEW_SPLIT])
+    synced = await splits.sync(ref)
+    assert synced.result.new_splits == (NEW_SPLIT,)
+    assert synced.notices == 0 and log_rows(session_factory) == [] and phone.sent == []
+
+
+async def test_what_was_sold_before_the_split_or_alerted_on_after_it_is_not_announced(
+    splits: SplitsService,
+    fake: Breakable,
+    session_factory: sessionmaker[Session],
+    ref: InstrumentRef,
+    phone: FakeNotifier,
+) -> None:
+    buy(session_factory, ref, 100)
+    with session_factory.begin() as session:
+        portfolio = find_portfolio(session, "Broker A")
+        share = session.get_one(Instrument, ref.instrument_id)
+        assert portfolio is not None
+        money_data.trade(session, portfolio, share, "sell", date(2026, 2, 2), 100, 60)
+    # Typed on the ex-date: against the new prices, so the split does not move it.
+    stored_alert(session_factory, ref.instrument_id, "300", datetime(2026, 3, 11, 9, 0, tzinfo=UTC))
+    # Bought on the ex-date: on the new basis already.
+    buy(session_factory, ref, 30, on=EX_DATE)
+    fake.set_splits(SYMBOL, [NEW_SPLIT])
+    assert (await splits.sync(ref)).notices == 0
+    assert log_rows(session_factory) == [] and phone.sent == []
+
+
+async def test_shares_are_counted_across_portfolios_as_they_were_before_the_split(
+    splits: SplitsService,
+    fake: Breakable,
+    session_factory: sessionmaker[Session],
+    ref: InstrumentRef,
+) -> None:
+    # 30 and 20, which an earlier 2-for-1 that is already stored made 60 and 40.
+    buy(session_factory, ref, 30, on=date(2025, 3, 3))
+    buy(session_factory, ref, 20, on=date(2025, 4, 1), account="Broker B")
+    earlier = Split(ex_date=date(2025, 9, 1), ratio_from=1, ratio_to=2, source=MAIN)
+    store_split(session_factory, ref.instrument_id, earlier)
+    fake.set_splits(SYMBOL, [earlier, NEW_SPLIT])
+
+    assert (await splits.sync(ref)).notices == 1
+    assert bodies(session_factory) == [BODY]
+
+
+async def test_a_consolidation_and_a_part_share_are_written_plainly(
+    splits: SplitsService,
+    fake: Breakable,
+    session_factory: sessionmaker[Session],
+    ref: InstrumentRef,
+) -> None:
+    buy(session_factory, ref, 25)
+    fake.set_splits(SYMBOL, [Split(ex_date=EX_DATE, ratio_from=10, ratio_to=1, source=MAIN)])
+    await splits.sync(ref)
+    (row,) = log_rows(session_factory, IN_APP_CHANNEL)
+    assert row.title == "Made-up plc split 1 for 10"
+    assert row.body == "ZZZT split 1 for 10 on 11 Mar 2026. Your 25 shares are now 2.5."
+
+
+async def test_one_share_and_several_alerts_are_each_said_in_their_own_number(
+    splits: SplitsService,
+    fake: Breakable,
+    session_factory: sessionmaker[Session],
+    ref: InstrumentRef,
+) -> None:
+    buy(session_factory, ref, 1)
+    for target_typed in ("900", "600"):
+        stored_alert(session_factory, ref.instrument_id, target_typed, LAST_MONTH)
+    fake.set_splits(SYMBOL, [NEW_SPLIT])
+    await splits.sync(ref)
+    assert bodies(session_factory) == [
+        "ZZZT split 3 for 1 on 11 Mar 2026. Your 1 share is now 3, and 2 alert targets were moved."
+    ]
+
+
+async def test_a_split_of_a_stock_with_an_alert_and_no_shares_says_only_the_alert(
+    splits: SplitsService,
+    fake: Breakable,
+    session_factory: sessionmaker[Session],
+    ref: InstrumentRef,
+) -> None:
+    stored_alert(session_factory, ref.instrument_id, "900", LAST_MONTH)
+    fake.set_splits(SYMBOL, [NEW_SPLIT])
+    await splits.sync(ref)
+    assert bodies(session_factory) == [
+        "ZZZT split 3 for 1 on 11 Mar 2026. 1 alert target was moved."
+    ]
+
+
+async def test_a_notice_that_cannot_be_written_does_not_fail_the_sync(
+    splits: SplitsService,
+    fake: Breakable,
+    session_factory: sessionmaker[Session],
+    ref: InstrumentRef,
+    phone: FakeNotifier,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    buy(session_factory, ref, 100)
+    alert_id = stored_alert(session_factory, ref.instrument_id, "900", LAST_MONTH)
+    fake.set_splits(SYMBOL, [NEW_SPLIT])
+
+    def refuse(*_args: object) -> None:
+        raise RuntimeError("the row with ZZZT in it")
+
+    monkeypatch.setattr(splits, "_write_notices", refuse)
+    with caplog.at_level(logging.WARNING, logger="stocker.services.splits"):
+        synced = await splits.sync(ref)
+
+    assert (synced.notices, synced.alerts_rescaled) == (0, 1)
+    assert target(session_factory, alert_id)[0] == D("300")
+    assert log_rows(session_factory) == [] and phone.sent == []
+    # Only the class of the error: its text may repeat what it was working on.
+    assert "RuntimeError" in caplog.text and "ZZZT" not in caplog.text
+
+
+async def test_notifiers_that_cannot_be_loaded_leave_the_notice_in_the_app(
+    session_factory: sessionmaker[Session],
+    settings: Settings,
+    clock: ManualClock,
+    fake: Breakable,
+    history: HistoryService,
+    ref: InstrumentRef,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    def refuse(*_args: object) -> list[Notifier]:
+        raise RuntimeError("ntfy://secret-topic")
+
+    monkeypatch.setattr(splits_module, "load_notifiers", refuse)
+    service = build_service(session_factory, settings, clock, fake, history, None)
+    buy(session_factory, ref, 100)
+    fake.set_splits(SYMBOL, [NEW_SPLIT])
+    with caplog.at_level(logging.WARNING, logger="stocker.services.splits"):
+        synced = await service.sync(ref)
+    assert synced.notices == 1 and bodies(session_factory) == [BODY]
+    assert "RuntimeError" in caplog.text and "secret-topic" not in caplog.text
+
+
+async def test_one_split_is_pushed_once_across_restarts_and_resyncs(
+    splits: SplitsService,
+    fake: Breakable,
+    session_factory: sessionmaker[Session],
+    settings: Settings,
+    clock: ManualClock,
+    history: HistoryService,
+    ref: InstrumentRef,
+    phone: FakeNotifier,
+) -> None:
+    buy(session_factory, ref, 100)
+    fake.set_splits(SYMBOL, [NEW_SPLIT])
+    await splits.sync(ref)
+    await splits.sync(ref)
+    # A restart: a new service, with nothing in memory.
+    again = build_service(session_factory, settings, clock, fake, history, [phone])
+    assert (await again.sync(ref)).notices == 0
+    await again.ignore(ref.instrument_id, EX_DATE)
+    await again.sync(ref)
+    await again.restore(ref.instrument_id, EX_DATE)
+    await again.sync(ref)
+
+    assert len(phone.sent) == 1
+    assert len(log_rows(session_factory, IN_APP_CHANNEL)) == 1
+    assert len(log_rows(session_factory, phone.channel)) == 1
+
+
+async def test_a_second_process_that_finds_the_notice_written_sends_nothing(
+    splits: SplitsService,
+    fake: Breakable,
+    session_factory: sessionmaker[Session],
+    ref: InstrumentRef,
+    phone: FakeNotifier,
+) -> None:
+    buy(session_factory, ref, 100)
+    # The other process wrote it, and has sent it or is about to.
+    with session_factory.begin() as session:
+        session.add(
+            NotificationLog(
+                alert_id=None,
+                sent_at=NOON,
+                cause=SPLIT_CAUSE,
+                price=None,
+                channel=IN_APP_CHANNEL,
+                title=TITLE,
+                body=BODY,
+                delivered=True,
+            )
+        )
+    fake.set_splits(SYMBOL, [NEW_SPLIT])
+
+    synced = await splits.sync(ref)
+
+    # The split is new to this sync all the same.
+    assert synced.result.new_splits == (NEW_SPLIT,)
+    assert synced.notices == 0 and phone.sent == []
+    assert len(log_rows(session_factory)) == 1
+
+
+async def test_a_notice_already_sent_elsewhere_is_no_notice_in_the_app(
+    splits: SplitsService,
+    fake: Breakable,
+    session_factory: sessionmaker[Session],
+    ref: InstrumentRef,
+    phone: FakeNotifier,
+) -> None:
+    """Only the row in the app stands for "announced": a row of a push does not."""
+    buy(session_factory, ref, 100)
+    with session_factory.begin() as session:
+        session.add(
+            NotificationLog(
+                alert_id=None,
+                sent_at=NOON,
+                cause=SPLIT_CAUSE,
+                price=None,
+                channel="ntfy",
+                title=TITLE,
+                body=BODY,
+                delivered=True,
+            )
+        )
+    fake.set_splits(SYMBOL, [NEW_SPLIT])
+    assert (await splits.sync(ref)).notices == 1 and len(phone.sent) == 1
+
+
+async def test_two_processes_syncing_at_once_announce_a_split_once(
+    splits: SplitsService,
+    fake: Breakable,
+    session_factory: sessionmaker[Session],
+    settings: Settings,
+    clock: ManualClock,
+    history: HistoryService,
+    ref: InstrumentRef,
+    phone: FakeNotifier,
+) -> None:
+    buy(session_factory, ref, 100)
+    fake.set_splits(SYMBOL, [NEW_SPLIT])
+    # Each with locks of its own, as the running app and `stocker sync` beside it have.
+    other = build_service(session_factory, settings, clock, fake, history, [phone])
+
+    first, second = await asyncio.gather(splits.sync(ref), other.sync(ref))
+
+    assert sorted([first.notices, second.notices]) == [0, 1]
+    assert len(phone.sent) == 1
+    assert len(log_rows(session_factory, IN_APP_CHANNEL)) == 1
+    assert len(log_rows(session_factory, phone.channel)) == 1
+
+
+async def test_a_push_that_fails_is_logged_as_an_alerts_is_and_the_others_still_go(
+    session_factory: sessionmaker[Session],
+    settings: Settings,
+    clock: ManualClock,
+    fake: Breakable,
+    history: HistoryService,
+    ref: InstrumentRef,
+    phone: FakeNotifier,
+) -> None:
+    address = "ntfy://made-up-topic-name"
+    broken = FakeNotifier(
+        channel="broken",
+        address=address,
+        fail_with=DeliveryError(f"could not reach {address}"),
+    )
+    service = build_service(session_factory, settings, clock, fake, history, [broken, phone])
+    buy(session_factory, ref, 100)
+    fake.set_splits(SYMBOL, [NEW_SPLIT])
+
+    synced = await service.sync(ref)
+
+    assert synced.notices == 1
+    (failed,) = log_rows(session_factory, broken.channel)
+    (sent,) = log_rows(session_factory, phone.channel)
+    assert (failed.delivered, sent.delivered) == (False, True)
+    assert failed.error is not None and failed.error.startswith("DeliveryError")
+    assert address not in failed.error and "made-up-topic-name" not in failed.error
+    assert (failed.cause, failed.price, failed.alert_id) == (SPLIT_CAUSE, None, None)
+    assert (failed.title, failed.body) == (TITLE, BODY)
+    assert phone.sent == [(TITLE, BODY, None)]
+    # A failed push is not tried again: the notice is in the app.
+    assert (await service.sync(ref)).notices == 0
+    assert len(log_rows(session_factory, broken.channel)) == 1
+
+
+async def test_with_no_notifier_saved_the_notice_is_in_the_app_alone(
+    session_factory: sessionmaker[Session],
+    settings: Settings,
+    clock: ManualClock,
+    fake: Breakable,
+    history: HistoryService,
+    ref: InstrumentRef,
+) -> None:
+    service = build_service(session_factory, settings, clock, fake, history, None)
+    buy(session_factory, ref, 100)
+    fake.set_splits(SYMBOL, [NEW_SPLIT])
+    assert (await service.sync(ref)).notices == 1
+    assert [row.channel for row in log_rows(session_factory)] == [IN_APP_CHANNEL]
+
+
+async def test_the_saved_notifiers_are_loaded_only_when_there_is_something_to_send(
+    session_factory: sessionmaker[Session],
+    settings: Settings,
+    clock: ManualClock,
+    fake: Breakable,
+    history: HistoryService,
+    ref: InstrumentRef,
+    phone: FakeNotifier,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    loads: list[int] = []
+
+    def saved(*_args: object) -> list[Notifier]:
+        loads.append(1)
+        return [phone]
+
+    monkeypatch.setattr(splits_module, "load_notifiers", saved)
+    service = build_service(session_factory, settings, clock, fake, history, None)
+    # Nothing new, then an old split of a stock that is not held: no address is unsealed.
+    await service.sync(ref)
+    fake.set_splits(SYMBOL, [SPLIT])
+    await service.sync(ref)
+    assert loads == []
+
+    buy(session_factory, ref, 100)
+    fake.set_splits(SYMBOL, [SPLIT, NEW_SPLIT])
+    await service.sync(ref)
+    assert loads == [1] and phone.sent == [(TITLE, BODY, None)]
+
+
+async def test_the_push_is_sent_once_the_instrument_is_free_again(
+    session_factory: sessionmaker[Session],
+    settings: Settings,
+    clock: ManualClock,
+    fake: Breakable,
+    history: HistoryService,
+    ref: InstrumentRef,
+) -> None:
+    """A notifier that is slow to answer holds up no one who waits for the instrument."""
+    locked_while_sending: list[bool] = []
+    written_before_sending: list[int] = []
+
+    class Watching(FakeNotifier):
+        async def send(self, title: str, body: str, *, url: str | None = None) -> None:
+            locked_while_sending.append(service._lock(ref.instrument_id).locked())
+            written_before_sending.append(len(log_rows(session_factory, IN_APP_CHANNEL)))
+            await super().send(title, body, url=url)
+
+    service = build_service(session_factory, settings, clock, fake, history, [Watching("slow")])
+    buy(session_factory, ref, 100)
+    fake.set_splits(SYMBOL, [NEW_SPLIT])
+    await service.sync(ref)
+    # The entry in the app is committed first: the caller that wrote it is the one to send.
+    assert (locked_while_sending, written_before_sending) == ([False], [1])
+
+
+def test_a_split_ignored_since_it_was_stored_is_not_announced(
+    splits: SplitsService, session_factory: sessionmaker[Session], ref: InstrumentRef
+) -> None:
+    """Another process may ignore it between this one's storing it and its notice."""
+    buy(session_factory, ref, 100)
+    store_ignored(session_factory, ref.instrument_id, EX_DATE, 3)
+    assert splits._write_notices(ref.instrument_id, [NEW_SPLIT]) == []
+    assert log_rows(session_factory) == []
+
+
+async def test_a_split_the_user_types_or_changes_is_not_announced(
+    splits: SplitsService,
+    session_factory: sessionmaker[Session],
+    ref: InstrumentRef,
+    phone: FakeNotifier,
+) -> None:
+    buy(session_factory, ref, 100)
+    stored_alert(session_factory, ref.instrument_id, "900", LAST_MONTH)
+    await splits.add_manual(ref.instrument_id, A_MANUAL_DAY, 1, 3)
+    await splits.correct(ref.instrument_id, A_MANUAL_DAY, 1, 4)
+    await splits.ignore(ref.instrument_id, A_MANUAL_DAY)
+    await splits.restore(ref.instrument_id, A_MANUAL_DAY)
+    assert log_rows(session_factory) == [] and phone.sent == []
 
 
 # --- the guard before an alert fires ------------------------------------------------------

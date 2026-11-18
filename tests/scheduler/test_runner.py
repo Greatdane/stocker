@@ -34,6 +34,7 @@ from stocker.scheduler.runner import (
     start_scheduler,
     stop_scheduler,
 )
+from stocker.services.splits import SPLIT_CAUSE
 
 
 def lock_is_free(data_dir: Path) -> bool:
@@ -221,7 +222,8 @@ async def test_scheduled_job_fetches_a_stocks_splits_before_it_fires_an_alert_on
             Decimal("300"),
             "active",
         )
-        assert session.scalars(select(NotificationLog)).all() == []
+        # Nothing fired. What the log holds is the notice that the split moved the target.
+        assert [row.cause for row in session.scalars(select(NotificationLog))] == [SPLIT_CAUSE]
 
 
 async def test_app_runs_the_scheduler_while_it_is_up_and_releases_the_lock_after(

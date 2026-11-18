@@ -326,6 +326,17 @@ price still meets it. If the splits cannot be fetched just then, the alert is
 held back and tried again at the next check. If no source in use has the
 stock's splits at all, the alert fires on the price alone, and the log says so.
 
+A split is announced too. When stocker first hears of a split that took effect
+in the last 30 days, and you held the stock or had an alert on it when it did,
+it says so once: on the pages, and through every notification address you have
+saved, as an alert is sent. It says how many shares you had and have, and how
+many alert targets were moved. A message that could not be delivered is
+recorded with its reason, as an alert's is, and is not sent again. Nothing is announced for a stock you only watch, for an old split met on
+a stock's first fetch, or for a split you add, correct, ignore or restore
+yourself. Whatever makes stocker fetch a stock's splits can be what announces
+one: its daily fetch, the check before an alert fires, `stocker sync`,
+`stocker split sync` and `stocker trade add`.
+
 An API key is never given as an argument, where the shell's history and other
 users of the machine could read it. `stocker providers key` asks for it without
 showing what you type, or reads it from a pipe:

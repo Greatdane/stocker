@@ -73,7 +73,13 @@ from stocker.services.history import DAILY_START, HistoryService
 from stocker.services.portfolios import create_portfolio
 from stocker.services.provider_config import Chains
 from stocker.services.quotes import QuoteService
-from stocker.services.splits import SplitCheck, SplitGuard, SplitsService, SplitSync
+from stocker.services.splits import (
+    SPLIT_CAUSE,
+    SplitCheck,
+    SplitGuard,
+    SplitsService,
+    SplitSync,
+)
 from stocker.services.trades import NewTrade, add_trade
 from stocker.services.watchlists import add_item, create_watchlist
 
@@ -1461,7 +1467,10 @@ async def test_a_split_day_drop_does_not_fire_a_falls_to_alert(
     assert result == CheckResult(checked=1, fired=0, failures=0)
     assert target_of(session_factory, alert_id) == (Decimal("100"), Decimal("300"), "active")
     assert phone.sent == []
-    assert log_rows(session_factory) == []
+    # Nothing fired. What the log holds is the notice that the split moved the target.
+    (notice,) = log_rows(session_factory)
+    assert (notice.cause, notice.channel, notice.alert_id) == (SPLIT_CAUSE, "in_app", None)
+    assert notice.body.endswith("1 alert target was moved.")
 
 
 async def test_it_does_not_fire_either_when_the_previous_close_is_already_on_the_new_basis(
@@ -1878,7 +1887,10 @@ async def test_an_alert_paused_or_deleted_while_the_splits_were_fetched_is_not_f
     # 295 is below even the rescaled 300: only the change keeps it from firing.
     assert result == CheckResult(checked=1, fired=0, failures=0)
     assert phone.sent == []
-    assert log_rows(session_factory) == []
+    # Nothing fired. A paused alert's target was moved by the split, and that is said;
+    # a deleted alert has no target to move.
+    said = [row.cause for row in log_rows(session_factory)]
+    assert said == ([SPLIT_CAUSE] if meanwhile == "paused" else [])
 
 
 async def test_a_price_that_grew_too_old_while_the_splits_were_fetched_fires_nothing(

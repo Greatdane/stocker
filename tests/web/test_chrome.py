@@ -17,12 +17,18 @@ from fastapi import FastAPI
 from httpx import AsyncClient
 from sqlalchemy.orm import Session, sessionmaker
 
-from stocker.db.models import Instrument, NotificationLog, Transaction
+from stocker.datalayer import DataLayer
+from stocker.db.models import Instrument, InstrumentSymbol, NotificationLog, Transaction
 from stocker.domain.errors import ProviderUnavailable, RateLimited
 from stocker.domain.exchanges import Exchange, ExchangeTable, load_exchange_table
+from stocker.domain.types import Split
+from stocker.providers.base import Notifier
+from stocker.providers.fake import FakeNotifier, FakeProvider
 from stocker.providers.health import Health
 from stocker.services import pins, portfolios, user_settings, watchlists
+from stocker.services import splits as splits_module
 from stocker.services.calendars import CalendarService, ExchangeStatus
+from stocker.services.instruments import instrument_refs
 from stocker.services.splits import SPLIT_CAUSE
 from stocker.web.chrome import (
     Banner,
@@ -438,6 +444,73 @@ async def test_mark_all_as_read_under_the_bell_clears_the_split_notices_too(
 ) -> None:
     add_entry(cause=SPLIT_CAUSE, body="A split.", price=None)
     await client.post("/notifications/read", headers=HTMX)
+    assert (await client.get("/chrome/banners")).text == ""
+
+
+async def a_held_stock_splits(
+    data: DataLayer, db: sessionmaker[Session], fake_provider: FakeProvider, follow: Follow
+) -> str:
+    """Three shares of a made-up stock, held since January, split 4 for 1 yesterday, and
+    stocker has just heard of it. Returns the sentence its notice should say."""
+    instrument_id = follow(None, "held")
+    yesterday = data.clock.now().date() - timedelta(days=1)
+    with db.begin() as session:
+        ticker = session.get_one(Instrument, instrument_id).ticker
+        session.add(InstrumentSymbol(instrument_id=instrument_id, provider="fake", symbol=ticker))
+        session.flush()
+        ref = instrument_refs(session, [instrument_id])[instrument_id]
+    fake_provider.set_splits(
+        ticker, [Split(ex_date=yesterday, ratio_from=1, ratio_to=4, source="fake")]
+    )
+    synced = await data.splits.sync(ref)
+    assert synced.notices == 1
+    return f"{ticker} split 4 for 1 on "
+
+
+async def test_the_notice_shows_in_the_banner_and_under_the_bell(
+    client: AsyncClient,
+    data: DataLayer,
+    db: sessionmaker[Session],
+    fake_provider: FakeProvider,
+    follow: Follow,
+) -> None:
+    said = await a_held_stock_splits(data, db, fake_provider, follow)
+
+    banner = (await client.get("/chrome/banners")).text
+    assert said in banner and "Your 3 shares are now 12." in banner
+    assert banner.count("Got it") == 1
+    bell = (await client.get("/notifications/bell")).text
+    assert 'data-unread="1"' in bell
+    assert "Made-up split 4 for 1" in bell and "Your 3 shares are now 12." in bell
+    # No notifier is saved: the notice is in the app alone.
+    with db() as session:
+        assert [row.channel for row in session.query(NotificationLog)] == ["in_app"]
+
+
+async def test_the_banner_shows_the_notice_once_however_many_channels_it_went_to(
+    client: AsyncClient,
+    data: DataLayer,
+    db: sessionmaker[Session],
+    fake_provider: FakeProvider,
+    follow: Follow,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    saved: list[Notifier] = [FakeNotifier(channel="phone"), FakeNotifier(channel="mail")]
+    monkeypatch.setattr(splits_module, "load_notifiers", lambda *_args: saved)
+
+    said = await a_held_stock_splits(data, db, fake_provider, follow)
+
+    with db() as session:
+        assert sorted(row.channel for row in session.query(NotificationLog)) == [
+            "in_app",
+            "mail",
+            "phone",
+        ]
+    banner = (await client.get("/chrome/banners")).text
+    assert banner.count(said) == 1 and banner.count("Got it") == 1
+    bell = (await client.get("/notifications/bell")).text
+    assert 'data-unread="1"' in bell and bell.count(said) == 1
+    await client.post("/banners/splits/seen", headers=HTMX)
     assert (await client.get("/chrome/banners")).text == ""
 
 

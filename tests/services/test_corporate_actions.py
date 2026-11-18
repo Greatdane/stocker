@@ -6,6 +6,7 @@ and dividend is made up.
 
 import asyncio
 import logging
+import threading
 from datetime import date
 from decimal import Decimal
 from typing import Any
@@ -38,6 +39,7 @@ from stocker.domain.errors import (
 )
 from stocker.domain.types import Dividend, Split
 from stocker.providers.router import InstrumentRef
+from stocker.services import corporate_actions
 from stocker.services.corporate_actions import CorporateActionsService, SyncResult
 from stocker.services.history import HistoryService
 
@@ -581,6 +583,56 @@ async def test_two_syncs_at_once_store_a_split_once(
     assert len(rows(session_factory)) == 1
     # The second did not so much as ask until the first had stored what it found.
     assert stored_when_asked == [0, 1]
+
+
+def test_a_second_process_storing_a_split_finds_the_one_the_first_stored(
+    session_factory: sessionmaker[Session],
+    settings: Settings,
+    clock: ManualClock,
+    fake: Breakable,
+    history: HistoryService,
+    ref: InstrumentRef,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two processes, a running stocker and ``stocker sync`` beside it, share no lock but
+    the database's. The first holds it from before it reads until it has stored, so the
+    second reads only what the first left, and stores nothing a second time."""
+    router, _registry = wired(settings, clock, [fake])
+    services = {
+        name: CorporateActionsService(router, session_factory, history, clock)
+        for name in ("first", "second")
+    }
+    read = corporate_actions._stored
+    first_has_read, second_has_read = threading.Event(), threading.Event()
+
+    def stored(session: Session, instrument_id: int) -> Any:
+        found = read(session, instrument_id)
+        if threading.current_thread().name == "first":
+            first_has_read.set()
+            # Time for the second to read too, were nothing to stop it.
+            second_has_read.wait(timeout=0.5)
+        else:
+            second_has_read.set()
+        return found
+
+    monkeypatch.setattr(corporate_actions, "_stored", stored)
+    outcome: dict[str, Any] = {}
+
+    def store(name: str) -> None:
+        try:
+            outcome[name] = services[name]._store(ref.instrument_id, [SPLIT], [DIVIDEND], NOON)
+        except Exception as error:
+            outcome[name] = type(error).__name__
+
+    threads = [threading.Thread(target=store, args=(name,), name=name) for name in services]
+    threads[0].start()
+    assert first_has_read.wait(timeout=5)
+    threads[1].start()
+    for thread in threads:
+        thread.join(timeout=10)
+
+    assert outcome == {"first": ((SPLIT,), 1), "second": ((), 0)}
+    assert len(rows(session_factory)) == 2
 
 
 async def test_syncs_of_two_instruments_do_not_wait_for_each_other(

@@ -25,6 +25,7 @@ from stocker.i18n import (
     format_when,
     format_zone,
     make_jinja_env,
+    ngettext,
     parse_price,
 )
 
@@ -375,3 +376,9 @@ def test_a_weekday_is_the_day_in_the_zone_asked_for() -> None:
     assert format_weekday(moment, "en_GB", "Asia/Tokyo") == "Monday"
     assert format_weekday(moment, "en_GB", "America/New_York") == "Sunday"
     assert format_weekday(moment, "de_DE", "UTC") == "Montag"
+
+
+def test_a_sentence_with_a_count_in_it_has_a_form_for_one_and_a_form_for_the_rest() -> None:
+    forms = ("{count} alert target was moved", "{count} alert targets were moved")
+    assert ngettext(*forms, 1) == forms[0]
+    assert [ngettext(*forms, count) for count in (0, 2, 11, 21)] == [forms[1]] * 4

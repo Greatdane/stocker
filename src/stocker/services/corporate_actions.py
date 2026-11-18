@@ -20,7 +20,7 @@ from collections.abc import Awaitable, Iterable, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.orm import Session, sessionmaker
 
 from stocker.clock import Clock
@@ -208,10 +208,17 @@ class CorporateActionsService:
         dividends: list[Dividend],
         now: datetime,
     ) -> tuple[tuple[Split, ...], int]:
-        """Add the actions not yet stored. One transaction. Returns what was added."""
+        """Add the actions not yet stored. One transaction. Returns what was added.
+
+        The transaction holds SQLite's write lock from before it reads what is stored.
+        Another process storing the same actions (``stocker sync`` beside the running
+        app) waits there, and then reads what this one stored: a split is new to one of
+        them only, and so is announced by one of them only.
+        """
         new_splits: list[Split] = []
         new_dividends = 0
-        with self._session_factory.begin() as session:
+        with self._session_factory() as session:
+            session.execute(text("BEGIN IMMEDIATE"))
             stored = _stored(session, instrument_id)
             for split in splits:
                 row = stored.get(("split", split.ex_date))
@@ -275,6 +282,7 @@ class CorporateActionsService:
                         dividend.ex_date,
                         dividend.source,
                     )
+            session.commit()
         return tuple(new_splits), new_dividends
 
     def _report_if_different(self, row: CorporateAction, split: Split) -> None:

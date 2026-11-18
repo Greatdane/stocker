@@ -43,6 +43,16 @@ def _(message: str) -> str:
     return message
 
 
+def ngettext(singular: str, plural: str, count: int) -> str:
+    """Mark a message that has a count in it for translation, and return the form for
+    ``count``, translated.
+
+    There is no catalog yet, so it is English's own rule: ``singular`` for one, and
+    ``plural`` for every other count. A catalog brings its language's rule with it.
+    """
+    return singular if count == 1 else plural
+
+
 class PriceError(ValueError):
     """Text a user typed could not be read as a price. ``message`` is safe to show them."""
 
