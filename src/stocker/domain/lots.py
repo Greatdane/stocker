@@ -18,7 +18,8 @@ There are two ways of working out which shares a sell took:
 - "average", average cost: the same part, sold over held, of every acquisition
   still held.
 
-A sell for more than is held is refused with ``Oversold``.
+A sell for more than is held is refused with ``Oversold``, by either way alike:
+what is held at that point does not depend on the way.
 """
 
 from collections.abc import Sequence
@@ -28,7 +29,7 @@ from decimal import Decimal
 from fractions import Fraction
 from typing import Literal
 
-from stocker.domain.exact import from_fraction
+from stocker.domain.exact import from_fraction, maths
 from stocker.domain.types import Split
 
 # A "received" is an acquisition like a buy: shares that arrived some other way.
@@ -123,9 +124,59 @@ def split_factor(splits: Sequence[Split], after: date, through: date | None = No
 
     The product of ``ratio_to / ratio_from`` over the splits with an ex-date
     later than ``after``, and no later than ``through`` when that is given.
-    1 when there are none.
+    1 when there are none. Two splits on one ex-date both count.
+
+    ``splits`` are the ones that apply: the caller leaves out any that is
+    ignored. Raises ``ValueError`` for a split with a ratio below 1, whether
+    or not its ex-date is one that counts.
     """
-    raise NotImplementedError
+    with maths():
+        factor = Fraction(1)
+        for split in splits:
+            if split.ratio_from < 1 or split.ratio_to < 1:
+                raise ValueError(
+                    f"the split of {split.ex_date} has no ratio: "
+                    f"{split.ratio_to} for {split.ratio_from}"
+                )
+            if split.ex_date > after and (through is None or split.ex_date <= through):
+                factor *= Fraction(split.ratio_to, split.ratio_from)
+        return factor
+
+
+@dataclass
+class _Lot:
+    """One acquisition while the trades are being applied."""
+
+    trade: Trade
+    # All of it, on today's share basis.
+    units: Fraction
+    # The part of it still held.
+    share: Fraction = Fraction(1)
+
+    def part(self, share: Fraction) -> Slice:
+        return Slice(trade=self.trade, share=share, units=share * self.units)
+
+
+def _take(lots: list[_Lot], wanted: Fraction, held: Fraction, method: CostMethod) -> list[Slice]:
+    """Take ``wanted`` units, no more than the ``held``, out of ``lots``: what was taken."""
+    matched: list[Slice] = []
+    if method == "average":
+        # The same part of what is left of every acquisition.
+        part = wanted / held
+        for lot in lots:
+            taken = lot.share * part
+            matched.append(lot.part(taken))
+            lot.share -= taken
+        return matched
+    for lot in lots:
+        if not wanted:
+            break
+        units = min(lot.share * lot.units, wanted)
+        taken = units / lot.units
+        matched.append(lot.part(taken))
+        lot.share -= taken
+        wanted -= units
+    return matched
 
 
 def build_position(
@@ -134,6 +185,28 @@ def build_position(
     """What ``trades`` leave held and what each sell took, by ``method``.
 
     The trades may come in any order. Raises ``Oversold`` for the first sell
-    that asks for more than is held when it is applied.
+    that asks for more than is held when it is applied, and ``ValueError`` for
+    a split with a ratio below 1 or a trade whose quantity is not above zero.
     """
-    raise NotImplementedError
+    with maths():
+        # Every split is looked at, the ones no trade comes before as well.
+        split_factor(splits, date.min)
+        for trade in trades:
+            if not trade.quantity > 0:
+                raise ValueError(
+                    f"the quantity of trade {trade.id} is not above zero: {trade.quantity}"
+                )
+        lots: list[_Lot] = []
+        disposals: list[Disposal] = []
+        in_order = sorted(trades, key=lambda t: (t.trade_date, t.side == "sell", t.id))
+        for trade in in_order:
+            units = Fraction(trade.quantity) * split_factor(splits, trade.trade_date)
+            if trade.side != "sell":
+                lots.append(_Lot(trade=trade, units=units))
+                continue
+            held = sum((lot.share * lot.units for lot in lots), Fraction(0))
+            if units > held:
+                raise Oversold(trade_id=trade.id, short_by=from_fraction(units - held))
+            disposals.append(Disposal(trade=trade, matched=tuple(_take(lots, units, held, method))))
+            lots = [lot for lot in lots if lot.share]
+        return Position(open=tuple(lot.part(lot.share) for lot in lots), disposals=tuple(disposals))

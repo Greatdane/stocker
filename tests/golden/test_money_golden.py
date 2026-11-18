@@ -55,7 +55,6 @@ from stocker.domain.lots import (
 from stocker.domain.types import Split
 
 # Each group fails until the task that writes its functions, and must pass after it.
-LOTS = pytest.mark.xfail(strict=True, raises=NotImplementedError, reason="Plan 3 Task 2")
 GAINS = pytest.mark.xfail(strict=True, raises=NotImplementedError, reason="Plan 3 Task 3")
 DIVIDENDS = pytest.mark.xfail(strict=True, raises=NotImplementedError, reason="Plan 3 Task 4")
 
@@ -305,7 +304,6 @@ def b5(display: str) -> Gain:
 # Group A: splits and lots. Everything in USD.
 
 
-@LOTS
 def test_a1_a_buy_before_two_splits_is_three_hundred_shares() -> None:
     position = build_position([A1], TESLA, "fifo")
     assert [(s.share, s.quantity) for s in position.open] == [(Fraction(1), D("300"))]
@@ -313,7 +311,6 @@ def test_a1_a_buy_before_two_splits_is_three_hundred_shares() -> None:
     assert split_factor(TESLA, date(2016, 3, 1)) == 15
 
 
-@LOTS
 def test_a2_a_buy_on_an_ex_date_is_already_in_new_shares() -> None:
     trades = [
         A1,
@@ -331,14 +328,12 @@ def test_a2_a_buy_on_an_ex_date_is_already_in_new_shares() -> None:
     assert split_factor(TESLA, date(2022, 8, 25)) == 1
 
 
-@LOTS
 def test_a3_a_reverse_split_divides() -> None:
     one_for_ten = [Split(ex_date=date(2025, 1, 15), ratio_from=10, ratio_to=1, source="test")]
     position = build_position([buy(1, date(2024, 6, 1), "1000", "0.50")], one_for_ten, "fifo")
     assert [(s.share, s.quantity) for s in position.open] == [(Fraction(1), D("100"))]
 
 
-@LOTS
 @pytest.mark.parametrize("method", ["fifo", "average"])
 def test_a4_a_sell_before_a_split_is_scaled_like_the_buy(method: CostMethod) -> None:
     position = build_position(A4, TESLA, method)
@@ -353,7 +348,6 @@ def test_a4_a_sell_before_a_split_is_scaled_like_the_buy(method: CostMethod) -> 
     ]
 
 
-@LOTS
 def test_a5_first_in_first_out_takes_the_oldest_lot_first() -> None:
     position = build_position(A5, [], "fifo")
     assert [[(m.trade.id, m.share, m.quantity) for m in d.matched] for d in position.disposals] == [
@@ -366,7 +360,6 @@ def test_a5_first_in_first_out_takes_the_oldest_lot_first() -> None:
     ]
 
 
-@LOTS
 def test_a5_average_cost_takes_the_same_share_of_every_lot() -> None:
     position = build_position(A5, [], "average")
     assert [[(m.trade.id, m.share, m.quantity) for m in d.matched] for d in position.disposals] == [
@@ -380,7 +373,6 @@ def test_a5_average_cost_takes_the_same_share_of_every_lot() -> None:
     ]
 
 
-@LOTS
 @pytest.mark.parametrize("method", ["fifo", "average"])
 def test_a6_on_one_day_a_buy_comes_before_a_sell_whatever_their_ids(method: CostMethod) -> None:
     trades = [sell(1, date(2024, 1, 10), "10", "30"), buy(2, date(2024, 1, 10), "10", "10")]
@@ -389,7 +381,6 @@ def test_a6_on_one_day_a_buy_comes_before_a_sell_whatever_their_ids(method: Cost
     assert [(d.trade.id, d.quantity) for d in position.disposals] == [(1, D("10"))]
 
 
-@LOTS
 @pytest.mark.parametrize("method", ["fifo", "average"])
 def test_a7_a_sell_for_more_than_is_held_is_refused(method: CostMethod) -> None:
     with pytest.raises(Oversold) as refused:
@@ -405,7 +396,6 @@ def test_a7_a_sell_for_more_than_is_held_is_refused(method: CostMethod) -> None:
     assert (refused.value.trade_id, refused.value.short_by) == (2, D("1"))
 
 
-@LOTS
 def test_a8_selling_everything_leaves_nothing_even_in_thirds() -> None:
     trades = [
         buy(1, date(2024, 1, 10), "1", "10"),
@@ -423,7 +413,6 @@ def test_a8_selling_everything_leaves_nothing_even_in_thirds() -> None:
     assert position.quantity == 0
 
 
-@LOTS
 @pytest.mark.parametrize("method", ["fifo", "average"])
 def test_a9_eighteen_places_are_kept(method: CostMethod) -> None:
     position = build_position(A9, [], method)
@@ -431,7 +420,6 @@ def test_a9_eighteen_places_are_kept(method: CostMethod) -> None:
     assert position.quantity == D("1.500000000000000001")
 
 
-@LOTS
 @pytest.mark.parametrize("method", ["fifo", "average"])
 def test_trades_given_in_any_order_give_the_same_position(method: CostMethod) -> None:
     assert build_position(A5[::-1], [], method) == build_position(A5, [], method)
