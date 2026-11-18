@@ -327,6 +327,21 @@ def _parser() -> _Parser:
     _split_commands(commands, instrument)
     _dividend_commands(commands, instrument)
     _watchlist_commands(commands, instrument)
+    sync = commands.add_parser(
+        "sync",
+        help=_(
+            "Fetch the splits and dividends of everything you follow now, and bring "
+            "its price history up to date."
+        ),
+        description=_(
+            "What stocker does by itself once a day, done now: for every instrument "
+            "that is held, on a watchlist or has an alert, the splits and dividends "
+            "are fetched and applied, and then the stored daily price history is "
+            "brought up to date. A coin, an index or a currency pair has no splits or "
+            "dividends, and only its price history is fetched."
+        ),
+    )
+    sync.set_defaults(run=cli_portfolio.run_sync)
     return parser
 
 

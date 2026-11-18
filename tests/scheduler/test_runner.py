@@ -10,13 +10,14 @@ from sqlalchemy import select
 
 from stocker.clock import SystemClock
 from stocker.config import Settings
-from stocker.db.models import Alert, Instrument, InstrumentSymbol, NotificationLog
+from stocker.db.models import Alert, Instrument, InstrumentSymbol, NotificationLog, PriceBar
 from stocker.domain.errors import ProviderUnavailable
-from stocker.domain.types import InstrumentKind, Split, SymbolInfo
+from stocker.domain.types import Bar, BarSeries, InstrumentKind, Split, SymbolInfo
 from stocker.main import create_app
 from stocker.providers.fake import FakeProvider
 from stocker.scheduler.runner import (
     ALERT_JOB_ID,
+    DAILY_JOB_ID,
     PURGE_JOB_ID,
     REPAIR_JOB_ID,
     AlreadyRunning,
@@ -95,7 +96,7 @@ async def test_start_scheduler_schedules_the_alert_check(app: FastAPI, enabled: 
         assert scheduler.running
         assert app.state.scheduler is scheduler
         assert not lock_is_free(enabled.data_dir)
-        job, repair, purge = scheduler.get_jobs()
+        job, repair, _daily, purge = scheduler.get_jobs()
         assert job.id == ALERT_JOB_ID
         assert repair.id == REPAIR_JOB_ID
         assert purge.id == PURGE_JOB_ID
@@ -224,6 +225,7 @@ async def test_app_runs_the_scheduler_while_it_is_up_and_releases_the_lock_after
         assert [job.id for job in scheduler.get_jobs()] == [
             ALERT_JOB_ID,
             REPAIR_JOB_ID,
+            DAILY_JOB_ID,
             PURGE_JOB_ID,
         ]
         assert not lock_is_free(enabled.data_dir)
@@ -478,3 +480,140 @@ async def test_purge_job_deletes_what_may_not_be_kept_and_says_so_only_then(
         await stop_scheduler(app.state)
     (line,) = [r.getMessage() for r in caplog.records]
     assert line.startswith("Stored quotes: 3 deleted")
+
+
+@pytest.mark.parametrize("hours", [24, 6])
+async def test_the_daily_job_is_scheduled_with_its_interval_from_settings(
+    app: FastAPI, enabled: Settings, hours: int
+) -> None:
+    assert enabled.daily_sync_hours == 24
+    enabled = enabled.model_copy(update={"daily_sync_hours": hours})
+    clock = SystemClock()
+    before = clock.now()
+    scheduler = start_scheduler(app.state, enabled, app.state.data, clock)
+    try:
+        daily = scheduler.get_job(DAILY_JOB_ID)
+        assert daily.trigger.interval == timedelta(hours=hours)
+        assert (daily.max_instances, daily.coalesce) == (1, True)
+        # Two minutes after the start: the alerts are checked first, and a restart
+        # does not open with a burst of requests.
+        assert (
+            timedelta(minutes=2) <= daily.next_run_time - before <= timedelta(minutes=2, seconds=1)
+        )
+    finally:
+        await stop_scheduler(app.state)
+
+
+async def test_the_daily_job_syncs_splits_and_dividends_and_then_fills_the_history(
+    app: FastAPI,
+    enabled: Settings,
+    fake_provider: FakeProvider,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    now = datetime.now(UTC)
+    with app.state.session_factory.begin() as session:
+        instrument = Instrument(
+            kind="share",
+            ticker="ZZZT",
+            name="Made-up plc",
+            quote_currency="EUR",
+            quote_unit_scale=1,
+            created_at=now,
+        )
+        session.add(instrument)
+        session.flush()
+        session.add(InstrumentSymbol(instrument_id=instrument.id, provider="fake", symbol="ZZZT"))
+        session.add(
+            Alert(
+                user_id=1,
+                instrument_id=instrument.id,
+                direction="falls_to",
+                threshold=Decimal("300"),
+                original_threshold=Decimal("300"),
+                created_at=now - timedelta(days=8),
+            )
+        )
+    fake_provider.set_splits(
+        "ZZZT", [Split(ex_date=now.date(), ratio_from=1, ratio_to=3, source="fake")]
+    )
+    yesterday = datetime.combine(now.date() - timedelta(days=1), datetime.min.time(), UTC)
+    price = Decimal("295")
+    fake_provider.set_history(
+        "ZZZT",
+        BarSeries(
+            symbol="ZZZT",
+            interval="1d",
+            currency="EUR",
+            bars=(Bar(ts=yesterday, open=price, high=price, low=price, close=price, volume=1),),
+            adjusted_through=now.date(),
+            source="fake",
+        ),
+    )
+    scheduler = start_scheduler(app.state, enabled, app.state.data, SystemClock())
+    try:
+        with caplog.at_level(logging.INFO, logger="stocker.scheduler.runner"):
+            await scheduler.get_job(DAILY_JOB_ID).func()
+    finally:
+        await stop_scheduler(app.state)
+
+    with app.state.session_factory() as session:
+        assert session.scalars(select(Alert.threshold)).all() == [Decimal("100")]
+        assert session.scalars(select(PriceBar.close)).all() == [price]
+    # The splits first: a split that is new discards the history the second step fetches.
+    asked = [method for method, _args in fake_provider.calls]
+    assert asked.index("get_splits") < asked.index("get_history")
+    assert [record.getMessage() for record in caplog.records] == [
+        "Splits and dividends: 1 asked about, 1 new splits, 0 new dividends, "
+        "1 alert targets changed, 0 dividend entries changed, 0 could not be fetched",
+        "Price history: 1 up to date, 0 skipped, 0 could not be fetched",
+    ]
+
+
+async def test_the_daily_job_survives_a_provider_that_is_down(
+    app: FastAPI,
+    enabled: Settings,
+    fake_provider: FakeProvider,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    now = datetime.now(UTC)
+    with app.state.session_factory.begin() as session:
+        instrument = Instrument(
+            kind="share",
+            ticker="ZZZT",
+            name="Made-up plc",
+            quote_currency="EUR",
+            quote_unit_scale=1,
+            created_at=now,
+        )
+        session.add(instrument)
+        session.flush()
+        session.add(InstrumentSymbol(instrument_id=instrument.id, provider="fake", symbol="ZZZT"))
+        session.add(
+            Alert(
+                user_id=1,
+                instrument_id=instrument.id,
+                direction="falls_to",
+                threshold=Decimal("300"),
+                original_threshold=Decimal("300"),
+                created_at=now,
+            )
+        )
+    fake_provider.fail_all(ProviderUnavailable("down"))
+    scheduler = start_scheduler(app.state, enabled, app.state.data, SystemClock())
+    try:
+        with caplog.at_level(logging.INFO, logger="stocker.scheduler"):
+            await scheduler.get_job(DAILY_JOB_ID).func()
+            await scheduler.get_job(DAILY_JOB_ID).func()
+    finally:
+        await stop_scheduler(app.state)
+
+    warnings = [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno == logging.WARNING and record.name == "stocker.scheduler.jobs"
+    ]
+    # Each said once, though the job ran twice.
+    assert warnings == [
+        "Splits and dividends of ZZZT: could not be fetched (ProviderUnavailable)",
+        "Price history of ZZZT: not available (ProviderUnavailable)",
+    ]

@@ -1,4 +1,9 @@
-"""One pass over the active alerts: fetch prices, fire what is due, send the messages."""
+"""What the scheduler runs, each as one pass that can be run by hand as well.
+
+The alert check: fetch prices, fire what is due, send the messages. And the two steps
+of the daily job: fetch the splits and dividends of every instrument somebody follows,
+then bring the stored daily prices of each up to date.
+"""
 
 import asyncio
 import logging
@@ -12,7 +17,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from stocker.clock import Clock
 from stocker.config import Settings
 from stocker.db.models import Alert, Instrument
-from stocker.domain.errors import ProviderError, RateLimited, SymbolNotSupported
+from stocker.domain.errors import RateLimited, SymbolNotSupported
 from stocker.domain.types import Quote, QuoteBatch
 from stocker.providers.base import Notifier
 from stocker.providers.registry import Credit
@@ -25,9 +30,11 @@ from stocker.services.alert_dispatch import (
     record_fire,
 )
 from stocker.services.alert_eval import AlertView, Fire, evaluate
-from stocker.services.instruments import instrument_refs
+from stocker.services.dividends import DividendService
+from stocker.services.history import HistoryService, NotStorable
+from stocker.services.instruments import followed_instrument_ids, instrument_refs
 from stocker.services.quotes import QuoteService
-from stocker.services.splits import SplitCheck, SplitGuard
+from stocker.services.splits import SPLITTABLE, SplitCheck, SplitGuard, SplitsService
 
 logger = logging.getLogger(__name__)
 
@@ -190,13 +197,15 @@ async def _fire(
     return True
 
 
-def _cause(error: ProviderError) -> str:
-    """What the log calls the reason a price was not to be had.
+def _cause(error: Exception | type[Exception]) -> str:
+    """What the log calls the reason something was not to be had: the error's class.
 
-    A refusal, and being left alone because of one, are one cause under one name: a
-    back-off is the same failure from its first refusal to its end, not a new one each run.
+    Only the class: the text of an error can repeat what it was working on. A refusal,
+    and being left alone because of one, are one cause under one name: a back-off is
+    the same failure from its first refusal to its end, not a new one each run.
     """
-    return RateLimited.__name__ if isinstance(error, RateLimited) else type(error).__name__
+    kind = error if isinstance(error, type) else type(error)
+    return RateLimited.__name__ if issubclass(kind, RateLimited) else kind.__name__
 
 
 def _names(items: Collection[str]) -> str:
@@ -370,3 +379,228 @@ async def check_alerts_once(
 
     failure_log.forget_all_but(current)
     return CheckResult(checked=checked, fired=fired, failures=failures)
+
+
+# --- the daily job: splits and dividends, then price history -------------------------------
+
+
+@dataclass(frozen=True)
+class ActionsResult:
+    """What one sync of the splits and dividends of everything followed came to."""
+
+    # Instruments asked about.
+    instruments: int
+    new_splits: int
+    new_dividends: int
+    alerts_rescaled: int
+    # Dividend entries created, updated or removed.
+    entries_changed: int
+    # Instruments of which something could not be fetched or worked out this time.
+    failures: int
+
+
+@dataclass(frozen=True)
+class BackfillResult:
+    """What one pass over the daily price history of everything followed came to."""
+
+    # Instruments whose daily history is now stored and up to date.
+    instruments: int
+    # Not asked about, or nothing kept: no provider in use has a symbol for them,
+    # their data may not be kept, or their source had no daily prices to give.
+    skipped: int
+    # Instruments whose history could not be fetched this time.
+    failures: int
+
+
+# What the log calls each step as a whole, when it cannot even start.
+_ACTIONS_SUBJECT = "Splits and dividends"
+_HISTORY_SUBJECT = "Price history"
+
+
+def _followed(session_factory: sessionmaker[Session]) -> list[InstrumentRef]:
+    """Every instrument somebody follows, in the order they were stored. Reads the database."""
+    with session_factory() as session:
+        refs = instrument_refs(session, followed_instrument_ids(session))
+    return [refs[instrument_id] for instrument_id in sorted(refs)]
+
+
+async def _followed_or_none(
+    session_factory: sessionmaker[Session], subject: str, failure_log: FailureLog
+) -> list[InstrumentRef] | None:
+    """``_followed``, from a worker thread. None, and logged, if they could not be read."""
+    try:
+        refs = await asyncio.to_thread(_followed, session_factory)
+    except Exception as exc:
+        failure_log.failing(subject, f"failed, nothing was asked about ({_cause(exc)})")
+        return None
+    failure_log.working(subject)
+    return refs
+
+
+def _symbol(ref: InstrumentRef) -> str:
+    """What the log calls the instrument: its symbol at the first provider that has one.
+
+    The first by the provider's id, so it is the same name at every run.
+    """
+    for provider_id in sorted(ref.symbols):
+        if ref.symbols[provider_id]:
+            return ref.symbols[provider_id]
+    return f"instrument {ref.instrument_id}"
+
+
+async def sync_actions_once(
+    session_factory: sessionmaker[Session],
+    splits: SplitsService,
+    dividends: DividendService,
+    *,
+    failure_log: FailureLog | None = None,
+) -> ActionsResult:
+    """Fetch the splits and dividends of every share and fund somebody follows, once.
+
+    Followed is held, watched or with an alert. Crypto, indices and currency pairs
+    have no splits or dividends and are not asked about. One instrument at a time,
+    through the router and its rate limiter: first ``splits.sync``, which stores what
+    is new, scales the alert targets and discards a price history that a new or a
+    recent split has put on two bases; then ``dividends.refresh`` for every portfolio,
+    so that an estimate follows a new split, a new dividend gets one, and so does a
+    dividend whose ex-date has begun since the last run. The estimates are refreshed
+    from what is stored even when nothing could be fetched.
+
+    An instrument fails when either question could not be asked: what is not known
+    is never taken for "there is none", and the next run asks again. One failure
+    never stops the others, and nothing that goes wrong gets out of here. Failures are
+    logged through ``failure_log`` as ``check_alerts_once`` logs its own: pass the
+    same one to every run and a lasting failure is logged once. It must not be the
+    alert check's: each forgets what the other is watching.
+
+    Safe to run beside the alert check: the splits service does one thing at a time
+    for an instrument.
+    """
+    if failure_log is None:
+        failure_log = FailureLog()
+    refs = await _followed_or_none(session_factory, _ACTIONS_SUBJECT, failure_log)
+    if refs is None:
+        return ActionsResult(
+            instruments=0,
+            new_splits=0,
+            new_dividends=0,
+            alerts_rescaled=0,
+            entries_changed=0,
+            failures=1,
+        )
+
+    current = {_ACTIONS_SUBJECT}
+    instruments = new_splits = new_dividends = alerts_rescaled = entries_changed = failures = 0
+    for ref in refs:
+        if ref.kind not in SPLITTABLE:
+            continue
+        instruments += 1
+        subject = f"{_ACTIONS_SUBJECT} of {_symbol(ref)}"
+        current.add(subject)
+        problems: list[str] = []
+        try:
+            synced = await splits.sync(ref)
+        except Exception as exc:
+            problems.append(f"could not be fetched ({_cause(exc)})")
+        else:
+            new_splits += len(synced.result.new_splits)
+            new_dividends += synced.result.new_dividends
+            alerts_rescaled += synced.alerts_rescaled
+            if synced.result.splits_error is not None:
+                problems.append(
+                    f"the splits could not be fetched ({_cause(synced.result.splits_error)})"
+                )
+            if synced.result.dividends_error is not None:
+                problems.append(
+                    f"the dividends could not be fetched ({_cause(synced.result.dividends_error)})"
+                )
+        try:
+            refreshed = await dividends.refresh(ref)
+        except Exception as exc:
+            problems.append(f"the dividend estimates could not be worked out ({_cause(exc)})")
+        else:
+            entries_changed += refreshed.created + refreshed.updated + refreshed.removed
+        if problems:
+            failures += 1
+            failure_log.failing(subject, "; ".join(problems))
+        else:
+            failure_log.working(subject)
+
+    failure_log.forget_all_but(current)
+    return ActionsResult(
+        instruments=instruments,
+        new_splits=new_splits,
+        new_dividends=new_dividends,
+        alerts_rescaled=alerts_rescaled,
+        entries_changed=entries_changed,
+        failures=failures,
+    )
+
+
+async def backfill_history_once(
+    session_factory: sessionmaker[Session],
+    history: HistoryService,
+    clock: Clock,
+    *,
+    failure_log: FailureLog | None = None,
+) -> BackfillResult:
+    """Bring the stored daily prices of every instrument somebody follows up to date, once.
+
+    Of any kind: a coin has a price history as a share has. One instrument at a time,
+    through ``history.get``, which fetches the whole series when nothing is stored
+    (as after ``sync_actions_once`` discarded it for a split), adds to it when it is
+    due, and asks nobody when it was asked a moment ago. Nothing is read back but the
+    bar of this moment, if there is one.
+
+    Skipped, not failed: an instrument no provider in use has a symbol for, which is
+    not asked about at all; one whose data may not be kept; and one whose source
+    answered with no bars. Everything else that keeps a series from being stored and
+    up to date is a failure, an unknown symbol reported by the provider included: the
+    next run tries again. A stored series that could not be added to stays as it is,
+    and counts as failed.
+
+    One failure never stops the others, and nothing that goes wrong gets out of here.
+    Failures are logged through ``failure_log``, as ``sync_actions_once`` logs its
+    own; give each of the two its own.
+    """
+    if failure_log is None:
+        failure_log = FailureLog()
+    refs = await _followed_or_none(session_factory, _HISTORY_SUBJECT, failure_log)
+    if refs is None:
+        return BackfillResult(instruments=0, skipped=0, failures=1)
+
+    current = {_HISTORY_SUBJECT}
+    instruments = skipped = failures = 0
+    for ref in refs:
+        providers = history.providers_for(ref, "1d")
+        if not providers:
+            skipped += 1
+            continue
+        subject = f"{_HISTORY_SUBJECT} of {ref.symbols[providers[0]]}"
+        current.add(subject)
+        now = clock.now()
+        try:
+            await history.get(ref, "1d", now, now)
+            stored = await asyncio.to_thread(history.adjusted_through, ref.instrument_id, "1d")
+        except NotStorable:
+            skipped += 1
+            failure_log.working(subject)
+            continue
+        except Exception as exc:
+            failures += 1
+            failure_log.failing(subject, f"not available ({_cause(exc)})")
+            continue
+        # What ``get`` logged and did not raise, having stored bars to answer with.
+        behind = history.last_failure(ref.instrument_id, "1d")
+        if behind is not None and not issubclass(behind, NotStorable):
+            failures += 1
+            failure_log.failing(subject, f"could not be brought up to date ({_cause(behind)})")
+            continue
+        if behind is not None or stored is None:
+            skipped += 1
+        else:
+            instruments += 1
+        failure_log.working(subject)
+
+    failure_log.forget_all_but(current)
+    return BackfillResult(instruments=instruments, skipped=skipped, failures=failures)

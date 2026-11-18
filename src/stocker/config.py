@@ -60,6 +60,9 @@ class Settings(BaseSettings):
     # they were last fetched more than this many minutes ago. Whatever this is, they are
     # fetched before the first alert of each day at the stock's exchange fires.
     split_guard_minutes: int = Field(default=30, ge=1)
+    # How often the splits and dividends of every instrument that is held, watched or
+    # has an alert are fetched, and the stored daily prices of each brought up to date.
+    daily_sync_hours: int = Field(default=24, ge=1)
 
     @field_validator("allowed_hosts", mode="before")
     @classmethod

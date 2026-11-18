@@ -127,7 +127,7 @@ stocker is set up with environment variables. All of them are optional.
 | `STOCKER_ALERT_INTERVAL_SECONDS` | `120` | How often, in seconds, prices are checked against your alerts. The least it can be is `30`. |
 | `STOCKER_LOCALE` | `en_GB` | How numbers, money and dates are written, for example `en_US` or `de_DE`. |
 | `STOCKER_PROVIDER` | `yfinance` | Where prices come from. `fake` is for trying stocker out without Yahoo Finance: it knows three made-up stocks and nothing else, `DEMO.A` (always 100 euros), `DEMO.B` (always 2.50 pounds) and `DEMO-USD` (always 25,000 dollars). |
-| `STOCKER_SCHEDULER_ENABLED` | `true` | Set to `false` to stop checking alerts. The pages still work. |
+| `STOCKER_SCHEDULER_ENABLED` | `true` | Set to `false` to stop checking alerts, and to stop the fetching of splits, dividends and price history that stocker otherwise does by itself once a day. The pages still work. |
 | `STOCKER_HOST` | `127.0.0.1` (`0.0.0.0` in the image) | The address stocker listens on. Outside Docker the default lets only the computer it runs on reach it; `0.0.0.0` lets other devices in. In Docker leave it alone, and choose who can reach stocker where you publish the port. |
 | `STOCKER_PORT` | `8080` | The port stocker listens on. In Docker leave it alone and change the first number of the published port instead, for example `-p 9000:8080`. |
 | `STOCKER_QUOTE_BATCH_SIZE` | `50` | The most symbols stocker asks a price source about in one request, from `1` to `200`. |
@@ -141,6 +141,7 @@ stocker is set up with environment variables. All of them are optional.
 | `STOCKER_HISTORY_REFETCH_DAYS` | `7` | Stored prices, daily ones and those within the day alike, that were last fetched whole more than this many days ago are fetched whole again instead of being added to. |
 | `STOCKER_HISTORY_INTRADAY_DAYS` | `10` | How many days of 30-minute and 5-minute prices stocker fetches and keeps. Older ones are deleted as newer ones arrive. The least it can be is `1`. |
 | `STOCKER_HISTORY_RECHECK_MINUTES` | `30` | Stored 30-minute and 5-minute prices whose newest bar is older than this many minutes are brought up to date before they are used. No stored price history, daily prices included, is asked for more often than this. `0` asks every time. |
+| `STOCKER_DAILY_SYNC_HOURS` | `24` | How often, in hours, stocker fetches the splits and dividends of every instrument you hold, watch or have an alert on, and then brings its stored daily prices up to date. It does so for the first time two minutes after it starts. A coin, an index or a currency pair has no splits or dividends: only its prices are fetched. The least it can be is `1`. |
 | `STOCKER_SPLIT_GUARD_MINUTES` | `30` | Before an alert fires on a price more than 40% away from the previous close, or on one whose previous close is not known, the stock's splits are fetched again if they were last fetched more than this many minutes ago. Whatever this is, they are fetched before the first alert of each day at the stock's exchange fires. The least it can be is `1`. |
 
 With Docker Compose, put `STOCKER_ALLOWED_HOSTS` and `STOCKER_SECRET_KEY` in a
@@ -219,6 +220,7 @@ exactly as one provider writes it goes under that provider's name in capitals:
 | `stocker split ignore CANONICAL YYYY-MM-DD` | Stop a stored split from applying, without deleting it | `stocker split ignore XNAS:TSLA 2022-08-25` |
 | `stocker split restore CANONICAL YYYY-MM-DD` | Make an ignored split apply again | `stocker split restore XNAS:TSLA 2022-08-25` |
 | `stocker split sync CANONICAL` | Fetch and store the splits and dividends of a stored instrument now | `stocker split sync XNAS:TSLA` |
+| `stocker sync` | Do now what stocker does by itself once a day: fetch the splits and dividends of everything you hold, watch or have an alert on, then bring its stored daily prices up to date | `stocker sync` |
 | `stocker dividend [list] [PORTFOLIO]` | Every dividend entry: what it was worked out from, what was received, and whether it is an estimate | `stocker dividend list "Broker A"` |
 | `stocker dividend confirm ID TOTAL [--currency CCY] [--tax N] [--paid YYYY-MM-DD]` | Say what you really received for an entry, which confirms it | `stocker dividend confirm 3 21.93 --paid 2026-06-10` |
 | `stocker dividend ignore ID` | Leave an entry out of the dividends received, without deleting it | `stocker dividend ignore 3` |

@@ -12,7 +12,14 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
 from stocker.config import Settings
-from stocker.db.models import Alert, Instrument, InstrumentSymbol, NotificationLog
+from stocker.db.models import (
+    Alert,
+    DividendEntry,
+    Instrument,
+    InstrumentSymbol,
+    NotificationLog,
+    PriceBar,
+)
 from stocker.db.models import Notifier as NotifierRow
 from stocker.db.session import ensure_local_user
 from stocker.domain.errors import (
@@ -25,9 +32,12 @@ from stocker.domain.errors import (
 )
 from stocker.domain.exchanges import load_exchange_table
 from stocker.domain.types import (
+    Bar,
+    BarSeries,
     Capability,
     Dividend,
     InstrumentKind,
+    Interval,
     Quote,
     QuoteBatch,
     QuoteRequest,
@@ -40,17 +50,32 @@ from stocker.providers.ratelimit import RateLimiter
 from stocker.providers.registry import Credit, Registry
 from stocker.providers.router import InstrumentRef, ProviderRouter
 from stocker.scheduler import jobs
-from stocker.scheduler.jobs import CheckResult, FailureLog, check_alerts_once
+from stocker.scheduler.jobs import (
+    ActionsResult,
+    BackfillResult,
+    CheckResult,
+    FailureLog,
+    backfill_history_once,
+    check_alerts_once,
+    sync_actions_once,
+)
 from stocker.secrets import seal
 from stocker.services.alert_dispatch import AlreadyFired, record_fire
 from stocker.services.alert_eval import Fire
 from stocker.services.corporate_actions import CorporateActionsService
-from stocker.services.history import HistoryService
+from stocker.services.dividends import DividendService, entries
+from stocker.services.fx import FxService
+from stocker.services.history import DAILY_START, HistoryService
+from stocker.services.portfolios import create_portfolio
 from stocker.services.provider_config import Chains
 from stocker.services.quotes import QuoteService
-from stocker.services.splits import SplitCheck, SplitGuard, SplitsService
+from stocker.services.splits import SplitCheck, SplitGuard, SplitsService, SplitSync
+from stocker.services.trades import NewTrade, add_trade
+from stocker.services.watchlists import add_item, create_watchlist
 
 NOW = datetime(2026, 3, 4, 12, 0, tzinfo=UTC)
+# How long a provider's data may be kept.
+Storage = Literal["permanent", "cache_24h"]
 SECRET_ADDRESS = "ntfy://ntfy.example/quiet-topic"
 
 
@@ -90,14 +115,18 @@ def router_over(
     clock: FixedClock,
     *providers: FakeProvider,
     credits: dict[str, Credit] | None = None,
+    storage: Storage = "permanent",
 ) -> tuple[ProviderRouter, Registry]:
     """A router that asks ``providers``, in that order, and nobody else, and its registry.
 
     ``credits`` is the credit on the spec of each provider that has one, by provider id.
+    ``storage`` is how long the data of every one of them may be kept.
     """
     registry = Registry(
         [
-            dataclasses.replace(fake_spec(provider), credit=(credits or {}).get(provider.id))
+            dataclasses.replace(
+                fake_spec(provider), credit=(credits or {}).get(provider.id), storage=storage
+            )
             for provider in providers
         ]
     )
@@ -1915,4 +1944,671 @@ async def test_a_fault_in_the_guard_does_not_stop_the_other_alerts(
     assert status_of(session_factory, other) == "fired"
     assert job_messages(caplog, logging.WARNING) == [
         f"Alert {broken}: could not be checked (RuntimeError)"
+    ]
+
+
+# --- the daily job: splits and dividends, then price history -------------------------------
+
+
+@dataclasses.dataclass(frozen=True)
+class Daily:
+    """The services the daily job goes through, over the test's providers."""
+
+    history: HistoryService
+    splits: SplitsService
+    dividends: DividendService
+
+
+def daily_over(
+    session_factory: sessionmaker[Session],
+    settings: Settings,
+    clock: FixedClock,
+    *providers: FakeProvider,
+    storage: Storage = "permanent",
+) -> Daily:
+    router, registry = router_over(settings, clock, *providers, storage=storage)
+    exchanges = load_exchange_table(settings.data_dir)
+    history = HistoryService(router, session_factory, registry, settings, clock)
+    actions = CorporateActionsService(router, session_factory, history, clock)
+    fx = FxService(router, session_factory, settings, clock)
+    return Daily(
+        history=history,
+        splits=SplitsService(session_factory, actions, history, exchanges, settings, clock),
+        dividends=DividendService(
+            session_factory, actions, history, fx, clock, exchanges=exchanges
+        ),
+    )
+
+
+@pytest.fixture
+def daily(
+    session_factory: sessionmaker[Session],
+    settings: Settings,
+    split_day: FixedClock,
+    stock: SplittingProvider,
+) -> Daily:
+    return daily_over(session_factory, settings, split_day, stock)
+
+
+def hold(
+    session_factory: sessionmaker[Session],
+    instrument_id: int,
+    quantity: str = "10",
+    portfolio: str = "Broker A",
+    day: date = date(2026, 2, 2),
+) -> None:
+    """A buy of the instrument in a new portfolio of that name."""
+    with session_factory.begin() as session:
+        portfolio_id = create_portfolio(session, portfolio, now=TYPED).id
+        add_trade(
+            session,
+            NewTrade(
+                portfolio_id=portfolio_id,
+                instrument_id=instrument_id,
+                side="buy",
+                trade_date=day,
+                quantity=Decimal(quantity),
+                price=Decimal("900"),
+            ),
+            now=TYPED,
+        )
+
+
+def watch(session_factory: sessionmaker[Session], instrument_id: int) -> None:
+    with session_factory.begin() as session:
+        add_item(
+            session, create_watchlist(session, "To watch", now=TYPED).id, instrument_id, now=TYPED
+        )
+
+
+def asked(provider: FakeProvider, method: str) -> list[object]:
+    """The symbol of each call of ``method`` made to the provider, in order."""
+    return [args[0] for called, args in provider.calls if called == method]
+
+
+def daily_bars(first_day: int, closes: list[str]) -> tuple[Bar, ...]:
+    """A daily bar for each of ``closes``, on the days of March 2026 from ``first_day`` on."""
+    return tuple(
+        Bar(
+            ts=datetime(2026, 3, first_day + index, tzinfo=UTC),
+            open=Decimal(close),
+            high=Decimal(close),
+            low=Decimal(close),
+            close=Decimal(close),
+            volume=1000,
+        )
+        for index, close in enumerate(closes)
+    )
+
+
+def daily_series(symbol: str, bars: tuple[Bar, ...], adjusted_through: date) -> BarSeries:
+    return BarSeries(
+        symbol=symbol,
+        interval="1d",
+        currency="EUR",
+        bars=bars,
+        adjusted_through=adjusted_through,
+        source="fake",
+    )
+
+
+def with_history(provider: FakeProvider, symbol: str, closes: list[str] | None = None) -> None:
+    """Make the provider serve a few daily bars of ``symbol``, the last of them yesterday's."""
+    closes = closes or ["10", "11", "12"]
+    bars = daily_bars(SPLIT_DAY.day - len(closes), closes)
+    provider.set_history(symbol, daily_series(symbol, bars, SPLIT_DAY.date()))
+
+
+def stored_closes(
+    session_factory: sessionmaker[Session], instrument_id: int
+) -> list[tuple[date, Decimal]]:
+    with session_factory() as session:
+        rows = session.scalars(
+            select(PriceBar)
+            .where(PriceBar.instrument_id == instrument_id, PriceBar.interval == "1d")
+            .order_by(PriceBar.ts)
+        )
+        return [(row.ts.date(), row.close) for row in rows]
+
+
+def stored_entries(session_factory: sessionmaker[Session]) -> list[DividendEntry]:
+    with session_factory() as session:
+        return entries(session)
+
+
+async def test_the_sync_asks_about_what_is_held_watched_or_alerted_and_nothing_else(
+    session_factory: sessionmaker[Session], stock: SplittingProvider, daily: Daily
+) -> None:
+    for symbol in ("ZZZA", "ZZZB", "ZZZC", "ZZZD"):
+        stock.set_splits(symbol, [])
+    hold(session_factory, add_instrument(session_factory, "ZZZA"))
+    watch(session_factory, add_instrument(session_factory, "ZZZB"))
+    add_alert(session_factory, add_instrument(session_factory, "ZZZC"), "50", status="fired")
+    add_instrument(session_factory, "ZZZD")
+
+    result = await sync_actions_once(session_factory, daily.splits, daily.dividends)
+
+    assert result == ActionsResult(
+        instruments=3,
+        new_splits=0,
+        new_dividends=0,
+        alerts_rescaled=0,
+        entries_changed=0,
+        failures=0,
+    )
+    # One at a time, in the order they were stored, and each asked both questions once.
+    assert asked(stock, "get_splits") == ["ZZZA", "ZZZB", "ZZZC"]
+    assert asked(stock, "get_dividends") == ["ZZZA", "ZZZB", "ZZZC"]
+
+
+async def test_a_coin_and_an_index_are_not_asked_for_splits(
+    session_factory: sessionmaker[Session], stock: SplittingProvider, daily: Daily
+) -> None:
+    for symbol in ("ZZZA", "ZZZ-COIN", "^ZZZI", "ZZZEUR=X"):
+        stock.set_splits(symbol, [])
+    watch(session_factory, add_instrument(session_factory, "ZZZ-COIN", kind="crypto"))
+    add_alert(session_factory, add_instrument(session_factory, "^ZZZI", kind="index"), "50")
+    add_alert(session_factory, add_instrument(session_factory, "ZZZEUR=X", kind="fx"), "50")
+    add_alert(session_factory, add_instrument(session_factory, "ZZZA", kind="etf"), "50")
+
+    result = await sync_actions_once(session_factory, daily.splits, daily.dividends)
+
+    assert (result.instruments, result.failures) == (1, 0)
+    assert asked(stock, "get_splits") == ["ZZZA"]
+    assert asked(stock, "get_dividends") == ["ZZZA"]
+
+
+async def test_a_new_split_rescales_the_alert_and_a_new_dividend_gets_its_estimate(
+    session_factory: sessionmaker[Session], stock: SplittingProvider, daily: Daily
+) -> None:
+    instrument_id = add_instrument(session_factory, "ZZZT")
+    alert_id = typed_before_the_split(session_factory, instrument_id=instrument_id)
+    hold(session_factory, instrument_id)
+    # Paid five days before the split, on each of the ten shares as they were counted then.
+    stock.set_dividends(
+        "ZZZT",
+        [Dividend(ex_date=date(2026, 3, 5), amount=Decimal("0.50"), currency="EUR", source="fake")],
+    )
+
+    assert await sync_actions_once(session_factory, daily.splits, daily.dividends) == ActionsResult(
+        instruments=1,
+        new_splits=1,
+        new_dividends=1,
+        alerts_rescaled=1,
+        entries_changed=1,
+        failures=0,
+    )
+
+    assert target_of(session_factory, alert_id) == (Decimal("100"), Decimal("300"), "active")
+    (entry,) = stored_entries(session_factory)
+    assert (entry.ex_date, entry.shares_held, entry.gross_total) == (
+        date(2026, 3, 5),
+        Decimal("10"),
+        Decimal("5.00"),
+    )
+
+    # Nothing is new to the next run, and nothing is done twice.
+    assert await sync_actions_once(session_factory, daily.splits, daily.dividends) == ActionsResult(
+        instruments=1,
+        new_splits=0,
+        new_dividends=0,
+        alerts_rescaled=0,
+        entries_changed=0,
+        failures=0,
+    )
+
+
+async def test_every_portfolio_that_held_gets_its_estimate(
+    session_factory: sessionmaker[Session], stock: SplittingProvider, daily: Daily
+) -> None:
+    instrument_id = add_instrument(session_factory, "ZZZD")
+    hold(session_factory, instrument_id)
+    hold(session_factory, instrument_id, "4", portfolio="Broker B")
+    stock.set_dividends(
+        "ZZZD",
+        [Dividend(ex_date=date(2026, 3, 5), amount=Decimal("0.50"), currency="EUR", source="fake")],
+    )
+
+    result = await sync_actions_once(session_factory, daily.splits, daily.dividends)
+
+    assert (result.new_dividends, result.entries_changed, result.failures) == (1, 2, 0)
+    assert [entry.gross_total for entry in stored_entries(session_factory)] == [
+        Decimal("5.00"),
+        Decimal("2.00"),
+    ]
+
+
+async def test_a_dividend_gets_its_estimate_on_the_run_after_its_ex_date_begins(
+    session_factory: sessionmaker[Session],
+    stock: SplittingProvider,
+    split_day: FixedClock,
+    daily: Daily,
+) -> None:
+    hold(session_factory, add_instrument(session_factory, "ZZZD"))
+    tomorrow = SPLIT_DAY.date() + timedelta(days=1)
+    stock.set_dividends(
+        "ZZZD", [Dividend(ex_date=tomorrow, amount=Decimal("0.50"), currency="EUR", source="fake")]
+    )
+
+    # Announced, and not begun: the shares may still be sold.
+    result = await sync_actions_once(session_factory, daily.splits, daily.dividends)
+    assert (result.new_dividends, result.entries_changed) == (1, 0)
+    assert stored_entries(session_factory) == []
+
+    split_day.moment += timedelta(days=1)
+    result = await sync_actions_once(session_factory, daily.splits, daily.dividends)
+    assert (result.new_dividends, result.entries_changed, result.failures) == (0, 1, 0)
+    assert [entry.ex_date for entry in stored_entries(session_factory)] == [tomorrow]
+
+
+async def test_one_stock_that_cannot_be_asked_does_not_stop_the_next(
+    session_factory: sessionmaker[Session],
+    stock: SplittingProvider,
+    daily: Daily,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    add_alert(session_factory, add_instrument(session_factory, "ZZZA"), "50")
+    alert_id = typed_before_the_split(session_factory)
+    stock.set_splits("ZZZA", [])
+    stock.fail("ZZZA", ProviderUnavailable("a secret the log must not repeat"))
+
+    with caplog.at_level(logging.INFO, logger="stocker.scheduler.jobs"):
+        result = await sync_actions_once(session_factory, daily.splits, daily.dividends)
+
+    assert result == ActionsResult(
+        instruments=2,
+        new_splits=1,
+        new_dividends=0,
+        alerts_rescaled=1,
+        entries_changed=0,
+        failures=1,
+    )
+    assert target_of(session_factory, alert_id)[0] == Decimal("100")
+    assert job_messages(caplog, logging.WARNING) == [
+        "Splits and dividends of ZZZA: could not be fetched (ProviderUnavailable)"
+    ]
+
+
+async def test_a_lasting_failure_is_logged_once_and_its_end_once(
+    session_factory: sessionmaker[Session],
+    stock: SplittingProvider,
+    daily: Daily,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    typed_before_the_split(session_factory)
+    failure_log = FailureLog()
+
+    async def sync() -> ActionsResult:
+        return await sync_actions_once(
+            session_factory, daily.splits, daily.dividends, failure_log=failure_log
+        )
+
+    with caplog.at_level(logging.INFO, logger="stocker.scheduler.jobs"):
+        stock.splits_error = stock.dividends_error = ProviderUnavailable("down")
+        for _ in range(3):
+            assert (await sync()).failures == 1
+        stock.splits_error = stock.dividends_error = None
+        for _ in range(2):
+            assert (await sync()).failures == 0
+
+    assert job_messages(caplog, logging.WARNING) == [
+        "Splits and dividends of ZZZT: could not be fetched (ProviderUnavailable)"
+    ]
+    assert job_messages(caplog, logging.INFO) == ["Splits and dividends of ZZZT: working again"]
+
+
+async def test_dividends_that_cannot_be_fetched_are_a_failure_though_the_splits_were(
+    session_factory: sessionmaker[Session],
+    stock: SplittingProvider,
+    daily: Daily,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    alert_id = typed_before_the_split(session_factory)
+    stock.dividends_error = ProviderUnavailable("down")
+
+    with caplog.at_level(logging.INFO, logger="stocker.scheduler.jobs"):
+        result = await sync_actions_once(session_factory, daily.splits, daily.dividends)
+
+    # "Not known" is not "none": the split is applied, and the stock still counts as failed.
+    assert (result.new_splits, result.alerts_rescaled, result.failures) == (1, 1, 1)
+    assert target_of(session_factory, alert_id)[0] == Decimal("100")
+    assert job_messages(caplog, logging.WARNING) == [
+        "Splits and dividends of ZZZT: the dividends could not be fetched (ProviderUnavailable)"
+    ]
+
+
+async def test_a_fault_in_the_sync_of_one_stock_does_not_get_out(
+    session_factory: sessionmaker[Session],
+    stock: SplittingProvider,
+    daily: Daily,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    broken = add_instrument(session_factory, "ZZZA")
+    add_alert(session_factory, broken, "50")
+    typed_before_the_split(session_factory)
+    stock.set_splits("ZZZA", [])
+    sync = daily.splits.sync
+
+    async def faulty(ref: InstrumentRef) -> SplitSync:
+        if ref.instrument_id == broken:
+            raise RuntimeError("a secret the log must not repeat")
+        return await sync(ref)
+
+    monkeypatch.setattr(daily.splits, "sync", faulty)
+    with caplog.at_level(logging.INFO, logger="stocker.scheduler.jobs"):
+        result = await sync_actions_once(session_factory, daily.splits, daily.dividends)
+
+    assert (result.instruments, result.new_splits, result.failures) == (2, 1, 1)
+    assert job_messages(caplog, logging.WARNING) == [
+        "Splits and dividends of ZZZA: could not be fetched (RuntimeError)"
+    ]
+
+
+async def test_a_stock_nobody_follows_any_more_is_forgotten_by_the_failure_log(
+    session_factory: sessionmaker[Session],
+    stock: SplittingProvider,
+    daily: Daily,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    alert_id = typed_before_the_split(session_factory)
+    failure_log = FailureLog()
+    stock.splits_error = stock.dividends_error = ProviderUnavailable("down")
+
+    with caplog.at_level(logging.INFO, logger="stocker.scheduler.jobs"):
+        await sync_actions_once(
+            session_factory, daily.splits, daily.dividends, failure_log=failure_log
+        )
+        with session_factory.begin() as session:
+            session.delete(session.get_one(Alert, alert_id))
+        result = await sync_actions_once(
+            session_factory, daily.splits, daily.dividends, failure_log=failure_log
+        )
+
+    assert result.instruments == 0
+    # Nothing says it works again: nobody asked.
+    assert job_messages(caplog, logging.INFO) == []
+
+
+async def test_backfill_stores_daily_history_for_every_followed_instrument(
+    session_factory: sessionmaker[Session],
+    stock: SplittingProvider,
+    split_day: FixedClock,
+    daily: Daily,
+) -> None:
+    share = add_instrument(session_factory, "ZZZA")
+    coin = add_instrument(session_factory, "ZZZ-COIN", kind="crypto")
+    nobodys = add_instrument(session_factory, "ZZZD")
+    add_alert(session_factory, share, "50")
+    watch(session_factory, coin)
+    for symbol in ("ZZZA", "ZZZ-COIN", "ZZZD"):
+        with_history(stock, symbol)
+
+    result = await backfill_history_once(session_factory, daily.history, split_day)
+
+    assert result == BackfillResult(instruments=2, skipped=0, failures=0)
+    assert [close for _day, close in stored_closes(session_factory, share)] == [10, 11, 12]
+    assert [close for _day, close in stored_closes(session_factory, coin)] == [10, 11, 12]
+    assert stored_closes(session_factory, nobodys) == []
+    # Everything there is, one instrument at a time.
+    assert [args for method, args in stock.calls if method == "get_history"] == [
+        ("ZZZA", "1d", DAILY_START, SPLIT_DAY),
+        ("ZZZ-COIN", "1d", DAILY_START, SPLIT_DAY),
+    ]
+
+
+async def test_backfill_twice_asks_once(
+    session_factory: sessionmaker[Session],
+    stock: SplittingProvider,
+    split_day: FixedClock,
+    daily: Daily,
+) -> None:
+    add_alert(session_factory, add_instrument(session_factory, "ZZZA"), "50")
+    with_history(stock, "ZZZA")
+
+    first = await backfill_history_once(session_factory, daily.history, split_day)
+    second = await backfill_history_once(session_factory, daily.history, split_day)
+
+    assert first == second == BackfillResult(instruments=1, skipped=0, failures=0)
+    assert asked(stock, "get_history") == ["ZZZA"]
+
+
+async def test_backfill_adds_the_new_days_to_what_is_stored(
+    session_factory: sessionmaker[Session],
+    stock: SplittingProvider,
+    split_day: FixedClock,
+    daily: Daily,
+) -> None:
+    instrument_id = add_instrument(session_factory, "ZZZA")
+    add_alert(session_factory, instrument_id, "50")
+    with_history(stock, "ZZZA")
+    await backfill_history_once(session_factory, daily.history, split_day)
+
+    split_day.moment += timedelta(days=1)
+    newer = daily_bars(SPLIT_DAY.day - 2, ["11", "12", "13"])
+    stock.set_history("ZZZA", daily_series("ZZZA", newer, SPLIT_DAY.date()))
+    result = await backfill_history_once(session_factory, daily.history, split_day)
+
+    assert result == BackfillResult(instruments=1, skipped=0, failures=0)
+    assert [close for _day, close in stored_closes(session_factory, instrument_id)] == [
+        10,
+        11,
+        12,
+        13,
+    ]
+    # Asked from the last stored bar on, not for everything again.
+    assert [args[2] for method, args in stock.calls if method == "get_history"] == [
+        DAILY_START,
+        datetime(2026, 3, 9, tzinfo=UTC),
+    ]
+
+
+async def test_history_that_may_not_be_kept_is_skipped_not_failed(
+    session_factory: sessionmaker[Session],
+    settings: Settings,
+    stock: SplittingProvider,
+    split_day: FixedClock,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    instrument_id = add_instrument(session_factory, "ZZZA")
+    add_alert(session_factory, instrument_id, "50")
+    with_history(stock, "ZZZA")
+    history = daily_over(session_factory, settings, split_day, stock, storage="cache_24h").history
+
+    with caplog.at_level(logging.INFO, logger="stocker.scheduler.jobs"):
+        result = await backfill_history_once(session_factory, history, split_day)
+
+    assert result == BackfillResult(instruments=0, skipped=1, failures=0)
+    assert stored_closes(session_factory, instrument_id) == []
+    assert job_messages(caplog, logging.WARNING) == []
+
+
+async def test_an_instrument_no_provider_in_use_has_a_symbol_for_is_skipped_unasked(
+    session_factory: sessionmaker[Session],
+    stock: SplittingProvider,
+    split_day: FixedClock,
+    daily: Daily,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    add_alert(session_factory, add_instrument(session_factory, "ZZZA", provider="elsewhere"), "50")
+    add_alert(session_factory, add_instrument(session_factory, None), "50")
+
+    with caplog.at_level(logging.INFO, logger="stocker.scheduler.jobs"):
+        result = await backfill_history_once(session_factory, daily.history, split_day)
+
+    assert result == BackfillResult(instruments=0, skipped=2, failures=0)
+    assert stock.calls == []
+    assert job_messages(caplog, logging.WARNING) == []
+
+
+async def test_a_symbol_the_provider_turns_down_when_asked_is_a_failure_not_a_skip(
+    session_factory: sessionmaker[Session],
+    stock: SplittingProvider,
+    split_day: FixedClock,
+    daily: Daily,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # The provider has a symbol for it, and says it knows no such symbol: try later.
+    add_alert(session_factory, add_instrument(session_factory, "ZZZA"), "50")
+
+    with caplog.at_level(logging.INFO, logger="stocker.scheduler.jobs"):
+        result = await backfill_history_once(session_factory, daily.history, split_day)
+
+    assert result == BackfillResult(instruments=0, skipped=0, failures=1)
+    assert job_messages(caplog, logging.WARNING) == [
+        "Price history of ZZZA: not available (SymbolNotSupported)"
+    ]
+
+
+async def test_an_instrument_with_no_bars_to_be_had_is_not_counted_as_stored(
+    session_factory: sessionmaker[Session],
+    stock: SplittingProvider,
+    split_day: FixedClock,
+    daily: Daily,
+) -> None:
+    add_alert(session_factory, add_instrument(session_factory, "ZZZA"), "50")
+    stock.set_history("ZZZA", daily_series("ZZZA", (), SPLIT_DAY.date()))
+
+    result = await backfill_history_once(session_factory, daily.history, split_day)
+
+    assert result == BackfillResult(instruments=0, skipped=1, failures=0)
+
+
+async def test_one_history_that_cannot_be_fetched_does_not_stop_the_next_and_is_logged_once(
+    session_factory: sessionmaker[Session],
+    stock: SplittingProvider,
+    split_day: FixedClock,
+    daily: Daily,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    add_alert(session_factory, add_instrument(session_factory, "ZZZA"), "50")
+    other = add_instrument(session_factory, "ZZZB")
+    add_alert(session_factory, other, "50")
+    with_history(stock, "ZZZA")
+    with_history(stock, "ZZZB")
+    failure_log = FailureLog()
+
+    async def backfill() -> BackfillResult:
+        return await backfill_history_once(
+            session_factory, daily.history, split_day, failure_log=failure_log
+        )
+
+    with caplog.at_level(logging.INFO, logger="stocker.scheduler.jobs"):
+        stock.fail("ZZZA", ProviderUnavailable("a secret the log must not repeat"))
+        for _ in range(3):
+            assert await backfill() == BackfillResult(instruments=1, skipped=0, failures=1)
+        assert [close for _day, close in stored_closes(session_factory, other)] == [10, 11, 12]
+        # A new price for it ends the failure the fake was told to make.
+        stock.set_quote("ZZZA", Decimal("12"), "EUR")
+        assert await backfill() == BackfillResult(instruments=2, skipped=0, failures=0)
+
+    assert job_messages(caplog, logging.WARNING) == [
+        "Price history of ZZZA: not available (ProviderUnavailable)"
+    ]
+    assert job_messages(caplog, logging.INFO) == ["Price history of ZZZA: working again"]
+
+
+async def test_a_stored_history_that_cannot_be_brought_up_to_date_is_a_failure(
+    session_factory: sessionmaker[Session],
+    stock: SplittingProvider,
+    split_day: FixedClock,
+    daily: Daily,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    instrument_id = add_instrument(session_factory, "ZZZA")
+    add_alert(session_factory, instrument_id, "50")
+    with_history(stock, "ZZZA")
+    failure_log = FailureLog()
+
+    async def backfill() -> BackfillResult:
+        return await backfill_history_once(
+            session_factory, daily.history, split_day, failure_log=failure_log
+        )
+
+    assert await backfill() == BackfillResult(instruments=1, skipped=0, failures=0)
+    with caplog.at_level(logging.INFO, logger="stocker.scheduler.jobs"):
+        split_day.moment += timedelta(days=1)
+        stock.fail_all(RateLimited("slow down"))
+        # What is stored stays, and is not called up to date.
+        assert await backfill() == BackfillResult(instruments=0, skipped=0, failures=1)
+        assert len(stored_closes(session_factory, instrument_id)) == 3
+        split_day.moment += timedelta(days=1)
+        stock.fail_all(None)
+        assert await backfill() == BackfillResult(instruments=1, skipped=0, failures=0)
+
+    assert job_messages(caplog, logging.WARNING) == [
+        "Price history of ZZZA: could not be brought up to date (RateLimited)"
+    ]
+    assert job_messages(caplog, logging.INFO) == ["Price history of ZZZA: working again"]
+
+
+async def test_a_fault_in_the_history_of_one_instrument_does_not_get_out(
+    session_factory: sessionmaker[Session],
+    stock: SplittingProvider,
+    split_day: FixedClock,
+    daily: Daily,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    broken = add_instrument(session_factory, "ZZZA")
+    add_alert(session_factory, broken, "50")
+    add_alert(session_factory, add_instrument(session_factory, "ZZZB"), "50")
+    with_history(stock, "ZZZA")
+    with_history(stock, "ZZZB")
+    get = daily.history.get
+
+    async def faulty(
+        ref: InstrumentRef, interval: Interval, start: datetime, end: datetime
+    ) -> list[Bar]:
+        if ref.instrument_id == broken:
+            raise RuntimeError("a secret the log must not repeat")
+        return await get(ref, interval, start, end)
+
+    monkeypatch.setattr(daily.history, "get", faulty)
+    with caplog.at_level(logging.INFO, logger="stocker.scheduler.jobs"):
+        result = await backfill_history_once(session_factory, daily.history, split_day)
+
+    assert result == BackfillResult(instruments=1, skipped=0, failures=1)
+    assert job_messages(caplog, logging.WARNING) == [
+        "Price history of ZZZA: not available (RuntimeError)"
+    ]
+
+
+async def test_after_a_split_three_days_old_the_series_is_fetched_whole_again(
+    session_factory: sessionmaker[Session],
+    stock: SplittingProvider,
+    split_day: FixedClock,
+    daily: Daily,
+) -> None:
+    instrument_id = add_instrument(session_factory, "ZZZT")
+    add_alert(session_factory, instrument_id, "300", created=TYPED)
+    split_day.moment = SPLIT_DAY + timedelta(days=3)
+    today = split_day.moment.date()
+    # The split of three days ago is stored, and the provider's older prices are not
+    # yet adjusted for it. It still has a bar it will later drop.
+    old = daily_bars(5, ["900", "903", "906", "909", "912", "305", "306", "307"])
+    stock.set_history("ZZZT", daily_series("ZZZT", old, date(2026, 3, 9)))
+    await sync_actions_once(session_factory, daily.splits, daily.dividends)
+    await backfill_history_once(session_factory, daily.history, split_day)
+    assert [close for _day, close in stored_closes(session_factory, instrument_id)][:2] == [
+        900,
+        903,
+    ]
+
+    # Later the same day the provider has adjusted everything: every close a third.
+    new = daily_bars(6, ["301", "302", "303", "304", "305", "306", "307"])
+    stock.set_history("ZZZT", daily_series("ZZZT", new, today))
+    stock.calls.clear()
+    synced = await sync_actions_once(session_factory, daily.splits, daily.dividends)
+    filled = await backfill_history_once(session_factory, daily.history, split_day)
+
+    # Nothing was new to the sync: the split being recent is what discards the series.
+    assert (synced.new_splits, synced.failures) == (0, 0)
+    assert filled == BackfillResult(instruments=1, skipped=0, failures=0)
+    assert [args for method, args in stock.calls if method == "get_history"] == [
+        ("ZZZT", "1d", DAILY_START, split_day.moment)
+    ]
+    # The provider's whole series took the place of what was stored: no old bar survives.
+    assert stored_closes(session_factory, instrument_id) == [
+        (date(2026, 3, 6 + index), Decimal(300 + index + 1)) for index in range(7)
     ]

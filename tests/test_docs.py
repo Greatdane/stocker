@@ -34,6 +34,7 @@ POLLING_SETTINGS = (
     "history_intraday_days",
     "history_recheck_minutes",
     "split_guard_minutes",
+    "daily_sync_hours",
 )
 NOT_POLLING = {
     "data_dir",

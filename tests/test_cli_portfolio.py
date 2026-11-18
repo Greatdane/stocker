@@ -936,6 +936,62 @@ def test_every_split_sentence_is_extractable() -> None:
     )
 
 
+# --- sync --------------------------------------------------------------------------------
+
+
+def test_sync_prints_both_results(run: CliRunner, tmp_path: Path) -> None:
+    run(["portfolio", "add", "Broker A"])
+
+    def no_splits_yet(data: DataLayer) -> None:
+        assert data.fake is not None
+        data.fake.set_splits("DEMO.A", [])
+
+    run.on_build.append(no_splits_yet)
+    run(BUY)
+    add_alert(tmp_path, "90", datetime(2025, 5, 15, 12, 0, tzinfo=UTC))
+    run.on_build.clear()
+    # A coin: it has no splits to ask about, and its history is filled all the same.
+    run(["watchlist", "add", "To watch"])
+    assert run(["watchlist", "put", "To watch", "CRYPTO:DEMO-USD"])[0] == 0
+
+    code, out, err = run(["sync"])
+    assert code == 0 and err == ""
+    actions, history = out.splitlines()
+    assert actions == (
+        "Splits and dividends  Instruments asked about: 1  New splits: 1  New dividends: 0  "
+        "Alert targets changed: 1  Dividend entries changed: 0  Could not be fetched: 0"
+    )
+    assert history == (
+        "Price history  Instruments up to date: 2  Skipped: 0  Could not be fetched: 0"
+    )
+    assert targets(tmp_path) == [("45", "90")]
+
+    code, out, err = run(["sync"])
+    assert code == 0 and err == ""
+    assert "New splits: 0" in out and "Dividend entries changed: 0" in out
+    assert "Instruments up to date: 2" in out
+
+    fail_everything(run, RateLimited(SECRET))
+    code, out, err = run(["sync"])
+    assert code == 1 and SECRET not in err + out
+    actions, history = out.splitlines()
+    assert actions.endswith("Could not be fetched: 1")
+    assert history.endswith("Instruments up to date: 0  Skipped: 0  Could not be fetched: 2")
+    assert "next sync" in err
+
+
+def test_sync_with_nothing_followed_says_so_in_numbers(run: CliRunner) -> None:
+    code, out, err = run(["sync"])
+    assert code == 0 and err == ""
+    assert "Instruments asked about: 0" in out and "Instruments up to date: 0" in out
+
+
+def test_sync_explains_itself(run: CliRunner) -> None:
+    code, out, err = run(["sync", "--help"])
+    assert code == 0 and err == ""
+    assert "splits" in out and "dividends" in out and "price history" in out
+
+
 # --- dividend ----------------------------------------------------------------------------
 
 # DEMO.A's made-up dividend: half a euro a share on 15 September 2025, after ``BUY``.

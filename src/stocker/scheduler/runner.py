@@ -1,4 +1,5 @@
-"""Running the alert check on a timer, in at most one process per data directory."""
+"""Running the alert check and the daily job on a timer, in at most one process per data
+directory."""
 
 import asyncio
 import fcntl
@@ -17,7 +18,12 @@ from stocker.config import Settings
 from stocker.data_dir import create_private_file, ensure_data_dir
 from stocker.datalayer import DataLayer
 from stocker.domain.types import SymbolInfo
-from stocker.scheduler.jobs import FailureLog, check_alerts_once
+from stocker.scheduler.jobs import (
+    FailureLog,
+    backfill_history_once,
+    check_alerts_once,
+    sync_actions_once,
+)
 from stocker.services.instruments import repair_identities
 
 logger = logging.getLogger(__name__)
@@ -32,6 +38,10 @@ REPAIR_DELAY = timedelta(seconds=30)
 PURGE_JOB_ID = "purge_quotes"
 # How often the stored quotes that may be kept for a day at most are looked through.
 PURGE_INTERVAL = timedelta(hours=1)
+DAILY_JOB_ID = "daily_data"
+# How long after start the splits, dividends and price history are first brought up to
+# date: after the first alert checks, so a start does not open with a burst of requests.
+DAILY_FIRST_RUN_DELAY = timedelta(minutes=2)
 
 
 class AlreadyRunning(Exception):
@@ -74,7 +84,9 @@ def start_scheduler(
     Also gives the instruments stored without an identity theirs, once, shortly
     after the start: in the background, so a provider that cannot be reached
     delays nothing, and the next start tries again. And, every hour, deletes the
-    stored quotes whose provider allows them to be kept for a day at most.
+    stored quotes whose provider allows them to be kept for a day at most. And, every
+    ``Settings.daily_sync_hours``, fetches the splits and dividends of everything that
+    is held, watched or has an alert, and then brings its daily prices up to date.
 
     Must be called with the event loop running. Raises ``AlreadyRunning``,
     starting nothing, if another instance holds the lock. The scheduler and
@@ -120,6 +132,37 @@ def start_scheduler(
         if deleted:
             logger.info("Stored quotes: %d deleted, kept as long as their source allows", deleted)
 
+    # Each step of the daily job has a log of its own: a run of one forgets what it did
+    # not look at, and neither looks at what the alert check or the other step does.
+    actions_log = FailureLog()
+    history_log = FailureLog()
+
+    async def daily() -> None:
+        # In this order: a split that is new, or recent, discards the stored prices,
+        # and the second step fetches them whole.
+        actions = await sync_actions_once(
+            app_state.session_factory, data.splits, data.dividends, failure_log=actions_log
+        )
+        logger.info(
+            "Splits and dividends: %d asked about, %d new splits, %d new dividends, "
+            "%d alert targets changed, %d dividend entries changed, %d could not be fetched",
+            actions.instruments,
+            actions.new_splits,
+            actions.new_dividends,
+            actions.alerts_rescaled,
+            actions.entries_changed,
+            actions.failures,
+        )
+        filled = await backfill_history_once(
+            app_state.session_factory, data.history, clock, failure_log=history_log
+        )
+        logger.info(
+            "Price history: %d up to date, %d skipped, %d could not be fetched",
+            filled.instruments,
+            filled.skipped,
+            filled.failures,
+        )
+
     try:
         scheduler = AsyncIOScheduler(timezone=UTC)
         scheduler.add_job(
@@ -136,6 +179,14 @@ def start_scheduler(
             id=REPAIR_JOB_ID,
             # It runs once: late is better than not at all.
             misfire_grace_time=None,
+        )
+        scheduler.add_job(
+            daily,
+            IntervalTrigger(hours=settings.daily_sync_hours, timezone=UTC),
+            id=DAILY_JOB_ID,
+            max_instances=1,
+            coalesce=True,
+            next_run_time=clock.now() + DAILY_FIRST_RUN_DELAY,
         )
         scheduler.add_job(
             purge,

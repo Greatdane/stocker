@@ -1,6 +1,6 @@
 """The commands that keep the portfolios and their trades, and show what they come to:
-``portfolio``, ``trade``, ``holdings``, ``settings``, ``split`` and ``dividend``. And
-``watchlist``, which keeps the named lists of what is watched.
+``portfolio``, ``trade``, ``holdings``, ``settings``, ``split``, ``dividend`` and
+``sync``. And ``watchlist``, which keeps the named lists of what is watched.
 
 Each ``run_<command>`` takes the data layer, the parsed arguments and where to print,
 and returns the exit code. A command that changes something commits it before it
@@ -18,6 +18,10 @@ sync`` fetches them for the asking, and like every change to the splits it has t
 dividend estimates of the instrument worked out again. ``holdings`` asks for the prices
 and the exchange rates its figures need, and stores no figure. Nothing else here asks
 a provider anything, but for the closing prices and rates a dividend is checked against.
+
+``sync`` does at once what the scheduler does once a day: it fetches the splits and
+dividends of every instrument that is held, watched or has an alert, and then brings
+the stored daily prices of each up to date.
 
 ``split`` works on stored instruments only, and stores none. A split that is added,
 corrected, ignored or restored changes what every holding of the instrument comes to
@@ -85,6 +89,7 @@ from stocker.i18n import (
     format_when,
 )
 from stocker.providers.router import InstrumentRef
+from stocker.scheduler.jobs import backfill_history_once, sync_actions_once
 from stocker.services import user_settings
 from stocker.services.corporate_actions import applying_splits
 from stocker.services.dividends import (
@@ -1292,6 +1297,46 @@ async def _sync_splits(data: DataLayer, canonical: str, instrument_id: int, out:
         )
         code = FAILED
     return code
+
+
+# --- sync --------------------------------------------------------------------------------
+
+
+async def run_sync(data: DataLayer, args: argparse.Namespace, out: TextIO) -> int:
+    """The daily job, once: splits and dividends first, then the price history."""
+    actions = await sync_actions_once(data.session_factory, data.splits, data.dividends)
+    print(
+        _(
+            "Splits and dividends  Instruments asked about: {instruments}  "
+            "New splits: {splits}  New dividends: {dividends}  "
+            "Alert targets changed: {alerts}  Dividend entries changed: {entries}  "
+            "Could not be fetched: {failures}"
+        ).format(
+            instruments=_whole(actions.instruments, data),
+            splits=_whole(actions.new_splits, data),
+            dividends=_whole(actions.new_dividends, data),
+            alerts=_whole(actions.alerts_rescaled, data),
+            entries=_whole(actions.entries_changed, data),
+            failures=_whole(actions.failures, data),
+        ),
+        file=out,
+    )
+    filled = await backfill_history_once(data.session_factory, data.history, data.clock)
+    print(
+        _(
+            "Price history  Instruments up to date: {instruments}  Skipped: {skipped}  "
+            "Could not be fetched: {failures}"
+        ).format(
+            instruments=_whole(filled.instruments, data),
+            skipped=_whole(filled.skipped, data),
+            failures=_whole(filled.failures, data),
+        ),
+        file=out,
+    )
+    if actions.failures or filled.failures:
+        fail(_("Not everything could be fetched just now. It will be at the next sync."))
+        return FAILED
+    return OK
 
 
 # --- settings ----------------------------------------------------------------------------

@@ -28,7 +28,7 @@ from stocker.clock import Clock
 from stocker.config import Settings
 from stocker.db.models import PriceBar, PriceSeries
 from stocker.domain.errors import ProviderError, SymbolNotSupported
-from stocker.domain.types import Bar, BarSeries, Interval
+from stocker.domain.types import Bar, BarSeries, Capability, Interval
 from stocker.providers.registry import Registry, UnknownProvider
 from stocker.providers.router import InstrumentRef, ProviderRouter
 
@@ -81,8 +81,9 @@ class HistoryService:
         # memory only: after a restart each series is simply asked for once more.
         self._asked_at: dict[tuple[int, Interval], datetime] = {}
         self._answered_at: dict[tuple[int, Interval], datetime] = {}
-        # The series whose last fetch failed, so that a long outage is logged once.
-        self._failing: set[tuple[int, Interval]] = set()
+        # The stored series whose last fetch failed, each with the class of what it
+        # failed with, so that a long outage is logged once.
+        self._failing: dict[tuple[int, Interval], type[Exception]] = {}
         # For a series of which nothing is stored: when it was last asked for and came
         # to nothing that waiting a moment would change, and what came (None for an
         # answer with no bars). Kept in memory only, like the times above.
@@ -118,8 +119,9 @@ class HistoryService:
                 try:
                     await self._refresh(ref, interval, stored, now)
                 except (ProviderError, NotStorable) as error:
-                    if key not in self._failing:
-                        self._failing.add(key)
+                    known = key in self._failing
+                    self._failing[key] = type(error)
+                    if not known:
                         # Only the class: the message may repeat what the provider sent.
                         logger.warning(
                             "The %s price history of instrument %d could not be brought up to"
@@ -180,6 +182,24 @@ class HistoryService:
             await asyncio.to_thread(self._delete, instrument_id)
             for key in [key for key in self._nothing if key[0] == instrument_id]:
                 del self._nothing[key]
+
+    def providers_for(self, ref: InstrumentRef, interval: Interval) -> tuple[str, ...]:
+        """The providers that can be asked for the ref's bars, in the order they are asked.
+
+        Empty when no provider in use has a symbol for the instrument: asking would
+        come to nothing until the providers in use, or the symbols stored, change.
+        """
+        capability: Capability = "history_daily" if interval == "1d" else "history_intraday"
+        usable = self._router.usable(capability, mic=ref.mic, kind=ref.kind)
+        return tuple(provider_id for provider_id in usable if ref.symbols.get(provider_id))
+
+    def last_failure(self, instrument_id: int, interval: Interval) -> type[Exception] | None:
+        """The class of what kept a stored series from being brought up to date.
+
+        That is the error ``get`` logged and did not raise, when it last tried. None
+        when the last fetch was answered, and for a series that was never fetched.
+        """
+        return self._failing.get((instrument_id, interval))
 
     def adjusted_through(self, instrument_id: int, interval: Interval) -> date | None:
         """The day up to which splits are worked into the stored bars. None if none are stored.
@@ -274,7 +294,7 @@ class HistoryService:
 
     def _answered(self, key: tuple[int, Interval], now: datetime) -> None:
         self._answered_at[key] = now
-        self._failing.discard(key)
+        self._failing.pop(key, None)
 
     def _storable(self, series: BarSeries) -> None:
         """Raise ``NotStorable`` unless the provider the series came from lets it be kept."""
