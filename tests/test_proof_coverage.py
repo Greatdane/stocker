@@ -3,7 +3,7 @@
 Nothing here asks a provider anything: it checks the list against the exchange table.
 """
 
-from live.proof_tickers import FURTHER_SPELLINGS, PARTLY_UNPROVEN, PROOF, UNPROVEN
+from live.proof_tickers import FURTHER_SPELLINGS, PARTLY_UNPROVEN, PROOF, REMOVED, UNPROVEN
 from stocker.domain.exchanges import load_exchange_table
 from stocker.domain.minor_units import MINOR_UNITS, is_currency
 from stocker.services.instruments import parse_canonical
@@ -61,3 +61,10 @@ def test_further_spellings_are_read_but_never_written() -> None:
         venue, ticker = parse_canonical(canonical)
         assert table.from_symbol("yfinance", yahoo, None) == (venue, ticker)
         assert table.to_symbol("yfinance", venue, ticker) != yahoo
+
+
+def test_an_exchange_that_was_removed_is_not_in_the_table_or_the_proof() -> None:
+    in_the_table = {e.mic for e in load_exchange_table().all()}
+    proven = {parse_canonical(t.canonical)[0] for t in PROOF}
+    assert not set(REMOVED) & (in_the_table | proven)
+    assert all(reason.strip() for reason in REMOVED.values())

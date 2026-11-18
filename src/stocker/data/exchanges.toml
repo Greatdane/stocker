@@ -18,7 +18,8 @@
 # has the same MIC.
 #
 # Berlin (XBER) and the Philippines (XPHS) are left out because Yahoo lists
-# nothing on them; either can be added in that file.
+# nothing on them, and Cairo (XCAI) because what Yahoo lists there cannot be
+# used; any of them can be added in that file.
 
 [XNYS]
 name = "New York Stock Exchange"
@@ -852,14 +853,3 @@ format = "{ticker}.AE"
 exchange_codes = ["DFM"]
 [XDFM.symbols.finnhub]
 format = "{ticker}.AE"
-
-[XCAI]
-name = "Egyptian Exchange"
-country = "EG"
-timezone = "Africa/Cairo"
-currency = "EGP"
-[XCAI.symbols.yfinance]
-format = "{ticker}.CA"
-exchange_codes = ["CAI"]
-[XCAI.symbols.finnhub]
-format = "{ticker}.CA"

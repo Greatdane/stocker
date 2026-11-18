@@ -132,13 +132,18 @@ PROOF: tuple[ProofTicker, ...] = (
 # each must resolve to. London's international order book, quoted in dollars.
 FURTHER_SPELLINGS: tuple[tuple[str, str], ...] = (("XLON:SMSN", "SMSN.IL"),)
 
-# Exchanges in the table for which no ticker passes the proof, and why (2026-11-18).
-# Berlin and the Philippines, where Yahoo listed nothing at all, were taken out.
-UNPROVEN: dict[str, str] = {
+# Exchanges in the table for which no ticker passes the proof, and why. There are none:
+# an exchange Stocker lists as supported is one that was proved on a live listing.
+UNPROVEN: dict[str, str] = {}
+
+# Exchanges taken out of the table because nothing on them could be proved, and why
+# (2026-11-18). None may come back without a ticker in ``PROOF``.
+REMOVED: dict[str, str] = {
+    "XBER": "Yahoo lists nothing under the .BE suffix",
+    "XPHS": "Yahoo lists nothing under the .PS suffix",
     "XCAI": (
-        "Yahoo's symbols made of a Cairo ticker (.CA) have had no price since 2024-07-23 "
-        "and are called mutual funds; the ones made of an ISIN are current but come "
-        "with no currency"
+        "Yahoo's symbols made of a Cairo ticker (.CA) have been frozen since 2024-07-23, "
+        "and its live ones, made of an ISIN, carry no currency"
     ),
 }
 
