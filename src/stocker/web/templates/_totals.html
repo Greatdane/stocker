@@ -2,7 +2,8 @@
   What a set of holdings comes to (web/holdings_view.py, Totals): what they are worth,
   what they cost, what today did, the gain with where it came from, what was made on
   shares sold, and the dividends received. The Holdings page and the dashboard both
-  show it.
+  show it: on the dashboard (on_dashboard) the value is said as a sentence, the cost
+  is left to the Holdings page, and a link goes there.
 
   A figure nobody could work out is not here at all. The value, the cost, today and
   the gain are of the holdings whose gain is whole; under the figures each holding
@@ -12,8 +13,12 @@
 {% import "_macros.html" as m %}
 <section id="totals" class="sheet total"{% if oob %} hx-swap-oob="true"{% endif %}>
   {% if totals.worth %}
+  {% if on_dashboard %}
+  <div><h2>{{ _("Your holdings are worth") }}</h2><div class="sum">{{ m.money(totals.worth) }}</div></div>
+  {% else %}
   <div><h2>{{ _("Value") }}</h2><div class="sum">{{ m.money(totals.worth) }}</div></div>
   <div><h2>{{ _("Cost") }}</h2><div class="fig">{{ m.marked(totals.cost.text, totals.cost_marks) }}</div></div>
+  {% endif %}
   {% if totals.today %}
   <div><h2>{{ _("Today") }}</h2><div class="fig">{{ m.change(totals.today) }}</div></div>
   {% endif %}
@@ -29,6 +34,9 @@
     {%- if totals.dividends and totals.dividends_counted %}<div class="why">{{ _("counted in the gains above") }}</div>
     {%- elif totals.dividends and totals.dividends_part_counted %}<div class="why">{% trans amount=totals.dividends_part_counted.text %}{{ amount }} of it counted in the gains above{% endtrans %}</div>{% endif %}
     {%- if totals.unconfirmed %}<div class="why">{% trans count=totals.unconfirmed %}{{ count }} estimate you have not confirmed{% pluralize %}{{ count }} estimates you have not confirmed{% endtrans %}</div>{% endif %}</div>
+  {% endif %}
+  {% if on_dashboard %}
+  <a class="link open" href="/holdings">{{ _("Open holdings") }}</a>
   {% endif %}
   {% if totals.today_left_out or totals.left_out or totals.credits %}
   <div class="notes">

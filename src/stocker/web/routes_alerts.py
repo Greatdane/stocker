@@ -9,7 +9,7 @@ from typing import Annotated, Literal, cast
 
 from fastapi import APIRouter, Form, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import HTMLResponse, RedirectResponse, Response
+from fastapi.responses import HTMLResponse, Response
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -257,11 +257,6 @@ def _form_response(request: Request, form: AlertForm, status_code: int) -> HTMLR
     rows = _load_rows(request.app.state.session_factory)
     template = "_alerts_panel.html" if is_htmx(request) else "alerts.html"
     return render(request, template, status_code, alerts=rows, form=form)
-
-
-@router.get("/")
-def home() -> RedirectResponse:
-    return RedirectResponse(ALERTS_PATH)
 
 
 @router.get(ALERTS_PATH)

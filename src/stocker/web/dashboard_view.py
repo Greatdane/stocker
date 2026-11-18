@@ -13,25 +13,34 @@ a series are on one share basis, so the shape they draw is right whatever that b
 """
 
 import asyncio
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from decimal import Decimal
 
-from sqlalchemy import select
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
 
 from stocker.datalayer import DataLayer
-from stocker.db.models import Alert, Instrument
+from stocker.db.models import Alert, Instrument, NotificationLog
 from stocker.domain.exact import divide, maths
+from stocker.domain.lots import CostMethod
 from stocker.domain.types import Quote
-from stocker.i18n import _
+from stocker.i18n import _, format_number, format_when, ngettext
+from stocker.providers.registry import Credit
+from stocker.providers.router import InstrumentRef
+from stocker.services import user_settings, watchlists
+from stocker.services.alert_dispatch import IN_APP_CHANNEL
 from stocker.services.calendars import ExchangeStatus
-from stocker.services.instruments import display_symbol
+from stocker.services.holdings import Summary
+from stocker.services.instruments import display_symbol, instrument_refs
+from stocker.services.portfolios import PortfolioError, list_portfolios, method_name
 from stocker.services.trades import held_instrument_ids
-from stocker.web import figures
+from stocker.web import figures, holdings_view
 from stocker.web.chart_data import alert_label
 from stocker.web.chrome import state_words
-from stocker.web.figures import Direction
+from stocker.web.figures import Change, Direction, Marks, Money, SoldView
+from stocker.web.holdings_view import Names, Totals
 from stocker.web.pages import stock_url
 from stocker.web.prices import NoPrice, PriceView, quotes_and_views
 from stocker.web.stock_view import away
@@ -298,3 +307,380 @@ def _day_move(quote: Quote | None) -> Decimal | None:
     with maths():
         moved = quote.price - quote.prev_close
     return divide(moved, quote.prev_close)
+
+
+# --- the dashboard's sections --------------------------------------------------------------
+#
+# The totals at the top and the "All portfolios" row at the foot are one ``Totals``,
+# worked out once from one ``summary(display)``: they cannot differ. Each portfolio's
+# row is its own summary, rounded on its own, so the rows need not add up to the total
+# row to the penny. The prices are asked for by the all-portfolios summary first, and
+# each later summary finds them remembered (``QuoteService``).
+
+
+@dataclass(frozen=True)
+class PortfolioRow:
+    # None: the "All portfolios" row.
+    id: int | None
+    name: str
+    # "2 stocks": of the stocks something is held of. None on the "All portfolios" row.
+    count: str | None
+    # How its cost is worked out, as ``portfolios.method_name`` calls it. None on the
+    # "All portfolios" row.
+    method: str | None
+    # None when no holding of it has a gain: nothing of it is in a total.
+    worth: Money | None
+    today: Change | None
+    # The gain since bought, with its percentage, and what it is marked with.
+    gain: Change | None
+    gain_marks: Marks
+    sold: SoldView | None
+    # A sentence for each holding of it a figure is left out for. Empty on the "All
+    # portfolios" row: each is said on its own portfolio's row.
+    left_out: tuple[str, ...] = ()
+    # What the sources of the prices its figures are built from ask to have shown.
+    credits: tuple[Credit, ...] = ()
+
+
+@dataclass(frozen=True)
+class DashboardHoldings:
+    """What the holdings come to: the totals at the top and a row for each portfolio,
+    and the summary they were worked out from."""
+
+    summary: Summary
+    names: Names
+    totals: Totals
+    # One for each portfolio, in their order, then "All portfolios". Empty with no
+    # portfolio.
+    rows: tuple[PortfolioRow, ...]
+
+    @property
+    def held(self) -> frozenset[int]:
+        """The instruments something is held of, in any portfolio."""
+        return frozenset(
+            holding.instrument_id for holding in self.summary.holdings if holding.quantity > 0
+        )
+
+
+def _portfolios_and_names(
+    data: DataLayer, summary: Summary
+) -> tuple[list[tuple[int, str, CostMethod]], Names]:
+    """For a worker thread: every portfolio's id, name and way of working out cost, and
+    the names ``summary`` is shown with."""
+    with data.session_factory() as session:
+        stored = [(row.id, row.name, row.cost_method) for row in list_portfolios(session)]
+        return stored, holdings_view.load_names(session, summary)
+
+
+async def dashboard_holdings(
+    data: DataLayer, display: str, *, show_sold: bool = True, locale: str
+) -> DashboardHoldings:
+    """The totals of every portfolio together, and a row for each and for all of them.
+
+    The "All portfolios" row is built from the very ``Totals`` the top of the page
+    shows. Without ``show_sold`` neither says what was made on shares sold. A
+    portfolio deleted while this is worked out has no row.
+    """
+    summary = await data.holdings.summary(display)
+    portfolios, names = await asyncio.to_thread(_portfolios_and_names, data, summary)
+    totals = _totals_of(data, summary, names, show_sold, locale)
+    rows: list[PortfolioRow] = []
+    for portfolio_id, name, method in portfolios:
+        try:
+            # One after another, after the summary of all: each price is remembered.
+            own = await data.holdings.summary(display, portfolio_id)
+        except PortfolioError:
+            continue
+        held = len({holding.instrument_id for holding in own.holdings if holding.quantity > 0})
+        count = format_number(Decimal(held), locale)
+        rows.append(
+            _portfolio_row(
+                portfolio_id,
+                name,
+                ngettext("{count} stock", "{count} stocks", held).format(count=count),
+                method_name(method),
+                _totals_of(data, own, names, show_sold, locale),
+            )
+        )
+    if rows:
+        rows.append(_portfolio_row(None, _("All portfolios"), None, None, totals, own_notes=False))
+    return DashboardHoldings(summary, names, totals, tuple(rows))
+
+
+async def portfolio_rows(
+    data: DataLayer, display: str, *, show_sold: bool = True, locale: str
+) -> tuple[Totals, list[PortfolioRow]]:
+    """The totals at the top, and the rows of "Your portfolios" (``dashboard_holdings``)."""
+    worked = await dashboard_holdings(data, display, show_sold=show_sold, locale=locale)
+    return worked.totals, list(worked.rows)
+
+
+def _totals_of(
+    data: DataLayer, summary: Summary, names: Names, show_sold: bool, locale: str
+) -> Totals:
+    return holdings_view.totals(
+        summary, names, show_sold=show_sold, credit_of=data.quotes.price_credit, locale=locale
+    )
+
+
+def _portfolio_row(
+    portfolio_id: int | None,
+    name: str,
+    count: str | None,
+    method: str | None,
+    totals: Totals,
+    *,
+    own_notes: bool = True,
+) -> PortfolioRow:
+    gain = totals.gain
+    return PortfolioRow(
+        id=portfolio_id,
+        name=name,
+        count=count,
+        method=method,
+        worth=totals.worth,
+        today=totals.today,
+        gain=None if gain is None else gain.total,
+        gain_marks=(
+            figures.marks(estimated=False, provisional=False) if gain is None else gain.marks
+        ),
+        sold=totals.sold,
+        left_out=(*totals.today_left_out, *totals.left_out) if own_notes else (),
+        credits=totals.credits,
+    )
+
+
+@dataclass(frozen=True)
+class AlertNear:
+    alert_id: int
+    instrument_id: int
+    name: str
+    ticker: str
+    url: str
+    # What it is for, and its target: "Sell", "at $400.00".
+    label: str
+    target: str
+    # How far the price is from the target, and what part of the price that is:
+    # "$9.16 away", "2.34%". In pence for a share quoted in pence.
+    away: str
+    percent: str
+    # The credit the source of the price asks to have shown, when it asks for one.
+    credit: Credit | None
+
+
+@dataclass(frozen=True)
+class _Waiting:
+    """What the database says of the alerts before any price is asked for."""
+
+    # Every active price alert, in the order they were made.
+    alerts: tuple[Alert, ...]
+    instruments: Mapping[int, Instrument]
+    refs: Mapping[int, InstrumentRef]
+    # How many alerts there are, whatever their state.
+    count: int
+    # Those of the instruments that any portfolio has a trade in.
+    traded: frozenset[int]
+    display: str
+
+
+def _read_waiting(data: DataLayer) -> _Waiting:
+    """For a worker thread: it reads the database."""
+    with data.session_factory() as session:
+        count = session.scalar(select(func.count()).select_from(Alert)) or 0
+        waiting = tuple(
+            session.scalars(
+                select(Alert)
+                .where(Alert.kind == "price", Alert.status == "active")
+                .order_by(Alert.id)
+            )
+        )
+        ids = {alert.instrument_id for alert in waiting}
+        instruments: dict[int, Instrument] = {}
+        if ids:
+            instruments = {
+                row.id: row
+                for row in session.scalars(select(Instrument).where(Instrument.id.in_(ids)))
+            }
+        return _Waiting(
+            alerts=waiting,
+            instruments=instruments,
+            refs=instrument_refs(session, ids),
+            count=count,
+            traded=frozenset(held_instrument_ids(session) & ids),
+            display=user_settings.display_currency(session),
+        )
+
+
+async def alerts_near(
+    data: DataLayer,
+    *,
+    limit: int = 5,
+    held: Collection[int] | None = None,
+    locale: str,
+) -> tuple[list[AlertNear], int]:
+    """The active price alerts nearest to firing, and how many alerts there are in all.
+
+    Nearest is by the distance as a part of the price now, the nearest first; of two
+    as near, the one made first. An alert whose stock has no price now, or a price of
+    nothing, is not near anything and is left out.
+
+    ``held`` is the instruments something is held of, which says what an alert is for
+    ("Sell" or "Watch"). When it is not given, it is worked out for the stocks with a
+    trade only, one at a time, so that no other price is asked for.
+    """
+    waiting = await asyncio.to_thread(_read_waiting, data)
+    if not waiting.alerts:
+        return [], waiting.count
+    quotes = (await data.quotes.get(list(waiting.refs.values()))).quotes
+    if held is None:
+        held = await _held_of(data, waiting.traded, waiting.display)
+    found: list[tuple[Decimal, int, AlertNear]] = []
+    for alert in waiting.alerts:
+        instrument = waiting.instruments.get(alert.instrument_id)
+        quote = quotes.get(alert.instrument_id)
+        if (
+            instrument is None
+            or quote is None
+            # A price in another currency is not measured from.
+            or quote.currency != instrument.quote_currency
+            or quote.price.is_zero()
+        ):
+            continue
+        with maths():
+            distance = alert.threshold - quote.price
+        scale = instrument.quote_unit_scale
+        change = figures.price_change(
+            distance, quote.currency, scale, of=quote.price, locale=locale
+        )
+        target = figures.per_share(
+            alert.threshold, quote.currency, unit_scale=scale, locale=locale
+        )[0]
+        found.append(
+            (
+                divide(abs(distance), quote.price),
+                alert.id,
+                AlertNear(
+                    alert_id=alert.id,
+                    instrument_id=instrument.id,
+                    name=instrument.name,
+                    ticker=display_symbol(instrument),
+                    url=stock_url(instrument.id),
+                    label=alert_label(alert.direction, alert.instrument_id in held),
+                    target=_("at {target}").format(target=target),
+                    away=_("{amount} away").format(amount=change.money.text),
+                    percent=change.percent or "",
+                    credit=data.quotes.price_credit(quote.source),
+                ),
+            )
+        )
+    found.sort(key=lambda near: (near[0], near[1]))
+    return [near for _fraction, _id, near in found[:limit]], waiting.count
+
+
+async def _held_of(data: DataLayer, traded: frozenset[int], display: str) -> frozenset[int]:
+    """Those of ``traded`` that something is held of, each worked out on its own."""
+    held: set[int] = set()
+    for instrument_id in sorted(traded):
+        summary = await data.holdings.summary(display, instrument_id=instrument_id)
+        if any(holding.quantity > 0 for holding in summary.holdings):
+            held.add(instrument_id)
+    return frozenset(held)
+
+
+@dataclass(frozen=True)
+class FiredLine:
+    # The notification's own title: "Made-up Cars fell to ¥2,845".
+    title: str
+    # When it was sent, in the user's time zone, which is named.
+    when: str
+    # The stock's page. None when that cannot be told.
+    url: str | None
+
+
+def fired_recently(session: Session, *, limit: int = 5, locale: str) -> list[FiredLine]:
+    """The alerts that fired last, the newest first: one line for each firing.
+
+    A firing is logged once for each place it was sent to; the line is the one the app
+    itself showed. A notice that is not an alert's, such as a split's, is not here.
+    Reads the database on the calling thread.
+    """
+    zone = user_settings.time_zone(session)
+    rows = session.execute(
+        select(NotificationLog, Alert.instrument_id)
+        .join(Alert, NotificationLog.alert_id == Alert.id)
+        .where(NotificationLog.channel == IN_APP_CHANNEL)
+        .order_by(NotificationLog.sent_at.desc(), NotificationLog.id.desc())
+        .limit(limit)
+    )
+    return [
+        FiredLine(
+            title=log.title,
+            when=format_when(log.sent_at, locale, zone),
+            url=stock_url(instrument_id),
+        )
+        for log, instrument_id in rows
+    ]
+
+
+@dataclass(frozen=True)
+class MoverRow:
+    instrument_id: int
+    name: str
+    ticker: str
+    url: str
+    price: PriceView | NoPrice
+    # What the price did since the previous close. None with no previous close.
+    change: Change | None
+
+
+def _watched(data: DataLayer) -> list[Instrument]:
+    """For a worker thread: the stocks on any list, each once, in the lists' order."""
+    with data.session_factory() as session:
+        return watchlists.items(session)
+
+
+async def movers(data: DataLayer, display: str, *, limit: int = 5, locale: str) -> list[MoverRow]:
+    """The stocks on the watchlists that moved most today, up or down, each once.
+
+    By the size of the day's move as a part of the previous close, the largest first;
+    of two as large, the one earlier on the lists. A stock with no price or no previous
+    close has no move and is not here. Quotes alone: no calendar is read and no history
+    is asked for.
+    """
+    instruments = await asyncio.to_thread(_watched, data)
+    if not instruments:
+        return []
+    quotes, views = await quotes_and_views(data, instruments, display, locale=locale)
+    moved: list[tuple[Decimal, Instrument]] = []
+    for instrument in instruments:
+        quote = quotes.get(instrument.id)
+        if quote is None or quote.currency != instrument.quote_currency:
+            continue
+        move = _day_move(quote)
+        if move is not None:
+            moved.append((abs(move), instrument))
+    # Sorting keeps the lists' order among moves of one size.
+    moved.sort(key=lambda pair: pair[0], reverse=True)
+    rows = []
+    for _size, instrument in moved[:limit]:
+        view = views[instrument.id]
+        rows.append(
+            MoverRow(
+                instrument_id=instrument.id,
+                name=instrument.name,
+                ticker=display_symbol(instrument),
+                url=stock_url(instrument.id),
+                price=view,
+                change=view.change if isinstance(view, PriceView) else None,
+            )
+        )
+    return rows
+
+
+def credits_of(credits: Iterable[Credit | None]) -> tuple[Credit, ...]:
+    """Each credit once, in the order they come: for a section to show under its rows."""
+    found: list[Credit] = []
+    for credit in credits:
+        if credit is not None and credit not in found:
+            found.append(credit)
+    return tuple(found)

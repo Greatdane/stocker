@@ -1,0 +1,43 @@
+{#
+  The stocks on the watchlists that moved most today, up or down, each once, with a
+  link to each list. A row's price is the stock's own, with the display currency
+  beside it, and where it came from and when in its title. The rows are short, so
+  the credit the sources of their prices ask for is said once, under them.
+#}
+{% import "_macros.html" as m %}
+<section id="movers" class="sheet">
+  <div class="title">
+    <h2>{{ _("Watchlists, biggest moves today") }}</h2>
+    {% if lists %}
+    <nav class="choice" aria-label="{{ _('Your lists') }}">
+      {% for list in lists -%}
+      <a href="{{ list.url }}">{% trans name=list.name, count=list.count %}{{ name }} ({{ count }}){% endtrans %}</a>
+      {% endfor %}
+    </nav>
+    {% endif %}
+  </div>
+  {% if movers %}
+  <div class="list">
+    {% for row in movers %}
+    <div><span><a href="{{ row.url }}">{{ row.name }}</a><span class="tick">{{ row.ticker }}</span></span>
+      <span class="end">
+        {%- if row.price.sentence is defined %}<small>{{ row.price.sentence }}</small>
+        {%- else %}<span title="{{ row.price.source_line }}">{{ row.price.own }}</span>
+          {%- if row.price.converted %} <small>{% if row.price.same_money %}{{ row.price.converted }}{% else %}{% trans converted=row.price.converted %}≈ {{ converted }}{% endtrans %}{% endif %}</small>{% endif %}
+          {%- if row.change %} {{ m.chip(row.change) }}{% endif %}
+        {%- endif %}</span></div>
+    {% endfor %}
+  </div>
+  {% elif lists %}
+  <div class="list">{{ m.empty(_("Nothing on your lists has moved today, or no price could be had.")) }}</div>
+  {% else %}
+  <div class="list"><p class="empty">{{ _("Make a list to start watching stocks.") }} <a class="link" href="/watchlists">{{ _("Open watchlists") }}</a></p></div>
+  {% endif %}
+  {% if mover_credits %}
+  <div class="notes">
+    {% for credit in mover_credits %}
+    <p class="left-out"><a class="credit" href="{{ credit.url }}" rel="noopener noreferrer">{{ credit.text }}</a></p>
+    {% endfor %}
+  </div>
+  {% endif %}
+</section>

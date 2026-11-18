@@ -1,0 +1,42 @@
+{#
+  The alerts waiting for a price, nearest to firing first, with how far each is as an
+  amount and as a part of the price now; then the alerts that fired last. Every
+  figure comes written (web/dashboard_view.py). The rows are short, so the credit
+  the sources of their prices ask for is said once, under them.
+#}
+{% import "_macros.html" as m %}
+<section id="alerts" class="sheet">
+  <div class="title">
+    <h2>{{ _("Alerts closest to firing") }}</h2>
+    <a class="link" href="/alerts">{% trans count=alert_count %}All alerts ({{ count }}){% endtrans %}</a>
+  </div>
+  {% if near %}
+  <div class="list">
+    {% for alert in near %}
+    <div><span><a href="{{ alert.url }}">{{ alert.name }}</a><span class="tick">{{ alert.ticker }}</span></span>
+      <span>{% trans label=alert.label, target=alert.target %}<b>{{ label }}</b> {{ target }}{% endtrans %}</span>
+      <span class="end">{{ alert.away }} <small>{{ alert.percent }}</small></span></div>
+    {% endfor %}
+  </div>
+  {% elif alert_count %}
+  <div class="list">{{ m.empty(_("No alert is waiting for a price.")) }}</div>
+  {% else %}
+  <div class="list"><p class="empty">{{ _("No alerts yet.") }} <a class="link" href="/alerts">{{ _("Add an alert") }}</a></p></div>
+  {% endif %}
+  {% if fired %}
+  <h3 class="sub">{{ _("Fired recently") }}</h3>
+  <div class="list">
+    {% for line in fired %}
+    <div><span>{% if line.url %}<a href="{{ line.url }}">{{ line.title }}</a>{% else %}{{ line.title }}{% endif %}</span>
+      <span class="end"><small>{{ line.when }}</small></span></div>
+    {% endfor %}
+  </div>
+  {% endif %}
+  {% if alert_credits %}
+  <div class="notes">
+    {% for credit in alert_credits %}
+    <p class="left-out"><a class="credit" href="{{ credit.url }}" rel="noopener noreferrer">{{ credit.text }}</a></p>
+    {% endfor %}
+  </div>
+  {% endif %}
+</section>

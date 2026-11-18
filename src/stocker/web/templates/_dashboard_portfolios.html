@@ -1,0 +1,39 @@
+{#
+  One row for each portfolio, and "All portfolios" last: the very figures the top of
+  the page shows. Each row is rounded on its own, so the rows need not add up to the
+  last to the penny. A figure that could not be worked out leaves its place empty,
+  and the holding it is missing for is named under its portfolio's row. The credit
+  the sources of the prices ask for is said once, under the rows.
+#}
+{% import "_macros.html" as m %}
+<section id="portfolios" class="sheet">
+  <div class="title">
+    <h2>{{ _("Your portfolios") }}</h2>
+    <a class="link" href="/holdings">{% if rows %}{{ _("Open holdings") }}{% else %}{{ _("Add a portfolio") }}{% endif %}</a>
+  </div>
+  {% if rows %}
+  {% set total = rows|last %}
+  <div class="list ports">
+    <div class="head"><span>{{ _("Portfolio") }}</span><span>{{ _("Worth") }}</span><span>{{ _("Today") }}</span><span>{{ _("Since you bought") }}</span></div>
+    {% for row in rows %}
+    <div{% if row.id is none %} class="sumrow"{% endif %}>
+      <span>{% if row.id is none %}{{ row.name }}{% else %}<a href="/holdings?portfolio={{ row.id }}">{{ row.name }}</a> <small>{% trans count=row.count, method=row.method %}{{ count }}, {{ method }}{% endtrans %}</small>{% endif %}</span>
+      <span>{% if row.worth %}{{ m.money(row.worth) }}{% endif %}</span>
+      <span>{% if row.today %}{{ m.change(row.today) }}{% endif %}</span>
+      <span>{% if row.gain %}{{ m.change(row.gain) }}{% if row.gain_marks.text %} <span class="mark">{% trans mark=row.gain_marks.text %}({{ mark }}){% endtrans %}</span>{% endif %}{% endif %}
+        {%- if row.sold %}<small class="why">{{ _("From shares you sold") }} {{ m.change(row.sold.total) }}{% if row.sold.marks.text %} <span class="mark">{% trans mark=row.sold.marks.text %}({{ mark }}){% endtrans %}</span>{% endif %}</small>{% endif %}</span>
+      {% for sentence in row.left_out %}<p class="left-out">{{ sentence }}</p>{% endfor %}
+    </div>
+    {% endfor %}
+  </div>
+  {% if total.credits %}
+  <div class="notes">
+    {% for credit in total.credits %}
+    <p class="left-out"><a class="credit" href="{{ credit.url }}" rel="noopener noreferrer">{{ credit.text }}</a></p>
+    {% endfor %}
+  </div>
+  {% endif %}
+  {% else %}
+  <div class="list">{{ m.empty(_("Add a portfolio to begin.")) }}</div>
+  {% endif %}
+</section>

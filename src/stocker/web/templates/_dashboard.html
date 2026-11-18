@@ -1,0 +1,20 @@
+{#
+  The dashboard's own part: its sections in the design's order, each left out when
+  the settings hide it. (1) What the holdings come to, (2) the place of the pinned
+  stocks, which load themselves, (3) the alerts closest to firing beside (4) the
+  day's biggest moves on the watchlists, and (5) each portfolio.
+
+  While a market a stock shown trades on is open, this part asks for itself again
+  every refresh seconds. The place of the pinned stocks is kept as it is then.
+#}
+<div id="{{ page_id }}" class="parts"{% if refresh %} hx-get="/" hx-trigger="every {{ refresh }}s" hx-swap="outerHTML"{% endif %}>
+{% if "totals" not in hidden %}{% include "_dashboard_totals.html" %}{% endif %}
+{% if "pins" not in hidden %}<div id="pins" hx-preserve="true"></div>{% endif %}
+{% if "alerts" not in hidden or "watchlists" not in hidden %}
+<div class="two">
+  {% if "alerts" not in hidden %}{% include "_dashboard_alerts.html" %}{% endif %}
+  {% if "watchlists" not in hidden %}{% include "_dashboard_movers.html" %}{% endif %}
+</div>
+{% endif %}
+{% if "portfolios" not in hidden %}{% include "_dashboard_portfolios.html" %}{% endif %}
+</div>

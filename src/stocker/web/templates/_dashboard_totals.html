@@ -1,0 +1,14 @@
+{#
+  What every portfolio together comes to: the Holdings page's own totals
+  (_totals.html), from the same Totals the "All portfolios" row is built from. With
+  nothing held or ever traded, none of it: a sentence says how to start.
+#}
+{% import "_macros.html" as m %}
+{% if totals and anything_held %}
+{% with on_dashboard = true %}{% include "_totals.html" %}{% endwith %}
+{% else %}
+<section id="totals" class="sheet total">
+  {{ m.empty(_("Add a portfolio and a trade to see what your holdings are worth.")) }}
+  <a class="link open" href="/holdings">{{ _("Open holdings") }}</a>
+</section>
+{% endif %}

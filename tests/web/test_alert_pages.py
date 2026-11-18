@@ -23,10 +23,10 @@ def stored_alerts(db: sessionmaker[Session]) -> list[Alert]:
         return list(session.scalars(select(Alert).order_by(Alert.id)))
 
 
-async def test_root_redirects_to_alerts(client: AsyncClient) -> None:
+async def test_root_is_the_dashboard_and_no_longer_sends_to_alerts(client: AsyncClient) -> None:
     r = await client.get("/")
-    assert r.status_code in (302, 303, 307)
-    assert r.headers["location"] == "/alerts"
+    assert r.status_code == 200 and "location" not in r.headers
+    assert '<a href="/" class="here" aria-current="page">Dashboard</a>' in r.text
 
 
 async def test_page_uses_the_agreed_wording(client: AsyncClient) -> None:

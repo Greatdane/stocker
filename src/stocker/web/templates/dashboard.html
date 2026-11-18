@@ -1,0 +1,9 @@
+{#
+  The dashboard. All of it is one part (_dashboard.html), which is also what the page
+  is answered with when it asks for itself again.
+#}
+{% extends "base.html" %}
+{% block title %}{{ _("Dashboard") }}{% endblock %}
+{% block content %}
+{% include "_dashboard.html" %}
+{% endblock %}

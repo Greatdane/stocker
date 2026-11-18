@@ -381,7 +381,7 @@ SECURITY_HEADERS = {
     ("method", "path", "headers", "status"),
     [
         ("GET", "/alerts", {}, 200),
-        ("GET", "/", {}, 307),
+        ("GET", "/", {}, 200),
         ("GET", "/healthz", {}, 200),
         ("GET", "/static/vendor/htmx.min.js", {}, 200),
         ("GET", "/nothing-here", {}, 404),
