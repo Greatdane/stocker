@@ -10,7 +10,7 @@ from typing import Any
 
 import money_data
 import pytest
-from money_data import NOW, TODAY, new_trade
+from money_data import LOCALE, NOW, TODAY, new_trade
 from sqlalchemy.orm import Session, sessionmaker
 
 from stocker.db.models import Instrument, Portfolio, Transaction, User
@@ -50,7 +50,7 @@ def refused(session: Session, new: Any, field: str) -> TradeError:
     """``new`` is refused over ``field``, with a sentence, and stores nothing."""
     before = [as_trade(row) for row in trades_of(session)]
     with pytest.raises(TradeError) as error:
-        add_trade(session, new, now=NOW)
+        add_trade(session, new, now=NOW, locale=LOCALE)
     assert error.value.field == field
     assert error.value.message.endswith(".") and str(error.value) == error.value.message
     session.commit()
@@ -221,7 +221,7 @@ def test_a_buy_that_cannot_be_right_is_refused_and_nothing_is_stored(
     good = new_trade(p, share, "buy", DAY, 10, 100)
     refused(session, replace(good, **change), field)
     # The same trade without the change is accepted: it was the change that was refused.
-    add_trade(session, good, now=NOW)
+    add_trade(session, good, now=NOW, locale=LOCALE)
 
 
 @pytest.mark.parametrize(
@@ -245,7 +245,7 @@ def test_a_sell_that_cannot_be_right_is_refused_and_nothing_is_stored(
     money_data.trade(session, p, share, "buy", DAY, 10, 100)
     good = new_trade(p, share, "sell", DAY + timedelta(days=30), 5, 120)
     refused(session, replace(good, **change), field)
-    add_trade(session, good, now=NOW)
+    add_trade(session, good, now=NOW, locale=LOCALE)
 
 
 def test_a_sell_may_be_for_nothing_and_for_less_than_its_fees(
@@ -279,9 +279,14 @@ def test_a_trade_may_be_dated_today_wherever_it_is_latest(
     early = NOW.replace(hour=9, minute=59)
     refusal = pytest.raises(TradeError)
     with refusal as error:
-        add_trade(session, new_trade(p, share, "buy", TODAY + timedelta(days=1), 1, 1), now=early)
+        add_trade(
+            session,
+            new_trade(p, share, "buy", TODAY + timedelta(days=1), 1, 1),
+            now=early,
+            locale=LOCALE,
+        )
     assert error.value.field == "trade_date"
-    add_trade(session, new_trade(p, share, "buy", TODAY, 1, 1), now=early)
+    add_trade(session, new_trade(p, share, "buy", TODAY, 1, 1), now=early, locale=LOCALE)
 
 
 def test_a_received_may_be_worth_nothing_and_takes_no_total(
@@ -403,6 +408,32 @@ def test_what_is_held_after_a_reverse_split_is_said_without_a_long_tail(
     assert " 3." + "3" * 18 + " " in error.message
 
 
+def test_a_refused_sell_gives_the_holding_in_the_locale(
+    session: Session, p: Portfolio, share: Instrument
+) -> None:
+    money_data.trade(session, p, share, "buy", DAY, "1234.5", 20)
+    sell = new_trade(p, share, "sell", DAY + timedelta(days=1), 2000, 25)
+    with pytest.raises(TradeError) as in_german:
+        add_trade(session, sell, now=NOW, locale="de_DE")
+    assert "holds 1.234,5 of them" in in_german.value.message
+    with pytest.raises(TradeError) as in_english:
+        add_trade(session, sell, now=NOW, locale="en_GB")
+    assert "holds 1,234.5 of them" in in_english.value.message
+
+    # The same for a trade another one would leave short, by an edit or a deletion.
+    kept = money_data.trade(session, p, share, "sell", DAY + timedelta(days=1), 1200, 25)
+    buy = trades_of(session)[0]
+    with pytest.raises(TradeError) as edited:
+        edit_trade(
+            session, buy.id, new_trade(p, share, "buy", DAY, "1100.25", 20), now=NOW, locale="de_DE"
+        )
+    assert f"trade {kept.id}," in edited.value.message
+    assert "would hold 1.100,25 of them" in edited.value.message
+    with pytest.raises(TradeError) as deleted:
+        delete_trade(session, buy.id, locale="de_DE")
+    assert "would hold 0 of them" in deleted.value.message
+
+
 def test_a_back_dated_sell_before_the_buy_is_refused(
     session: Session, p: Portfolio, share: Instrument
 ) -> None:
@@ -445,16 +476,16 @@ def test_deleting_a_buy_that_a_sell_needs_is_refused(
     sell = money_data.trade(session, p, share, "sell", DAY + timedelta(days=1), 8, 25)
     session.commit()
     with pytest.raises(TradeError) as error:
-        delete_trade(session, first.id)
+        delete_trade(session, first.id, locale=LOCALE)
     assert error.value.field == "quantity" and str(sell.id) in error.value.message
     session.commit()
     assert len(trades_of(session)) == 3
     # The other buy is not needed, and with the sell gone neither is the first.
-    delete_trade(session, spare.id)
+    delete_trade(session, spare.id, locale=LOCALE)
     with pytest.raises(TradeError):
-        delete_trade(session, first.id)
-    delete_trade(session, sell.id)
-    delete_trade(session, first.id)
+        delete_trade(session, first.id, locale=LOCALE)
+    delete_trade(session, sell.id, locale=LOCALE)
+    delete_trade(session, first.id, locale=LOCALE)
     session.commit()
     assert trades_of(session) == []
 
@@ -467,7 +498,7 @@ def test_shrinking_a_buy_below_what_was_sold_is_refused(
     session.commit()
     smaller = new_trade(p, share, "buy", DAY, 7, 20)
     with pytest.raises(TradeError) as error:
-        edit_trade(session, buy.id, smaller, now=NOW)
+        edit_trade(session, buy.id, smaller, now=NOW, locale=LOCALE)
     assert error.value.field == "quantity" and "7" in error.value.message
     session.commit()
     session.expire_all()
@@ -478,14 +509,23 @@ def test_shrinking_a_buy_below_what_was_sold_is_refused(
         replace(smaller, quantity=D("10"), side="sell"),
     ):
         with pytest.raises(TradeError) as error:
-            edit_trade(session, buy.id, change, now=NOW)
+            edit_trade(session, buy.id, change, now=NOW, locale=LOCALE)
         assert error.value.field == "quantity"
     # Down to what was sold is as far as it goes.
-    assert edit_trade(session, buy.id, replace(smaller, quantity=D("8")), now=NOW).quantity == 8
+    assert (
+        edit_trade(
+            session, buy.id, replace(smaller, quantity=D("8")), now=NOW, locale=LOCALE
+        ).quantity
+        == 8
+    )
     # And a sell cannot be grown beyond what is held.
     with pytest.raises(TradeError):
         edit_trade(
-            session, sell.id, new_trade(p, share, "sell", DAY + timedelta(days=1), 9, 25), now=NOW
+            session,
+            sell.id,
+            new_trade(p, share, "sell", DAY + timedelta(days=1), 9, 25),
+            now=NOW,
+            locale=LOCALE,
         )
 
 
@@ -502,7 +542,7 @@ def test_an_edit_is_checked_like_a_new_trade(
         ({"trade_date": TODAY + timedelta(days=2)}, "trade_date"),
     ):
         with pytest.raises(TradeError) as error:
-            edit_trade(session, buy.id, replace(good, **change), now=NOW)
+            edit_trade(session, buy.id, replace(good, **change), now=NOW, locale=LOCALE)
         assert error.value.field == field
     session.commit()
     session.expire_all()
@@ -516,10 +556,14 @@ def test_a_trade_cannot_be_moved_to_another_portfolio_or_instrument(
     other = money_data.portfolio(session, "Broker B")
     another = money_data.instrument(session, ticker="ZZZU")
     with pytest.raises(TradeError) as error:
-        edit_trade(session, buy.id, new_trade(other, share, "buy", DAY, 10, 20), now=NOW)
+        edit_trade(
+            session, buy.id, new_trade(other, share, "buy", DAY, 10, 20), now=NOW, locale=LOCALE
+        )
     assert error.value.field == "portfolio_id"
     with pytest.raises(TradeError) as error:
-        edit_trade(session, buy.id, new_trade(p, another, "buy", DAY, 10, 20), now=NOW)
+        edit_trade(
+            session, buy.id, new_trade(p, another, "buy", DAY, 10, 20), now=NOW, locale=LOCALE
+        )
     assert error.value.field == "instrument_id"
     session.commit()
     assert [(row.portfolio_id, row.instrument_id) for row in trades_of(session)] == [
@@ -531,9 +575,9 @@ def test_a_trade_that_is_not_there_cannot_be_edited_or_deleted(
     session: Session, p: Portfolio, share: Instrument
 ) -> None:
     with pytest.raises(TradeError):
-        edit_trade(session, 99, new_trade(p, share, "buy", DAY, 10, 20), now=NOW)
+        edit_trade(session, 99, new_trade(p, share, "buy", DAY, 10, 20), now=NOW, locale=LOCALE)
     with pytest.raises(TradeError):
-        delete_trade(session, 99)
+        delete_trade(session, 99, locale=LOCALE)
 
 
 def test_another_portfolios_shares_do_not_cover_a_sell(
@@ -568,8 +612,8 @@ def test_an_edit_sticks_and_a_delete_deletes(session_factory: sessionmaker[Sessi
             fx_rate=D("0.8"),
             note="corrected",
         )
-        edit_trade(session, kept, changed, now=NOW + timedelta(days=1))
-        delete_trade(session, gone)
+        edit_trade(session, kept, changed, now=NOW + timedelta(days=1), locale=LOCALE)
+        delete_trade(session, gone, locale=LOCALE)
         session.commit()
     with session_factory() as session:
         (row,) = trades_of(session)

@@ -16,7 +16,7 @@ call stores nothing and marks nothing.
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Sequence
+from collections.abc import Awaitable, Iterable, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
 
@@ -32,12 +32,17 @@ from stocker.services.history import HistoryService
 
 logger = logging.getLogger(__name__)
 
+# Two splits of one ratio no more than this many days apart are taken for one split under
+# two dates: an announcement gives several, and a split typed by hand may carry another
+# than the ex-date a provider reports.
+SAME_SPLIT_DAYS = 7
+
 
 @dataclass(frozen=True)
 class SyncResult:
     """What one sync added.
 
-    ``new_splits`` are the splits stored by this sync, oldest first. On the first sync
+    ``new_splits`` are the splits stored by this sync that apply, oldest first. On the first sync
     of an instrument that is every split it ever had, however long ago.
 
     When one of the two questions could not be asked, the other's answer is stored all
@@ -78,10 +83,15 @@ class CorporateActionsService:
         """Fetch the splits and dividends of ``ref`` and store those not yet stored.
 
         An action is new when no row has its instrument, type and ex-date. A new one is
-        stored as ``applied``. A stored split is never changed, whatever the provider
-        says now. A stored dividend is changed only when its status is ``applied``, the
-        answer comes from the provider the stored one came from, and the amount or the
-        currency differs; each such change is logged.
+        stored as ``applied``, but for a split within ``SAME_SPLIT_DAYS`` days of one of
+        the same ratio that the user keeps (``manual``): that is taken for the same split
+        under another date, stored as ``ignored`` so that nothing is scaled by it twice,
+        logged, and left out of ``new_splits``. The user can restore it.
+
+        A stored split is never changed, whatever the provider says now. A stored
+        dividend is changed only when its status is ``applied``, the answer comes from
+        the provider the stored one came from, and the amount or the currency differs;
+        each such change is logged.
 
         When a split is new, the instrument's stored price history is discarded first,
         so that the next look at it fetches bars adjusted for the split.
@@ -206,6 +216,7 @@ class CorporateActionsService:
             for split in splits:
                 row = stored.get(("split", split.ex_date))
                 if row is None:
+                    typed = _typed_already(stored.values(), split)
                     session.add(
                         CorporateAction(
                             instrument_id=instrument_id,
@@ -214,11 +225,25 @@ class CorporateActionsService:
                             ratio_from=split.ratio_from,
                             ratio_to=split.ratio_to,
                             source=split.source,
-                            status="applied",
+                            status="applied" if typed is None else "ignored",
                             detected_at=now,
                         )
                     )
-                    new_splits.append(split)
+                    if typed is None:
+                        new_splits.append(split)
+                    else:
+                        # Said once: the row is stored now, so it is never new again.
+                        logger.warning(
+                            "The split of instrument %d that %s reports on %s (%d for %d) is"
+                            " stored as ignored: the user's split of the same ratio on %s is"
+                            " taken for the same one. It can be restored.",
+                            instrument_id,
+                            split.source,
+                            split.ex_date,
+                            split.ratio_to,
+                            split.ratio_from,
+                            typed.ex_date,
+                        )
                 elif row.status == "applied":
                     self._report_if_different(row, split)
             for dividend in dividends:
@@ -301,6 +326,34 @@ def _applying(session: Session, instrument_id: int, type_: str) -> list[Corporat
             )
             .order_by(CorporateAction.ex_date)
         )
+    )
+
+
+def same_split(row: CorporateAction, ex_date: date, ratio_from: int, ratio_to: int) -> bool:
+    """Whether the stored ``row`` is a split of the ratio given, within
+    ``SAME_SPLIT_DAYS`` days of ``ex_date``: the same split, as likely as not.
+
+    Two for one and four for two are one ratio.
+    """
+    return (
+        row.type == "split"
+        and row.ratio_from is not None
+        and row.ratio_to is not None
+        and row.ratio_from * ratio_to == row.ratio_to * ratio_from
+        and abs((row.ex_date - ex_date).days) <= SAME_SPLIT_DAYS
+    )
+
+
+def _typed_already(rows: Iterable[CorporateAction], split: Split) -> CorporateAction | None:
+    """The split the user keeps (``manual``) that ``split`` would count a second time."""
+    return next(
+        (
+            row
+            for row in sorted(rows, key=lambda row: row.ex_date)
+            if row.status == "manual"
+            and same_split(row, split.ex_date, split.ratio_from, split.ratio_to)
+        ),
+        None,
     )
 
 

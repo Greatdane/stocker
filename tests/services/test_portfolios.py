@@ -8,8 +8,8 @@ from decimal import Decimal
 
 import money_data
 import pytest
-from money_data import NOW
-from sqlalchemy import func, select
+from money_data import LOCALE, NOW
+from sqlalchemy import func, insert, select
 from sqlalchemy.orm import Session
 
 from stocker.db.models import DividendEntry, Portfolio, Transaction, User
@@ -163,18 +163,42 @@ def test_a_portfolio_with_trades_is_not_deleted_without_being_told(session: Sess
     session.commit()
 
     with pytest.raises(PortfolioError) as refused:
-        delete_portfolio(session, p.id)
+        delete_portfolio(session, p.id, locale=LOCALE)
     assert "2" in refused.value.message
     session.commit()
     # Nothing went: the refusal is the only thing between a slip and the cascade.
     assert count(session, Portfolio) == 2 and count(session, Transaction) == 3
     assert count(session, DividendEntry) == 1
 
-    delete_portfolio(session, p.id, with_trades=True)
+    delete_portfolio(session, p.id, with_trades=True, locale=LOCALE)
     session.commit()
     assert [t.portfolio_id for t in trades_of(session)] == [other.id]
     assert count(session, DividendEntry) == 0
     assert [p.name for p in list_portfolios(session)] == ["Broker B"]
+
+
+def test_the_counts_in_a_refused_deletion_are_written_for_the_locale(session: Session) -> None:
+    p = money_data.portfolio(session)
+    share = money_data.instrument(session)
+    first = money_data.trade(session, p, share, "buy", DAY, 1, 20)
+    session.flush()
+    session.execute(
+        insert(Transaction),
+        [
+            {
+                column.name: getattr(first, column.name)
+                for column in Transaction.__table__.columns
+                if column.name != "id"
+            }
+        ]
+        * 1233,
+    )
+    with pytest.raises(PortfolioError) as in_german:
+        delete_portfolio(session, p.id, locale="de_DE")
+    assert "Trades in it: 1.234." in in_german.value.message
+    with pytest.raises(PortfolioError) as in_english:
+        delete_portfolio(session, p.id, locale="en_GB")
+    assert "Trades in it: 1,234." in in_english.value.message
 
 
 def test_a_portfolio_with_only_dividend_entries_is_not_deleted_without_being_told(
@@ -183,13 +207,13 @@ def test_a_portfolio_with_only_dividend_entries_is_not_deleted_without_being_tol
     p = money_data.portfolio(session)
     dividend_entry(session, p, money_data.instrument(session).id)
     with pytest.raises(PortfolioError):
-        delete_portfolio(session, p.id)
+        delete_portfolio(session, p.id, locale=LOCALE)
     assert count(session, Portfolio) == 1 and count(session, DividendEntry) == 1
 
 
 def test_an_empty_portfolio_is_deleted_for_the_asking(session: Session) -> None:
     p = money_data.portfolio(session)
-    delete_portfolio(session, p.id)
+    delete_portfolio(session, p.id, locale=LOCALE)
     session.commit()
     assert list_portfolios(session) == []
 
@@ -198,7 +222,7 @@ def test_a_portfolio_that_is_not_there_cannot_be_changed(session: Session) -> No
     for change in (
         lambda: rename_portfolio(session, 99, "Broker A"),
         lambda: set_cost_method(session, 99, "average"),
-        lambda: delete_portfolio(session, 99),
+        lambda: delete_portfolio(session, 99, locale=LOCALE),
     ):
         with pytest.raises(PortfolioError):
             change()

@@ -53,6 +53,14 @@ _FURTHEST_AHEAD_OF_UTC = timedelta(hours=14)
 IDENTITY = "identity"
 
 
+class FutureDay(ValueError):
+    """A day asked for that has not begun anywhere in the world: it has no rate yet.
+
+    Its own class so that those who read it as "no rate" catch it alone, and no other
+    ``ValueError``, which would be a fault.
+    """
+
+
 @dataclass(frozen=True)
 class _Remembered:
     rate: FxRate
@@ -204,8 +212,8 @@ class FxService:
         The same currency twice is one (source ``identity``, ``live=True``), with
         nothing asked or stored.
 
-        Raises ``ValueError`` if ``on`` is in the future everywhere, that is after the
-        date it now is fourteen hours ahead of UTC, and
+        Raises ``FutureDay`` (a ``ValueError``) if ``on`` is in the future everywhere,
+        that is after the date it now is fourteen hours ahead of UTC, and
         ``SymbolNotSupported``, with nothing asked, if either is not a currency in its
         major unit. Otherwise raises as ``ProviderRouter.fx_historical`` does:
         ``SymbolNotSupported`` when no provider has a usable rate for the pair and
@@ -214,7 +222,7 @@ class FxService:
         """
         now = self._clock.now()
         if on > _day(now + _FURTHEST_AHEAD_OF_UTC):
-            raise ValueError(f"{on.isoformat()} is in the future: it has no exchange rate yet")
+            raise FutureDay(f"{on.isoformat()} is in the future: it has no exchange rate yet")
         if base == quote:
             return _identity(base, on, now)
         _refuse_unless_currencies(base, quote)

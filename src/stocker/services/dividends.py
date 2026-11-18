@@ -55,10 +55,9 @@ from stocker.domain.types import Bar, Dividend, Split
 from stocker.i18n import _
 from stocker.providers.router import InstrumentRef
 from stocker.services.corporate_actions import CorporateActionsService, applying_splits
-from stocker.services.fx import FxService
+from stocker.services.fx import FutureDay, FxService
 from stocker.services.history import HistoryService, NotStorable
 from stocker.services.ratebook import RateBook
-from stocker.services.splits import MANUAL
 from stocker.services.trades import HOLDABLE, MAX_WHOLE_DIGITS, as_trade, trades_of
 
 # How far before the ex-date a close is looked for.
@@ -149,7 +148,9 @@ def _key(dividend: Dividend) -> _Key:
 @dataclass(frozen=True)
 class _StoredSplit:
     ex_date: date
-    # Whether the provider's prices can be taken to be adjusted for it, by its ratio.
+    # Whether the provider's prices can be taken to be adjusted for it, by its ratio:
+    # only a split stored as its provider reported it. One typed, corrected, ignored
+    # or restored is the user's, and the prices may be adjusted otherwise or not at all.
     in_the_prices: bool
 
 
@@ -365,7 +366,7 @@ class DividendService:
                 )
             except ProviderError:
                 return _NOT_ASKED
-            except ValueError:
+            except FutureDay:
                 # The ex-date has not begun anywhere: it has no rate yet.
                 return _NOTHING_TO_SAY
             with maths():
@@ -406,7 +407,7 @@ class DividendService:
             stored_splits = tuple(
                 _StoredSplit(
                     ex_date=row.ex_date,
-                    in_the_prices=row.source != MANUAL and row.status != "ignored",
+                    in_the_prices=row.status == "applied",
                 )
                 for row in session.scalars(
                     select(CorporateAction).where(

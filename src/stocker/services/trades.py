@@ -35,7 +35,7 @@ from stocker.domain.exact import MAX_PLACES, from_fraction, maths, places
 from stocker.domain.lots import Oversold, Side, Trade, build_position, split_factor
 from stocker.domain.minor_units import MINOR_UNITS, major_currency_or_none
 from stocker.domain.types import InstrumentKind, Split
-from stocker.i18n import _
+from stocker.i18n import _, format_number
 from stocker.services.corporate_actions import applying_splits
 
 # What can be held. An index or a currency pair can be watched, not held.
@@ -91,8 +91,10 @@ class TradeError(ValueError):
         self.message = message
 
 
-def add_trade(session: Session, new: NewTrade, *, now: datetime) -> Transaction:
+def add_trade(session: Session, new: NewTrade, *, now: datetime, locale: str) -> Transaction:
     """Store ``new`` as it was typed, if it can be right. ``now`` decides what is the future.
+
+    ``locale`` is the one a refusal's numbers are written for.
 
     A fee or paid currency left out is stored as the instrument's quote currency.
     Raises ``TradeError``, having written nothing, for anything the module's
@@ -107,7 +109,9 @@ def add_trade(session: Session, new: NewTrade, *, now: datetime) -> Transaction:
     candidate = _as_trade(
         max((other.id for other in others), default=0) + 1, new, fee_currency, paid_currency
     )
-    _refuse_if_uncovered(session, portfolio, instrument.id, [*others, candidate], candidate.id)
+    _refuse_if_uncovered(
+        session, portfolio, instrument.id, [*others, candidate], candidate.id, locale
+    )
     row = Transaction(
         user_id=LOCAL_USER_ID,
         portfolio_id=portfolio.id,
@@ -120,7 +124,9 @@ def add_trade(session: Session, new: NewTrade, *, now: datetime) -> Transaction:
     return row
 
 
-def edit_trade(session: Session, trade_id: int, new: NewTrade, *, now: datetime) -> Transaction:
+def edit_trade(
+    session: Session, trade_id: int, new: NewTrade, *, now: datetime, locale: str
+) -> Transaction:
     """Make the stored trade read as ``new``, if what that leaves can be right.
 
     Checked as ``add_trade`` checks, against the portfolio's other trades in the
@@ -150,14 +156,16 @@ def edit_trade(session: Session, trade_id: int, new: NewTrade, *, now: datetime)
         if other.id != row.id
     ]
     candidate = _as_trade(row.id, new, fee_currency, paid_currency)
-    _refuse_if_uncovered(session, portfolio, instrument.id, [*others, candidate], candidate.id)
+    _refuse_if_uncovered(
+        session, portfolio, instrument.id, [*others, candidate], candidate.id, locale
+    )
     for name, value in _values(new, fee_currency, paid_currency).items():
         setattr(row, name, value)
     session.flush()
     return row
 
 
-def delete_trade(session: Session, trade_id: int) -> None:
+def delete_trade(session: Session, trade_id: int, *, locale: str) -> None:
     """Delete the stored trade, if the trades that are left can do without it.
 
     Raises ``TradeError``, having deleted nothing, for a buy or a "Received" that a
@@ -172,7 +180,7 @@ def delete_trade(session: Session, trade_id: int) -> None:
         for other in _trades(session, row.portfolio_id, row.instrument_id)
         if other.id != row.id
     ]
-    _refuse_if_uncovered(session, portfolio, row.instrument_id, left, None)
+    _refuse_if_uncovered(session, portfolio, row.instrument_id, left, None, locale)
     session.delete(row)
     session.flush()
 
@@ -450,6 +458,7 @@ def _refuse_if_uncovered(
     instrument_id: int,
     trades: Sequence[Trade],
     subject_id: int | None,
+    locale: str,
 ) -> None:
     """Refuse if ``trades`` hold a sell for more than is held when it is applied.
 
@@ -463,7 +472,7 @@ def _refuse_if_uncovered(
         build_position(trades, splits, portfolio.cost_method)
     except Oversold as oversold:
         short = next(trade for trade in trades if trade.id == oversold.trade_id)
-        held = _number(_held_before(trades, splits, short))
+        held = _number(_held_before(trades, splits, short), locale)
         if short.id == subject_id:
             raise TradeError(
                 "quantity",
@@ -497,11 +506,12 @@ def _held_before(trades: Sequence[Trade], splits: Sequence[Split], sell: Trade) 
         return from_fraction(today / split_factor(splits, sell.trade_date))
 
 
-def _number(value: Decimal) -> str:
-    """A count of shares in a sentence: as many places as a quantity can have, no more.
+def _number(value: Decimal, locale: str) -> str:
+    """A count of shares in a sentence, written for ``locale``: as many places as a
+    quantity can have, no more.
 
     Never rounded up: nobody is told they hold more than they do.
     """
     with maths():
-        cut = value.quantize(_SMALLEST_PLACE, rounding=ROUND_DOWN)
-        return format(cut.normalize(), "f")
+        cut = value.quantize(_SMALLEST_PLACE, rounding=ROUND_DOWN).normalize()
+    return format_number(cut, locale, MAX_PLACES)

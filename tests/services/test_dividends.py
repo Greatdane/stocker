@@ -10,7 +10,7 @@ from decimal import Decimal
 
 import money_data
 import pytest
-from money_data import NOW, TODAY
+from money_data import LOCALE, NOW, TODAY
 from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 from stored_data import MAIN, SHORT, Breakable, ManualClock, bar, named, series, wired
@@ -297,6 +297,7 @@ async def test_an_edited_trade_moves_the_estimate_and_not_a_confirmed_entry(
             bought,
             money_data.new_trade(portfolio, share, "buy", date(2024, 3, 1), 30, 10),
             now=NOW,
+            locale=LOCALE,
         )
     clock.advance(minutes=5)
     assert await dividends.refresh(stored.ref) == RefreshResult(
@@ -360,7 +361,7 @@ async def test_an_estimate_goes_with_its_last_trade_and_with_its_dividend(
 
     # No trade is left, and no portfolio is named: the estimate still goes.
     with stored.session_factory.begin() as session:
-        delete_trade(session, bought)
+        delete_trade(session, bought, locale=LOCALE)
     assert (await dividends.refresh(stored.ref)).removed == 1
     assert stored.entries() == []
 
@@ -698,6 +699,30 @@ async def test_a_split_typed_by_hand_since_the_close_leaves_the_check_undone(
     assert await dividends.refresh(stored.ref) == RefreshResult(1, 0, 0, 0)
     entry = stored.entry()
     assert entry.unit_check is None
+    assert (await dividends.received("USD")).amount == D("20.00")
+
+
+async def test_a_corrected_provider_split_leaves_the_unit_unchecked(
+    dividends: DividendService, fake: Breakable, stored: Stored
+) -> None:
+    # The provider reported ten for one after the close and the user made it five for
+    # one, or ignored it and restored it. The bars are adjusted by the provider's idea
+    # of it, which is no longer the stored one: nothing says what basis the close is on.
+    stored.trade("buy", date(2026, 1, 5), 10)
+    stored.dividend(EX, "2.00")
+    stored.split(date(2026, 3, 5), 1, 10)
+    closes(fake, (EX, "2.50"))
+    # As the provider reported it, the close is put back to 25.00, and 2.00 passes.
+    await dividends.refresh(stored.ref)
+    assert stored.entry().unit_check == "ok"
+
+    with stored.session_factory.begin() as session:
+        split = session.scalars(select(CorporateAction).filter_by(type="split")).one()
+        split.ratio_to = 5
+        split.status = "manual"
+        assert split.source == MAIN
+    await dividends.refresh(stored.ref)
+    assert stored.entry().unit_check is None
     assert (await dividends.received("USD")).amount == D("20.00")
 
 

@@ -23,7 +23,7 @@ from stocker.domain.errors import (
 )
 from stocker.domain.gains import Rate
 from stocker.domain.types import FxRate
-from stocker.services.fx import FxService
+from stocker.services.fx import FutureDay, FxService
 from stocker.services.ratebook import RateBook
 
 D = Decimal
@@ -149,7 +149,7 @@ async def test_an_outage_is_later_not_none(book: RateBook, fake: Breakable) -> N
     [
         (SymbolNotSupported("x"), "none"),
         (CapabilityNotSupported("x"), "none"),
-        (ValueError("in the future"), "none"),
+        (FutureDay("in the future"), "none"),
         (ProviderUnavailable("x"), "later"),
         (RateLimited("x"), "later"),
         (AuthError("x"), "later"),
@@ -163,6 +163,24 @@ async def test_what_each_refusal_settles_as(error: Exception, why: str) -> None:
     assert book.historical("USD", "EUR", DAY) is None and book.live("USD", "EUR") is None
     assert book.why_missing("USD", "EUR", DAY) == why
     assert book.why_missing("USD", "EUR", None) == why
+
+
+async def test_an_unexpected_value_error_is_not_read_as_no_rate() -> None:
+    # Only a day that has not begun anywhere is "no rate". Any other ValueError is a
+    # fault, and a fault read as "none" would leave a figure out and blame the sources.
+    book = RateBook(_Refusing(ValueError("a fault of our own")))  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="a fault of our own"):
+        await book.load([("USD", "EUR", DAY)])
+    assert not issubclass(ValueError, FutureDay) and issubclass(FutureDay, ValueError)
+
+
+async def test_a_day_that_has_not_begun_anywhere_is_none(
+    book: RateBook, clock: ManualClock
+) -> None:
+    ahead = clock.now().date() + timedelta(days=2)
+    await book.load([("USD", "EUR", ahead)])
+    assert book.historical("USD", "EUR", ahead) is None
+    assert book.why_missing("USD", "EUR", ahead) == "none"
 
 
 async def test_a_rate_that_was_never_loaded_reads_as_later(book: RateBook, fake: Breakable) -> None:

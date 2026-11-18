@@ -358,7 +358,7 @@ def test_the_money_doc_explains_every_mark_the_commands_print() -> None:
     said = " ".join(text.split()).lower()
     for mark in (
         "estimated",
-        "today's rate, not final",
+        "a recent day's rate, not final",
         "check this amount",
         "left out",
         "your real rate",
@@ -368,8 +368,8 @@ def test_the_money_doc_explains_every_mark_the_commands_print() -> None:
     printed = (SOURCE / "cli_portfolio.py").read_text()
     for mark in (
         "(estimated)",
-        "(today's rate, not final)",
-        "(estimated; today's rate, not final)",
+        "(a recent day's rate, not final)",
+        "(estimated; a recent day's rate, not final)",
         "check this amount: it is unusually small for the share price",
         "your real rate: 1 {quote} = {rate} {paid}",
         "From shares you sold",
@@ -378,7 +378,7 @@ def test_the_money_doc_explains_every_mark_the_commands_print() -> None:
         assert mark in printed, mark
     for mark in (
         "(estimated)",
-        "(estimated; today's rate, not final)",
+        "(estimated; a recent day's rate, not final)",
         "check this amount: it is unusually small for the share price",
         "your real rate: 1 EUR = 0.86 GBP",
         "From shares you sold",

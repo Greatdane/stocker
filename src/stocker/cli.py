@@ -26,7 +26,7 @@ from stocker.config import Settings
 from stocker.datalayer import DataLayer
 from stocker.db.session import make_engine, make_session_factory, run_migrations
 from stocker.domain.lots import CostMethod, Side
-from stocker.domain.minor_units import major_currency_or_none
+from stocker.domain.minor_units import MINOR_UNITS, major_currency_or_none
 from stocker.domain.types import Capability, InstrumentKind, Interval
 from stocker.i18n import _
 from stocker.services.instruments import parse_canonical
@@ -102,8 +102,22 @@ def _at_least_one(text: str) -> int:
 
 
 def _currency(text: str) -> str:
-    """A currency figures can be shown in, by its three letters in any capitals."""
+    """A currency in its major unit, by its three letters in any capitals.
+
+    A smaller unit (pence as GBp or GBX) is refused as it was typed, and in any
+    capitals: read as its major currency, an amount typed with it would be stored a
+    hundred times too large.
+    """
     code = text.upper()
+    for written in (text, code):
+        if written in MINOR_UNITS:
+            major, scale = MINOR_UNITS[written]
+            raise argparse.ArgumentTypeError(
+                _(
+                    "{text} is a smaller unit of {major}, {scale} to one. Write {major}, "
+                    "and any amount that goes with it in {major}."
+                ).format(text=text, major=major, scale=scale)
+            )
     if major_currency_or_none(code) is None:
         raise argparse.ArgumentTypeError(
             _("{text} is not a currency: write its three letters, like GBP or JPY.").format(

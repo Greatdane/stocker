@@ -10,6 +10,7 @@ written.
 """
 
 from datetime import datetime
+from decimal import Decimal
 from typing import get_args
 
 from sqlalchemy import delete, func, select
@@ -18,7 +19,7 @@ from sqlalchemy.orm import Session
 from stocker.db.models import DividendEntry, Portfolio, Transaction
 from stocker.db.session import LOCAL_USER_ID, ensure_local_user
 from stocker.domain.lots import CostMethod
-from stocker.i18n import _
+from stocker.i18n import _, format_number
 
 MAX_NAME_LENGTH = 80
 
@@ -97,12 +98,15 @@ def set_cost_method(session: Session, portfolio_id: int, cost_method: CostMethod
     return portfolio
 
 
-def delete_portfolio(session: Session, portfolio_id: int, *, with_trades: bool = False) -> None:
+def delete_portfolio(
+    session: Session, portfolio_id: int, *, locale: str, with_trades: bool = False
+) -> None:
     """Delete the portfolio, and with ``with_trades`` everything in it.
 
     Raises ``PortfolioError``, having deleted nothing, when it has trades or dividend
     entries and ``with_trades`` is false. Nothing else stands in the way: the database
-    deletes a portfolio's trades and dividend entries with it.
+    deletes a portfolio's trades and dividend entries with it. The counts in the
+    refusal are written for ``locale``.
     """
     portfolio = _stored(session, portfolio_id)
     trades = _count(session, Transaction, portfolio_id)
@@ -112,7 +116,11 @@ def delete_portfolio(session: Session, portfolio_id: int, *, with_trades: bool =
             _(
                 "{name} is not deleted. Trades in it: {trades}. Dividend entries in it: "
                 "{dividends}. They would be deleted with it."
-            ).format(name=portfolio.name, trades=trades, dividends=dividends)
+            ).format(
+                name=portfolio.name,
+                trades=format_number(Decimal(trades), locale, 0),
+                dividends=format_number(Decimal(dividends), locale, 0),
+            )
         )
     # Said in so many words, so that the session knows these rows are gone as well.
     session.execute(delete(Transaction).where(Transaction.portfolio_id == portfolio_id))

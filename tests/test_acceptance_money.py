@@ -130,9 +130,9 @@ def test_a_three_currency_holding_from_the_command_line(
     assert "Value: US$1,250.00, at 1 EUR = 1.25 USD" in out
     in_dollars = totals(out, "All portfolios, in USD")
     assert in_dollars["Value"] == "US$1,250.00"
-    assert in_dollars["Cost"] == "US$880.00"
+    assert in_dollars["Cost"] == "US$880.00 (estimated)"
     gain = in_dollars["Since you bought"]
-    # The mark is on the gain, the figure the estimated cost went into.
+    # The mark is on the cost and on the gain, the figure the estimated cost went into.
     # 250.00 from the share price and 120.00 from exchange rates.
     assert money(gain) == [Decimal("370.00"), Decimal("250.00"), Decimal("120.00")]
     assert "(estimated)" in gain and "not final" not in gain

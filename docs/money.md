@@ -73,13 +73,14 @@ rate is that of the shares alone; fees in the share's own currency were paid
 for at the same rate as the shares. When you type the rate itself with
 `--fx-rate`, that is your real rate.
 
-### Today's rate, not final
+### A recent day's rate, not final
 
 The exchange rate for a day can still change at its source for a short while
 afterwards. Until a day is two days past (`STOCKER_FX_FINAL_AFTER_DAYS`), a
-figure that needed its rate is marked `today's rate, not final`: ask again in a
-day or two and it may differ by a little. A figure can carry both marks:
-`(estimated; today's rate, not final)`.
+figure that needed its rate is marked `a recent day's rate, not final`: that is
+today's rate and yesterday's alike. Ask again in a day or two and the figure
+may differ by a little. A figure can carry both marks:
+`(estimated; a recent day's rate, not final)`.
 
 ## The gain, and where it came from
 
@@ -194,8 +195,9 @@ many shares the money is in, and never the money. `stocker trade list` goes on
 showing the buy of 20 at 200.00, followed by what that is now: 300, after
 splits.
 
-Splits come from the price source, when you add a trade and then once a day. You can add one no source reported, correct a ratio, or stop one
-from applying, and what you said stands whatever a source reports later:
+Splits come from the price source, when you add a trade and then once a day.
+You can add one no source reported, correct a ratio, or stop one from applying,
+and what you said stands whatever a source reports later:
 
 ```bash
 stocker split add XETR:ZZZE 2026-03-02 3-for-1
@@ -207,13 +209,26 @@ stocker split restore XETR:ZZZE 2026-03-02
 A ratio is written new shares for old: `3-for-1`, or `1-for-10` for a
 consolidation.
 
+One split is counted once. Two splits of the same ratio no more than 7 days
+apart are taken for one split under two dates, since the date in an
+announcement is often not the day the split takes effect. So `stocker split
+add` refuses a split within 7 days of one of the same ratio that already
+applies, and names it. And when a source reports a split within 7 days of one
+of the same ratio that you typed or corrected, the source's is stored as
+ignored, so that yours goes on applying and nothing is scaled twice.
+`stocker split restore` makes the source's apply as well, if they really are
+two splits.
+
 ### Alerts and splits
 
 An alert's target is a price per share, so a split moves it. The target as you
 typed it is kept, and the target in use is worked out from it each time the
 splits change: the typed target, divided by every split that applies and took
 effect after the day you typed it. An alert typed on the day of a split, or
-after it, was typed against the new prices and is not moved by it.
+after it, is taken to have been typed against the new prices and is not moved
+by it. That is by the day at the share's exchange, whatever the hour: an alert
+typed that morning before the exchange opened, with the old price in mind, is
+not moved either. See "What can go wrong".
 
 An example. You typed an alert for when a share falls to 300.00. The next day
 it splits 3 for 1. The target in use becomes 100.00, and 300.00 is kept as what
@@ -226,9 +241,11 @@ and one above nothing never becomes less than 0.000001.
 On the day a split takes effect the price falls to a fraction of what it was,
 which would set off an alert that waits for a fall. So before an alert on a
 share or a fund fires, stocker fetches its splits if it has not yet done so
-that day at the share's exchange, or if the price is more than 40% away from
-the previous close. The target is moved first, and the alert fires only if the
-price still meets it.
+that day at the share's exchange. Later that day it fetches them again only
+when both of these are so: the price is more than 40% away from the previous
+close, or the previous close is not known; and the splits were last fetched
+more than 30 minutes ago (`STOCKER_SPLIT_GUARD_MINUTES`). The target is moved
+first, and the alert fires only if the price still meets it.
 
 ## Dividends
 
@@ -293,9 +310,9 @@ price: `check this amount`. One of 0.0002 is 0.008%: `check this amount`.
 A dividend that cannot be checked is counted, not held back. That is so when
 there is no closing price on the ex-date or in the week before it, when the dividend
 is in another currency than the share and there is no rate for the day, and
-when a split you entered by hand lies between that day and the day the stored
-prices are adjusted through, since nothing then says what the stored price is a
-price of.
+when a split you entered by hand, corrected or ignored lies between that day
+and the day the stored prices are adjusted through, since nothing then says
+what the stored price is a price of.
 
 ### The setting: count dividends in gains
 
@@ -344,10 +361,16 @@ places, which a coin can need; nothing is ever held as a floating-point number.
 Sums, differences and products are kept whole, and only a division is rounded,
 at the thirtieth place.
 
-When a gain is shown with its parts, the total and the parts are rounded
-together so that what is printed adds up. A gain of 15.01 made of 10.005 and
-5.005 would round to parts of 10.00 and 5.00, a cent short. The cent goes to
-the larger part: it is shown as 15.01, from 10.01 and 5.00.
+What is printed adds up as printed. The gain shown is the value shown less the
+cost shown, and dividends counted in it are added as they are shown: a value of
+100.006 and a cost of 50.004 are shown as 100.01 and 50.00, and the gain as
+50.01, not as the 50.00 that 50.002 would round to. The percentage beside it is
+worked out from the figures before they were rounded.
+
+When a gain is shown with its parts, the parts are rounded together so that
+they add up to the gain as printed. A gain of 15.01 made of 10.005 and 5.005
+would round to parts of 10.00 and 5.00, a cent short. The cent goes to the
+larger part: it is shown as 15.01, from 10.01 and 5.00.
 
 ## The daily sync
 
@@ -369,7 +392,21 @@ These are known, and stated so that you can allow for them.
   fires relies on the source listing the split by the day it takes effect. If
   the source lists it a day late, or if an earlier check that same day ran
   before the split was listed, an alert that waits for a fall can still fire on
-  the split. If you know a split is coming, enter it with `stocker split add`.
+  the split. If you know a split is coming, enter it with `stocker split add`
+  once its day has begun, under the day it takes effect.
+- **An alert typed on the day of a split, before the open, is not moved.** An
+  alert is moved only by a split that takes effect after the day it was typed.
+  One typed on the day itself counts as typed against the new prices, even if
+  the exchange had not opened and the price you had in mind was the old one. An
+  alert that waits for a fall can then fire at the open. Type the target in the
+  new shares, or look at the alert again once the split has happened.
+- **A split entered twice is refused or ignored only within 7 days.** A split
+  you typed and the same split from a source, more than 7 days apart, both
+  apply: the holding is multiplied twice and alert targets divided twice.
+  `stocker trade list` shows what each trade is now, after splits: if that is
+  too many shares, ignore one of the two with `stocker split ignore`. And two
+  real splits of one ratio within 7 days, which is very rare, are taken for
+  one: restore the one that was stored as ignored.
 - **A dividend 100 times too small is usually not caught.** A typical payment
   is a per cent or two of the share price. Stated 100 times too large it is
   over the 50% limit and is marked. Stated 100 times too small it reads about

@@ -176,6 +176,8 @@ def _portfolio(session: Session, name: str) -> Portfolio:
 
 
 def _whole(count: int, data: DataLayer) -> str:
+    """A count, written for the locale. Not for an id: that is a name, written as
+    the lists print it, with no grouping."""
     return format_number(Decimal(count), data.settings.locale, 0)
 
 
@@ -316,7 +318,9 @@ def _delete_portfolio(data: DataLayer, args: argparse.Namespace) -> list[str]:
         name = portfolio.name
         trades = len(trades_of(session, portfolio.id))
         try:
-            delete_portfolio(session, portfolio.id, with_trades=args.with_trades)
+            delete_portfolio(
+                session, portfolio.id, locale=data.settings.locale, with_trades=args.with_trades
+            )
         except PortfolioError as error:
             raise PortfolioError(
                 _("{refusal} To delete all of it, add --with-trades.").format(refusal=error.message)
@@ -352,7 +356,9 @@ async def run_trade(data: DataLayer, args: argparse.Namespace, out: TextIO) -> i
                     "They will be at the next sync."
                 ).format(id=args.instrument)
             lines = await asyncio.to_thread(_add_trade, data, portfolio_id, instrument.id, args)
-            lines += await _dividends_follow(data, portfolio_id, instrument.id)
+            # Every portfolio's, not this one's alone: the sync above may have stored a
+            # dividend or a split that another portfolio's estimates must follow too.
+            lines += await _dividends_follow(data, None, instrument.id)
         elif args.action == "list":
             lines = await asyncio.to_thread(_list_trades, data, args)
         else:
@@ -437,7 +443,7 @@ def _add_trade(
         note=args.note,
     )
     with _writing(data) as session:
-        row = add_trade(session, new, now=data.clock.now())
+        row = add_trade(session, new, now=data.clock.now(), locale=data.settings.locale)
         line = _trade_line(data, session, row, applying_splits(session, instrument_id))
     return [_("Added: {trade}").format(trade=line)]
 
@@ -470,11 +476,11 @@ def _delete_trade(data: DataLayer, args: argparse.Namespace) -> tuple[list[str],
     """Delete the trade. What to say, and the portfolio and the instrument it was in."""
     with _writing(data) as session:
         row = session.get(Transaction, args.id)
-        delete_trade(session, args.id)
+        delete_trade(session, args.id, locale=data.settings.locale)
         # Deleted without a refusal, so it was there.
         assert row is not None
         where = (row.portfolio_id, row.instrument_id)
-    return [_("Trade {id} is deleted.").format(id=_whole(args.id, data))], *where
+    return [_("Trade {id} is deleted.").format(id=args.id)], *where
 
 
 def _side(side: Side) -> str:
@@ -627,10 +633,11 @@ def _money(data: DataLayer, value: Decimal, currency: str) -> str:
 
 def _marked(figure: str, *, estimated: bool, provisional: bool) -> str:
     """``figure``, saying so when an exchange rate of the past, or one not final, went into it."""
+    # Not "today's": yesterday's rate is not final either.
     if estimated and provisional:
-        return _("{figure} (estimated; today's rate, not final)").format(figure=figure)
+        return _("{figure} (estimated; a recent day's rate, not final)").format(figure=figure)
     if provisional:
-        return _("{figure} (today's rate, not final)").format(figure=figure)
+        return _("{figure} (a recent day's rate, not final)").format(figure=figure)
     if estimated:
         return _("{figure} (estimated)").format(figure=figure)
     return figure
@@ -642,16 +649,24 @@ def _gain_line(
     """The gain on what is held and, when another currency is in it, its two parts.
 
     With ``dividends``, the dividends that are counted in it, they are in the total
-    and are its third part. The total and its parts are rounded together: the parts
-    printed add up to the total printed.
+    and are its third part.
+
+    What is printed adds up as printed. The value and the cost are each printed
+    rounded, so the gain is the rounded value less the rounded cost, and not the exact
+    gain rounded, which can be a hundredth off them. The dividends are rounded as they
+    are wherever else they are printed, and added. The parts from the share price and
+    from exchange rates are then rounded together to add up to the value less the cost.
+    The percentage is of the exact figures.
     """
     locale = data.settings.locale
     counted = with_dividends(gain, Decimal(0) if dividends is None else dividends.value, count=True)
-    total, (from_price, from_rates, from_dividends) = display_parts(
-        counted.total,
-        [counted.price, counted.fx, counted.dividends],
-        currency_places(gain.currency),
-    )
+    with maths():
+        value_less_cost = _rounded(gain.value, gain.currency) - _rounded(gain.cost, gain.currency)
+        from_dividends = _rounded(counted.dividends, gain.currency)
+        total = value_less_cost + from_dividends
+    from_price, from_rates = display_parts(
+        value_less_cost, [counted.price, counted.fx], currency_places(gain.currency)
+    )[1]
     shown = _money(data, total, gain.currency)
     # Of what was paid: the dividends came on the same money.
     fraction = None if gain.cost.is_zero() else divide(counted.total, gain.cost)
@@ -852,7 +867,14 @@ def _total_lines(data: DataLayer, summary: Summary, portfolio: str | None) -> li
     lines = []
     if any(holding.gain is not None for holding in summary.holdings):
         lines.append(_("Value: {value}").format(value=_money(data, summary.gain.value, display)))
-        lines.append(_("Cost: {cost}").format(cost=_money(data, summary.gain.cost, display)))
+        lines.append(
+            # At the rates of the days it was paid, unless it was paid in this currency.
+            _marked(
+                _("Cost: {cost}").format(cost=_money(data, summary.gain.cost, display)),
+                estimated=summary.gain.estimated,
+                provisional=summary.gain.provisional,
+            )
+        )
         in_parts = any(
             holding.gain is not None and holding.quote_currency != display
             for holding in summary.holdings
@@ -1103,16 +1125,14 @@ def _ignore_dividend(data: DataLayer, args: argparse.Namespace) -> list[str]:
     with _writing(data) as session:
         ignore(session, args.id, now=data.clock.now())
     return [
-        _("Dividend {id} is ignored: it is left out of the dividends received.").format(
-            id=_whole(args.id, data)
-        )
+        _("Dividend {id} is ignored: it is left out of the dividends received.").format(id=args.id)
     ]
 
 
 async def _restore_dividend(data: DataLayer, entry_id: int) -> list[str]:
     """Make the entry count again and, when it is an estimate again, work it out afresh."""
     portfolio_id, instrument_id, estimate = await asyncio.to_thread(_restore, data, entry_id)
-    said = _("Dividend {id} counts again.").format(id=_whole(entry_id, data))
+    said = _("Dividend {id} counts again.").format(id=entry_id)
     if not estimate:
         return [said]
     lines = await _dividends_follow(data, portfolio_id, instrument_id)
@@ -1120,7 +1140,7 @@ async def _restore_dividend(data: DataLayer, entry_id: int) -> list[str]:
         said = _(
             "Dividend {id} was restored, and then removed: by the trades and the "
             "dividends stored now, there is nothing to estimate."
-        ).format(id=_whole(entry_id, data))
+        ).format(id=entry_id)
     return [said, *lines]
 
 
@@ -1168,7 +1188,7 @@ def _add_dividend(data: DataLayer, args: argparse.Namespace) -> list[str]:
 def _delete_dividend(data: DataLayer, args: argparse.Namespace) -> list[str]:
     with _writing(data) as session:
         delete_manual(session, args.id)
-    return [_("Dividend {id} is deleted.").format(id=_whole(args.id, data))]
+    return [_("Dividend {id} is deleted.").format(id=args.id)]
 
 
 # --- split -------------------------------------------------------------------------------

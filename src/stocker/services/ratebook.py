@@ -21,7 +21,7 @@ from typing import Literal
 
 from stocker.domain.errors import CapabilityNotSupported, ProviderError, SymbolNotSupported
 from stocker.domain.gains import Rate
-from stocker.services.fx import FxService
+from stocker.services.fx import FutureDay, FxService
 
 # Why a rate is not in the book. "none": no source had it when asked. "later": it
 # could not be asked for just now.
@@ -78,7 +78,7 @@ class RateBook:
                 return Rate(current.rate, current.rate_date, live=current.live)
             past = await self._fx.historical(base, quote, on)
             return Rate(past.rate, past.rate_date, provisional=not self._fx.is_final(on))
-        except (SymbolNotSupported, CapabilityNotSupported, ValueError):
+        except (SymbolNotSupported, CapabilityNotSupported, FutureDay):
             # Every source answered and none has it, none can do this at all, or the
             # day has not begun anywhere.
             return "none"

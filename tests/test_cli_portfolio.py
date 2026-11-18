@@ -426,7 +426,7 @@ def test_every_portfolio_and_trade_sentence_is_extractable() -> None:
     assert "now {quantity} at {price} each, after splits" in found
     assert "First in, first out" in found and "Average cost" in found
     assert "From shares you sold: {gain}" in found
-    assert "{figure} (estimated; today's rate, not final)" in found
+    assert "{figure} (estimated; a recent day's rate, not final)" in found
     assert "No source had a rate from {base} to {quote} for {day} when asked." in found
 
 
@@ -553,6 +553,77 @@ def test_a_current_rate_that_is_not_live_is_shown_with_its_date(broker: CliRunne
     assert "(estimated)" in line_with(out, "Since you bought:")
 
 
+def test_printed_value_less_cost_is_the_printed_gain(broker: CliRunner) -> None:
+    # 1.00006 at 100 euros is worth 100.006, and cost 50.003 and a fee of 0.001: 50.004.
+    # The gain is 50.002, which alone would print as 50.00 beside 100.01 and 50.00.
+    bought = ["trade", "add", "Broker A", "FAKE:DEMO.A", "buy", recent(10), "1.00006", "50"]
+    assert broker([*bought, "--fees", "0.001"])[0] == 0
+    code, out, err = broker(["holdings", "--in", "EUR"])
+    assert code == 0 and err == ""
+
+    def euros(line: str) -> Decimal:
+        return Decimal(re.findall(r"€([0-9.,]+)", line)[0].replace(",", ""))
+
+    lines = [line.strip() for line in out.splitlines()]
+    total = next(i for i, line in enumerate(lines) if line.startswith("All portfolios"))
+    # The holding's own block, in its own currency, and then the totals.
+    for block in (lines[:total], lines[total:]):
+        value, cost, gain = (
+            euros(next(line for line in block if line.startswith(start)))
+            for start in ("Value:", "Cost:", "Since you bought:")
+        )
+        assert (value, cost, gain) == (Decimal("100.01"), Decimal("50.00"), Decimal("50.01"))
+        assert value - cost == gain
+
+    # In another currency the parts still add up to the gain that is printed, and that
+    # is still the value printed less the cost printed.
+    code, out, err = broker(["holdings", "--in", "GBP"])
+    assert code == 0 and err == ""
+    totals = out.split("All portfolios")[1]
+    (value,) = money(line_with(totals, "Value:"))
+    (cost,) = money(line_with(totals, "Cost:"))
+    gain, from_price, from_rates = money(line_with(totals, "Since you bought:"))
+    assert value - cost == gain == from_price + from_rates
+
+    # Counted dividends are a part of their own: value less cost, and the dividends.
+    assert broker(BUY)[0] == 0
+    assert broker(["settings", "count-dividends", "on"])[0] == 0
+    code, out, err = broker(["holdings", "--in", "EUR"])
+    totals = out.split("All portfolios")[1]
+    value, cost = euros(line_with(totals, "Value:")), euros(line_with(totals, "Cost:"))
+    gain, from_price, from_dividends = (
+        Decimal(found) for found in re.findall(r"€([0-9.,]+)", line_with(totals, "Since you"))
+    )
+    assert (value, cost, from_dividends) == (Decimal("1100.01"), Decimal("550.00"), 5)
+    assert gain == value - cost + from_dividends == from_price + from_dividends
+
+
+def test_an_estimated_total_cost_is_marked(broker: CliRunner) -> None:
+    # Paid in euros and shown in pounds: what it cost in pounds is at the rate of the day.
+    assert (
+        broker(["trade", "add", "Broker A", "FAKE:DEMO.A", "buy", recent(10), "10", "50"])[0] == 0
+    )
+    code, out, err = broker(["holdings", "--in", "GBP"])
+    assert code == 0 and err == ""
+    cost = line_with(out.split("All portfolios")[1], "Cost:")
+    assert money(cost) and cost.endswith("(estimated)")
+    # Shown in the currency it was paid in, nothing about it is estimated.
+    code, out, err = broker(["holdings", "--in", "EUR"])
+    assert line_with(out.split("All portfolios")[1], "Cost:").strip() == "Cost: €500.00"
+
+
+def test_yesterdays_rate_is_not_called_todays(broker: CliRunner) -> None:
+    # A rate is not final for a day or two after its day: yesterday's is no more final
+    # than today's, and is not today's.
+    assert broker(["trade", "add", "Broker A", "FAKE:DEMO.A", "buy", recent(1), "10", "50"])[0] == 0
+    code, out, err = broker(["holdings", "--in", "GBP"])
+    assert code == 0 and err == ""
+    gains = [line for line in out.splitlines() if line.strip().startswith("Since you bought:")]
+    assert len(gains) == 2
+    assert all(line.endswith("(estimated; a recent day's rate, not final)") for line in gains)
+    assert "today's rate" not in out
+
+
 def test_holdings_names_what_was_left_out_and_why(broker: CliRunner) -> None:
     day = recent(10)
     assert broker(["trade", "add", "Broker A", "FAKE:DEMO.A", "buy", day, "10", "50"])[0] == 0
@@ -633,7 +704,7 @@ def test_the_display_currency_setting_is_used_when_none_is_given(broker: CliRunn
     assert "GBP" in broker(["settings"])[1]
 
     code, out, err = broker(["settings", "display-currency", "GBX"])
-    assert code == 2 and out == "" and "GBX is not a currency" in err
+    assert code == 2 and out == "" and "GBX is a smaller unit of GBP" in err
     assert "GBP" in broker(["settings"])[1]
 
 
@@ -1099,6 +1170,41 @@ def test_adding_a_trade_creates_its_dividend_estimates(broker: CliRunner, tmp_pa
     assert code == 0 and err == "" and "no dividend entries" in out
 
 
+def test_trade_add_brings_every_portfolios_estimates_in_line_after_a_sync(
+    broker: CliRunner, tmp_path: Path
+) -> None:
+    paying: list[Dividend] = []
+
+    def dividends(data: DataLayer) -> None:
+        assert data.fake is not None
+        data.fake.set_dividends("DEMO.A", paying)
+
+    broker.on_build.append(dividends)
+    assert broker(["portfolio", "add", "Broker B"])[0] == 0
+    assert broker(BUY)[0] == 0
+    assert broker(["trade", "add", "Broker B", *BUY[3:]])[0] == 0
+    assert dividend_rows(tmp_path) == []
+
+    # A dividend is published. The next trade, in one portfolio, fetches it: the other
+    # portfolio held the stock on the ex-date too, and its estimate is not left waiting.
+    paying.append(
+        Dividend(ex_date=DIVIDEND_DAY, amount=Decimal("0.50"), currency="EUR", source="fake")
+    )
+    more = ["trade", "add", "Broker B", "FAKE:DEMO.A", "buy", "2025-07-02", "5", "50"]
+    assert broker(more)[0] == 0
+    assert dividend_rows(tmp_path) == [
+        (DIVIDEND_DAY, Decimal("10"), Decimal("5.00"), "estimated", "auto"),
+        (DIVIDEND_DAY, Decimal("15"), Decimal("7.50"), "estimated", "auto"),
+    ]
+    with database(tmp_path) as session:
+        names = {row.id: row.name for row in session.scalars(select(Portfolio))}
+        owners = [
+            names[row.portfolio_id]
+            for row in session.scalars(select(DividendEntry).order_by(DividendEntry.id))
+        ]
+    assert owners == ["Broker A", "Broker B"]
+
+
 def test_a_trade_after_the_ex_date_gets_no_estimate_and_nor_does_a_coin(
     broker: CliRunner, tmp_path: Path
 ) -> None:
@@ -1172,6 +1278,36 @@ def test_dividend_list_marks_estimates_and_amounts_to_check(
     assert broker(["dividend", "confirm", "1", "-5"])[0] == 2
     assert broker(["dividend", "confirm", "1", "5", "--currency", "GBX"])[0] == 2
     assert dividend_rows(tmp_path)[0][2:4] == (Decimal("5.00"), "estimated")
+
+
+def test_a_currency_in_a_smaller_unit_is_refused_on_the_command_line(
+    broker: CliRunner, tmp_path: Path
+) -> None:
+    assert broker(BUY)[0] == 0
+    before = dividend_rows(tmp_path)
+    # 2193 pence typed as pence: read as pounds it would be a hundred times too much.
+    code, out, err = broker(["dividend", "confirm", "1", "2193", "--currency", "GBp"])
+    assert code == 2 and out == ""
+    assert "GBp is a smaller unit of GBP, 100 to one." in err and "in GBP" in err
+    assert dividend_rows(tmp_path) == before
+    with database(tmp_path) as session:
+        assert session.scalars(select(DividendEntry)).one().received_currency == "EUR"
+
+    add = ["dividend", "add", "Broker A", "FAKE:DEMO.A", "2025-12-01", "25", "10", "180"]
+    for wrong, unit, major in (
+        (["holdings", "--in", "GBp"], "GBp", "GBP"),
+        (["holdings", "--in", "gbx"], "gbx", "GBP"),
+        (["settings", "display-currency", "ZAc"], "ZAc", "ZAR"),
+        ([*add, "--currency", "GBp"], "GBp", "GBP"),
+        ([*add, "--received-currency", "ILA"], "ILA", "ILS"),
+    ):
+        code, out, err = broker(wrong)
+        assert code == 2 and out == "", wrong
+        assert f"{unit} is a smaller unit of {major}" in err, wrong
+    assert dividend_rows(tmp_path) == before
+    assert "USD" in broker(["settings"])[1]
+    # The major unit is still taken in any capitals.
+    assert broker(["holdings", "--in", "gbp"])[0] == 0
 
 
 def test_a_dividend_is_added_by_hand_and_deleted(broker: CliRunner, tmp_path: Path) -> None:
@@ -1271,6 +1407,37 @@ def test_holdings_shows_dividends_received_as_its_own_line(broker: CliRunner) ->
     assert code == 0 and "Dividends received" not in out
     (left,) = [line for line in out.splitlines() if "Dividend entries left out" in line]
     assert "no source had an exchange rate into GBP for their day when asked: 1." in left
+
+
+def test_ids_are_written_as_they_are_listed(broker: CliRunner, tmp_path: Path) -> None:
+    assert broker(BUY)[0] == 0
+    with database(tmp_path) as session:
+        session.scalars(select(Transaction)).one().id = 1234
+        session.scalars(select(DividendEntry)).one().id = 1234
+    # An id is a name to type back, not a count: no grouping, in a list or in a sentence.
+    assert "1234" in broker(["trade", "list"])[1] and "1234" in broker(["dividend", "list"])[1]
+    for command, said in (
+        (["dividend", "ignore", "1234"], "Dividend 1234 is ignored"),
+        (["dividend", "restore", "1234"], "Dividend 1234 counts again."),
+        (
+            ["dividend", "add", "Broker A", "FAKE:DEMO.A", "2025-12-01", "0.25", "10", "2.50"],
+            "Added:",
+        ),
+        (["dividend", "delete", "1235"], "Dividend 1235 is deleted."),
+        (["trade", "delete", "1234"], "Trade 1234 is deleted."),
+    ):
+        code, out, err = broker(command)
+        assert code == 0 and err == "" and said in out, command
+        assert "1,23" not in out, command
+    # Restored when nothing is left to estimate, it says so by the same name.
+    assert broker(BUY)[0] == 0
+    with database(tmp_path) as session:
+        session.scalars(select(DividendEntry).filter_by(source="auto")).one().id = 1234
+        trade = session.scalars(select(Transaction)).one().id
+    assert broker(["dividend", "ignore", "1234"])[0] == 0
+    assert broker(["trade", "delete", str(trade)])[0] == 0
+    code, out, err = broker(["dividend", "restore", "1234"])
+    assert code == 0 and "Dividend 1234 was restored, and then removed" in out
 
 
 def test_nothing_the_dividend_commands_say_calls_a_method_a_tax_method(run: CliRunner) -> None:

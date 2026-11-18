@@ -19,6 +19,8 @@ from stocker.services.trades import NewTrade, add_trade
 # Noon on Thursday 12 March 2026.
 NOW = datetime(2026, 3, 12, 12, 0, tzinfo=UTC)
 TODAY = NOW.date()
+# The locale the refusals of the tests are worded for.
+LOCALE = "en_GB"
 
 
 def portfolio(session: Session, name: str = "Broker A", method: CostMethod = "fifo") -> Portfolio:
@@ -83,7 +85,10 @@ def trade(
 ) -> Transaction:
     """A trade stored the way a user's is: through ``add_trade``, with every check."""
     return add_trade(
-        session, new_trade(portfolio, instrument, side, day, quantity, price, **more), now=NOW
+        session,
+        new_trade(portfolio, instrument, side, day, quantity, price, **more),
+        now=NOW,
+        locale=LOCALE,
     )
 
 

@@ -268,7 +268,7 @@ since you bought is shown with how much of it came from the share price and how
 much from exchange rates, and the two always add up to the total as printed. A
 cost that had to be worked out with the exchange rate of the day of the trade,
 not from what you really paid, is marked `estimated`, and one from a rate too
-recent to be settled `today's rate, not final`. A figure that cannot be worked
+recent to be settled `a recent day's rate, not final`. A figure that cannot be worked
 out, for want of a price or of a rate, is never shown as zero: it is left out
 of the totals, and a line under them says which holding and why. A rate is
 asked for as the pair that is needed and is never worked out from the opposite

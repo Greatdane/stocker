@@ -1349,6 +1349,7 @@ async def test_a_whole_back_off_is_one_warning_and_one_recovery(
 # The day a made-up 3 for 1 split takes effect, and a week before, when the alert was typed.
 SPLIT_DAY = datetime(2026, 3, 10, 15, 0, tzinfo=UTC)
 TYPED = datetime(2026, 3, 2, 15, 0, tzinfo=UTC)
+LOCALE = "en_GB"
 THREE_FOR_ONE = Split(ex_date=date(2026, 3, 10), ratio_from=1, ratio_to=3, source="fake")
 
 
@@ -2015,6 +2016,7 @@ def hold(
                 price=Decimal("900"),
             ),
             now=TYPED,
+            locale=LOCALE,
         )
 
 

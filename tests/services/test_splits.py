@@ -851,6 +851,102 @@ async def test_a_second_split_on_one_date_is_refused(
     ]
 
 
+async def test_a_provider_split_days_off_a_manual_one_is_stored_ignored(
+    splits: SplitsService,
+    holdings: HoldingsService,
+    fake: Breakable,
+    session_factory: sessionmaker[Session],
+    ref: InstrumentRef,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    with session_factory.begin() as session:
+        portfolio = money_data.portfolio(session)
+        share = session.get_one(Instrument, ref.instrument_id)
+        money_data.trade(session, portfolio, share, "buy", date(2026, 2, 2), 10, 50)
+    alert_id = stored_alert(session_factory, ref.instrument_id, "900", NOON - timedelta(days=30))
+    # Typed by hand on the day it was announced for, three days before it took effect.
+    await splits.add_manual(ref.instrument_id, A_MANUAL_DAY, 1, 3)
+    reported = A_MANUAL_DAY + timedelta(days=3)
+    # The same split written another way, and one of another ratio a day off the manual one.
+    other = Split(ex_date=A_MANUAL_DAY - timedelta(days=1), ratio_from=1, ratio_to=2, source=MAIN)
+    fake.set_splits(SYMBOL, [Split(ex_date=reported, ratio_from=2, ratio_to=6, source=MAIN), other])
+
+    with caplog.at_level("WARNING", logger="stocker.services.corporate_actions"):
+        synced = await splits.sync(ref)
+        again = await splits.sync(ref)
+
+    # Only the split that is another one counts as new, and it alone applies.
+    assert synced.result.new_splits == (other,) and again.result.new_splits == ()
+    assert split_rows(session_factory, ref.instrument_id) == [
+        (other.ex_date, 1, 2, MAIN, "applied"),
+        (A_MANUAL_DAY, 1, 3, MANUAL, MANUAL),
+        (reported, 2, 6, MAIN, "ignored"),
+    ]
+    # Scaled once by the three-for-one, not twice: 10 x 2 x 3, and 900 / 2 / 3.
+    (holding,) = (await holdings.summary("EUR")).holdings
+    assert holding.quantity == 60
+    assert target(session_factory, alert_id) == (D("150"), D("900"), A_MANUAL_DAY)
+    said = [record for record in caplog.records if "ignored" in record.getMessage()]
+    assert len(said) == 1 and str(reported) in said[0].getMessage()
+
+    # It is the user's to restore, and a sync leaves it so.
+    await splits.restore(ref.instrument_id, reported)
+    await splits.sync(ref)
+    assert split_rows(session_factory, ref.instrument_id)[2] == (reported, 2, 6, MAIN, MANUAL)
+
+
+async def test_a_provider_split_further_off_a_manual_one_or_of_an_ignored_one_applies(
+    splits: SplitsService,
+    fake: Breakable,
+    session_factory: sessionmaker[Session],
+    ref: InstrumentRef,
+) -> None:
+    await splits.add_manual(ref.instrument_id, A_MANUAL_DAY, 1, 3)
+    far = Split(ex_date=A_MANUAL_DAY - timedelta(days=8), ratio_from=1, ratio_to=3, source=MAIN)
+    fake.set_splits(SYMBOL, [far])
+    assert (await splits.sync(ref)).result.new_splits == (far,)
+    # A manual split the user ignored doubles nothing.
+    await splits.ignore(ref.instrument_id, far.ex_date)
+    await splits.ignore(ref.instrument_id, A_MANUAL_DAY)
+    near = Split(ex_date=A_MANUAL_DAY + timedelta(days=7), ratio_from=1, ratio_to=3, source=MAIN)
+    fake.set_splits(SYMBOL, [far, near])
+    assert (await splits.sync(ref)).result.new_splits == (near,)
+    assert [row[4] for row in split_rows(session_factory, ref.instrument_id)] == [
+        "ignored",
+        "ignored",
+        "applied",
+    ]
+
+
+async def test_a_manual_split_days_off_a_stored_one_is_refused(
+    splits: SplitsService,
+    fake: Breakable,
+    history: HistoryService,
+    session_factory: sessionmaker[Session],
+    ref: InstrumentRef,
+) -> None:
+    stored = Split(ex_date=A_MANUAL_DAY, ratio_from=1, ratio_to=3, source=MAIN)
+    store_split(session_factory, ref.instrument_id, stored)
+    await store_history(history, fake, ref)
+    for days in (-7, -1, 1, 7):
+        with pytest.raises(SplitError) as refused:
+            # Six for two is three for one.
+            await splits.add_manual(ref.instrument_id, A_MANUAL_DAY + timedelta(days=days), 2, 6)
+        assert "split correct" in refused.value.message
+        assert "2 Mar 2026" in refused.value.message
+    # Nothing was written, and nothing discarded.
+    assert split_rows(session_factory, ref.instrument_id) == [(A_MANUAL_DAY, 1, 3, MAIN, "applied")]
+    assert history_rows(session_factory) == (2, 1)
+
+    # Another ratio is another split, and so is the same one more than a week off.
+    await splits.add_manual(ref.instrument_id, A_MANUAL_DAY + timedelta(days=1), 1, 2)
+    await splits.add_manual(ref.instrument_id, A_MANUAL_DAY - timedelta(days=8), 1, 3)
+    # One the user ignored is not counted, so its date can be put right by hand.
+    await splits.ignore(ref.instrument_id, A_MANUAL_DAY)
+    await splits.add_manual(ref.instrument_id, A_MANUAL_DAY + timedelta(days=2), 1, 3)
+    assert len(split_rows(session_factory, ref.instrument_id)) == 4
+
+
 @pytest.mark.parametrize("ratio", [(0, 3), (1, 1), (1, 10_001), (10_001, 1), (-1, 2), (3, 3)])
 async def test_a_ratio_that_is_no_split_is_refused(
     splits: SplitsService,

@@ -48,9 +48,11 @@ from stocker.domain.types import InstrumentKind, Quote, Split
 from stocker.i18n import _, format_date, format_number
 from stocker.providers.router import InstrumentRef, nobody_to_ask
 from stocker.services.corporate_actions import (
+    SAME_SPLIT_DAYS,
     CorporateActionsService,
     SyncResult,
     applying_splits,
+    same_split,
 )
 from stocker.services.history import HistoryService
 
@@ -242,7 +244,9 @@ class SplitsService:
         """Store a split no provider reported: ``ratio_to`` new shares for ``ratio_from`` old.
 
         Raises ``SplitError`` when a split is already stored on that date, whatever its
-        status. Returns how many alert targets changed.
+        status, and when one of the same ratio that applies is stored within
+        ``SAME_SPLIT_DAYS`` days of it: the two would be one split, applied twice.
+        Returns how many alert targets changed.
         """
         return await self._change(instrument_id, self._add, ex_date, ratio_from, ratio_to)
 
@@ -390,6 +394,23 @@ class SplitsService:
                         "A split of {id} is already stored on {date}. Change its ratio "
                         "with `stocker split correct`."
                     ).format(id=_written(instrument), date=self._date(ex_date))
+                )
+            near = _same_split_nearby(session, instrument_id, ex_date, ratio_from, ratio_to)
+            if near is not None:
+                locale = self._settings.locale
+                raise SplitError(
+                    _(
+                        "A {new}-for-{old} split of {id} is already stored on {date}, "
+                        "within {days} days of this one, and a split counted twice is "
+                        "applied twice. If the stored one is wrong, change its ratio with "
+                        "`stocker split correct` or leave it out with `stocker split ignore`."
+                    ).format(
+                        new=format_number(Decimal(near.ratio_to or 0), locale, 0),
+                        old=format_number(Decimal(near.ratio_from or 0), locale, 0),
+                        id=_written(instrument),
+                        date=self._date(near.ex_date),
+                        days=format_number(Decimal(SAME_SPLIT_DAYS), locale, 0),
+                    )
                 )
             session.add(
                 CorporateAction(
@@ -543,3 +564,19 @@ def _stored_split(session: Session, instrument_id: int, ex_date: date) -> Corpor
             CorporateAction.ex_date == ex_date,
         )
     )
+
+
+def _same_split_nearby(
+    session: Session, instrument_id: int, ex_date: date, ratio_from: int, ratio_to: int
+) -> CorporateAction | None:
+    """The nearest stored split that applies and is, as likely as not, the one given
+    (see ``same_split``). One the user ignored counts for nothing, so it is not looked at."""
+    rows = session.scalars(
+        select(CorporateAction).where(
+            CorporateAction.instrument_id == instrument_id,
+            CorporateAction.type == "split",
+            CorporateAction.status.in_(("applied", MANUAL)),
+        )
+    )
+    near = [row for row in rows if same_split(row, ex_date, ratio_from, ratio_to)]
+    return min(near, key=lambda row: abs((row.ex_date - ex_date).days), default=None)
