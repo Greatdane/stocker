@@ -234,7 +234,7 @@ def _without_zeros(value: Decimal) -> Decimal:
         return plain.quantize(Decimal(1)) if whole else plain
 
 
-def _plural_of(shares: Decimal) -> int:
+def plural_of(shares: Decimal) -> int:
     """The count a sentence about ``shares`` takes its form from. A part of a share is
     not one share, whatever it rounds to."""
     return int(shares) if shares == shares.to_integral_value() else 2
@@ -609,7 +609,7 @@ class SplitsService:
         shares = ngettext(
             "Your {before} share is now {after}",
             "Your {before} shares are now {after}",
-            _plural_of(before),
+            plural_of(before),
         ).format(
             before=format_number(_without_zeros(before), locale),
             after=format_number(_without_zeros(after), locale),

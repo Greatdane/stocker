@@ -16,6 +16,7 @@ from typing import Any
 
 import pytest
 import time_machine
+from golden_dashboard import GoldenIds, store_golden_dashboard
 from httpx import AsyncClient
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -30,6 +31,7 @@ from stocker.providers.registry import Credit
 from stocker.services import portfolios, user_settings
 from stocker.services.calendars import ExchangeStatus
 from stocker.services.holdings import Holding
+from stocker.web import stock_view
 from stocker.web.prices import NoPrice, PriceView
 from stocker.web.stock_view import StockHeader, state_line, stock_header, stock_url
 
@@ -845,3 +847,228 @@ async def test_a_history_that_cannot_be_had_is_asked_for_once_for_a_page(
     (carried,) = EMBEDDED.findall(page)
     assert json.loads(carried)["points"] == []
     assert json.loads(carried)["empty"] == "There is no price history to show just now."
+
+
+# --- your position, the alerts and your trades ---------------------------------------------
+
+
+def golden(db: sessionmaker[Session], fake: FakeProvider) -> GoldenIds:
+    set_up(db)
+    with db.begin() as session:
+        ids = store_golden_dashboard(session, fake, provider="fake")
+        session.add(
+            Alert(
+                user_id=1,
+                instrument_id=ids.zzze,
+                direction="rises_to",
+                threshold=D("66"),
+                original_threshold=D("66"),
+                status="active",
+                created_at=NOW,
+            )
+        )
+        return ids
+
+
+def second_broker(db: sessionmaker[Session], fake: FakeProvider, ids: GoldenIds) -> None:
+    """Ten more of the euro share at the other broker, paid in euros."""
+    with db.begin() as session:
+        session.add(
+            Transaction(
+                user_id=1,
+                portfolio_id=ids.b,
+                instrument_id=ids.zzze,
+                side="buy",
+                trade_date=date(2024, 1, 10),
+                quantity=D("10"),
+                price=D("50"),
+                fee_currency="EUR",
+                paid_currency="EUR",
+                created_at=NOW,
+            )
+        )
+    fake.set_historical_rate("EUR", "GBP", date(2024, 1, 10), D("0.86"))
+
+
+def words(html: str) -> str:
+    """What a page says, with its tags taken out and its spaces made single."""
+    return " ".join(re.sub(r"<[^>]+>", " ", unescape(html)).split())
+
+
+async def test_the_page_shows_position_key_figures_alerts_and_trades_in_reading_order(
+    client: AsyncClient, db: sessionmaker[Session], fake_provider: FakeProvider
+) -> None:
+    ids = golden(db, fake_provider)
+    page = (await client.get(f"/stocks/{ids.zzze}")).text
+    text = words(page)
+    order = [
+        page.index('class="chart"'),
+        page.index("Your position"),
+        page.index("Key figures"),
+        page.index("<h2>Alerts</h2>"),
+        page.index("Your trades"),
+    ]
+    assert order == sorted(order)
+    # The side column holds the three sheets, and the trades are its sibling.
+    side = page[page.index('<div class="side">') : page.index('<div class="ledger"')]
+    assert side.count("<section") == 3 and 'id="key-figures"' in side
+
+    assert "20 shares, €1,200.00 ≈ £1,080.00" in text
+    assert "▲ up £220.00 (25.58%)" in text
+    assert "£180.00 from the share price, £40.00 from the exchange rate" in text
+    assert "Today ▲ up £10.80 (1.01%)" in text
+    assert "Cost £860.00 (€1,000.00, €50.00 each, worked out by: First in, first out)" in text
+    assert "You hold none of this." not in text
+
+    assert "Sell when it rises to €66.00 €6.00 away (10%) Active" in text
+    assert 'href="/alerts"' in page and "Manage alerts" in text
+
+    assert "10 Jan 2024 Broker A Bought 20 €50.00 £860.00 your real rate: 1 EUR = 0.86 GBP" in text
+    assert "Add a trade" in text
+
+
+async def test_a_page_works_the_holdings_out_once_and_of_its_own_stock_alone(
+    client: AsyncClient,
+    db: sessionmaker[Session],
+    data: DataLayer,
+    fake_provider: FakeProvider,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ids = golden(db, fake_provider)
+    summary = data.holdings.summary
+    asked: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+
+    async def recording(*args: Any, **more: Any) -> Any:
+        asked.append((args, more))
+        return await summary(*args, **more)
+
+    monkeypatch.setattr(data.holdings, "summary", recording)
+    fake_provider.calls.clear()
+    assert (await client.get(f"/stocks/{ids.zzze}")).status_code == 200
+    assert asked == [(("GBP",), {"instrument_id": ids.zzze})]
+    # One price, of this stock: the header, the position and the alerts all read it.
+    quotes = [call for call in fake_provider.calls if call[0] == "get_quotes"]
+    assert quotes == [("get_quotes", ("ZZZE",))]
+
+
+async def test_the_portfolio_switch_changes_the_position_only(
+    client: AsyncClient, db: sessionmaker[Session], fake_provider: FakeProvider
+) -> None:
+    ids = golden(db, fake_provider)
+    second_broker(db, fake_provider, ids)
+    page = (await client.get(f"/stocks/{ids.zzze}")).text
+    assert "30 shares, €1,800.00 ≈ £1,620.00" in words(page)
+    # Each choice is a link that works as a page, and asks for the position alone.
+    assert f'href="/stocks/{ids.zzze}?portfolio={ids.b}"' in page
+    assert f'hx-get="/stocks/{ids.zzze}/position?portfolio={ids.b}"' in page
+    assert f'hx-get="/stocks/{ids.zzze}/position"' in page
+    assert 'hx-target="#position"' in page
+
+    part = await client.get(f"/stocks/{ids.zzze}/position?portfolio={ids.b}")
+    assert part.status_code == 200
+    assert part.text.lstrip().startswith('<section id="position"')
+    text = words(part.text)
+    assert "10 shares, €600.00 ≈ £540.00" in text and "▲ up £110.00" in text
+    assert "(estimated)" in text
+    # Only the position: no page round it, no chart, no trades.
+    assert "<html" not in part.text and "Your trades" not in text and "chart" not in part.text
+    assert 'aria-current="true">Broker B<' in part.text
+
+    # Without scripts the same choice is the page's, and the trades stay those of all.
+    whole = words((await client.get(f"/stocks/{ids.zzze}?portfolio={ids.b}")).text)
+    assert "10 shares, €600.00 ≈ £540.00" in whole
+    assert "Broker A Bought 20" in whole and "Broker B Bought 10" in whole
+
+
+async def test_a_position_in_a_portfolio_or_of_a_stock_that_is_not_there_is_a_404(
+    client: AsyncClient, db: sessionmaker[Session], fake_provider: FakeProvider
+) -> None:
+    ids = golden(db, fake_provider)
+    assert (await client.get(f"/stocks/{ids.zzze}/position?portfolio=999")).status_code == 404
+    assert (await client.get(f"/stocks/{ids.zzze}?portfolio=999")).status_code == 404
+    assert (await client.get("/stocks/999/position")).status_code == 404
+
+
+async def test_a_stock_nobody_holds_says_so_and_still_measures_its_alerts(
+    client: AsyncClient,
+    db: sessionmaker[Session],
+    data: DataLayer,
+    add_stock: AddStock,
+    fake_provider: FakeProvider,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    set_up(db)
+    fake_provider.set_quote("ZZZV.DE", D("69.36"), "EUR")
+    fake_provider.set_rate("EUR", "GBP", D("0.838"))
+    stock = add_stock("ZZZV.DE", "Made-up Wagen AG")
+    with db.begin() as session:
+        session.add(
+            Alert(
+                user_id=1,
+                instrument_id=stock.id,
+                direction="rises_to",
+                threshold=D("76"),
+                original_threshold=D("76"),
+                status="active",
+                created_at=NOW,
+            )
+        )
+
+    async def never(*args: Any, **more: Any) -> Any:
+        raise AssertionError("the holdings were worked out for a stock that is not held")
+
+    monkeypatch.setattr(data.holdings, "summary", never)
+    fake_provider.calls.clear()
+    page = (await client.get(f"/stocks/{stock.id}")).text
+    text = words(page)
+    assert "Your position You hold none of this." in text
+    assert "Watch when it rises to €76.00 €6.64 away (9.57%) Active" in text
+    assert "You have no trades in this." in text
+    assert '<span class="now">€69.36</span>' in unescape(page)
+    # The price was asked for once, for the header and the alerts both.
+    assert [call for call in fake_provider.calls if call[0] == "get_quotes"] == [
+        ("get_quotes", ("ZZZV.DE",))
+    ]
+    part = await client.get(f"/stocks/{stock.id}/position")
+    assert "You hold none of this." in part.text
+
+
+async def test_a_stock_with_no_alert_says_so(
+    client: AsyncClient, add_stock: AddStock, fake_provider: FakeProvider
+) -> None:
+    fake_provider.set_quote("ZZZV.DE", D("69.36"), "EUR")
+    stock = add_stock("ZZZV.DE")
+    assert "There are no alerts on this." in words((await client.get(f"/stocks/{stock.id}")).text)
+
+
+async def test_what_could_not_be_worked_out_is_said_in_the_position(
+    client: AsyncClient, db: sessionmaker[Session], fake_provider: FakeProvider
+) -> None:
+    ids = golden(db, fake_provider)
+    set_up(db, display="USD")
+    fake_provider.set_rate("EUR", "USD", D("1.25"))
+    text = words((await client.get(f"/stocks/{ids.zzze}")).text)
+    assert "20 shares, €1,200.00 ≈ US$1,500.00" in text
+    assert "Made-up Euro Co in Broker A is left out of the gain since you bought." in text
+    assert "It is worth US$1,500.00 at today's price, which is not in the total." in text
+    assert "Cost €1,000.00, €50.00 each, worked out by: First in, first out" in text
+
+
+async def test_the_position_is_read_off_the_event_loop(
+    client: AsyncClient,
+    db: sessionmaker[Session],
+    fake_provider: FakeProvider,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ids = golden(db, fake_provider)
+    loop = threading.get_ident()
+    seen: list[bool] = []
+    real = stock_view.trade_rows
+
+    def watched(*args: Any, **more: Any) -> Any:
+        seen.append(threading.get_ident() == loop)
+        return real(*args, **more)
+
+    monkeypatch.setattr(stock_view, "trade_rows", watched)
+    assert (await client.get(f"/stocks/{ids.zzze}")).status_code == 200
+    assert seen == [False]

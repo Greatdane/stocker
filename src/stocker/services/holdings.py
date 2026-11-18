@@ -26,6 +26,7 @@ over the holdings that are in its gain, and names those of them it could not cov
 """
 
 import asyncio
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
@@ -213,8 +214,12 @@ class HoldingsService:
         portfolio_id: int | None = None,
         *,
         count_dividends: bool | None = None,
+        instrument_id: int | None = None,
     ) -> Summary:
         """The holdings of the portfolio, or of all of them, with gains in ``display``.
+
+        With ``instrument_id``, only that instrument's: nothing of any other is read,
+        asked for or worked out, and every sum is over its holdings alone.
 
         A price of any age is used, and each holding carries the quote it was valued
         at. Each price is asked for once and each rate once, and nothing is written
@@ -230,7 +235,7 @@ class HoldingsService:
         """
         if major_currency_or_none(display) is None:
             raise ValueError(f"{display!r} is not a currency figures can be shown in")
-        stored, refs, setting = await asyncio.to_thread(self._read, portfolio_id)
+        stored, refs, setting = await asyncio.to_thread(self._read, portfolio_id, instrument_id)
         counted = setting if count_dividends is None else count_dividends
 
         # None: a sell is for more than was held, and nothing about it can be known.
@@ -259,7 +264,7 @@ class HoldingsService:
                 )
         await book.load(sorted(needed, key=_rate_order))
 
-        received = await self._dividends.breakdown(display, portfolio_id)
+        received = await self._dividends.breakdown(display, portfolio_id, instrument_id)
         holdings = tuple(
             _holding(
                 one,
@@ -306,16 +311,18 @@ class HoldingsService:
             dividends=received.total,
             parts=with_dividends(gain, of_held, count=counted),
             realised_with_dividends=realised_with_dividends,
-            day_change=_day_change(holdings, display),
+            day_change=day_change_of(holdings, display),
             day_change_left_out=tuple(
                 h for h in holdings if h.gain is not None and h.day_change is None
             ),
         )
 
     def _read(
-        self, portfolio_id: int | None
+        self, portfolio_id: int | None, only: int | None = None
     ) -> tuple[list[_Stored], dict[int, InstrumentRef], bool]:
         """Every (portfolio, instrument) with a trade, in the order shown, and the refs.
+
+        With ``only``, an instrument's id, those of that instrument alone.
 
         And whether the user has asked for dividends to be counted in gains.
         """
@@ -330,7 +337,7 @@ class HoldingsService:
             stored: list[_Stored] = []
             for portfolio in portfolios:
                 by_instrument: dict[int, list[Trade]] = {}
-                for row in trades_of(session, portfolio.id):
+                for row in trades_of(session, portfolio.id, only):
                     by_instrument.setdefault(row.instrument_id, []).append(as_trade(row))
                 for instrument_id in by_instrument:
                     if instrument_id not in instruments:
@@ -370,8 +377,12 @@ def _rate_order(key: tuple[str, str, date | None]) -> tuple[str, str, bool, date
     return base, quote, on is not None, on or date.min
 
 
-def _day_change(holdings: tuple[Holding, ...], display: str) -> DayChange | None:
-    """Today's change over the holdings that are in the gain and have one, None for none."""
+def day_change_of(holdings: Sequence[Holding], display: str) -> DayChange | None:
+    """Today's change over the holdings that are in the gain and have one, None for none.
+
+    ``Summary.day_change`` is this over all of its holdings. A page that shows some of
+    them, one portfolio's of a stock, asks for theirs here.
+    """
     moved = [
         (h.value, h.day_change)
         for h in holdings

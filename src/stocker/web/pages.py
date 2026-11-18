@@ -31,6 +31,11 @@ def see_other(path: str) -> RedirectResponse:
     return RedirectResponse(path, status_code=303)
 
 
+def stock_url(instrument_id: int) -> str:
+    """Where a stored instrument's own page is."""
+    return f"/stocks/{instrument_id}"
+
+
 def locale_of(request: Request) -> str:
     """The locale every figure, date and time on the pages is written in."""
     locale: str = request.app.state.settings.locale

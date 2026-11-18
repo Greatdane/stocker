@@ -41,6 +41,7 @@ from stocker.services.holdings import (
     HoldingsService,
     MissingRate,
     Summary,
+    day_change_of,
 )
 from stocker.services.portfolios import PortfolioError, set_cost_method
 from stocker.services.quotes import QuoteService
@@ -879,6 +880,57 @@ async def test_the_golden_dashboard_in_pounds(
         D("15.00"),
         D("885"),
     )
+
+
+async def test_one_instrument_can_be_asked_for_alone(
+    holdings: HoldingsService, session_factory: sessionmaker[Session], fake: NoRates
+) -> None:
+    ids = golden(session_factory, fake)
+    with session_factory.begin() as session:
+        # The euro share again, in the other portfolio, and a dividend of the yen share.
+        money_data.trade(
+            session,
+            session.get_one(Portfolio, ids.b),
+            session.get_one(Instrument, ids.zzze),
+            "buy",
+            date(2024, 1, 10),
+            10,
+            50,
+        )
+        add_manual(
+            session,
+            portfolio_id=ids.a,
+            instrument_id=ids.zzzj,
+            ex_date=date(2025, 6, 2),
+            currency="GBP",
+            per_share=D("0.1"),
+            shares_held=D("100"),
+            received_total=D("10"),
+            now=NOW,
+        )
+    fake.set_historical_rate("EUR", "GBP", date(2024, 1, 10), D("0.86"))
+    fake.calls.clear()
+
+    s = await holdings.summary("GBP", instrument_id=ids.zzze)
+    assert [(h.portfolio_id, h.instrument_id) for h in s.holdings] == [
+        (ids.a, ids.zzze),
+        (ids.b, ids.zzze),
+    ]
+    # Nothing of the other two is worked out or asked for: no price, no rate, no dividend.
+    assert [call for call in fake.calls if call[0] == "get_quotes"] == [("get_quotes", ("ZZZE",))]
+    assert not any("JPY" in call[1] or "USD" in call[1] for call in fake.calls)
+    assert s.dividends.amount == 0
+    everything = await holdings.summary("GBP")
+    assert list(s.holdings) == [h for h in everything.holdings if h.instrument_id == ids.zzze]
+    assert s.gain == s.holdings[0].gain + s.holdings[1].gain
+    assert s.day_change == day_change_of(s.holdings, "GBP")
+
+    one = await holdings.summary("GBP", ids.b, instrument_id=ids.zzze)
+    assert [(h.portfolio_id, h.instrument_id) for h in one.holdings] == [(ids.b, ids.zzze)]
+    # A stock nobody has traded is nothing held, and nobody is asked anything.
+    fake.calls.clear()
+    nothing = await holdings.summary("GBP", instrument_id=ids.zzze + 1000)
+    assert (nothing.holdings, nothing.day_change, fake.calls) == ((), None, [])
 
 
 async def test_the_golden_dashboard_in_dollars_is_estimated(

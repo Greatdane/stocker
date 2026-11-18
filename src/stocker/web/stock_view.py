@@ -1,23 +1,61 @@
-"""What a stock's own page shows: its name, whether its exchange is open, and its price.
+"""What a stock's own page shows: its name, whether its exchange is open and its price,
+then your position in it, its alerts and your trades.
 
-Nothing here works a figure out. The exchange's state is the calendar service's, and
-the price is ``web/prices.py``'s.
+No figure of a holding is worked out here: each is ``HoldingsService.summary``'s. A
+position over several portfolios is the sum of the holdings the service worked out one
+by one, added as the service adds them for its own totals, and a holding it could not
+work out is named and left out, as it is in a total. The exchange's state is the
+calendar service's, the price is ``web/prices.py``'s, and every amount is rounded and
+written by ``web/figures.py``.
 """
 
 import asyncio
+from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
+from decimal import Decimal
+from fractions import Fraction
 from zoneinfo import ZoneInfo
 
+from sqlalchemy import select
+from sqlalchemy.orm import Session, sessionmaker
+
 from stocker.datalayer import DataLayer
-from stocker.db.models import Instrument
+from stocker.db.models import Alert, AlertDirection, Instrument, Portfolio, Transaction
+from stocker.domain.exact import divide, exact, from_fraction, maths
 from stocker.domain.exchanges import Exchange
-from stocker.i18n import _, format_time, format_weekday
+from stocker.domain.gains import Amount, Gain, NoRate, Rate, Realised, amount_in_quote, real_rate
+from stocker.domain.lots import Side, Trade, split_factor
+from stocker.domain.types import Quote
+from stocker.i18n import (
+    _,
+    format_date,
+    format_money_in_full,
+    format_number,
+    format_time,
+    format_weekday,
+    format_when,
+    ngettext,
+)
+from stocker.services import user_settings
 from stocker.services.calendars import ExchangeStatus
-from stocker.services.holdings import Holding
+from stocker.services.corporate_actions import applying_splits
+from stocker.services.holdings import Holding, day_change_of
 from stocker.services.instruments import display_symbol
+from stocker.services.portfolios import PortfolioError, list_portfolios, method_name
+from stocker.services.splits import plural_of
+from stocker.services.trades import as_trade, trades_of
 from stocker.services.user_settings import DEFAULT_TIME_ZONE
+from stocker.web import figures
+from stocker.web.chart_data import alert_label, cost_and_shares
+from stocker.web.figures import Change, GainView, Marks, Money, SoldView
+
+# Where a stock's page is: kept in ``pages``, and still to be had from here.
+from stocker.web.pages import stock_url as stock_url
 from stocker.web.prices import NoPrice, PriceView, price_view, price_views
+
+# As far as a typed value goes: a third of a price has no last digit.
+_SMALLEST_PLACE = Decimal(1).scaleb(-18)
 
 
 @dataclass(frozen=True)
@@ -31,11 +69,6 @@ class StockHeader:
     price: PriceView | NoPrice
 
 
-def stock_url(instrument_id: int) -> str:
-    """Where a stored instrument's own page is."""
-    return f"/stocks/{instrument_id}"
-
-
 async def stock_header(
     data: DataLayer,
     instrument: Instrument,
@@ -44,13 +77,15 @@ async def stock_header(
     *,
     locale: str,
     holding: Holding | None = None,
+    price: PriceView | NoPrice | None = None,
 ) -> StockHeader:
     """The top of a stock's page, with times in ``zone`` beside the exchange's own.
 
     ``holding`` is the stock as somebody holds it, from one ``HoldingsService.summary``
     in ``display``: the price is then the one that holding was valued at, at the rate it
-    was valued at, and nothing is asked for again. Without it the quote and the rate
-    are asked for here.
+    was valued at, and nothing is asked for again. ``price`` is the price already put
+    together, by a page that asked for the quote itself. Without either the quote and
+    the rate are asked for here.
 
     The exchange's state is asked for on a worker thread: a calendar's first reading
     takes seconds.
@@ -58,7 +93,9 @@ async def stock_header(
     now = data.clock.now()
     status = await asyncio.to_thread(data.calendars.status_of, instrument.kind, instrument.mic, now)
     exchange = None if instrument.mic is None else data.exchanges.get(instrument.mic)
-    if holding is None:
+    if price is not None:
+        pass
+    elif holding is None:
         price = (await price_views(data, [instrument], display, locale=locale))[instrument.id]
     else:
         price = price_view(
@@ -168,3 +205,496 @@ def _change_there(status: ExchangeStatus) -> str:
     if status.state == "break":
         return _("Reopens {there} there.")
     return _("Opens {there} there.")
+
+
+# --- your position -------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class PositionView:
+    """What you hold of one stock, in one portfolio or in all of them."""
+
+    instrument_id: int
+    # None: all portfolios.
+    portfolio_id: int | None
+    # The switch: "All portfolios", then each portfolio with a trade in the stock. ()
+    # when fewer than two have one.
+    options: tuple[tuple[int | None, str], ...]
+    # "20 shares, €1,200.00": how many, and what they are worth in the stock's own
+    # currency. "20 shares" when a price is missing. None when none is held.
+    headline: str | None
+    # "£1,080.00": the same worth in the display currency. None when that is the
+    # stock's own currency, and when it cannot be worked out.
+    converted: str | None
+    # Since you bought. None when no holding shown has a gain.
+    gain: GainView | None
+    # What today's price move did to the holdings that are in ``gain``.
+    today: Change | None
+    # "Cost £860.00 (€1,000.00, €50.00 each, worked out by: First in, first out)".
+    cost_line: str | None
+    # What ``cost_line`` is marked with.
+    cost_marks: Marks
+    # None when nothing was sold, and when the line is hidden in the settings.
+    sold: SoldView | None
+    # "Dividends received", when they are in neither gain.
+    dividends: Money | None
+    dividends_marks: Marks
+    # One for each holding a figure of which is left out: which, and every reason why.
+    problems: tuple[str, ...]
+    # "You hold none of this." when none is held.
+    empty: str | None
+
+
+@dataclass(frozen=True)
+class _Known:
+    """What the database says that a position needs beside its holdings."""
+
+    # Every portfolio's name by its id, in the order portfolios are shown.
+    portfolios: dict[int, str]
+    # Whether dividends are counted in gains.
+    counted: bool
+    hide_sold: bool
+
+
+def _known(session_factory: sessionmaker[Session]) -> _Known:
+    """For a worker thread: it reads the database."""
+    with session_factory() as session:
+        return _Known(
+            portfolios={row.id: row.name for row in list_portfolios(session)},
+            counted=user_settings.count_dividends_in_gains(session),
+            hide_sold=user_settings.hide_sold_line(session),
+        )
+
+
+async def position_view(
+    data: DataLayer,
+    instrument: Instrument,
+    display: str,
+    portfolio_id: int | None,
+    *,
+    locale: str,
+    holdings: Sequence[Holding] | None = None,
+) -> PositionView:
+    """Your position in ``instrument``, in the portfolio or in all of them.
+
+    ``holdings`` is what one ``HoldingsService.summary`` in ``display`` came to, of all
+    portfolios, when the page has asked for it already: the position is then valued at
+    the price and the rate the page's header shows. Without it, it is asked for here,
+    of this instrument alone.
+
+    Raises ``PortfolioError`` for a portfolio that is not there.
+    """
+    if holdings is None:
+        holdings = (await data.holdings.summary(display, instrument_id=instrument.id)).holdings
+    known = await asyncio.to_thread(_known, data.session_factory)
+    if portfolio_id is not None and portfolio_id not in known.portfolios:
+        raise PortfolioError(_("That portfolio is no longer there."))
+    return _position(holdings, instrument, display, portfolio_id, known, locale)
+
+
+def _position(
+    holdings: Sequence[Holding],
+    instrument: Instrument,
+    display: str,
+    portfolio_id: int | None,
+    known: _Known,
+    locale: str,
+) -> PositionView:
+    """The position, put together from holdings the service has worked out."""
+    q = instrument.quote_currency
+    mine = [holding for holding in holdings if holding.instrument_id == instrument.id]
+    traded_in = [
+        (number, name)
+        for number, name in known.portfolios.items()
+        if any(holding.portfolio_id == number for holding in mine)
+    ]
+    options: tuple[tuple[int | None, str], ...] = ()
+    if len(traded_in) > 1:
+        options = ((None, _("All portfolios")), *traded_in)
+    shown = [
+        holding for holding in mine if portfolio_id is None or holding.portfolio_id == portfolio_id
+    ]
+    held = [holding for holding in shown if holding.quantity > 0]
+    with_gain = [holding for holding in held if holding.gain is not None]
+
+    # Dividends that are counted are in the gain of what is held, or of what is all
+    # sold, as the service's totals have them. A holding with a problem keeps its own
+    # beside it, and so does one whose sold line is not shown.
+    in_gain = [h for h in held if known.counted and not h.problems]
+    in_sold = [
+        h
+        for h in shown
+        if known.counted
+        and not known.hide_sold
+        and not h.quantity > 0
+        and not h.problems
+        and h.realised is not None
+    ]
+    beside = [h for h in shown if h not in in_gain and h not in in_sold]
+
+    gain: GainView | None = None
+    if with_gain:
+        with maths():
+            total = sum((h.gain for h in with_gain if h.gain is not None), Gain.zero(display))
+        gain = figures.gain_view(
+            total, in_parts=q != display, dividends=_dividends(in_gain, display), locale=locale
+        )
+    day = day_change_of(with_gain, display)
+
+    sold: SoldView | None = None
+    realised = [h.realised for h in shown if h.realised is not None]
+    if realised and not known.hide_sold:
+        with maths():
+            sold = figures.sold_view(
+                sum(realised, Realised.zero(display)), _dividends(in_sold, display), locale=locale
+            )
+
+    received = _dividends(beside, display)
+    whole = bool(held) and len(with_gain) == len(held)
+    cost_line, cost_marks = _cost(held, gain if whole else None, instrument, display, locale)
+    return PositionView(
+        instrument_id=instrument.id,
+        portfolio_id=portfolio_id,
+        options=options,
+        headline=_headline(held, instrument, locale),
+        converted=_converted(held, q, display, locale),
+        gain=gain,
+        today=None if day is None else figures.day_view(day, locale=locale),
+        cost_line=cost_line,
+        cost_marks=cost_marks,
+        sold=sold,
+        dividends=(
+            None
+            if received is None
+            else figures.money(received.value, received.currency, locale=locale)
+        ),
+        dividends_marks=figures.marks(
+            estimated=received is not None and received.estimated,
+            provisional=received is not None and received.provisional,
+        ),
+        problems=tuple(
+            figures.left_out(
+                holding,
+                instrument.name,
+                known.portfolios.get(holding.portfolio_id, ""),
+                locale=locale,
+            )
+            for holding in shown
+            if holding.problems
+        ),
+        # Of a holding nothing can be known about, not that either.
+        empty=(
+            None
+            if held or any("oversold" in holding.problems for holding in shown)
+            else _("You hold none of this.")
+        ),
+    )
+
+
+def _dividends(holdings: Sequence[Holding], display: str) -> Amount | None:
+    """What ``holdings`` received together, as the service counted it. None for nothing."""
+    with maths():
+        value = sum((holding.dividends for holding in holdings), Decimal(0))
+    if value.is_zero():
+        return None
+    return Amount(
+        value,
+        display,
+        estimated=any(holding.dividends_estimated for holding in holdings),
+        provisional=any(holding.dividends_provisional for holding in holdings),
+    )
+
+
+def _headline(held: Sequence[Holding], instrument: Instrument, locale: str) -> str | None:
+    """How many are held and what they are worth in the stock's own currency.
+
+    How many alone when the worth of any holding is missing: a part of it would be a
+    wrong figure. None when none is held.
+    """
+    if not held:
+        return None
+    with maths():
+        count = sum((holding.quantity for holding in held), Decimal(0))
+    quantity = figures.quantity(count, locale=locale)
+    form = plural_of(count)
+    coin = instrument.kind == "crypto"
+    if any(holding.value_in_quote is None for holding in held):
+        if coin:
+            # Translators: how much of a coin is held, as in "0.25 held".
+            return ngettext("{quantity} held", "{quantity} held", form).format(quantity=quantity)
+        return ngettext("{quantity} share", "{quantity} shares", form).format(quantity=quantity)
+    with maths():
+        worth = sum((h.value_in_quote for h in held if h.value_in_quote is not None), Decimal(0))
+    value = figures.money(worth, instrument.quote_currency, locale=locale).text
+    if coin:
+        # Translators: how much of a coin is held and what it is worth: "0.25 held, US$12,500.00".
+        pattern = ngettext("{quantity} held, {value}", "{quantity} held, {value}", form)
+    else:
+        pattern = ngettext("{quantity} share, {value}", "{quantity} shares, {value}", form)
+    return pattern.format(quantity=quantity, value=value)
+
+
+def _converted(held: Sequence[Holding], q: str, display: str, locale: str) -> str | None:
+    """What is held is worth in the display currency, when that is another than its own."""
+    if not held or display == q or any(holding.value is None for holding in held):
+        return None
+    with maths():
+        worth = sum((h.value.value for h in held if h.value is not None), Decimal(0))
+    return figures.money(worth, display, locale=locale).text
+
+
+def _cost(
+    held: Sequence[Holding],
+    gain: GainView | None,
+    instrument: Instrument,
+    display: str,
+    locale: str,
+) -> tuple[str | None, Marks]:
+    """What is held cost, in one sentence, and what that is marked with.
+
+    ``gain`` is the gain when it covers everything held, and None otherwise. With it
+    the cost comes first in the display currency, as the gain has it, so that the
+    value less the cost is the gain as printed; the cost in the stock's own currency
+    and the cost of one share follow. Without it the cost is in the stock's own
+    currency alone. The way of working out cost is named when every holding shown
+    uses the same one.
+    """
+    q = instrument.quote_currency
+    unmarked = figures.marks(estimated=False, provisional=False)
+    if not held:
+        return None, unmarked
+    totals = cost_and_shares(held)
+    if totals is None:
+        if gain is None:
+            return None, unmarked
+        return _("Cost {cost}").format(cost=gain.cost.text), gain.cost_marks
+    own = figures.money(totals[0], q, locale=locale).text
+    each = figures.per_share(
+        divide(*totals), q, unit_scale=instrument.quote_unit_scale, locale=locale
+    )[0]
+    costs = [holding.cost_in_quote for holding in held if holding.cost_in_quote is not None]
+    estimated = any(cost.estimated for cost in costs)
+    provisional = any(cost.provisional for cost in costs)
+    methods = {holding.method for holding in held}
+    method = method_name(next(iter(methods))) if len(methods) == 1 else None
+    if gain is None or display == q:
+        # One currency: the cost is said once.
+        cost = own if gain is None else gain.cost.text
+        if gain is not None:
+            estimated = estimated or gain.cost_marks.estimated
+            provisional = provisional or gain.cost_marks.provisional
+        if method is None:
+            line = _("Cost {cost}, {each} each").format(cost=cost, each=each)
+        else:
+            line = _("Cost {cost}, {each} each, worked out by: {method}").format(
+                cost=cost, each=each, method=method
+            )
+    else:
+        estimated = estimated or gain.cost_marks.estimated
+        provisional = provisional or gain.cost_marks.provisional
+        if method is None:
+            line = _("Cost {cost} ({own}, {each} each)").format(
+                cost=gain.cost.text, own=own, each=each
+            )
+        else:
+            line = _("Cost {cost} ({own}, {each} each, worked out by: {method})").format(
+                cost=gain.cost.text, own=own, each=each, method=method
+            )
+    return line, figures.marks(estimated=estimated, provisional=provisional)
+
+
+# --- your trades ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class TradeRow:
+    """One trade, as it was traded."""
+
+    id: int
+    portfolio: str
+    date: str
+    # "Bought", "Sold", "Received".
+    what: str
+    quantity: str
+    # As typed and as its market quotes it: "US$200.00", "76.64p".
+    price: str
+    # "now 300 at US$13.3333, after splits". None when no split came since.
+    now: str | None
+    # What was paid for it, or what it brought in: "£805.00 incl. £5.00 fees".
+    paid: str
+    # "your real rate: 1 EUR = 0.86 GBP". None when paid in the stock's currency.
+    rate: str | None
+
+
+class _NoRates:
+    """No exchange rate at all: a trade is shown from what was typed, and no more."""
+
+    def live(self, base: str, quote: str) -> Rate | None:
+        return None
+
+    def historical(self, base: str, quote: str, on: date) -> Rate | None:
+        return None
+
+
+def trade_rows(
+    session: Session,
+    instrument: Instrument,
+    portfolio_id: int | None,
+    *,
+    today: date,
+    locale: str,
+) -> list[TradeRow]:
+    """The trades in ``instrument``, of the portfolio or of all, the newest first.
+
+    Each as it was traded, with what it is now beside it when a split came since.
+    ``today`` is the day at the instrument's exchange: a split that has not begun
+    changes nothing. Reads the database on the calling thread.
+    """
+    q = instrument.quote_currency
+    scale = instrument.quote_unit_scale
+    splits = applying_splits(session, instrument.id, today)
+    names = {row.id: row.name for row in session.scalars(select(Portfolio))}
+    rows = []
+    for row in reversed(trades_of(session, portfolio_id, instrument.id)):
+        trade = as_trade(row)
+        rate = real_rate(trade)
+        rows.append(
+            TradeRow(
+                id=row.id,
+                portfolio=names.get(row.portfolio_id, ""),
+                date=format_date(row.trade_date, locale),
+                what=_what(row.side),
+                quantity=figures.quantity(row.quantity, locale=locale),
+                # In full: it was typed, and is not cut.
+                price=figures.per_share(row.price, q, unit_scale=scale, locale=locale)[1],
+                now=_now(row, split_factor(splits, row.trade_date), q, scale, locale),
+                paid=_paid(trade, q, locale),
+                rate=(
+                    None
+                    if rate is None
+                    else _("your real rate: 1 {quote} = {rate} {paid}").format(
+                        quote=q, rate=format_number(rate, locale), paid=row.paid_currency
+                    )
+                ),
+            )
+        )
+    return rows
+
+
+def _what(side: Side) -> str:
+    if side == "buy":
+        return _("Bought")
+    if side == "sell":
+        return _("Sold")
+    return _("Received")
+
+
+def _now(row: Transaction, factor: Fraction, q: str, scale: int, locale: str) -> str | None:
+    """What a trade is as shares are counted today. None when no split came since it."""
+    if factor == 1:
+        return None
+    with maths():
+        quantity = exact(from_fraction(Fraction(row.quantity) * factor))
+        price = exact(from_fraction(Fraction(row.price) / factor))
+    return _("now {quantity} at {price}, after splits").format(
+        quantity=figures.quantity(quantity, locale=locale),
+        price=figures.per_share(price, q, unit_scale=scale, locale=locale)[0],
+    )
+
+
+def _paid(trade: Trade, q: str, locale: str) -> str:
+    """What a trade came to: the total that was typed, or else the one that follows
+    from what was, with its fees named when it had any."""
+    fees = format_money_in_full(trade.fees, trade.fee_currency, locale)
+    if trade.paid_total is not None:
+        total = format_money_in_full(trade.paid_total, trade.paid_currency, locale)
+    else:
+        try:
+            came_to = amount_in_quote(trade, q, _NoRates())
+        except NoRate:
+            # Its fees are in another currency and nothing says at what rate.
+            return _("{fees} fees").format(fees=fees)
+        total = figures.money(came_to.value, q, locale=locale).text
+    if trade.fees.is_zero():
+        return total
+    if trade.side == "sell":
+        return _("{total} after {fees} fees").format(total=total, fees=fees)
+    return _("{total} incl. {fees} fees").format(total=total, fees=fees)
+
+
+# --- the alerts ----------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class AlertLine:
+    """One alert on the stock, to be read and not changed here."""
+
+    # "Sell", "Watch", "Buy", "Warn me".
+    label: str
+    # "when it rises to €76.00".
+    sentence: str
+    # "€6.64 away (9.57%)". None without a price.
+    away: str | None
+    # "Active", "Paused", "Fired 2 Jan 2026, 15:00 UTC".
+    status: str
+
+
+def alert_lines(
+    session: Session, instrument: Instrument, quote: Quote | None, held: bool, *, locale: str
+) -> list[AlertLine]:
+    """Every price alert on ``instrument``, in the order they were made.
+
+    ``quote`` is the price the page shows, which each target's distance is measured
+    from. ``held`` is whether any of the stock is held, which says what an alert is
+    for. Reads the database on the calling thread.
+    """
+    zone = user_settings.time_zone(session)
+    currency = instrument.quote_currency
+    scale = instrument.quote_unit_scale
+    price = None if quote is None or quote.currency != currency else quote.price
+    rows = session.scalars(
+        select(Alert)
+        .where(Alert.instrument_id == instrument.id, Alert.kind == "price")
+        .order_by(Alert.id)
+    )
+    lines = []
+    for row in rows:
+        # Never rounded to the currency's decimals: a target a split made has more.
+        target = figures.per_share(row.threshold, currency, unit_scale=scale, locale=locale)[0]
+        lines.append(
+            AlertLine(
+                label=alert_label(row.direction, held),
+                sentence=_target(row.direction).format(price=target),
+                away=None
+                if price is None
+                else _away(row.threshold, price, currency, scale, locale),
+                status=_status(row, zone, locale),
+            )
+        )
+    return lines
+
+
+def _target(direction: AlertDirection) -> str:
+    if direction == "rises_to":
+        return _("when it rises to {price}")
+    return _("when it falls to {price}")
+
+
+def _away(target: Decimal, price: Decimal, currency: str, scale: int, locale: str) -> str:
+    """How far the price is from a target, and what part of the price that is."""
+    with maths():
+        distance = target - price
+    change = figures.price_change(distance, currency, scale, of=price, locale=locale)
+    if change.percent is None:
+        return _("{amount} away").format(amount=change.money.text)
+    return _("{amount} away ({percent})").format(amount=change.money.text, percent=change.percent)
+
+
+def _status(alert: Alert, zone: str, locale: str) -> str:
+    if alert.status == "active":
+        return _("Active")
+    if alert.status == "paused":
+        return _("Paused")
+    if alert.last_fired_at is None:
+        return _("Fired")
+    return _("Fired {time}").format(time=format_when(alert.last_fired_at, locale, zone))

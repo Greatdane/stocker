@@ -1,0 +1,18 @@
+{#
+  The alerts on the stock, to be read here: what each is for, its target, how far the
+  price is from it, and whether it is switched on. They are changed on the alerts page.
+#}
+{% import "_macros.html" as m %}
+<section id="stock-alerts">
+  <h2>{{ _("Alerts") }}</h2>
+  {% if alerts %}
+  <ul class="targets">
+    {% for alert in alerts %}
+    <li><span class="label">{{ alert.label }}</span> <span>{{ alert.sentence }}</span>{% if alert.away %} <span class="away">{{ alert.away }}</span>{% endif %} <span class="status">{{ alert.status }}</span></li>
+    {% endfor %}
+  </ul>
+  {% else %}
+  {{ m.empty(_("There are no alerts on this.")) }}
+  {% endif %}
+  <p class="more"><a class="act" href="/alerts">{{ _("Manage alerts") }}</a></p>
+</section>

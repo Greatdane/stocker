@@ -1,0 +1,45 @@
+{#
+  Your trades in the stock, the newest first, each as it was traded: a split changes
+  no row, and what a trade is now is said beside it. The trades of every portfolio are
+  here, each row naming its own.
+#}
+{% import "_macros.html" as m %}
+<div class="ledger" id="trades">
+  <h2>{{ _("Your trades") }}</h2>
+  {% if trades %}
+  <div class="wide">
+    <table>
+      <thead>
+        <tr>
+          <th scope="col">{{ _("Date") }}</th>
+          <th scope="col">{{ _("Portfolio") }}</th>
+          <th scope="col">{{ _("What") }}</th>
+          <th scope="col">{{ _("How many") }}</th>
+          <th scope="col">{{ _("Price") }}</th>
+          <th scope="col">{{ _("Paid or received") }}</th>
+          <th scope="col"><span class="sr-only">{{ _("Change it") }}</span></th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for trade in trades %}
+        <tr>
+          <td>{{ trade.date }}</td>
+          <td>{{ trade.portfolio }}</td>
+          <td>{{ trade.what }}</td>
+          <td>{{ trade.quantity }}</td>
+          <td>{{ trade.price }}{% if trade.now %} <small>{{ trade.now }}</small>{% endif %}</td>
+          <td>{{ trade.paid }}{% if trade.rate %} <small>{{ trade.rate }}</small>{% endif %}</td>
+          <td>
+            <a class="act" href="/trades/{{ trade.id }}/edit">{{ _("Edit") }}</a>
+            <button type="button" class="act" hx-delete="/trades/{{ trade.id }}" hx-target="closest tr" hx-swap="outerHTML" hx-confirm="{{ _('Delete this trade?') }}">{{ _("Delete") }}</button>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  {{ m.empty(_("You have no trades in this.")) }}
+  {% endif %}
+  <p class="more"><a class="act" href="/trades/new?instrument={{ stock.instrument_id }}">{{ _("Add a trade") }}</a></p>
+</div>

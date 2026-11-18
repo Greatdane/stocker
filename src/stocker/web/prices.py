@@ -181,6 +181,26 @@ async def price_views(
     }
 
 
+async def quote_and_rate(
+    data: DataLayer, instrument: Instrument, display: str
+) -> tuple[Quote | None, Rate | None]:
+    """The price of ``instrument`` and the current rate from its currency to ``display``.
+
+    For a page that shows the price and also measures something from it: both are
+    asked for once, and ``price_view`` writes them. The quote is None when none could
+    be had. The rate is None when the currencies are the same, when there is none, and
+    when the price is not one that will be shown. Never raises for either.
+    """
+    refs = await asyncio.to_thread(_refs, data.session_factory, [instrument.id])
+    quote = (await data.quotes.get(list(refs.values()))).quotes.get(instrument.id)
+    currency = instrument.quote_currency
+    if quote is None or quote.currency != currency or currency == display:
+        return quote, None
+    book = RateBook(data.fx)
+    await book.load([(currency, display, None)])
+    return quote, book.live(currency, display)
+
+
 def _refs(
     session_factory: sessionmaker[Session], instrument_ids: Sequence[int]
 ) -> dict[int, InstrumentRef]:

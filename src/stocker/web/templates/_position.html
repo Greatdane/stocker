@@ -1,0 +1,42 @@
+{#
+  Your position in the stock, in one portfolio or in all. Every figure comes worked out
+  and written (web/stock_view.py); nothing is added up here.
+
+  The switch between portfolios is ordinary links, so each works as a page load; with
+  scripts on, HTMX asks for this part alone and puts it in the place of the old one.
+#}
+{% import "_macros.html" as m %}
+<section id="position" class="position">
+  <h2>{{ _("Your position") }}</h2>
+  {% if position.options %}
+  <nav class="choice" aria-label="{{ _('Which portfolio the position is of') }}">
+    {% for id, name in position.options -%}
+    {% set query = "" if id is none else "?portfolio=%d"|format(id) -%}
+    <a href="/stocks/{{ position.instrument_id }}{{ query }}" hx-get="/stocks/{{ position.instrument_id }}/position{{ query }}" hx-target="#position" hx-swap="outerHTML"{% if id == position.portfolio_id %} class="on" aria-current="true"{% endif %}>{{ name }}</a>
+    {% endfor %}
+  </nav>
+  {% endif %}
+  {% if position.empty %}{{ m.empty(position.empty) }}{% endif %}
+  {% if position.headline %}
+  <p class="held">{{ position.headline }}{% if position.converted %} <span class="mine">{% trans converted=position.converted %}≈ {{ converted }}{% endtrans %}</span>{% endif %}</p>
+  {% endif %}
+  {% if position.gain %}
+  <div class="line"><span class="what">{{ _("Since you bought") }}</span> {{ m.gain(position.gain, "price") }}</div>
+  {% endif %}
+  {% if position.today %}
+  <p class="line"><span class="what">{{ _("Today") }}</span> {{ m.change(position.today) }}</p>
+  {% endif %}
+  {% if position.cost_line %}
+  <p class="line">{{ m.marked(position.cost_line, position.cost_marks) }}</p>
+  {% endif %}
+  {% if position.sold %}
+  <p class="line"><span class="what">{{ _("From shares you sold") }}</span> {{ m.change(position.sold.total) }}{% if position.sold.marks.text %} <span class="mark">{% trans mark=position.sold.marks.text %}({{ mark }}){% endtrans %}</span>{% endif %}
+    {%- if position.sold.dividends %} <span class="why">{% trans amount=position.sold.dividends.text %}{{ amount }} of it from dividends{% endtrans %}</span>{% endif %}</p>
+  {% endif %}
+  {% if position.dividends %}
+  <p class="line">{% trans amount=position.dividends.text %}Dividends received: {{ amount }}{% endtrans %}{% if position.dividends_marks.text %} <span class="mark">{% trans mark=position.dividends_marks.text %}({{ mark }}){% endtrans %}</span>{% endif %}</p>
+  {% endif %}
+  {% for sentence in position.problems %}
+  <p class="left-out">{{ sentence }}</p>
+  {% endfor %}
+</section>

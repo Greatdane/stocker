@@ -64,8 +64,8 @@ from stocker.services.ratebook import RateBook
 from stocker.services.trades import as_trade, trades_of
 from stocker.web import figures
 from stocker.web.figures import Direction
+from stocker.web.pages import stock_url
 from stocker.web.prices import converted_price
-from stocker.web.stock_view import stock_url
 
 Range = Literal["1D", "5D", "1M", "6M", "YTD", "1Y", "5Y", "MAX"]
 RANGES: tuple[Range, ...] = get_args(Range)
@@ -242,7 +242,9 @@ async def chart_data(
     mine: list[Holding] = []
     if asked.trades and compared is None:
         if holdings is None:
-            holdings = (await data.holdings.summary(display, portfolio_id)).holdings
+            holdings = (
+                await data.holdings.summary(display, portfolio_id, instrument_id=instrument.id)
+            ).holdings
         mine = [
             holding
             for holding in holdings
@@ -338,7 +340,7 @@ def cost_per_share(holdings: Sequence[Holding]) -> Decimal | None:
     nothing is held, and when the cost of any holding cannot be worked out: a part of
     the cost over all of the shares would be a wrong figure.
     """
-    totals = _cost_and_shares(holdings)
+    totals = cost_and_shares(holdings)
     if totals is None:
         return None
     return divide(*totals)
@@ -789,7 +791,7 @@ def _traded(side: Side) -> str:
     return _("Received {count}")
 
 
-def _cost_and_shares(holdings: Sequence[Holding]) -> tuple[Decimal, Decimal] | None:
+def cost_and_shares(holdings: Sequence[Holding]) -> tuple[Decimal, Decimal] | None:
     """The cost of what is held and how many shares that is. None as ``cost_per_share`` says."""
     held = [holding for holding in holdings if holding.quantity > 0]
     if not held or any(holding.cost_in_quote is None for holding in held):
@@ -818,7 +820,7 @@ def _lines(
     """
     unit = scale if (currency, scale) in QUOTED_PATTERNS else 1
     lines = []
-    totals = _cost_and_shares(mine)
+    totals = cost_and_shares(mine)
     if totals is not None:
         each = divide(*totals)
         cut, _full = figures.per_share(each, currency, unit_scale=scale, locale=locale)
