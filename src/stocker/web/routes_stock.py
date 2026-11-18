@@ -427,11 +427,21 @@ async def stock_position(
 ) -> HTMLResponse:
     """Your position alone, for the switch between portfolios: the part of the page it
     is put in the place of. The dividends of that portfolio come with it, to their own
-    place: they are those of the portfolio the page shows."""
+    place: they are those of the portfolio the page shows. So does the split history,
+    whose forms carry that portfolio along."""
     asked = await _asked(request, instrument_id, None)
     position = await _position(request, asked, portfolio, None)
     dividends = await _dividends(request, asked, portfolio)
-    return render(request, "_position_switched.html", position=position, dividends=dividends)
+    splits, _trades, _alerts = await asyncio.to_thread(
+        _read_splits, request, asked.instrument, portfolio
+    )
+    return render(
+        request,
+        "_position_switched.html",
+        position=position,
+        dividends=dividends,
+        splits=splits,
+    )
 
 
 @router.get("/stocks/{instrument_id}/key-figures")
@@ -489,16 +499,25 @@ def _back(instrument_id: int, portfolio_id: int | None, part: str) -> str:
 
 
 def _read_splits(
-    request: Request, instrument: Instrument, portfolio_id: int | None
-) -> tuple[SplitsView | None, list[TradeRow]]:
-    """For a worker thread: it reads the database. The split history and your trades."""
+    request: Request,
+    instrument: Instrument,
+    portfolio_id: int | None,
+    quote: Quote | None = None,
+    held: bool = False,
+) -> tuple[SplitsView | None, list[TradeRow], list[AlertLine]]:
+    """For a worker thread: it reads the database. The split history, your trades and
+    the stock's alerts, whose targets a split moves.
+
+    ``quote`` is the price each target's distance is measured from, and ``held``
+    whether any of the stock is held, as for the page's own alerts.
+    """
     today = _today(request, instrument)
+    locale = locale_of(request)
     with request.app.state.session_factory() as session:
         return (
             _splits(request, session, instrument, portfolio_id, today),
-            stock_view.trade_rows(
-                session, instrument, None, today=today, locale=locale_of(request)
-            ),
+            stock_view.trade_rows(session, instrument, None, today=today, locale=locale),
+            stock_view.alert_lines(session, instrument, quote, held, locale=locale),
         )
 
 
@@ -514,7 +533,9 @@ async def _split_refused(
 ) -> Response:
     """Answer a change to the splits that was refused: 422, the sentence saying why,
     and the form as it was sent. Nothing was changed, so nothing else is new."""
-    stored, _trades = await asyncio.to_thread(_read_splits, request, asked.instrument, portfolio_id)
+    stored, _trades, _alerts = await asyncio.to_thread(
+        _read_splits, request, asked.instrument, portfolio_id
+    )
     if stored is None:
         raise HTTPException(status_code=404)
     splits = replace(stored, error=error, ask=ask, open=opened, typed=typed or SplitTyped())
@@ -570,15 +591,34 @@ async def _change_splits(
             await data.holdings.summary(asked.display, instrument_id=instrument.id)
         ).holdings
     position = await _position(request, asked, shown, holdings)
-    stored, trades = await asyncio.to_thread(_read_splits, request, instrument, shown)
+    held = next(
+        (
+            holding
+            for holding in holdings or ()
+            if holding.instrument_id == instrument.id and holding.quantity > 0
+        ),
+        None,
+    )
+    # The price the summary just valued the holding at, or else the one the page asked
+    # for, as it is remembered: no source is asked for a price for this alone.
+    quote = data.quotes.remembered(instrument.id) if held is None else held.quote
+    stored, trades, alerts = await asyncio.to_thread(
+        _read_splits, request, instrument, shown, quote, held is not None
+    )
     if stored is None:
         raise HTTPException(status_code=404)
+    said = (
+        *split_said(moved, holdings, locale=locale),
+        # The chart is the one part that is not sent again with this answer.
+        _("The chart shows this once the page is loaded again."),
+    )
     return render(
         request,
         "_after_split.html",
-        splits=replace(stored, said=split_said(moved, holdings, locale=locale)),
+        splits=replace(stored, said=said),
         position=position,
         trades=trades,
+        alerts=alerts,
         instrument_id=instrument.id,
         dividends=await _dividends(request, asked, shown),
     )
@@ -659,7 +699,7 @@ async def correct_split(
         request,
         asked,
         portfolio,
-        lambda: splits.correct(instrument_id, ex_date, *ratio, two_splits=bool(two_splits)),
+        lambda: splits.correct(instrument_id, ex_date, *ratio, two_splits=two_splits == "1"),
         again=SplitAsk(
             action=f"{stock_url(instrument_id)}/splits/{opened}/correct",
             fields=(("new", typed.new), ("old", typed.old)),
@@ -697,7 +737,7 @@ async def restore_split(
         request,
         asked,
         portfolio,
-        lambda: splits.restore(instrument_id, ex_date, two_splits=bool(two_splits)),
+        lambda: splits.restore(instrument_id, ex_date, two_splits=two_splits == "1"),
         again=SplitAsk(
             action=f"{stock_url(instrument_id)}/splits/{ex_date.isoformat()}/restore", fields=()
         ),

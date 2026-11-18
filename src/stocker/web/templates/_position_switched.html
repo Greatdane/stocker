@@ -1,10 +1,10 @@
 {#
   What the switch between portfolios is answered with: your position in the one chosen,
   which HTMX puts in the place of the old one, and with it the dividends of that
-  portfolio, sent to their own place. A stock that pays none has the position alone.
+  portfolio and the split history, whose forms carry the portfolio along, each sent to
+  its own place. A stock that has neither has the position alone.
 #}
 {% include "_position.html" %}
-{% if dividends %}
 {% set oob = true %}
-{% include "_dividends.html" %}
-{% endif %}
+{% if dividends %}{% include "_dividends.html" %}{% endif %}
+{% if splits %}{% include "_splits.html" %}{% endif %}

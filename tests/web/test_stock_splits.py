@@ -452,3 +452,98 @@ async def test_the_split_actions_of_a_page_keep_the_portfolio_it_shows(
         f"/stocks/{share}/splits/2025-06-02/restore", data={"portfolio": str(other)}
     )
     assert r.headers["location"] == f"/stocks/{share}?portfolio={other}#splits"
+
+
+# --- what the review of the first round found ----------------------------------------------
+
+
+async def test_a_split_action_sends_the_alerts_with_their_new_targets(
+    client: AsyncClient, db: sessionmaker[Session], share: int
+) -> None:
+    bought(db, share)
+    split(db, share, date(2025, 6, 2), 2)
+    alert_at(db, share, typed="100", now="50")
+    page = (await client.get(f"/stocks/{share}")).text
+    assert "when it rises to €50.00" in words(part(page, "stock-alerts"))
+
+    r = await client.post(f"/stocks/{share}/splits/2025-06-02/ignore", headers=HX)
+    assert r.status_code == 200 and "1 alert target was moved." in r.text
+    alerts = part(r.text, "stock-alerts")
+    assert 'hx-swap-oob="true"' in alerts[: alerts.index(">")]
+    # The target as it now is, measured from the price the page showed, for what is held.
+    assert "Sell when it rises to €100.00 €50.00 away (100%) Active" in words(alerts)
+    assert "€50.00 Active" not in words(alerts).replace("€50.00 away", "")
+    # The one part that is not sent again is named.
+    assert "The chart shows this once the page is loaded again." in words(part(r.text, "splits"))
+    # On the page itself the alerts are in their place, and not sent anywhere.
+    assert "hx-swap-oob" not in page
+
+
+async def test_only_a_one_says_they_are_two_splits(
+    client: AsyncClient, db: sessionmaker[Session], data: DataLayer, share: int
+) -> None:
+    bought(db, share)
+    split(db, share, date(2026, 3, 2), 2)
+    split(db, share, date(2026, 3, 3), 2, status="ignored")
+    split(db, share, date(2026, 3, 5), 3)
+    before = stored(db)
+    for said in ("0", "false", "no", ""):
+        r = await client.post(
+            f"/stocks/{share}/splits/2026-03-03/restore", data={"two_splits": said}, headers=HX
+        )
+        assert r.status_code == 422 and "They are two splits, apply both" in r.text, said
+        r = await client.post(
+            f"/stocks/{share}/splits/2026-03-05/correct",
+            data={"new": "2", "old": "1", "two_splits": said},
+            headers=HX,
+        )
+        assert r.status_code == 422 and "They are two splits, apply both" in r.text, said
+    assert stored(db) == before and await held(data, share) == D("60")
+
+
+async def test_a_split_of_one_stock_cannot_be_changed_through_anothers_address(
+    client: AsyncClient,
+    db: sessionmaker[Session],
+    data: DataLayer,
+    share: int,
+    add_stock: AddStock,
+) -> None:
+    bought(db, share)
+    split(db, share, date(2025, 6, 2), 2)
+    split(db, share, date(2025, 7, 1), 3, status="ignored")
+    alert_at(db, share, typed="100", now="50")
+    other: Instrument = add_stock("ZZZB", "Made-up Other Co", mic="XETR")
+    before = stored(db)
+    for day, action in (
+        ("2025-06-02", "correct"),
+        ("2025-06-02", "ignore"),
+        ("2025-07-01", "restore"),
+    ):
+        for headers in (HX, {}):
+            r = await client.post(
+                f"/stocks/{other.id}/splits/{day}/{action}",
+                data={"new": "5", "old": "1", "two_splits": "1"},
+                headers=headers,
+            )
+            assert r.status_code == 422, (day, action)
+            assert "No split of ZZZB is stored on" in words(r.text)
+    assert stored(db) == before
+    assert target(db) == D("50") and await held(data, share) == D("20")
+
+
+async def test_the_portfolio_switch_brings_the_split_forms_the_portfolio_along(
+    client: AsyncClient, db: sessionmaker[Session], share: int
+) -> None:
+    bought(db, share)
+    other = bought(db, share, "5", broker="Broker B")
+    split(db, share, date(2025, 6, 2), 2)
+    switched = (await client.get(f"/stocks/{share}/position?portfolio={other}", headers=HX)).text
+    assert switched.lstrip().startswith('<section id="position"')
+    splits = part(switched, "splits")
+    assert 'hx-swap-oob="true"' in splits[: splits.index(">")]
+    hidden = f'name="portfolio" value="{other}"'
+    # Every form of the section: correct, ignore and add.
+    assert splits.count(hidden) == 3 and 'name="portfolio" value=""' not in splits
+    assert "2 Jun 2025 2 for 1 Applied, from Fake" in words(splits)
+    back = (await client.get(f"/stocks/{share}/position", headers=HX)).text
+    assert part(back, "splits").count('name="portfolio" value=""') == 3

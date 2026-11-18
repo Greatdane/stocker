@@ -3,7 +3,7 @@
   price is from it, and whether it is switched on. They are changed on the alerts page.
 #}
 {% import "_macros.html" as m %}
-<section id="stock-alerts">
+<section id="stock-alerts"{% if oob %} hx-swap-oob="true"{% endif %}>
   <h2>{{ _("Alerts") }}</h2>
   {% if alerts %}
   <ul class="targets">
