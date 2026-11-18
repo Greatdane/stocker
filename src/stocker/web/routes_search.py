@@ -21,6 +21,7 @@ from stocker.domain.errors import ProviderError, SymbolNotSupported
 from stocker.domain.types import SearchHit, SymbolInfo
 from stocker.i18n import _
 from stocker.services.instruments import display_symbol, ensure_instrument, instrument_for_symbol
+from stocker.web.chart_data import compare_url
 from stocker.web.pages import data_of, is_htmx, render, see_other, writing
 from stocker.web.stock_view import stock_url
 
@@ -76,16 +77,34 @@ def known_then(then: str) -> str:
     return then if _THEN.fullmatch(then) else ""
 
 
-def _stored(instrument: Instrument) -> Stored:
+def _compared_on(then: str) -> int | None:
+    """The instrument whose chart a pick is to be laid over, when ``then`` names one."""
+    kind, _colon, instrument_id = then.partition(":")
+    return int(instrument_id) if kind == "compare" else None
+
+
+def _after(then: str, instrument_id: int) -> str:
+    """Where the browser goes for a stored instrument that was picked: the chart it was
+    picked to be compared on, with it laid over, and otherwise its own page. The tasks
+    that add pins and watchlists send it on from here."""
+    on = _compared_on(then)
+    if on is not None and on != instrument_id:
+        return compare_url(on, instrument_id)
+    return stock_url(instrument_id)
+
+
+def _stored(instrument: Instrument, then: str = "") -> Stored:
     return Stored(
         instrument_id=instrument.id,
-        url=stock_url(instrument.id),
+        url=_after(then, instrument.id),
         name=instrument.name,
         ticker=display_symbol(instrument),
     )
 
 
-def _stored_matches(session_factory: sessionmaker[Session], q: str) -> tuple[Stored, ...]:
+def _stored_matches(
+    session_factory: sessionmaker[Session], q: str, then: str = ""
+) -> tuple[Stored, ...]:
     """The stored instruments whose name or ticker contains ``q``, whatever the case.
 
     A ``%`` or ``_`` in ``q`` stands for itself. In the order of their names.
@@ -102,11 +121,14 @@ def _stored_matches(session_factory: sessionmaker[Session], q: str) -> tuple[Sto
             .order_by(Instrument.name, Instrument.id)
             .limit(STORED_LIMIT)
         )
-        return tuple(_stored(instrument) for instrument in found)
+        return tuple(_stored(instrument, then) for instrument in found)
 
 
 def _sorted_out(
-    session_factory: sessionmaker[Session], stored: Sequence[Stored], found: Sequence[SearchHit]
+    session_factory: sessionmaker[Session],
+    stored: Sequence[Stored],
+    found: Sequence[SearchHit],
+    then: str = "",
 ) -> tuple[tuple[Stored, ...], tuple[Hit, ...]]:
     """``found`` set beside ``stored``: what a source found that is stored joins the
     stored matches, each once, and the rest are hits to open."""
@@ -118,7 +140,7 @@ def _sorted_out(
             if instrument is None:
                 hits.append(Hit(hit.source, hit.symbol, hit.name, hit.exchange_name))
             else:
-                links.setdefault(instrument.id, _stored(instrument))
+                links.setdefault(instrument.id, _stored(instrument, then))
     return tuple(links.values()), tuple(hits)
 
 
@@ -135,7 +157,7 @@ async def search(request: Request, q: str = "", then: str = "", local: str = "")
     if len(q) < MIN_LENGTH:
         return _page(request, Results(q=q, then=then))
     session_factory = request.app.state.session_factory
-    stored = await asyncio.to_thread(_stored_matches, session_factory, q)
+    stored = await asyncio.to_thread(_stored_matches, session_factory, q, then)
     if local:
         return _page(request, Results(q=q, then=then, stored=stored, local=True))
     try:
@@ -143,7 +165,7 @@ async def search(request: Request, q: str = "", then: str = "", local: str = "")
     except ProviderError:
         message = _("The search could not be made just now. Try again in a minute.")
         return _page(request, Results(q=q, then=then, stored=stored, message=message))
-    stored, hits = await asyncio.to_thread(_sorted_out, session_factory, stored, found)
+    stored, hits = await asyncio.to_thread(_sorted_out, session_factory, stored, found, then)
     nothing = None
     if not stored and not hits:
         nothing = _('Nothing found for "{q}". Try the ticker, or part of the name.').format(q=q)
@@ -165,12 +187,6 @@ def _store(request: Request, info: SymbolInfo, provider_id: str) -> int:
             session, info, info.source or provider_id, data.exchanges, data.clock.now()
         )
         return instrument.id
-
-
-def _after(then: str, instrument_id: int) -> str:
-    """Where the browser goes once the instrument is stored. Its page, as things are:
-    the tasks that add pins, watchlists and comparisons send it on from here."""
-    return stock_url(instrument_id)
 
 
 @router.post("/stocks/open")

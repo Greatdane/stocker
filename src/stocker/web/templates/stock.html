@@ -3,5 +3,11 @@
 {% block content %}
 <div class="sheet">
   {% include "_stock_header.html" %}
+  <div class="body">
+    {% include "_chart.html" %}
+  </div>
 </div>
+{# The chart library, built with only what the chart uses, and the script that draws with it. #}
+<script src="/static/vendor/echarts.custom.min.js" defer></script>
+<script src="/static/js/chart.js" defer></script>
 {% endblock %}

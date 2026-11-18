@@ -4,6 +4,7 @@ Every opening time here is a fact about the exchange it names, checked against t
 calendar library on 2026-11-19. Times are in UTC. Every symbol is made up.
 """
 
+import re
 import threading
 from collections.abc import Callable
 from dataclasses import replace
@@ -18,11 +19,11 @@ from httpx import AsyncClient
 from sqlalchemy.orm import Session, sessionmaker
 
 from stocker.datalayer import DataLayer
-from stocker.db.models import Instrument, Transaction
+from stocker.db.models import Alert, Instrument, Transaction
 from stocker.domain.errors import ProviderUnavailable
 from stocker.domain.exchanges import load_exchange_table
 from stocker.domain.gains import Rate
-from stocker.domain.types import Quote
+from stocker.domain.types import Bar, BarSeries, Quote
 from stocker.providers.fake import FakeProvider
 from stocker.providers.registry import Credit
 from stocker.services import portfolios, user_settings
@@ -511,3 +512,284 @@ async def test_a_header_is_put_together_from_its_parts(
     unpriced = add_stock("ZZZU.HA", mic="XHAN")
     without = await stock_header(data, unpriced, "EUR", "UTC", locale="en_GB")
     assert without.price == NoPrice("No price could be had for it just now.")
+
+
+# --- the chart ------------------------------------------------------------------------------
+
+
+def bars(provider: FakeProvider, symbol: str, closes: dict[date, str], currency: str) -> None:
+    provider.set_history(
+        symbol,
+        BarSeries(
+            symbol=symbol,
+            interval="1d",
+            currency=currency,
+            bars=tuple(
+                Bar(
+                    ts=datetime(day.year, day.month, day.day, tzinfo=UTC),
+                    open=D(close),
+                    high=D(close),
+                    low=D(close),
+                    close=D(close),
+                    volume=1000,
+                )
+                for day, close in closes.items()
+            ),
+            adjusted_through=NOW.date(),
+            source="fake",
+        ),
+    )
+
+
+TWO_DAYS = {date(2025, 12, 30): "64.20", date(2026, 1, 2): "69.36"}
+
+
+@pytest.fixture
+def charted(
+    db: sessionmaker[Session], add_stock: AddStock, fake_provider: FakeProvider
+) -> Instrument:
+    """A stored stock with two days of history, shown in pounds."""
+    set_up(db)
+    fake_provider.set_rate("EUR", "GBP", D("0.838"))
+    stock = add_stock("ZZZV.DE", "Made-up Wagen AG")
+    bars(fake_provider, "ZZZV.DE", TWO_DAYS, "EUR")
+    return stock
+
+
+async def test_the_chart_is_answered_as_json_with_every_value_a_string(
+    client: AsyncClient, charted: Instrument
+) -> None:
+    with time_machine.travel(NOW, tick=False):
+        r = await client.get(f"/stocks/{charted.id}/chart.json", params={"range": "1M"})
+    assert r.status_code == 200
+    assert r.headers["content-type"] == "application/json"
+    answer = r.json()
+    assert set(answer) == {
+        "range",
+        "direction",
+        "points",
+        "markers",
+        "lines",
+        "compared",
+        "empty",
+        "note",
+        "title",
+        "summary",
+    }
+    assert (answer["range"], answer["direction"], answer["empty"]) == ("1M", "up", None)
+    assert answer["points"][-1] == {
+        "t": "2026-01-02",
+        "o": "69.36",
+        "h": "69.36",
+        "l": "69.36",
+        "c": "69.36",
+        "v": 1000,
+        "label": "2 Jan 2026 · €69.36 ≈ £58.12",
+        "tick": "2 Jan",
+    }
+    # No price is ever a number of the kind that cannot hold one exactly.
+    assert not re.search(r'"[ohlc]":\s*[0-9]', r.text) and '"price": "' not in r.text
+
+
+async def test_the_chart_json_carries_your_trades_your_cost_and_the_alerts(
+    client: AsyncClient,
+    db: sessionmaker[Session],
+    charted: Instrument,
+    fake_provider: FakeProvider,
+) -> None:
+    buy(db, charted.id, "EUR")
+    bars(fake_provider, "ZZZV.DE", {date(2025, 12, 1): "10", **TWO_DAYS}, "EUR")
+    with db.begin() as session:
+        session.add(
+            Alert(
+                user_id=1,
+                instrument_id=charted.id,
+                direction="rises_to",
+                threshold=D("76"),
+                original_threshold=D("76"),
+                status="active",
+                created_at=NOW,
+            )
+        )
+    with time_machine.travel(NOW, tick=False):
+        answer = (await client.get(f"/stocks/{charted.id}/chart.json?range=6M")).json()
+        assert answer["markers"] == [
+            {"t": "2025-12-01", "price": "10", "side": "buy", "label": "Bought 3"}
+        ]
+        assert answer["lines"] == [
+            {"kind": "cost", "price": "10", "label": "Cost €10.00"},
+            {"kind": "alert", "price": "76", "label": "Sell €76.00"},
+        ]
+        # Of a portfolio that is not there, nothing can be said.
+        r = await client.get(f"/stocks/{charted.id}/chart.json?range=6M&portfolio=99")
+        assert r.status_code == 404
+
+
+async def test_a_chart_with_no_history_says_so(
+    client: AsyncClient, add_stock: AddStock, fake_provider: FakeProvider
+) -> None:
+    stock = add_stock("ZZZV.DE", "Made-up Wagen AG")
+    fake_provider.fail_all(ProviderUnavailable("down"))
+    r = await client.get(f"/stocks/{stock.id}/chart.json", params={"range": "6M"})
+    assert r.status_code == 200
+    answer = r.json()
+    assert answer["points"] == []
+    assert answer["empty"] == "There is no price history to show just now."
+    # And the page says the same where the chart would be, with nothing to draw.
+    text = unescape((await client.get(f"/stocks/{stock.id}")).text)
+    assert "There is no price history to show just now.</p>" in text
+    assert re.search(r'<div class="plot"[^>]* hidden>', text)
+
+
+async def test_chart_labels_cannot_break_out_of_the_page(
+    client: AsyncClient, charted: Instrument, add_stock: AddStock, fake_provider: FakeProvider
+) -> None:
+    attack = "</script><script>alert(1)</script>"
+    other = add_stock("ZZZX", attack)
+    bars(fake_provider, "ZZZX", TWO_DAYS, "EUR")
+    with time_machine.travel(NOW, tick=False):
+        r = await client.get(f"/stocks/{charted.id}/chart.json?range=1M&compare={other.id}")
+        assert r.headers["content-type"] == "application/json"
+        assert r.json()["compared"]["name"] == attack
+        # A browser is told not to guess that it is anything else.
+        assert r.headers["x-content-type-options"] == "nosniff"
+        page = (await client.get(f"/stocks/{charted.id}?compare={other.id}")).text
+    assert "<script>alert(1)" not in page and attack not in page
+    assert "&lt;/script&gt;&lt;script&gt;alert(1)&lt;/script&gt;" in page
+
+
+async def test_an_unknown_range_is_refused(client: AsyncClient, charted: Instrument) -> None:
+    for asked in ("2W", "max", ""):
+        r = await client.get(f"/stocks/{charted.id}/chart.json", params={"range": asked})
+        assert r.status_code == 422, asked
+    assert (await client.get(f"/stocks/{charted.id}?range=2W")).status_code == 422
+    assert (await client.get(f"/stocks/{charted.id}?kind=bars")).status_code == 422
+
+
+async def test_a_chart_of_what_is_not_stored_is_a_404(
+    client: AsyncClient, charted: Instrument
+) -> None:
+    assert (await client.get("/stocks/99/chart.json")).status_code == 404
+    r = await client.get(f"/stocks/{charted.id}/chart.json?compare=99")
+    assert r.status_code == 404
+    assert (await client.get(f"/stocks/{charted.id}?compare=99")).status_code == 404
+
+
+async def test_the_range_tabs_are_links_that_work_without_scripts(
+    client: AsyncClient, charted: Instrument
+) -> None:
+    with time_machine.travel(NOW, tick=False):
+        text = unescape((await client.get(f"/stocks/{charted.id}")).text)
+    path = f"/stocks/{charted.id}"
+    for range_, label in [
+        ("1D", "1D"),
+        ("5D", "5D"),
+        ("1M", "1M"),
+        ("YTD", "YTD"),
+        ("1Y", "1Y"),
+        ("5Y", "5Y"),
+        ("MAX", "Max"),
+    ]:
+        assert f'<a href="{path}?range={range_}">{label}</a>' in text, range_
+    # Six months is what a chart shows until another range is asked for.
+    assert f'<a href="{path}?range=6M" class="on" aria-current="true">6M</a>' in text
+    assert f'<a href="{path}?range=6M" class="on" aria-current="true">Line</a>' in text
+    assert f'<a href="{path}?range=6M&kind=candles">Candles</a>' in text
+    assert f'<a href="{path}?range=6M&volume=1">Volume</a>' in text
+
+
+async def test_candles_and_the_volume_pane_are_remembered_in_the_address(
+    client: AsyncClient, charted: Instrument
+) -> None:
+    path = f"/stocks/{charted.id}"
+    with time_machine.travel(NOW, tick=False):
+        text = unescape((await client.get(f"{path}?range=1Y&kind=candles&volume=1")).text)
+    # Every other choice is kept by each link.
+    assert f'<a href="{path}?range=5Y&kind=candles&volume=1">5Y</a>' in text
+    assert f'<a href="{path}?range=1Y&volume=1">Line</a>' in text
+    on = 'class="on" aria-current="true"'
+    assert f'<a href="{path}?range=1Y&kind=candles" {on}>Volume</a>' in text
+    plot = re.search(r'<div class="plot"[^>]*>', text)
+    assert plot is not None
+    assert 'data-kind="candles"' in plot[0] and "data-volume" in plot[0]
+    assert f'data-url="{path}/chart.json?range=1Y"' in plot[0]
+
+
+async def test_the_chart_is_a_picture_with_a_name_and_a_sentence_for_who_cannot_see_it(
+    client: AsyncClient, charted: Instrument
+) -> None:
+    with time_machine.travel(NOW, tick=False):
+        text = unescape((await client.get(f"/stocks/{charted.id}?range=1M")).text)
+    assert 'role="img" aria-label="Price chart of Made-up Wagen AG over 1 month"' in text
+    assert '<p class="summary">From €64.20 on 30 Dec 2025 to €69.36 on 2 Jan 2026.</p>' in text
+    # The chart is in the left column of the page's body, and its scripts come with it.
+    assert re.search(r'<div class="body">\s*<div class="chart" id="chart"', text)
+    assert '<script src="/static/vendor/echarts.custom.min.js" defer></script>' in text
+    assert '<script src="/static/js/chart.js" defer></script>' in text
+
+
+async def test_the_chart_script_is_served(client: AsyncClient) -> None:
+    r = await client.get("/static/js/chart.js")
+    assert r.status_code == 200 and "javascript" in r.headers["content-type"]
+
+
+async def test_a_change_of_range_with_scripts_on_swaps_the_chart_alone(
+    client: AsyncClient, charted: Instrument
+) -> None:
+    with time_machine.travel(NOW, tick=False):
+        r = await client.get(
+            f"/stocks/{charted.id}?range=1M",
+            headers={"HX-Request": "true", "HX-Target": "chart"},
+        )
+    assert r.status_code == 200
+    assert r.text.lstrip().startswith('<div class="chart" id="chart"')
+    assert "<html" not in r.text and "<h1" not in r.text
+    # The links say which part of the page they change, once, for all of them.
+    assert 'hx-boost="true" hx-target="#chart" hx-select="#chart"' in r.text
+
+
+async def test_comparing_names_both_and_offers_to_stop(
+    client: AsyncClient, charted: Instrument, add_stock: AddStock, fake_provider: FakeProvider
+) -> None:
+    other = add_stock("ZZZDAX", "Made-up Index", kind="index")
+    bars(fake_provider, "ZZZDAX", TWO_DAYS, "EUR")
+    path = f"/stocks/{charted.id}"
+    with time_machine.travel(NOW, tick=False):
+        plain = unescape((await client.get(f"{path}?range=1M&volume=1")).text)
+        text = unescape((await client.get(f"{path}?range=1M&volume=1&compare={other.id}")).text)
+    # The picker is the search, told where to come back to.
+    assert f'<input type="hidden" name="then" value="compare:{charted.id}">' in plain
+    assert "Stop comparing" not in plain
+    assert "Made-up Index</span>" in text
+    assert f'<a href="{path}?range=1M&volume=1">Stop comparing</a>' in text
+    assert f'data-url="{path}/chart.json?range=1M&compare={other.id}"' in text
+    assert f'<a href="{path}?range=1Y&volume=1&compare={other.id}">1Y</a>' in text
+    # Two lines of percentages have no candles.
+    assert "Candles" not in text
+    assert (
+        'aria-label="Change of Made-up Wagen AG and Made-up Index over 1 month, in percent"' in text
+    )
+
+
+async def test_the_chart_uses_the_holdings_the_page_already_has(
+    client: AsyncClient,
+    db: sessionmaker[Session],
+    data: DataLayer,
+    charted: Instrument,
+    fake_provider: FakeProvider,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_provider.set_quote("ZZZV.DE", D("69.36"), "EUR")
+    fake_provider.set_historical_rate("EUR", "GBP", date(2025, 12, 1), D("0.85"))
+    buy(db, charted.id, "EUR")
+    summary = data.holdings.summary
+    asked: list[tuple[Any, ...]] = []
+
+    async def recording(*args: Any, **more: Any) -> Any:
+        asked.append(args)
+        return await summary(*args, **more)
+
+    monkeypatch.setattr(data.holdings, "summary", recording)
+    with time_machine.travel(NOW, tick=False):
+        r = await client.get(f"/stocks/{charted.id}?range=1M")
+    assert r.status_code == 200 and asked == [("GBP",)]

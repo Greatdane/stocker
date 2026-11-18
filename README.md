@@ -11,11 +11,12 @@ The code lives at <https://github.com/Greatdane/stocker>.
 
 ## Status
 
-Early. Price alerts have pages in the browser. Everything else so far is
-worked from the command line: portfolios and their trades, holdings and gains
-in any currency, splits, dividends, watchlists, the opening hours of exchanges,
-and the data behind them (prices, price history and exchange rates). The pages
-for these, and charts, are planned and not built yet.
+Early. Price alerts, the search and a stock's own page, with its price and its
+chart, have pages in the browser. Everything else so far is worked from the
+command line: portfolios and their trades, holdings and gains in any currency,
+splits, dividends, watchlists, the opening hours of exchanges, and the data
+behind them (prices, price history and exchange rates). The pages for these
+are planned and not built yet.
 
 ## Run it
 

@@ -255,6 +255,16 @@ def format_date(day: date, locale: str) -> str:
     return dates.format_date(day, format="medium", locale=locale)
 
 
+def format_day(day: date, locale: str) -> str:
+    """A calendar day without its year ("2 Jan"), for where the year is said nearby."""
+    return dates.format_skeleton("MMMd", day, locale=locale)
+
+
+def format_month(day: date, locale: str) -> str:
+    """The month ``day`` is in, with its year ("Jan 2026")."""
+    return dates.format_skeleton("yMMM", day, locale=locale)
+
+
 def format_credit(credit: str, url: str) -> str:
     """The credit a source asks for, with the address it is to link to, as plain text.
 

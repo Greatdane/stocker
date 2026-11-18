@@ -124,7 +124,9 @@ def price_view(
             )
         )
     scale = instrument.quote_unit_scale
-    converted, same_money, note = _converted(quote.price, currency, scale, display, rate, locale)
+    converted, same_money, note = converted_price(
+        quote.price, currency, scale, display, rate, locale
+    )
     exchange = _exchange(instrument, data.exchanges)
     return PriceView(
         own=format_quoted(quote.price, currency, scale, locale),
@@ -195,10 +197,16 @@ def _exchange(instrument: Instrument, exchanges: ExchangeTable) -> Exchange | No
     return exchanges.get(instrument.mic)
 
 
-def _converted(
+def converted_price(
     price: Decimal, currency: str, scale: int, display: str, rate: Rate | None, locale: str
 ) -> tuple[str | None, bool, str | None]:
-    """What stands beside the price: the text, whether it is the same money, and its note."""
+    """What stands beside a price: the text, whether it is the same money, and its note.
+
+    ``price`` is in the major unit of ``currency``, ``scale`` is the instrument's
+    ``quote_unit_scale``, and ``rate`` is the current one from ``currency`` to
+    ``display`` (None when they are the same, and when there is none). The chart's
+    hover is written with this too, so that it reads as the header does.
+    """
     if display == currency:
         if scale == 1 or (currency, scale) not in QUOTED_PATTERNS:
             return None, False, None

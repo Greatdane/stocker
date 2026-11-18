@@ -269,3 +269,22 @@ async def test_opening_a_hit_goes_to_its_page_whatever_else_was_asked(
     sent = {"provider": "fake", "symbol": "VOW3.DE", "then": "https://example.com/"}
     r = await client.post("/stocks/open", data=sent)
     assert (r.status_code, r.headers["location"]) == (303, "/stocks/1")
+
+
+async def test_what_is_picked_to_compare_with_goes_back_to_the_chart_it_was_picked_for(
+    client: AsyncClient, add_stock: AddStock, fake_provider: FakeProvider, vow: FakeProvider
+) -> None:
+    first = add_stock("ZZZA", "Made-up Maker")
+    second = add_stock("ZZZB", "Made-up Baker")
+    # One that is stored is a link straight back to the chart, with it laid over.
+    r = await client.get("/search", params={"q": "baker", "then": f"compare:{first.id}"})
+    assert f'href="/stocks/{first.id}?compare={second.id}"' in r.text
+    assert f'href="/stocks/{second.id}"' not in r.text
+    # One that is not stored is stored first, and then the same.
+    sent = {"provider": "fake", "symbol": "VOW3.DE", "then": f"compare:{first.id}"}
+    r = await client.post("/stocks/open", data=sent)
+    assert r.status_code == 303
+    assert r.headers["location"] == f"/stocks/{first.id}?compare={second.id + 1}"
+    # Without it, a match is a link to its own page, as before.
+    r = await client.get("/search", params={"q": "baker"})
+    assert f'href="/stocks/{second.id}"' in r.text

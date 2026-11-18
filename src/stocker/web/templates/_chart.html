@@ -1,0 +1,47 @@
+{#
+  The chart of a stock, and the links that change it. Every link is an ordinary one,
+  so each works as a page load; with scripts on, HTMX fetches the same address and
+  puts only this part of the page in the place of the old one. Which range, line or
+  candles and the volume pane are in the address, never a setting.
+
+  The script (static/js/chart.js) draws into .plot from what data-url answers. It holds
+  no words: every one it shows is in that answer or in this template.
+#}
+<div class="chart" id="chart" hx-boost="true" hx-target="#chart" hx-select="#chart" hx-swap="outerHTML show:none">
+  <div class="tabs">
+    <nav aria-label="{{ _('How far back the chart goes') }}">
+      {% for tab in chart.ranges -%}
+      <a href="{{ tab.url }}"{% if tab.on %} class="on" aria-current="true"{% endif %}>{{ tab.label }}</a>
+      {% endfor %}
+    </nav>
+    <nav aria-label="{{ _('How the chart is drawn') }}">
+      {% for tab in chart.kinds -%}
+      <a href="{{ tab.url }}"{% if tab.on %} class="on" aria-current="true"{% endif %}>{{ tab.label }}</a>
+      {% endfor -%}
+      <a href="{{ chart.volume.url }}"{% if chart.volume.on %} class="on" aria-current="true"{% endif %}>{{ chart.volume.label }}</a>
+    </nav>
+  </div>
+  <div class="versus">
+    {% if chart.data.compared %}
+    {# Which line is which, in words and by how each is drawn: never by colour alone. #}
+    <p class="legend"><span class="key" aria-hidden="true"></span><span>{{ chart.name }}</span> <span class="key other" aria-hidden="true"></span><span>{{ chart.data.compared.name }}</span></p>
+    {% elif chart.data.note %}
+    <p class="note">{{ chart.data.note }}</p>
+    {% endif %}
+    {% if chart.stop_comparing %}
+    <a href="{{ chart.stop_comparing }}">{{ _("Stop comparing") }}</a>
+    {% else %}
+    {# The picker is the search: what is picked there comes back here, laid over this chart. #}
+    <form action="/search" method="get" role="search" hx-boost="false">
+      <input type="hidden" name="then" value="{{ chart.then }}">
+      <label class="sr-only" for="compare-q">{{ _("Compare with another stock or an index: its name or ticker") }}</label>
+      <input class="input" id="compare-q" name="q" type="search" placeholder="{{ _('Compare with…') }}" autocomplete="off" spellcheck="false">
+    </form>
+    {% endif %}
+  </div>
+  <div class="plot" role="img" aria-label="{{ chart.data.title }}" data-chart data-url="{{ chart.data_url }}" data-kind="{{ chart.kind }}"{% if chart.volume.on %} data-volume{% endif %}{% if chart.data.empty %} hidden{% endif %}></div>
+  {# Said in the chart's place when there is nothing to draw, now or once the script has asked. #}
+  <p class="empty" data-chart-empty{% if not chart.data.empty %} hidden{% endif %}>{{ chart.data.empty or "" }}</p>
+  <p class="empty" data-chart-failed hidden>{{ _("The chart could not be drawn. Load the page again to try once more.") }}</p>
+  {% if chart.data.summary %}<p class="summary">{{ chart.data.summary }}</p>{% endif %}
+</div>

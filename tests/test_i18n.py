@@ -15,8 +15,10 @@ from stocker.i18n import (
     currency_places,
     format_countdown,
     format_date,
+    format_day,
     format_money,
     format_money_in_full,
+    format_month,
     format_number,
     format_percent,
     format_quoted,
@@ -382,3 +384,10 @@ def test_a_sentence_with_a_count_in_it_has_a_form_for_one_and_a_form_for_the_res
     forms = ("{count} alert target was moved", "{count} alert targets were moved")
     assert ngettext(*forms, 1) == forms[0]
     assert [ngettext(*forms, count) for count in (0, 2, 11, 21)] == [forms[1]] * 4
+
+
+def test_a_day_without_its_year_and_a_month_with_it_are_written_as_the_locale_has_them() -> None:
+    day = date(2026, 1, 2)
+    assert (format_day(day, "en_GB"), format_month(day, "en_GB")) == ("2 Jan", "Jan 2026")
+    assert (format_day(day, "en_US"), format_month(day, "en_US")) == ("Jan 2", "Jan 2026")
+    assert format_day(day, "de_DE") == "2. Jan."
