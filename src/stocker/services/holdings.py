@@ -1,0 +1,340 @@
+"""Holdings and gains, for one portfolio and for all of them.
+
+Nothing here is stored. Each time it is asked, the service reads the trades and the
+splits that apply, asks for the prices and the exchange rates the figures need, and
+hands them to the pure maths in ``stocker.domain``. So changing how a portfolio works
+out cost, or storing or ignoring a split, changes the next answer and no row.
+
+Each instrument in each portfolio is worked out on its own, by its portfolio's way of
+working out cost. "All portfolios" is the sum of those: the same share in two
+portfolios is two holdings, and is never pooled into one.
+
+A figure that cannot be worked out is left out, and named. It is never shown as
+zero, and never stops the others: the holding it belongs to carries what the problem
+is, and the totals say which holdings they do not cover.
+"""
+
+import asyncio
+from dataclasses import dataclass
+from datetime import date
+from decimal import Decimal
+from typing import Literal
+
+from sqlalchemy.orm import Session, sessionmaker
+
+from stocker.clock import Clock
+from stocker.db.models import Instrument
+from stocker.domain import gains
+from stocker.domain.exact import maths
+from stocker.domain.gains import Amount, Gain, NoRate, Rate, Realised
+from stocker.domain.lots import CostMethod, Oversold, Position, Trade, build_position
+from stocker.domain.minor_units import major_currency_or_none
+from stocker.domain.types import Quote, Split
+from stocker.i18n import _
+from stocker.providers.router import InstrumentRef
+from stocker.services.corporate_actions import applying_splits
+from stocker.services.fx import FxService
+from stocker.services.instruments import instrument_refs
+from stocker.services.portfolios import PortfolioError, list_portfolios
+from stocker.services.quotes import QuoteService
+from stocker.services.ratebook import Missing, RateBook
+from stocker.services.trades import as_trade, trades_of
+
+# Why a figure of a holding is missing:
+# - "no_price": no price came for it, and something is held;
+# - "currency_mismatch": a price came, in a currency the instrument is not stored in;
+# - "no_rate": no source had an exchange rate a figure needs, when asked;
+# - "rate_later": such a rate could not be asked for just now;
+# - "oversold": a sell is for more than was held when it was applied.
+Problem = Literal["no_price", "no_rate", "rate_later", "oversold", "currency_mismatch"]
+
+
+@dataclass(frozen=True)
+class MissingRate:
+    """An exchange rate that a figure needed and that could not be had."""
+
+    base: str
+    quote: str
+    # None: the current rate.
+    on: date | None
+    why: Missing
+
+
+@dataclass(frozen=True)
+class Holding:
+    """One instrument in one portfolio: what is held, what it cost, and the gains."""
+
+    portfolio_id: int
+    instrument_id: int
+    quote_currency: str
+    method: CostMethod
+    # Held now, on today's share basis; zero when all is sold.
+    quantity: Decimal
+    # What is held cost, in the quote currency. None when nothing is held or it cannot
+    # be worked out.
+    cost_in_quote: Amount | None
+    # Per share on today's basis, in the quote currency.
+    cost_price: Decimal | None
+    # None when nothing is held, so none was asked for, or none came. One in a
+    # currency other than ``quote_currency`` is kept, to be named, and not used.
+    quote: Quote | None
+    # From the quote currency to the display currency. None when they are the same,
+    # when nothing is held, or when there is none.
+    live_rate: Rate | None
+    # None when nothing is held or it cannot be worked out.
+    gain: Gain | None
+    # None when nothing was sold or it cannot be worked out.
+    realised: Realised | None
+    # () when every figure above is sound.
+    problems: tuple[Problem, ...]
+    # Whether anything was sold. False too when that cannot be told: "oversold".
+    sold: bool = False
+    # The rates behind "no_rate" and "rate_later": the first each figure stopped at.
+    missing_rates: tuple[MissingRate, ...] = ()
+
+
+@dataclass(frozen=True)
+class Summary:
+    """The holdings of one portfolio or of all, and what they add up to."""
+
+    # The currency the gains are in.
+    display: str
+    # Every (portfolio, instrument) with a trade; by the portfolios' order, then ticker.
+    holdings: tuple[Holding, ...]
+    # The sum over the holdings with a gain.
+    gain: Gain
+    # The sum over the holdings with a realised figure.
+    realised: Realised
+    # The holdings with problems: what the two sums do not cover in full.
+    left_out: tuple[Holding, ...]
+
+
+@dataclass(frozen=True)
+class _Stored:
+    """One instrument in one portfolio, as the database has it."""
+
+    portfolio_id: int
+    method: CostMethod
+    instrument_id: int
+    quote_currency: str
+    trades: tuple[Trade, ...]
+    splits: tuple[Split, ...]
+
+
+class HoldingsService:
+    """Works out what is held and what it has gained, from what is stored, on every read."""
+
+    def __init__(
+        self,
+        session_factory: sessionmaker[Session],
+        quotes: QuoteService,
+        fx: FxService,
+        clock: Clock,
+    ) -> None:
+        self._session_factory = session_factory
+        self._quotes = quotes
+        self._fx = fx
+        self._clock = clock
+
+    async def summary(self, display: str, portfolio_id: int | None = None) -> Summary:
+        """The holdings of the portfolio, or of all of them, with gains in ``display``.
+
+        A price of any age is used, and each holding carries the quote it was valued
+        at. Each price is asked for once and each rate once, and nothing is written
+        here.
+
+        Raises ``ValueError`` unless ``display`` is a currency in its major unit, and
+        ``PortfolioError`` for a portfolio that is not there. Never raises for a
+        price or a rate that cannot be had: the holding says what is missing.
+        """
+        if major_currency_or_none(display) is None:
+            raise ValueError(f"{display!r} is not a currency figures can be shown in")
+        stored, refs = await asyncio.to_thread(self._read, portfolio_id)
+
+        # None: a sell is for more than was held, and nothing about it can be known.
+        positions: list[Position | None] = []
+        for one in stored:
+            try:
+                positions.append(build_position(one.trades, one.splits, one.method))
+            except Oversold:
+                positions.append(None)
+
+        held = {
+            one.instrument_id: refs[one.instrument_id]
+            for one, position in zip(stored, positions, strict=True)
+            if position is not None and position.open and one.instrument_id in refs
+        }
+        prices: dict[int, Quote] = {}
+        if held:
+            prices = dict((await self._quotes.get(list(held.values()))).quotes)
+
+        book = RateBook(self._fx)
+        needed: set[tuple[str, str, date | None]] = set()
+        for one, position in zip(stored, positions, strict=True):
+            if position is not None:
+                needed |= gains.rates_needed(
+                    one.trades, one.quote_currency, display, held=bool(position.open)
+                )
+        await book.load(sorted(needed, key=_rate_order))
+
+        holdings = tuple(
+            _holding(one, position, prices.get(one.instrument_id), display, book)
+            for one, position in zip(stored, positions, strict=True)
+        )
+        with maths():
+            gain = sum((h.gain for h in holdings if h.gain is not None), Gain.zero(display))
+            realised = sum(
+                (h.realised for h in holdings if h.realised is not None), Realised.zero(display)
+            )
+        return Summary(
+            display=display,
+            holdings=holdings,
+            gain=gain,
+            realised=realised,
+            left_out=tuple(h for h in holdings if h.problems),
+        )
+
+    def _read(self, portfolio_id: int | None) -> tuple[list[_Stored], dict[int, InstrumentRef]]:
+        """Every (portfolio, instrument) with a trade, in the order shown, and the refs."""
+        with self._session_factory() as session:
+            portfolios = list_portfolios(session)
+            if portfolio_id is not None:
+                portfolios = [row for row in portfolios if row.id == portfolio_id]
+                if not portfolios:
+                    raise PortfolioError(_("That portfolio is no longer there."))
+            instruments: dict[int, Instrument] = {}
+            splits: dict[int, tuple[Split, ...]] = {}
+            stored: list[_Stored] = []
+            for portfolio in portfolios:
+                by_instrument: dict[int, list[Trade]] = {}
+                for row in trades_of(session, portfolio.id):
+                    by_instrument.setdefault(row.instrument_id, []).append(as_trade(row))
+                for instrument_id in by_instrument:
+                    if instrument_id not in instruments:
+                        instrument = session.get(Instrument, instrument_id)
+                        # The table keeps an instrument there as long as a trade is in it.
+                        assert instrument is not None
+                        instruments[instrument_id] = instrument
+                        splits[instrument_id] = tuple(applying_splits(session, instrument_id))
+
+                def place(instrument_id: int) -> tuple[str, str, int]:
+                    ticker = instruments[instrument_id].ticker
+                    return ticker.casefold(), ticker, instrument_id
+
+                stored.extend(
+                    _Stored(
+                        portfolio_id=portfolio.id,
+                        method=portfolio.cost_method,
+                        instrument_id=instrument_id,
+                        quote_currency=instruments[instrument_id].quote_currency,
+                        trades=tuple(by_instrument[instrument_id]),
+                        splits=splits[instrument_id],
+                    )
+                    for instrument_id in sorted(by_instrument, key=place)
+                )
+            return stored, instrument_refs(session, list(instruments))
+
+
+def _rate_order(key: tuple[str, str, date | None]) -> tuple[str, str, bool, date]:
+    base, quote, on = key
+    return base, quote, on is not None, on or date.min
+
+
+def _holding(
+    stored: _Stored, position: Position | None, quote: Quote | None, display: str, book: RateBook
+) -> Holding:
+    """Every figure of one holding that can be worked out, and what stopped the rest."""
+    q = stored.quote_currency
+    problems: list[Problem] = []
+    missing: list[MissingRate] = []
+
+    def without_a_rate(error: NoRate) -> None:
+        """Note the rate a figure stopped at."""
+        why = book.why_missing(error.base, error.quote, error.on)
+        rate = MissingRate(error.base, error.quote, error.on, why)
+        if rate not in missing:
+            missing.append(rate)
+        problem: Problem = "no_rate" if why == "none" else "rate_later"
+        if problem not in problems:
+            problems.append(problem)
+
+    def made(
+        quantity: Decimal = Decimal(0),
+        cost: Amount | None = None,
+        cost_price: Decimal | None = None,
+        live_rate: Rate | None = None,
+        gain: Gain | None = None,
+        realised: Realised | None = None,
+        sold: bool = False,
+    ) -> Holding:
+        return Holding(
+            portfolio_id=stored.portfolio_id,
+            instrument_id=stored.instrument_id,
+            quote_currency=q,
+            method=stored.method,
+            quantity=quantity,
+            cost_in_quote=cost,
+            cost_price=cost_price,
+            quote=quote,
+            live_rate=live_rate,
+            gain=gain,
+            realised=realised,
+            problems=tuple(problems),
+            sold=sold,
+            missing_rates=tuple(missing),
+        )
+
+    if position is None:
+        problems.append("oversold")
+        return made()
+
+    cost: Amount | None = None
+    cost_price: Decimal | None = None
+    live_rate: Rate | None = None
+    gain: Gain | None = None
+    realised: Realised | None = None
+    if position.open:
+        try:
+            cost = gains.cost_in_quote(position.open, q, book)
+            cost_price = gains.cost_price(position.open, q, book)
+        except NoRate as error:
+            cost = None
+            without_a_rate(error)
+        if display != q:
+            live_rate = book.live(q, display)
+        if quote is None:
+            problems.append("no_price")
+        elif quote.currency != q:
+            problems.append("currency_mismatch")
+        else:
+            try:
+                gain = gains.open_gain(position.open, q, display, quote.price, book)
+            except NoRate as error:
+                without_a_rate(error)
+    if position.disposals:
+        try:
+            realised = gains.realised_gain(position.disposals, q, display, book)
+        except NoRate as error:
+            without_a_rate(error)
+    return made(
+        quantity=position.quantity,
+        cost=cost,
+        cost_price=cost_price,
+        live_rate=live_rate,
+        gain=gain,
+        realised=realised,
+        sold=bool(position.disposals),
+    )
+
+
+def figures_missing(holding: Holding) -> tuple[bool, bool]:
+    """Whether the gain on what is held, and the gain on what was sold, are left out.
+
+    Both are for a holding nothing can be known about.
+    """
+    if "oversold" in holding.problems:
+        return True, True
+    return (
+        holding.quantity > 0 and holding.gain is None,
+        holding.sold and holding.realised is None,
+    )

@@ -77,6 +77,14 @@ def format_money(amount: Decimal, currency: str, locale: str) -> str:
         )
 
 
+def currency_places(currency: str) -> int:
+    """How many decimals ``currency`` is written with: 2 for pounds, none for yen.
+
+    What a worked-out amount is rounded to before ``format_money`` is given it.
+    """
+    return int(numbers.get_currency_precision(currency))
+
+
 def format_money_in_full(amount: Decimal, currency: str, locale: str) -> str:
     """Format ``amount`` with every decimal it has, and the currency's standard number at least.
 

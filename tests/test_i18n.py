@@ -10,6 +10,7 @@ from stocker.config import Settings
 from stocker.i18n import (
     PriceError,
     _,
+    currency_places,
     format_date,
     format_money,
     format_money_in_full,
@@ -28,6 +29,10 @@ def test_money_follows_locale() -> None:
     assert format_money(Decimal("69.36"), "EUR", "en_GB") == "€69.36"
     assert format_money(Decimal("69.36"), "EUR", "de_DE") == f"69,36{NBSP}€"
     assert format_money(Decimal("2845"), "JPY", "en_GB") == "JP¥2,845"
+
+
+def test_a_currency_has_its_own_number_of_decimals() -> None:
+    assert [currency_places(code) for code in ("GBP", "JPY", "KWD")] == [2, 0, 3]
 
 
 def test_money_shows_the_standard_decimals_of_the_currency() -> None:

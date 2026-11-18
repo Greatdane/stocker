@@ -1,0 +1,578 @@
+"""Holdings and gains, worked out from what is stored each time they are read.
+
+The provider is a ``FakeProvider`` under a made-up id. Every symbol, price, rate and
+split is made up, but for the dates and ratios of the two real splits of the golden
+cases, which are public facts.
+"""
+
+from datetime import date
+from decimal import Decimal
+
+import money_data
+import pytest
+from money_data import TODAY
+from sqlalchemy import select
+from sqlalchemy.orm import Session, sessionmaker
+from stored_data import MAIN, Breakable, ManualClock, wired
+
+from stocker.config import Settings
+from stocker.db.models import (
+    CorporateAction,
+    FxRateRow,
+    Instrument,
+    Portfolio,
+    Setting,
+    Transaction,
+)
+from stocker.domain.errors import ProviderUnavailable
+from stocker.domain.exact import maths
+from stocker.domain.gains import Gain, Rate, Realised
+from stocker.domain.types import FxRate
+from stocker.services.fx import FxService
+from stocker.services.holdings import Holding, HoldingsService, MissingRate, Summary
+from stocker.services.portfolios import PortfolioError, set_cost_method
+from stocker.services.quotes import QuoteService
+
+D = Decimal
+
+
+class NoRates(Breakable):
+    """A fake whose exchange rates alone cannot be asked for: its prices still can."""
+
+    id = MAIN
+    display_name = "Made Up Main"
+    rates_down = False
+
+    async def get_rates(self, base: str, quotes: list[str]) -> list[FxRate]:
+        if self.rates_down:
+            self.calls.append(("get_rates", (base, *quotes)))
+            raise ProviderUnavailable("down")
+        return await super().get_rates(base, quotes)
+
+    async def get_historical(self, base: str, quote: str, on: date) -> FxRate:
+        if self.rates_down:
+            self.calls.append(("get_historical", (base, quote, on)))
+            raise ProviderUnavailable("down")
+        return await super().get_historical(base, quote, on)
+
+
+@pytest.fixture
+def clock() -> ManualClock:
+    return ManualClock()
+
+
+@pytest.fixture
+def fake(clock: ManualClock) -> NoRates:
+    return NoRates(clock)
+
+
+@pytest.fixture
+def holdings(
+    session_factory: sessionmaker[Session], settings: Settings, clock: ManualClock, fake: NoRates
+) -> HoldingsService:
+    router, registry = wired(settings, clock, [fake])
+    quotes = QuoteService(router, session_factory, registry, settings, clock)
+    fx = FxService(router, session_factory, settings, clock)
+    return HoldingsService(session_factory, quotes, fx, clock)
+
+
+def a5(session: Session, portfolio: Portfolio, share: Instrument) -> None:
+    """The trades of golden case A5: two buys, then two sells, the second with fees."""
+    money_data.trade(session, portfolio, share, "buy", date(2024, 1, 10), 10, 10)
+    money_data.trade(session, portfolio, share, "buy", date(2024, 2, 10), 10, 20)
+    money_data.trade(session, portfolio, share, "sell", date(2024, 3, 10), 5, 30)
+    money_data.trade(session, portfolio, share, "sell", date(2024, 4, 10), 10, 40, fees=D("10"))
+
+
+def everything_stored(session_factory: sessionmaker[Session]) -> list[object]:
+    """What a summary must leave as it found it: trades, portfolios, settings, daily rates."""
+    with session_factory() as session:
+        trades = [
+            (row.id, row.side, row.trade_date, row.quantity, row.price, row.fees, row.paid_total)
+            for row in session.scalars(select(Transaction).order_by(Transaction.id))
+        ]
+        portfolios = [
+            (row.id, row.name, row.cost_method) for row in session.scalars(select(Portfolio))
+        ]
+        settings = [(row.key, row.value) for row in session.scalars(select(Setting))]
+        splits = [
+            (row.instrument_id, row.ex_date, row.status)
+            for row in session.scalars(select(CorporateAction))
+        ]
+        return [trades, portfolios, settings, splits]
+
+
+# --- the golden cases, through the database and the services ------------------------------
+
+
+async def test_the_three_currency_holding_end_to_end(
+    holdings: HoldingsService, session_factory: sessionmaker[Session], fake: NoRates
+) -> None:
+    # Golden case B5: priced in yen, paid for in pounds, shown in dollars.
+    with session_factory.begin() as session:
+        p = money_data.portfolio(session)
+        share = money_data.instrument(session, currency="JPY")
+        money_data.trade(
+            session,
+            p,
+            share,
+            "buy",
+            date(2024, 3, 1),
+            100,
+            2000,
+            fees=D("500"),
+            paid_currency="GBP",
+            paid_total=D("1105.00"),
+        )
+        share_id, portfolio_id = share.id, p.id
+    fake.set_quote("ZZZT", D("2500"), "JPY")
+    fake.set_historical_rate("JPY", "USD", date(2024, 3, 1), D("0.0070"))
+    fake.set_rate("JPY", "USD", D("0.0065"))
+    fake.set_rate("JPY", "GBP", D("0.0052"))
+
+    summary = await holdings.summary("USD")
+    (h,) = summary.holdings
+    assert (h.portfolio_id, h.instrument_id, h.quote_currency, h.method) == (
+        portfolio_id,
+        share_id,
+        "JPY",
+        "fifo",
+    )
+    assert h.cost_in_quote is not None and h.gain is not None
+    assert (h.quantity, h.cost_in_quote.value, h.gain.value, h.gain.cost, h.gain.cost_at_live) == (
+        D("100"),
+        D("200500"),
+        D("1625"),
+        D("1403.5"),
+        D("1303.25"),
+    )
+    assert (h.gain.total, h.gain.price, h.gain.fx, h.gain.estimated) == (
+        D("221.5"),
+        D("321.75"),
+        D("-100.25"),
+        True,
+    )
+    assert h.cost_price == D("2005") and h.cost_in_quote.currency == "JPY"
+    assert h.quote is not None and (h.quote.price, h.quote.source) == (D("2500"), MAIN)
+    assert h.live_rate == Rate(D("0.0065"), fake._today())
+    assert h.realised is None and not h.sold and h.problems == () and h.missing_rates == ()
+    assert (summary.display, summary.gain, summary.left_out) == ("USD", h.gain, ())
+    assert summary.realised == Realised.zero("USD")
+    assert not h.gain.provisional
+
+    in_pounds = await holdings.summary("GBP")
+    # What was really paid: no historical rate comes into it.
+    assert in_pounds.gain.cost == D("1105") and not in_pounds.gain.estimated
+    assert in_pounds.gain.fx == D("-62.4")
+    in_yen = await holdings.summary("JPY")
+    assert in_yen.gain.fx == 0 and in_yen.holdings[0].live_rate is None
+    assert in_yen.left_out == ()
+
+
+async def test_changing_the_method_recalculates_and_stores_nothing(
+    holdings: HoldingsService, session_factory: sessionmaker[Session], fake: NoRates
+) -> None:
+    with session_factory.begin() as session:
+        p = money_data.portfolio(session)
+        a5(session, p, money_data.instrument(session))
+        portfolio_id = p.id
+    fake.set_quote("ZZZT", D("50"))
+    before = everything_stored(session_factory)
+
+    (first,) = (await holdings.summary("USD")).holdings
+    assert first.method == "fifo" and first.sold
+    assert first.realised is not None and first.cost_in_quote is not None
+    assert (first.realised.gain, first.cost_in_quote.value) == (D("340"), D("100"))
+    assert (first.quantity, first.cost_price) == (D("5"), D("20"))
+    assert everything_stored(session_factory) == before
+
+    with session_factory.begin() as session:
+        set_cost_method(session, portfolio_id, "average")
+    (second,) = (await holdings.summary("USD")).holdings
+    assert second.method == "average"
+    assert second.realised is not None and second.cost_in_quote is not None
+    assert (second.realised.gain, second.cost_in_quote.value) == (D("315"), D("75"))
+    assert (second.quantity, second.cost_price) == (D("5"), D("15"))
+    # Nothing changed but the method.
+    after = everything_stored(session_factory)
+    assert after[0] == before[0] and after[2:] == before[2:]
+    assert after[1] == [(portfolio_id, "Broker A", "average")]
+
+
+async def test_all_portfolios_is_the_sum_of_each_by_its_own_method(
+    holdings: HoldingsService, session_factory: sessionmaker[Session], fake: NoRates
+) -> None:
+    with session_factory.begin() as session:
+        # Stored in this order, and shown in the order of their names.
+        average = money_data.portfolio(session, "Broker B", "average")
+        fifo = money_data.portfolio(session, "Broker A", "fifo")
+        share = money_data.instrument(session)
+        a5(session, fifo, share)
+        a5(session, average, share)
+        fifo_id, average_id = fifo.id, average.id
+    fake.set_quote("ZZZT", D("50"))
+
+    everything = await holdings.summary("USD")
+    one, other = await holdings.summary("USD", fifo_id), await holdings.summary("USD", average_id)
+    assert [(h.portfolio_id, h.method) for h in everything.holdings] == [
+        (fifo_id, "fifo"),
+        (average_id, "average"),
+    ]
+    assert everything.realised.gain == D("340") + D("315")
+    assert everything.gain == one.gain + other.gain
+    assert everything.realised == one.realised + other.realised
+    assert everything.holdings == one.holdings + other.holdings
+    with maths():
+        assert everything.gain.total == (D("250") - D("100")) + (D("250") - D("75"))
+
+
+async def test_a_portfolio_that_is_not_there_is_refused(holdings: HoldingsService) -> None:
+    with pytest.raises(PortfolioError):
+        await holdings.summary("USD", 99)
+    with pytest.raises(ValueError):
+        await holdings.summary("GBp")
+
+
+async def test_with_no_trades_there_is_nothing_and_nobody_is_asked(
+    holdings: HoldingsService, session_factory: sessionmaker[Session], fake: NoRates
+) -> None:
+    with session_factory.begin() as session:
+        money_data.portfolio(session)
+        money_data.instrument(session)
+    assert await holdings.summary("GBP") == Summary(
+        "GBP", (), Gain.zero("GBP"), Realised.zero("GBP"), ()
+    )
+    assert fake.calls == []
+
+
+# --- splits ------------------------------------------------------------------------------
+
+
+async def test_a_split_stored_after_the_buy_changes_the_count_and_not_the_cost(
+    holdings: HoldingsService, session_factory: sessionmaker[Session], fake: NoRates
+) -> None:
+    # Golden case A1: twenty bought, then five for one and three for one.
+    with session_factory.begin() as session:
+        share = money_data.instrument(session)
+        money_data.trade(
+            session, money_data.portfolio(session), share, "buy", date(2016, 3, 1), 20, 200
+        )
+    fake.set_quote("ZZZT", D("20"))
+    (before,) = (await holdings.summary("USD")).holdings
+    assert before.cost_in_quote is not None
+    assert (before.quantity, before.cost_in_quote.value) == (D("20"), D("4000"))
+
+    with session_factory.begin() as session:
+        (share,) = session.scalars(select(Instrument))
+        money_data.stored_split(session, share, date(2020, 8, 31), 1, 5)
+        money_data.stored_split(session, share, date(2022, 8, 25), 1, 3)
+    (after,) = (await holdings.summary("USD")).holdings
+    assert after.cost_in_quote is not None and after.gain is not None
+    assert (after.quantity, after.cost_in_quote.value) == (D("300"), D("4000"))
+    with maths():
+        assert after.cost_price == (D("4000") / D("300")).quantize(D(1).scaleb(-30))
+    assert (after.gain.value, after.gain.cost) == (D("6000"), D("4000"))
+
+
+async def test_an_ignored_split_is_not_applied(
+    holdings: HoldingsService, session_factory: sessionmaker[Session], fake: NoRates
+) -> None:
+    with session_factory.begin() as session:
+        share = money_data.instrument(session)
+        money_data.trade(
+            session, money_data.portfolio(session), share, "buy", date(2016, 3, 1), 20, 200
+        )
+        money_data.stored_split(session, share, date(2020, 8, 31), 1, 5, status="ignored")
+        money_data.stored_split(session, share, date(2022, 8, 25), 1, 3, status="manual")
+    fake.set_quote("ZZZT", D("20"))
+    (h,) = (await holdings.summary("USD")).holdings
+    assert h.quantity == D("60") and h.problems == ()
+
+
+async def test_an_oversold_holding_is_left_out_and_named(
+    holdings: HoldingsService, session_factory: sessionmaker[Session], fake: NoRates
+) -> None:
+    with session_factory.begin() as session:
+        share = money_data.instrument(session)
+        p = money_data.portfolio(session)
+        money_data.trade(session, p, share, "buy", date(2024, 1, 10), 10, 100)
+        split = money_data.stored_split(session, share, date(2024, 2, 1), 1, 2)
+        money_data.trade(session, p, share, "sell", date(2024, 3, 1), 20, 60)
+        session.flush()
+        # The split the sell counted on is now to be ignored: ten are held, twenty sold.
+        split.status = "ignored"
+    fake.set_quote("ZZZT", D("70"))
+
+    summary = await holdings.summary("USD")
+    (h,) = summary.holdings
+    assert summary.left_out == (h,)
+    assert summary.left_out[0].problems == ("oversold",) and summary.holdings[0].gain is None
+    assert (h.quantity, h.cost_in_quote, h.cost_price, h.realised) == (D(0), None, None, None)
+    assert h.quote is None and h.live_rate is None
+    assert summary.gain == Gain.zero("USD") and summary.realised == Realised.zero("USD")
+    # Nothing is known to be held, so no price was asked for.
+    assert not any(name == "get_quotes" for name, _ in fake.calls)
+
+
+async def test_shares_all_sold_have_a_realised_figure_and_no_gain(
+    holdings: HoldingsService, session_factory: sessionmaker[Session], fake: NoRates
+) -> None:
+    with session_factory.begin() as session:
+        share = money_data.instrument(session)
+        p = money_data.portfolio(session)
+        money_data.trade(session, p, share, "buy", date(2024, 1, 10), 10, 100)
+        money_data.trade(session, p, share, "sell", date(2024, 3, 1), 10, 130, fees=D("5"))
+    fake.set_quote("ZZZT", D("70"))
+    summary = await holdings.summary("USD")
+    (h,) = summary.holdings
+    assert (h.quantity, h.gain, h.cost_in_quote, h.cost_price) == (D(0), None, None, None)
+    assert h.quote is None and h.problems == () and h.sold
+    assert h.realised == Realised("USD", proceeds=D("1295"), cost=D("1000"))
+    assert summary.realised == h.realised and summary.gain == Gain.zero("USD")
+    assert summary.left_out == ()
+    # Nothing is held, so no price was asked for.
+    assert fake.calls == []
+
+
+# --- what cannot be worked out -----------------------------------------------------------
+
+
+def two_holdings(session_factory: sessionmaker[Session], fake: NoRates) -> tuple[int, int]:
+    """One share in dollars and one in Swiss francs, each bought once. Returns their ids."""
+    with session_factory.begin() as session:
+        p = money_data.portfolio(session)
+        first = money_data.instrument(session, ticker="ZZZA")
+        second = money_data.instrument(session, currency="CHF", ticker="ZZZB")
+        money_data.trade(session, p, first, "buy", date(2024, 1, 10), 10, 100)
+        money_data.trade(session, p, second, "buy", date(2024, 1, 10), 10, 100)
+        ids = first.id, second.id
+    fake.set_quote("ZZZA", D("150"))
+    fake.set_quote("ZZZB", D("150"), "CHF")
+    return ids
+
+
+async def test_a_holding_with_no_rate_is_left_out_of_the_total_and_named(
+    holdings: HoldingsService, session_factory: sessionmaker[Session], fake: NoRates
+) -> None:
+    first_id, second_id = two_holdings(session_factory, fake)
+    # Francs to dollars is carried by nobody; dollars to francs is, and is not turned round.
+    fake.set_rate("USD", "CHF", D("0.9"))
+    fake.set_historical_rate("USD", "CHF", date(2024, 1, 10), D("0.9"))
+
+    summary = await holdings.summary("USD")
+    first_alone = Gain("USD", value=D("1500"), cost=D("1000"), cost_at_live=D("1000"))
+    assert [h.instrument_id for h in summary.holdings] == [first_id, second_id]
+    assert [h.instrument_id for h in summary.left_out] == [second_id]
+    left = summary.left_out[0]
+    assert left.problems == ("no_rate",) and left.gain is None
+    assert left.missing_rates == (MissingRate("CHF", "USD", None, "none"),)
+    # What needs no rate still stands.
+    assert left.cost_in_quote is not None and left.quote is not None
+    assert (left.quantity, left.cost_in_quote.value, left.cost_price) == (
+        D("10"),
+        D("1000"),
+        D("100"),
+    )
+    assert left.quote.price == D("150") and left.live_rate is None
+    # Not short by a zero, and not raised.
+    assert summary.gain == first_alone
+    assert ("get_rates", ("USD", "CHF")) not in fake.calls
+
+    # With the current rate but none for the day of the trade, the cost is what is missing.
+    fake.set_rate("CHF", "USD", D("1.1"))
+    again = await holdings.summary("USD")
+    assert again.left_out[0].problems == ("no_rate",) and again.left_out[0].gain is None
+    assert again.left_out[0].missing_rates == (
+        MissingRate("CHF", "USD", date(2024, 1, 10), "none"),
+    )
+    assert again.left_out[0].live_rate == Rate(D("1.1"), fake._today())
+    assert again.gain == first_alone
+
+
+async def test_a_rate_source_that_is_down_reads_as_later(
+    holdings: HoldingsService, session_factory: sessionmaker[Session], fake: NoRates
+) -> None:
+    _first_id, second_id = two_holdings(session_factory, fake)
+    fake.set_rate("CHF", "USD", D("1.1"))
+    fake.set_historical_rate("CHF", "USD", date(2024, 1, 10), D("1.2"))
+    fake.rates_down = True
+
+    summary = await holdings.summary("USD")
+    (left,) = summary.left_out
+    assert left.instrument_id == second_id and left.problems == ("rate_later",)
+    assert left.gain is None and left.quote is not None
+    assert left.missing_rates == (MissingRate("CHF", "USD", None, "later"),)
+    assert summary.gain.value == D("1500")
+
+    # Asked again when the source answers, it is all there: nothing was kept as "none".
+    fake.rates_down = False
+    summary = await holdings.summary("USD")
+    assert summary.left_out == ()
+    with maths():
+        assert summary.gain.value == D("1500") + D("1500") * D("1.1")
+        assert summary.gain.cost == D("1000") + D("1000") * D("1.2")
+
+
+async def test_what_was_sold_can_be_left_out_while_what_is_held_is_counted(
+    holdings: HoldingsService, session_factory: sessionmaker[Session], fake: NoRates
+) -> None:
+    with session_factory.begin() as session:
+        p = money_data.portfolio(session)
+        share = money_data.instrument(session, currency="CHF")
+        # Paid for in dollars, so its cost in dollars needs no rate. The sell does.
+        money_data.trade(
+            session,
+            p,
+            share,
+            "buy",
+            date(2024, 1, 10),
+            10,
+            100,
+            paid_currency="USD",
+            paid_total=D("1200"),
+        )
+        money_data.trade(session, p, share, "sell", date(2024, 3, 1), 4, 150)
+    fake.set_quote("ZZZT", D("150"), "CHF")
+    fake.set_rate("CHF", "USD", D("1.1"))
+
+    summary = await holdings.summary("USD")
+    (h,) = summary.holdings
+    assert h.gain is not None and h.realised is None and h.sold
+    assert h.problems == ("no_rate",)
+    assert h.missing_rates == (MissingRate("CHF", "USD", date(2024, 3, 1), "none"),)
+    assert summary.left_out == (h,)
+    # The gain on what is held is in the total; the sold part is not, and is not a zero.
+    assert summary.gain == h.gain and summary.realised == Realised.zero("USD")
+    with maths():
+        assert (h.gain.value, h.gain.cost) == (D("6") * D("150") * D("1.1"), D("720"))
+
+
+async def test_fees_that_need_a_rate_there_is_none_for_leave_the_cost_out(
+    holdings: HoldingsService, session_factory: sessionmaker[Session], fake: NoRates
+) -> None:
+    with session_factory.begin() as session:
+        share = money_data.instrument(session)
+        # Fees in pounds, and neither a total nor a rate to say what they came to in dollars.
+        money_data.trade(
+            session,
+            money_data.portfolio(session),
+            share,
+            "buy",
+            date(2024, 2, 1),
+            10,
+            100,
+            fees=D("5"),
+            fee_currency="GBP",
+            paid_currency="GBP",
+        )
+    fake.set_quote("ZZZT", D("120"))
+    summary = await holdings.summary("USD")
+    (h,) = summary.holdings
+    assert (h.cost_in_quote, h.cost_price, h.gain) == (None, None, None)
+    assert h.quantity == D("10") and h.quote is not None
+    assert h.problems == ("no_rate",)
+    assert h.missing_rates == (MissingRate("GBP", "USD", date(2024, 2, 1), "none"),)
+    assert summary.left_out == (h,) and summary.gain == Gain.zero("USD")
+
+    fake.set_historical_rate("GBP", "USD", date(2024, 2, 1), D("1.25"))
+    (h,) = (await holdings.summary("USD")).holdings
+    assert h.cost_in_quote is not None and h.gain is not None and h.problems == ()
+    assert (h.cost_in_quote.value, h.cost_in_quote.estimated, h.gain.cost) == (
+        D("1006.25"),
+        True,
+        D("1006.25"),
+    )
+
+
+async def test_a_trade_dated_today_is_provisional_and_nothing_is_stored(
+    holdings: HoldingsService,
+    session_factory: sessionmaker[Session],
+    session: Session,
+    fake: NoRates,
+) -> None:
+    with session_factory.begin() as writing:
+        share = money_data.instrument(writing, currency="EUR")
+        money_data.trade(writing, money_data.portfolio(writing), share, "buy", TODAY, 10, 100)
+    fake.set_quote("ZZZT", D("110"), "EUR")
+    fake.set_rate("EUR", "USD", D("1.10"))
+    fake.set_historical_rate("EUR", "USD", TODAY, D("1.08"))
+
+    summary = await holdings.summary("USD")
+    assert summary.gain.provisional and summary.gain.estimated
+    assert summary.holdings[0].gain == summary.gain and summary.left_out == ()
+    assert summary.gain.cost == D("1080")
+    assert session.scalars(select(FxRateRow).where(FxRateRow.kind == "daily")).all() == []
+
+
+async def test_a_holding_with_no_price_keeps_its_cost_and_is_left_out_of_the_gain(
+    holdings: HoldingsService, session_factory: sessionmaker[Session], fake: NoRates
+) -> None:
+    with session_factory.begin() as session:
+        p = money_data.portfolio(session)
+        share = money_data.instrument(session)
+        a5(session, p, share)
+    # No quote was ever set: the provider does not know the symbol.
+    summary = await holdings.summary("USD")
+    (h,) = summary.holdings
+    assert h.problems == ("no_price",) and h.gain is None and h.quote is None
+    assert h.cost_in_quote is not None and h.realised is not None
+    assert (h.quantity, h.cost_in_quote.value, h.cost_price) == (D("5"), D("100"), D("20"))
+    assert h.realised.gain == D("340")
+    assert summary.left_out == (h,) and summary.gain == Gain.zero("USD")
+    # What was sold needs no price, and is counted.
+    assert summary.realised == h.realised
+
+
+async def test_a_price_in_another_currency_is_not_used(
+    holdings: HoldingsService, session_factory: sessionmaker[Session], fake: NoRates
+) -> None:
+    with session_factory.begin() as session:
+        share = money_data.instrument(session)
+        money_data.trade(
+            session, money_data.portfolio(session), share, "buy", date(2024, 1, 10), 10, 100
+        )
+    # The instrument is stored as priced in dollars.
+    fake.set_quote("ZZZT", D("150"), "EUR")
+    summary = await holdings.summary("USD")
+    (h,) = summary.holdings
+    assert h.problems == ("currency_mismatch",) and h.gain is None
+    # The quote is kept, so that what came can be named.
+    assert h.quote is not None and h.quote.currency == "EUR"
+    assert h.cost_in_quote is not None and h.cost_in_quote.value == D("1000")
+    assert summary.left_out == (h,) and summary.gain == Gain.zero("USD")
+
+
+async def test_prices_are_asked_for_once_for_all_holdings(
+    holdings: HoldingsService, session_factory: sessionmaker[Session], fake: NoRates
+) -> None:
+    with session_factory.begin() as session:
+        p, q = money_data.portfolio(session), money_data.portfolio(session, "Broker B")
+        for ticker in ("ZZZA", "ZZZB", "ZZZC"):
+            share = money_data.instrument(session, ticker=ticker)
+            money_data.trade(session, p, share, "buy", date(2024, 1, 10), 10, 100)
+            # The same share in two portfolios is one price.
+            money_data.trade(session, q, share, "buy", date(2024, 1, 11), 1, 100)
+            fake.set_quote(ticker, D("150"))
+    summary = await holdings.summary("USD")
+    assert len(summary.holdings) == 6 and summary.left_out == ()
+    assert [h.quote.price for h in summary.holdings if h.quote is not None] == [D("150")] * 6
+    asked = [args for name, args in fake.calls if name == "get_quotes"]
+    assert len(asked) == 1 and sorted(asked[0]) == ["ZZZA", "ZZZB", "ZZZC"]  # type: ignore[type-var]
+
+
+def test_a_holding_is_plain_data() -> None:
+    held = Holding(
+        portfolio_id=1,
+        instrument_id=2,
+        quote_currency="USD",
+        method="fifo",
+        quantity=D(0),
+        cost_in_quote=None,
+        cost_price=None,
+        quote=None,
+        live_rate=None,
+        gain=None,
+        realised=None,
+        problems=(),
+    )
+    assert (held.sold, held.missing_rates) == (False, ())

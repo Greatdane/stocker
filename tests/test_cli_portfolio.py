@@ -1,9 +1,11 @@
-"""``stocker portfolio`` and ``stocker trade``, run against the fake provider's made-up stocks."""
+"""``stocker portfolio``, ``trade``, ``holdings`` and ``settings``, run against the fake
+provider's made-up stocks."""
 
 import re
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
@@ -12,9 +14,10 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from cli_runner import CliRunner
+from stocker import cli_portfolio
 from stocker.config import Settings
 from stocker.datalayer import DataLayer
-from stocker.db.models import CorporateAction, Instrument, Portfolio, Transaction
+from stocker.db.models import CorporateAction, FxRateRow, Instrument, Portfolio, Transaction
 from stocker.db.session import make_engine, make_session_factory
 from stocker.domain.errors import ProviderError, RateLimited, SymbolNotSupported
 from stocker.domain.types import SymbolInfo
@@ -356,6 +359,9 @@ def test_nothing_on_the_command_line_calls_a_method_a_tax_method(run: CliRunner)
         *(["portfolio", action] for action in ("list", "add", "method", "rename", "delete")),
         ["trade"],
         *(["trade", action] for action in ("add", "list", "delete")),
+        ["holdings"],
+        ["settings"],
+        *(["settings", action] for action in ("display-currency", "count-dividends")),
     ):
         code, out, err = run([*command, "--help"])
         assert code == 0 and err == ""
@@ -365,8 +371,19 @@ def test_nothing_on_the_command_line_calls_a_method_a_tax_method(run: CliRunner)
         ["portfolio", "method", "Broker A", "average"],
         ["portfolio", "method", "Broker A", "fifo"],
         ["portfolio", "list"],
+        ["trade", "add", "Broker A", "FAKE:DEMO.A", "buy", recent(10), "10", "50"],
+        ["trade", "add", "Broker A", "FAKE:DEMO.A", "sell", recent(5), "4", "55"],
+        ["holdings", "--in", "GBP"],
+        ["holdings"],
+        ["portfolio", "method", "Broker A", "average"],
+        ["holdings", "Broker A", "--in", "EUR"],
+        ["settings"],
+        ["settings", "count-dividends", "on"],
     ):
-        shown += run(command)[1]
+        code, out, err = run(command)
+        assert code == 0, (command, err)
+        shown += out + err
+    assert "From shares you sold" in shown and "left out" in shown
     assert "First in, first out" in shown and "Average cost" in shown
     assert "full stop" in shown and "1234.56" in shown
     for word in ("tax", "taxes", "taxable", "HMRC", "IRS", "lot", "lots"):
@@ -386,6 +403,9 @@ def test_every_portfolio_and_trade_sentence_is_extractable() -> None:
     )
     assert "now {quantity} at {price} each, after splits" in found
     assert "First in, first out" in found and "Average cost" in found
+    assert "From shares you sold: {gain}" in found
+    assert "{figure} (estimated; today's rate, not final)" in found
+    assert "No source had a rate from {base} to {quote} for {day} when asked." in found
 
 
 def test_an_instrument_the_provider_refuses_by_name_is_not_stored(
@@ -395,3 +415,211 @@ def test_an_instrument_the_provider_refuses_by_name_is_not_stored(
     code, out, err = broker(BUY)
     assert code == 1 and out == "" and "no provider in use knows it" in err and SECRET not in err
     assert count(tmp_path, Instrument) == 0
+
+
+# --- holdings ----------------------------------------------------------------------------
+
+
+def recent(days_ago: int) -> str:
+    """A day the made-up exchange rates reach back to: they cover the last thirty."""
+    return (datetime.now(UTC).date() - timedelta(days=days_ago)).isoformat()
+
+
+def money(line: str) -> list[Decimal]:
+    """Every amount of pounds printed in ``line``, in order, with its sign."""
+    return [
+        Decimal(sign + digits.replace(",", ""))
+        for sign, digits in re.findall(r"(-?)£([0-9,]+\.[0-9]{2})(?![0-9])", line)
+    ]
+
+
+def line_with(out: str, start: str) -> str:
+    """The first line of ``out`` that starts with ``start``: a holding's, before the totals'."""
+    return next(line for line in out.splitlines() if line.strip().startswith(start))
+
+
+def test_holdings_prints_the_split_and_its_parts_sum_as_printed(
+    broker: CliRunner, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    credited: list[list[str]] = []
+    monkeypatch.setattr(
+        cli_portfolio, "print_credits", lambda _data, sources, _out: credited.append(list(sources))
+    )
+    # Three at 33.333 euros, paid for in pounds: 80.005 for 99.999, when 84.99915 is
+    # what they come to at the made-up rate of 0.85 now.
+    paid = ["--paid-currency", "GBP", "--paid-total", "80.005"]
+    bought = ["trade", "add", "Broker A", "FAKE:DEMO.A", "buy", recent(10), "3", "33.333"]
+    assert broker([*bought, *paid])[0] == 0
+    code, out, err = broker(["holdings", "--in", "GBP"])
+    assert code == 0 and err == ""
+    lines = out.splitlines()
+    assert "Broker A" in lines[0] and "FAKE:DEMO.A" in lines[0] and "Made-up Company A" in lines[0]
+    assert line_with(out, "Held:").strip() == "Held: 3"
+    cost = line_with(out, "Cost:")
+    assert "€100.00" in cost and "€33.333 each" in cost and "First in, first out" in cost
+    price = line_with(out, "Price:")
+    assert "€100.00" in price and "from Fake" in price and "UTC" in price
+    # Each holding first, then the totals: here they are the same figures.
+    values = [line for line in lines if line.strip().startswith("Value:")]
+    assert len(values) == 2 and all(money(line) == [Decimal("255.00")] for line in values)
+    assert "1 EUR = 0.85 GBP" in values[0] and "the rate of" not in values[0]
+    gains = [line for line in lines if line.strip().startswith("Since you bought:")]
+    assert len(gains) == 2
+    for gain in gains:
+        # 174.995 in all: 170.00085 from the price and 4.99415 from the rate. Each
+        # rounds to 175.00, 170.00 and 4.99, and what the parts are then short by goes
+        # to the larger, so that what is printed adds up.
+        total, from_price, from_rates = money(gain)
+        assert (total, from_price, from_rates) == (
+            Decimal("175.00"),
+            Decimal("170.01"),
+            Decimal("4.99"),
+        )
+        assert from_price + from_rates == total
+        assert "218.73%" in gain and "from the share price" in gain
+        assert "from exchange rates" in gain
+        # What was paid is known: nothing here is estimated.
+        assert "estimated" not in gain and "not final" not in gain
+    assert "From shares you sold" not in out and "left out" not in out
+    assert any("All portfolios" in line and "GBP" in line for line in lines)
+    assert credited == [["fake"]]
+
+    # A sell, in euros: what it fetched in pounds is at the rate of its day, and says so.
+    assert broker(["trade", "add", "Broker A", "FAKE:DEMO.A", "sell", recent(5), "1", "40"])[0] == 0
+    code, out, err = broker(["holdings", "Broker A", "--in", "GBP"])
+    assert code == 0 and err == ""
+    sold = [line for line in out.splitlines() if line.strip().startswith("From shares you sold:")]
+    # 40 x 0.85, less a third of 80.005.
+    assert len(sold) == 2 and all(money(line) == [Decimal("7.33")] for line in sold)
+    assert all("(estimated)" in line for line in sold)
+    assert line_with(out, "Held:").strip() == "Held: 2"
+    assert any(line.startswith("Broker A, in GBP") for line in out.splitlines())
+    # Nothing was stored but what the rate service keeps of its own accord.
+    with database(tmp_path) as session:
+        assert count(tmp_path, Transaction) == 2
+        assert {row.kind for row in session.scalars(select(FxRateRow))} <= {"live", "daily"}
+
+
+def test_holdings_shows_no_split_for_a_holding_in_the_display_currency(broker: CliRunner) -> None:
+    assert (
+        broker(["trade", "add", "Broker A", "FAKE:DEMO.A", "buy", recent(10), "10", "50"])[0] == 0
+    )
+    code, out, err = broker(["holdings", "--in", "EUR"])
+    assert code == 0 and err == ""
+    gain = [line for line in out.splitlines() if line.strip().startswith("Since you bought:")]
+    assert len(gain) == 2 and all("€500.00" in line and "100%" in line for line in gain)
+    assert "from exchange rates" not in out and "1 EUR" not in out
+
+
+def test_a_current_rate_that_is_not_live_is_shown_with_its_date(broker: CliRunner) -> None:
+    assert (
+        broker(["trade", "add", "Broker A", "FAKE:DEMO.A", "buy", recent(10), "10", "50"])[0] == 0
+    )
+    published = datetime.now(UTC).date() - timedelta(days=3)
+
+    def daily_only(data: DataLayer) -> None:
+        assert data.fake is not None
+        data.fake.set_rate("EUR", "GBP", Decimal("0.85"), rate_date=published, live=False)
+
+    broker.on_build.append(daily_only)
+    code, out, err = broker(["holdings", "--in", "GBP"])
+    assert code == 0 and err == ""
+    value = line_with(out, "Value:")
+    assert "1 EUR = 0.85 GBP, the rate of" in value
+    assert value.endswith(f"{published.day} {published:%b %Y}")
+    # The cost is at the rate of the day of the trade, and says it is estimated.
+    assert "(estimated)" in line_with(out, "Since you bought:")
+
+
+def test_holdings_names_what_was_left_out_and_why(broker: CliRunner) -> None:
+    day = recent(10)
+    assert broker(["trade", "add", "Broker A", "FAKE:DEMO.A", "buy", day, "10", "50"])[0] == 0
+    assert (
+        broker(["trade", "add", "Broker A", "CRYPTO:DEMO-USD", "buy", day, "0.5", "20000"])[0] == 0
+    )
+    # Nobody has a rate from euros to dollars: the made-up ones are all into pounds.
+    code, out, err = broker(["holdings", "--in", "USD"])
+    assert code == 0 and err == ""
+    lines = out.splitlines()
+    # The totals are the coin's alone: 12,500 for what cost 10,000.
+    total = next(i for i, line in enumerate(lines) if line.startswith("All portfolios"))
+    totals = "\n".join(lines[total:])
+    assert "$12,500.00" in totals and "$10,000.00" in totals and "$2,500.00" in totals
+    (left,) = [line for line in lines[total:] if "left out" in line]
+    assert "FAKE:DEMO.A" in left and "Broker A" in left and "since you bought" in left
+    assert "No source had a current rate from EUR to USD when asked." in left
+    assert "CRYPTO:DEMO-USD" not in left
+    # The holding itself still shows what needs no rate.
+    block = "\n".join(lines[:total])
+    assert "€500.00" in block and "€50.00 each" in block and "€100.00" in block
+
+    # A portfolio that is not there is said, and nothing is shown.
+    code, out, err = broker(["holdings", "Broker Z"])
+    assert code == 1 and out == "" and "no portfolio called Broker Z" in err
+    code, out, err = broker(["holdings", "--in", "pounds"])
+    assert code == 2 and out == "" and "pounds is not a currency" in err
+
+
+def test_holdings_says_when_a_source_could_not_be_asked(broker: CliRunner) -> None:
+    assert (
+        broker(["trade", "add", "Broker A", "FAKE:DEMO.A", "buy", recent(10), "10", "50"])[0] == 0
+    )
+    assert broker(["trade", "add", "Broker A", "FAKE:DEMO.A", "sell", recent(5), "4", "55"])[0] == 0
+    fail_everything(broker, RateLimited(SECRET))
+    code, out, err = broker(["holdings", "--in", "GBP"])
+    assert code == 0 and SECRET not in out + err
+    (left,) = [line for line in out.splitlines() if "left out" in line]
+    assert "both totals" in left
+    assert "No price could be had for it just now." in left
+    assert "could not be asked for just now" in left and "Try again later." in left
+    # Neither figure is shown as nothing: each says it was not worked out.
+    assert "Value:" not in out and "£" not in out and "All portfolios" not in out
+    assert "Since you bought: not worked out" in out
+    assert "From shares you sold: not worked out" in out
+
+
+def test_holdings_with_no_trades_says_so(broker: CliRunner) -> None:
+    code, out, err = broker(["holdings"])
+    assert code == 0 and err == "" and "no trades" in out and "stocker trade add" in out
+
+
+def test_the_display_currency_setting_is_used_when_none_is_given(broker: CliRunner) -> None:
+    code, out, err = broker(["settings"])
+    assert code == 0 and err == ""
+    assert "USD" in out and "Dividends are not counted in gains." in out
+    assert (
+        broker(["trade", "add", "Broker A", "FAKE:DEMO.B", "buy", recent(10), "100", "2"])[0] == 0
+    )
+    # Dollars until told: and nobody has a rate from pounds to dollars.
+    code, out, _ = broker(["holdings"])
+    assert code == 0 and "All portfolios" not in out and "left out" in out
+
+    code, out, err = broker(["settings", "display-currency", "gbp"])
+    assert code == 0 and err == "" and "GBP" in out
+    code, out, _ = broker(["settings"])
+    assert "GBP" in out and "USD" not in out
+    code, out, err = broker(["holdings"])
+    assert code == 0 and err == ""
+    assert "All portfolios, in GBP" in out and "left out" not in out
+    # A hundred at 2.50, bought at 2.
+    assert money(line_with(out.split("All portfolios")[1], "Since you bought:")) == [
+        Decimal("50.00")
+    ]
+    # Asked for by name, another currency is used that once, and the setting stays.
+    code, out, _ = broker(["holdings", "--in", "USD"])
+    assert "left out" in out
+    assert "GBP" in broker(["settings"])[1]
+
+    code, out, err = broker(["settings", "display-currency", "GBX"])
+    assert code == 2 and out == "" and "GBX is not a currency" in err
+    assert "GBP" in broker(["settings"])[1]
+
+
+def test_counting_dividends_is_switched_on_and_off(run: CliRunner) -> None:
+    code, out, err = run(["settings", "count-dividends", "on"])
+    assert code == 0 and err == "" and "Dividends are now counted in gains." in out
+    assert "Dividends are counted in gains." in run(["settings"])[1]
+    code, out, err = run(["settings", "count-dividends", "off"])
+    assert code == 0 and "Dividends are no longer counted in gains." in out
+    assert "Dividends are not counted in gains." in run(["settings"])[1]
+    assert run(["settings", "count-dividends", "maybe"])[0] == 2

@@ -209,11 +209,27 @@ exactly as one provider writes it goes under that provider's name in capitals:
 | `stocker trade add PORTFOLIO CANONICAL buy\|sell\|received YYYY-MM-DD QUANTITY PRICE [--fees N] [--fee-currency CCY] [--paid-currency CCY] [--paid-total N \| --fx-rate N] [--note TEXT]` | Add a trade, storing the instrument if it is new | `stocker trade add "Broker A" XLON:VOD buy 2026-11-06 100 0.7256 --fees 5` |
 | `stocker trade list [PORTFOLIO] [CANONICAL]` | Trades as they were traded, with what each is now after any split | `stocker trade list "Broker A"` |
 | `stocker trade delete ID` | Delete a trade, unless a sell needs the shares it bought | `stocker trade delete 12` |
+| `stocker holdings [PORTFOLIO] [--in CCY]` | What is held, what it cost and what it has gained, for one portfolio or all, with the totals | `stocker holdings "Broker A" --in GBP` |
+| `stocker settings` | The currency holdings and gains are shown in, and whether dividends count in gains | `stocker settings` |
+| `stocker settings display-currency CCY` | Choose the currency holdings and gains are shown in (US dollars until told) | `stocker settings display-currency GBP` |
+| `stocker settings count-dividends on\|off` | Count the dividends received in the gains shown, or not | `stocker settings count-dividends on` |
 
 A quantity, a price or an amount given to `stocker trade add` is written with a
 full stop and no grouping (`1234.56`), whatever the locale, and is stored as
 typed: up to 18 decimal places, never rounded. A price is in the major unit of
 the instrument's currency: pounds, never pence.
+
+`stocker holdings` works its figures out afresh each time, from the trades, the
+splits, the price now and the exchange rates: none of them is stored. A gain
+since you bought is shown with how much of it came from the share price and how
+much from exchange rates, and the two always add up to the total as printed. A
+cost that had to be worked out with the exchange rate of the day of the trade,
+not from what you really paid, is marked `estimated`, and one from a rate too
+recent to be settled `today's rate, not final`. A figure that cannot be worked
+out, for want of a price or of a rate, is never shown as zero: it is left out
+of the totals, and a line under them says which holding and why. A rate is
+asked for as the pair that is needed and is never worked out from the opposite
+pair or from two others.
 
 An API key is never given as an argument, where the shell's history and other
 users of the machine could read it. `stocker providers key` asks for it without

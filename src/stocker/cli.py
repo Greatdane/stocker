@@ -3,7 +3,8 @@
 ``stocker serve`` and ``stocker dev`` run the web application. Every other command
 does one thing with the data layer and exits: those of ``stocker.cli_data`` show
 market data, those of ``stocker.cli_admin`` show and change settings, and those of
-``stocker.cli_portfolio`` keep the portfolios and their trades.
+``stocker.cli_portfolio`` keep the portfolios and their trades and show what they
+come to.
 """
 
 import argparse
@@ -25,6 +26,7 @@ from stocker.config import Settings
 from stocker.datalayer import DataLayer
 from stocker.db.session import make_engine, make_session_factory, run_migrations
 from stocker.domain.lots import CostMethod, Side
+from stocker.domain.minor_units import major_currency_or_none
 from stocker.domain.types import Capability, InstrumentKind, Interval
 from stocker.i18n import _
 from stocker.services.instruments import parse_canonical
@@ -94,6 +96,18 @@ def _at_least_one(text: str) -> int:
             _("{text} is not a whole number of at least 1.").format(text=text)
         )
     return number
+
+
+def _currency(text: str) -> str:
+    """A currency figures can be shown in, by its three letters in any capitals."""
+    code = text.upper()
+    if major_currency_or_none(code) is None:
+        raise argparse.ArgumentTypeError(
+            _("{text} is not a currency: write its three letters, like GBP or JPY.").format(
+                text=text
+            )
+        )
+    return code
 
 
 def _number(text: str) -> Decimal:
@@ -290,7 +304,54 @@ def _parser() -> _Parser:
 
     _portfolio_commands(commands)
     _trade_commands(commands, instrument)
+    _holdings_commands(commands)
     return parser
+
+
+def _holdings_commands(commands: "argparse._SubParsersAction[_Parser]") -> None:
+    holdings = commands.add_parser(
+        "holdings",
+        help=_("Show what is held, what it cost and what it has gained."),
+        description=_(
+            "Each instrument of each portfolio: how many are held, what they cost, the "
+            "price now, and the gain since you bought, with how much of it came from "
+            "the share price and how much from exchange rates. Then the totals. A gain "
+            "from shares you sold is shown apart. What cannot be worked out is left out "
+            "of the totals, and named under them."
+        ),
+    )
+    holdings.add_argument(
+        "portfolio",
+        nargs="?",
+        metavar="PORTFOLIO",
+        help=_("Only this portfolio. Without it, all of them."),
+    )
+    holdings.add_argument(
+        "--in",
+        dest="display",
+        type=_currency,
+        metavar="CCY",
+        help=_("The currency to show the gains in. The one in `stocker settings` unless told."),
+    )
+    holdings.set_defaults(run=cli_portfolio.run_holdings)
+
+    settings = commands.add_parser(
+        "settings", help=_("Show or change how holdings and gains are shown.")
+    )
+    settings.set_defaults(run=cli_portfolio.run_settings)
+    actions = settings.add_subparsers(dest="action")
+    currency = actions.add_parser(
+        "display-currency", help=_("Choose the currency holdings and gains are shown in.")
+    )
+    currency.add_argument(
+        "currency", type=_currency, metavar="CCY", help=_("Its three letters: GBP, JPY.")
+    )
+    dividends = actions.add_parser(
+        "count-dividends", help=_("Count the dividends received in the gains shown, or not.")
+    )
+    dividends.add_argument(
+        "switch", choices=("on", "off"), help=_("Whether dividends are counted in gains.")
+    )
 
 
 def _portfolio_commands(commands: "argparse._SubParsersAction[_Parser]") -> None:

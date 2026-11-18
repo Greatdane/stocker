@@ -1,4 +1,5 @@
-"""The commands that keep the portfolios and their trades: ``portfolio`` and ``trade``.
+"""The commands that keep the portfolios and their trades, and show what they come to:
+``portfolio``, ``trade``, ``holdings`` and ``settings``.
 
 Each ``run_<command>`` takes the data layer, the parsed arguments and where to print,
 and returns the exit code. A command that changes something commits it before it
@@ -10,13 +11,20 @@ today's shares follows it, and says that it is after splits: a figure a split ma
 never shown as if it had been typed.
 
 ``trade add`` stores the instrument it names if it is not stored yet, as the alert
-page does. Nothing else here asks a provider anything.
+page does. ``holdings`` asks for the prices and the exchange rates its figures need,
+and stores no figure. Nothing else here asks a provider anything.
+
+A figure ``holdings`` works out is rounded to its currency's decimals only as it is
+printed. A gain and its two parts are rounded together, so that the parts printed
+add up to the total printed. A figure that could not be worked out is not printed as
+zero: it is left out, and a line under the totals says which and why.
 """
 
 import argparse
 import asyncio
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from decimal import Decimal
 from fractions import Fraction
 from typing import TextIO
@@ -24,17 +32,28 @@ from typing import TextIO
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from stocker.cli_data import FAILED, OK, fail, problem
+from stocker.cli_data import FAILED, OK, fail, print_credits, problem, source_name
 from stocker.datalayer import DataLayer
 from stocker.db.models import Instrument, Portfolio, Transaction
 from stocker.domain.errors import ProviderError, SymbolNotSupported
 from stocker.domain.exact import MAX_PLACES, exact, from_fraction, maths
-from stocker.domain.gains import real_rate
+from stocker.domain.gains import Gain, Realised, display_parts, real_rate
 from stocker.domain.lots import Side, split_factor
 from stocker.domain.types import Split, SymbolInfo
-from stocker.i18n import _, format_date, format_money_in_full, format_number
+from stocker.i18n import (
+    _,
+    currency_places,
+    format_date,
+    format_money,
+    format_money_in_full,
+    format_number,
+    format_percent,
+    format_when,
+)
 from stocker.providers.router import InstrumentRef
+from stocker.services import user_settings
 from stocker.services.corporate_actions import applying_splits
+from stocker.services.holdings import Holding, MissingRate, Summary, figures_missing
 from stocker.services.instruments import (
     CanonicalTaken,
     ensure_instrument,
@@ -61,6 +80,10 @@ from stocker.services.trades import (
 )
 
 _COLUMNS = "  "
+# What the lines of one holding, and of the totals, are set in by.
+_INDENT = "  "
+# The zone a time is shown in when the instrument has no exchange to take one from.
+_NO_EXCHANGE_ZONE = "UTC"
 _SMALLEST_PLACE = Decimal(1).scaleb(-MAX_PLACES)
 
 
@@ -385,3 +408,352 @@ def _trade_line(data: DataLayer, session: Session, row: Transaction, splits: lis
             )
         )
     return _COLUMNS.join(parts)
+
+
+# --- holdings ----------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class _Names:
+    """What the holdings of a summary are called, and the zone each one's times are shown in."""
+
+    # Portfolio id → its name.
+    portfolios: dict[int, str]
+    # Instrument id → how it is written (``XLON:VOD``), its name, and its zone.
+    instruments: dict[int, tuple[str, str, str]]
+
+
+async def run_holdings(data: DataLayer, args: argparse.Namespace, out: TextIO) -> int:
+    try:
+        portfolio, display = await asyncio.to_thread(_asked_for, data, args)
+        summary = await data.holdings.summary(display, None if portfolio is None else portfolio[0])
+    except PortfolioError as error:
+        fail(error.message)
+        return FAILED
+    if not summary.holdings:
+        print(_("There are no trades yet. Add one with `stocker trade add`."), file=out)
+        return OK
+    names = await asyncio.to_thread(_names, data, summary)
+    priced: list[str] = []
+    for holding in summary.holdings:
+        lines = _holding_lines(data, holding, names, summary.display)
+        print(lines[0], file=out)
+        for line in lines[1:]:
+            print(_INDENT + line, file=out)
+        if _price_used(holding):
+            assert holding.quote is not None
+            priced.append(holding.quote.source)
+    for line in _total_lines(data, summary, None if portfolio is None else portfolio[1]):
+        print(line, file=out)
+    for holding in summary.left_out:
+        print(_left_out_line(data, holding, names), file=out)
+    print_credits(data, priced, out)
+    return OK
+
+
+def _asked_for(data: DataLayer, args: argparse.Namespace) -> tuple[tuple[int, str] | None, str]:
+    """The portfolio named, as its id and its name (None: all of them), and the currency."""
+    with data.session_factory() as session:
+        portfolio = None
+        if args.portfolio is not None:
+            found = _portfolio(session, args.portfolio)
+            portfolio = (found.id, found.name)
+        return portfolio, args.display or user_settings.display_currency(session)
+
+
+def _names(data: DataLayer, summary: Summary) -> _Names:
+    with data.session_factory() as session:
+        portfolios = {row.id: row.name for row in list_portfolios(session)}
+        instruments: dict[int, tuple[str, str, str]] = {}
+        for instrument_id in {holding.instrument_id for holding in summary.holdings}:
+            instrument = session.get(Instrument, instrument_id)
+            if instrument is None:
+                # Deleted since the summary was made: nothing of it is left to name.
+                continue
+            exchange = None if instrument.mic is None else data.exchanges.get(instrument.mic)
+            instruments[instrument_id] = (
+                instrument.canonical_id or instrument.ticker,
+                instrument.name,
+                _NO_EXCHANGE_ZONE if exchange is None else exchange.timezone,
+            )
+        return _Names(portfolios, instruments)
+
+
+def _price_used(holding: Holding) -> bool:
+    return holding.quote is not None and holding.quote.currency == holding.quote_currency
+
+
+def _rounded(value: Decimal, currency: str) -> Decimal:
+    """``value`` to the decimals ``currency`` is written with, and never a zero below nothing."""
+    with maths():
+        rounded = value.quantize(Decimal(1).scaleb(-currency_places(currency)))
+    return abs(rounded) if rounded.is_zero() else rounded
+
+
+def _money(data: DataLayer, value: Decimal, currency: str) -> str:
+    """A worked-out amount, rounded to its currency's decimals."""
+    return format_money(_rounded(value, currency), currency, data.settings.locale)
+
+
+def _marked(figure: str, *, estimated: bool, provisional: bool) -> str:
+    """``figure``, saying so when an exchange rate of the past, or one not final, went into it."""
+    if estimated and provisional:
+        return _("{figure} (estimated; today's rate, not final)").format(figure=figure)
+    if provisional:
+        return _("{figure} (today's rate, not final)").format(figure=figure)
+    if estimated:
+        return _("{figure} (estimated)").format(figure=figure)
+    return figure
+
+
+def _gain_line(data: DataLayer, gain: Gain, *, in_parts: bool) -> str:
+    """The gain on what is held and, when another currency is in it, its two parts.
+
+    The three are rounded together: the parts printed add up to the total printed.
+    """
+    locale = data.settings.locale
+    total, (from_price, from_rates) = display_parts(
+        gain.total, [gain.price, gain.fx], currency_places(gain.currency)
+    )
+    shown = _money(data, total, gain.currency)
+    fraction = gain.percent
+    if fraction is None:
+        line = _("Since you bought: {total}").format(total=shown)
+    else:
+        with maths():
+            percent = fraction * 100
+        line = _("Since you bought: {total} ({percent})").format(
+            total=shown, percent=format_percent(percent, locale)
+        )
+    if in_parts:
+        line = _COLUMNS.join(
+            [
+                line,
+                _("from the share price: {amount}").format(
+                    amount=_money(data, from_price, gain.currency)
+                ),
+                _("from exchange rates: {amount}").format(
+                    amount=_money(data, from_rates, gain.currency)
+                ),
+            ]
+        )
+    return _marked(line, estimated=gain.estimated, provisional=gain.provisional)
+
+
+def _sold_line(data: DataLayer, realised: Realised) -> str:
+    return _marked(
+        _("From shares you sold: {gain}").format(
+            gain=_money(data, realised.gain, realised.currency)
+        ),
+        estimated=realised.estimated,
+        provisional=realised.provisional,
+    )
+
+
+def _value_line(data: DataLayer, holding: Holding, gain: Gain) -> str:
+    locale = data.settings.locale
+    value = _money(data, gain.value, gain.currency)
+    rate = holding.live_rate
+    if rate is None:
+        return _("Value: {value}").format(value=value)
+    parts = {
+        "value": value,
+        "base": holding.quote_currency,
+        "rate": format_number(rate.rate, locale),
+        "quote": gain.currency,
+    }
+    if rate.live:
+        return _("Value: {value}, at 1 {base} = {rate} {quote}").format(**parts)
+    # A daily rate standing in for a current one: it says which day it is from.
+    return _("Value: {value}, at 1 {base} = {rate} {quote}, the rate of {date}").format(
+        date=format_date(rate.rate_date, locale), **parts
+    )
+
+
+def _holding_lines(data: DataLayer, holding: Holding, names: _Names, display: str) -> list[str]:
+    """One holding: the line that names it, then a line for each figure there is."""
+    locale = data.settings.locale
+    q = holding.quote_currency
+    written, name, zone = names.instruments.get(
+        holding.instrument_id, (str(holding.instrument_id), "", _NO_EXCHANGE_ZONE)
+    )
+    lines = [
+        _("{portfolio}  {instrument}  {name}").format(
+            portfolio=names.portfolios.get(holding.portfolio_id, ""), instrument=written, name=name
+        )
+    ]
+    if "oversold" in holding.problems:
+        return [*lines, _("Nothing here can be worked out: see below.")]
+    with maths():
+        # A count that was worked out carries thirty places: none of its zeros is shown.
+        quantity = holding.quantity.quantize(_SMALLEST_PLACE).normalize()
+    lines.append(_("Held: {quantity}").format(quantity=format_number(quantity, locale, MAX_PLACES)))
+    if holding.quantity > 0:
+        cost = holding.cost_in_quote
+        if cost is None or holding.cost_price is None:
+            lines.append(_("Cost: not worked out, see below."))
+        else:
+            with maths():
+                # No further than a typed value goes: a third of a price has no last digit.
+                each = holding.cost_price.quantize(_SMALLEST_PLACE).normalize()
+            lines.append(
+                _marked(
+                    _("Cost: {cost}, {each} each, worked out by: {method}").format(
+                        cost=_money(data, cost.value, q),
+                        each=format_money_in_full(each, q, locale),
+                        method=method_name(holding.method),
+                    ),
+                    estimated=cost.estimated,
+                    provisional=cost.provisional,
+                )
+            )
+        quote = holding.quote
+        if quote is None:
+            lines.append(_("Price: none could be had just now."))
+        elif quote.currency != q:
+            lines.append(
+                _("Price: it came in {got} and not in {expected}, so it is not used.").format(
+                    got=quote.currency, expected=q
+                )
+            )
+        else:
+            lines.append(
+                _("Price: {price} at {time}, from {source}").format(
+                    price=format_money(quote.price, quote.currency, locale),
+                    time=format_when(quote.as_of, locale, zone),
+                    source=source_name(data, quote.source),
+                )
+            )
+        if holding.gain is not None:
+            lines.append(_value_line(data, holding, holding.gain))
+            lines.append(_gain_line(data, holding.gain, in_parts=q != display))
+        else:
+            lines.append(_("Since you bought: not worked out, see below."))
+    if holding.realised is not None:
+        lines.append(_sold_line(data, holding.realised))
+    elif holding.sold:
+        lines.append(_("From shares you sold: not worked out, see below."))
+    return lines
+
+
+def _total_lines(data: DataLayer, summary: Summary, portfolio: str | None) -> list[str]:
+    """What the holdings come to. A total no holding has a figure for is not printed."""
+    display = summary.display
+    lines = []
+    if any(holding.gain is not None for holding in summary.holdings):
+        lines.append(_("Value: {value}").format(value=_money(data, summary.gain.value, display)))
+        lines.append(_("Cost: {cost}").format(cost=_money(data, summary.gain.cost, display)))
+        in_parts = any(
+            holding.gain is not None and holding.quote_currency != display
+            for holding in summary.holdings
+        )
+        lines.append(_gain_line(data, summary.gain, in_parts=in_parts))
+    if any(holding.realised is not None for holding in summary.holdings):
+        lines.append(_sold_line(data, summary.realised))
+    if not lines:
+        return []
+    if portfolio is None:
+        heading = _("All portfolios, in {currency}").format(currency=display)
+    else:
+        heading = _("{portfolio}, in {currency}").format(portfolio=portfolio, currency=display)
+    return [heading, *(_INDENT + line for line in lines)]
+
+
+def _missing_rate(data: DataLayer, rate: MissingRate) -> str:
+    """Why a rate is not there. That no source had it is said of when it was asked, no more."""
+    pair = {"base": rate.base, "quote": rate.quote}
+    if rate.on is None:
+        if rate.why == "none":
+            return _("No source had a current rate from {base} to {quote} when asked.").format(
+                **pair
+            )
+        return _(
+            "The current rate from {base} to {quote} could not be asked for just now. "
+            "Try again later."
+        ).format(**pair)
+    day = format_date(rate.on, data.settings.locale)
+    if rate.why == "none":
+        return _("No source had a rate from {base} to {quote} for {day} when asked.").format(
+            day=day, **pair
+        )
+    return _(
+        "The rate from {base} to {quote} for {day} could not be asked for just now. "
+        "Try again later."
+    ).format(day=day, **pair)
+
+
+def _left_out_line(data: DataLayer, holding: Holding, names: _Names) -> str:
+    """Which totals a holding is not in, and every reason why."""
+    written = names.instruments.get(holding.instrument_id, (str(holding.instrument_id), "", ""))[0]
+    where = {
+        "instrument": written,
+        "portfolio": names.portfolios.get(holding.portfolio_id, ""),
+    }
+    held, sold = figures_missing(holding)
+    if held and sold:
+        what = _("{instrument} in {portfolio} is left out of both totals.")
+    elif sold:
+        what = _("{instrument} in {portfolio} is left out of the gain from shares you sold.")
+    else:
+        what = _("{instrument} in {portfolio} is left out of the gain since you bought.")
+    reasons = []
+    quote = holding.quote
+    for found in holding.problems:
+        if found == "oversold":
+            reasons.append(
+                _(
+                    "A sell of it is for more than was held at the time: check its trades "
+                    "with `stocker trade list`, and whether a split of it is missing."
+                )
+            )
+        elif found == "no_price":
+            reasons.append(_("No price could be had for it just now."))
+        elif found == "currency_mismatch" and quote is not None:
+            reasons.append(
+                _("Its price came in {got} and not in {expected}, so it is not used.").format(
+                    got=quote.currency, expected=holding.quote_currency
+                )
+            )
+    reasons.extend(_missing_rate(data, rate) for rate in holding.missing_rates)
+    return " ".join([what.format(**where), *reasons])
+
+
+# --- settings ----------------------------------------------------------------------------
+
+
+async def run_settings(data: DataLayer, args: argparse.Namespace, out: TextIO) -> int:
+    action = {
+        None: _show_settings,
+        "display-currency": _set_display_currency,
+        "count-dividends": _set_count_dividends,
+    }[args.action]
+    for line in await asyncio.to_thread(action, data, args):
+        print(line, file=out)
+    return OK
+
+
+def _show_settings(data: DataLayer, args: argparse.Namespace) -> list[str]:
+    with data.session_factory() as session:
+        currency = user_settings.display_currency(session)
+        counted = user_settings.count_dividends_in_gains(session)
+    return [
+        _("Holdings and gains are shown in {currency}.").format(currency=currency),
+        _("Dividends are counted in gains.")
+        if counted
+        else _("Dividends are not counted in gains."),
+    ]
+
+
+def _set_display_currency(data: DataLayer, args: argparse.Namespace) -> list[str]:
+    with _writing(data) as session:
+        user_settings.set_display_currency(session, args.currency)
+    return [_("Holdings and gains are now shown in {currency}.").format(currency=args.currency)]
+
+
+def _set_count_dividends(data: DataLayer, args: argparse.Namespace) -> list[str]:
+    on = args.switch == "on"
+    with _writing(data) as session:
+        user_settings.set_count_dividends_in_gains(session, on)
+    if on:
+        return [_("Dividends are now counted in gains.")]
+    return [_("Dividends are no longer counted in gains.")]
