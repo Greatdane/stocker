@@ -1,4 +1,4 @@
-"""The tables behind instruments, alerts, notifications and the data layer.
+"""The tables behind instruments, alerts, notifications, the data layer and portfolios.
 
 Timestamps have no default on purpose: the caller passes the moment (from the
 ``Clock``), so tests decide what "now" is.
@@ -14,6 +14,7 @@ from sqlalchemy import (
     CheckConstraint,
     Date,
     ForeignKey,
+    Index,
     Integer,
     String,
     UniqueConstraint,
@@ -23,6 +24,8 @@ from sqlalchemy import (
 from sqlalchemy.orm import Mapped, mapped_column
 
 from stocker.db.base import Base, DecimalText, UtcDateTime
+from stocker.domain.dividend_maths import UnitCheck
+from stocker.domain.lots import CostMethod, Side
 from stocker.domain.types import ExtendedSession, InstrumentKind, Interval, MarketState
 
 AlertKind = Literal["price"]
@@ -36,6 +39,11 @@ CorporateActionType = Literal["split", "dividend"]
 CorporateActionStatus = Literal["applied", "ignored", "manual"]
 # live: moves through the day. daily: one rate for a calendar day.
 FxRateKind = Literal["live", "daily"]
+# auto: worked out from a dividend a provider reported. manual: the user entered it.
+DividendSource = Literal["auto", "manual"]
+# estimated: worked out, not yet confirmed by the user. confirmed: the user says it
+# was received as stored. ignored: the user says it was not received.
+DividendStatus = Literal["estimated", "confirmed", "ignored"]
 
 
 def _one_of(column: str, vocabulary: Any) -> CheckConstraint:
@@ -120,6 +128,9 @@ class Alert(Base):
     note: Mapped[str] = mapped_column(String, default="", server_default=text("''"))
     created_at: Mapped[datetime] = mapped_column(UtcDateTime)
     last_fired_at: Mapped[datetime | None] = mapped_column(UtcDateTime)
+    # The ex-date of the latest split worked into ``threshold``. NULL = none yet.
+    # Declared last, where revision 0004 added the column.
+    split_adjusted_through: Mapped[date | None] = mapped_column(Date)
 
 
 class Notifier(Base):
@@ -329,3 +340,136 @@ class ProviderHealth(Base):
     last_error: Mapped[str | None] = mapped_column(String)
     # A provider that refused requests is left alone until this moment.
     blocked_until: Mapped[datetime | None] = mapped_column(UtcDateTime)
+
+
+class Portfolio(Base):
+    """One account's holdings. Holdings and gains are worked out, never stored."""
+
+    __tablename__ = "portfolios"
+    __table_args__ = (
+        UniqueConstraint("user_id", "name", name="uq_portfolios_user_name"),
+        _one_of("cost_method", CostMethod),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
+    name: Mapped[str] = mapped_column(String)
+    # How the cost of what was sold is worked out. Changing it changes no other row.
+    cost_method: Mapped[CostMethod] = mapped_column(String, default="fifo", server_default="fifo")
+    note: Mapped[str] = mapped_column(String, default="", server_default=text("''"))
+    sort_order: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    created_at: Mapped[datetime] = mapped_column(UtcDateTime)
+
+
+class Transaction(Base):
+    """One trade, stored as it was traded: no split ever rewrites it.
+
+    No CHECK compares a quantity or an amount as a number, because each is a decimal
+    string: the services refuse a wrong sign or size.
+    """
+
+    __tablename__ = "transactions"
+    __table_args__ = (
+        _one_of("side", Side),
+        # What was paid in another currency is given as its total or as the rate,
+        # never both: the two could disagree.
+        CheckConstraint(
+            "NOT (paid_total IS NOT NULL AND fx_rate IS NOT NULL)", name="one_of_total_or_rate"
+        ),
+        Index(
+            "ix_transactions_portfolio_instrument", "portfolio_id", "instrument_id", "trade_date"
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
+    # Deleting a portfolio deletes its trades.
+    portfolio_id: Mapped[int] = mapped_column(ForeignKey("portfolios.id", ondelete="CASCADE"))
+    # An instrument that has a trade cannot be deleted.
+    instrument_id: Mapped[int] = mapped_column(ForeignKey("instruments.id", ondelete="RESTRICT"))
+    side: Mapped[Side] = mapped_column(String)
+    trade_date: Mapped[date] = mapped_column(Date)
+    quantity: Mapped[Decimal] = mapped_column(DecimalText)
+    # Per share, in the major unit of the instrument's quote currency.
+    price: Mapped[Decimal] = mapped_column(DecimalText)
+    fees: Mapped[Decimal] = mapped_column(DecimalText, default=Decimal("0"), server_default="0")
+    fee_currency: Mapped[str] = mapped_column(String)
+    paid_currency: Mapped[str] = mapped_column(String)
+    # In ``paid_currency``. NULL = not given.
+    paid_total: Mapped[Decimal | None] = mapped_column(DecimalText)
+    fx_rate: Mapped[Decimal | None] = mapped_column(DecimalText)
+    note: Mapped[str] = mapped_column(String, default="", server_default=text("''"))
+    created_at: Mapped[datetime] = mapped_column(UtcDateTime)
+
+
+class DividendEntry(Base):
+    """What one portfolio received, or is taken to have received, from one dividend."""
+
+    __tablename__ = "dividends"
+    __table_args__ = (
+        UniqueConstraint(
+            "portfolio_id",
+            "instrument_id",
+            "ex_date",
+            name="uq_dividends_portfolio_instrument_ex_date",
+        ),
+        _one_of("source", DividendSource),
+        _one_of("status", DividendStatus),
+        # NULL passes: the check has not been made.
+        _one_of("unit_check", UnitCheck),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    # Deleting a portfolio deletes its dividend entries.
+    portfolio_id: Mapped[int] = mapped_column(ForeignKey("portfolios.id", ondelete="CASCADE"))
+    # An instrument that has a dividend entry cannot be deleted.
+    instrument_id: Mapped[int] = mapped_column(ForeignKey("instruments.id", ondelete="RESTRICT"))
+    ex_date: Mapped[date] = mapped_column(Date)
+    pay_date: Mapped[date | None] = mapped_column(Date)
+    # The dividend's own currency, which can differ from the listing's. The four
+    # amounts that follow are in it.
+    currency: Mapped[str] = mapped_column(String)
+    # As paid on the ex-date, never split-adjusted.
+    per_share: Mapped[Decimal] = mapped_column(DecimalText)
+    # As they were counted on the ex-date.
+    shares_held: Mapped[Decimal] = mapped_column(DecimalText)
+    gross_total: Mapped[Decimal] = mapped_column(DecimalText)
+    tax_withheld: Mapped[Decimal] = mapped_column(
+        DecimalText, default=Decimal("0"), server_default="0"
+    )
+    received_currency: Mapped[str] = mapped_column(String)
+    # In ``received_currency``.
+    received_total: Mapped[Decimal] = mapped_column(DecimalText)
+    source: Mapped[DividendSource] = mapped_column(String)
+    status: Mapped[DividendStatus] = mapped_column(String)
+    # Whether ``per_share`` looks like the major unit beside the price of the day.
+    unit_check: Mapped[UnitCheck | None] = mapped_column(String)
+    created_at: Mapped[datetime] = mapped_column(UtcDateTime)
+    updated_at: Mapped[datetime] = mapped_column(UtcDateTime)
+
+
+class Watchlist(Base):
+    __tablename__ = "watchlists"
+    __table_args__ = (UniqueConstraint("user_id", "name", name="uq_watchlists_user_name"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
+    name: Mapped[str] = mapped_column(String)
+    sort_order: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    created_at: Mapped[datetime] = mapped_column(UtcDateTime)
+
+
+class WatchlistItem(Base):
+    """One instrument on one watchlist. It goes when either of them is deleted."""
+
+    __tablename__ = "watchlist_items"
+
+    watchlist_id: Mapped[int] = mapped_column(
+        ForeignKey("watchlists.id", ondelete="CASCADE"), primary_key=True
+    )
+    instrument_id: Mapped[int] = mapped_column(
+        ForeignKey("instruments.id", ondelete="CASCADE"), primary_key=True
+    )
+    sort_order: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    note: Mapped[str] = mapped_column(String, default="", server_default=text("''"))
+    added_at: Mapped[datetime] = mapped_column(UtcDateTime)
