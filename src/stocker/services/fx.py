@@ -38,6 +38,11 @@ from stocker.domain.minor_units import major_currency_or_none
 from stocker.domain.types import FxRate
 from stocker.providers.router import ProviderRouter
 
+# How far ahead of UTC the clocks of the world run at most (UTC+14). A day is in the
+# future only when it has begun nowhere: a trade made this morning in Auckland is
+# dated a day ahead of the UTC date.
+_FURTHEST_AHEAD_OF_UTC = timedelta(hours=14)
+
 # The ``source`` of the rate from a currency to itself. No provider has this id: it
 # has no name to show.
 IDENTITY = "identity"
@@ -164,13 +169,17 @@ class FxService:
 
         A stored rate for ``on`` is the answer for good, with nothing asked. A fetched
         one is stored once ``on`` is at least ``Settings.fx_final_after_days`` days
-        past (in UTC). Before that it is given but not stored, and not fetched again
-        for ``Settings.fx_live_cache_seconds``.
+        past (in UTC). Before that the rate is provisional: its source may still
+        change it, so it is given but not stored, and not fetched again for
+        ``Settings.fx_live_cache_seconds``. That holds too for a day that has begun
+        somewhere in the world but not yet in UTC, which gets the latest earlier rate
+        under that rate's own date.
 
         The same currency twice is one (source ``identity``, ``live=True``), with
         nothing asked or stored.
 
-        Raises ``ValueError`` if ``on`` is in the future (in UTC), and
+        Raises ``ValueError`` if ``on`` is in the future everywhere, that is after the
+        date it now is fourteen hours ahead of UTC, and
         ``SymbolNotSupported``, with nothing asked, if either is not a currency in its
         major unit. Otherwise raises as ``ProviderRouter.fx_historical`` does:
         ``SymbolNotSupported`` when no provider has a usable rate for the pair and
@@ -179,7 +188,7 @@ class FxService:
         """
         now = self._clock.now()
         today = _day(now)
-        if on > today:
+        if on > _day(now + _FURTHEST_AHEAD_OF_UTC):
             raise ValueError(f"{on.isoformat()} is in the future: it has no exchange rate yet")
         if base == quote:
             return _identity(base, on, now)

@@ -504,14 +504,43 @@ async def test_no_source_with_a_rate_from_near_the_day_is_no_rate(
 
 
 async def test_a_future_day_is_refused(fx: FxService, a: Breakable, clock: ManualClock) -> None:
-    tomorrow = TODAY + timedelta(days=1)
-    a.set_historical_rate("GBP", "JPY", tomorrow, RATE)
+    in_two_days = TODAY + timedelta(days=2)
+    a.set_historical_rate("GBP", "JPY", in_two_days, RATE)
 
     with pytest.raises(ValueError, match="future"):
-        await fx.historical("GBP", "JPY", tomorrow)
+        await fx.historical("GBP", "JPY", in_two_days)
     with pytest.raises(ValueError, match="future"):
-        await fx.historical("GBP", "GBP", tomorrow)
+        await fx.historical("GBP", "GBP", in_two_days)
     assert a.calls == []
+
+
+async def test_a_day_begun_somewhere_but_not_in_utc_is_answered_under_the_rates_true_date(
+    fx: FxService, a: Breakable, clock: ManualClock, session_factory: sessionmaker[Session]
+) -> None:
+    # 21:30 UTC on Friday is 10:30 on Saturday in Auckland.
+    clock.moment = datetime(2026, 11, 13, 21, 30, tzinfo=UTC)
+    local_today = TODAY + timedelta(days=1)
+    a.set_historical_rate("GBP", "JPY", local_today, RATE, rate_date=TODAY)
+
+    rate = await fx.historical("GBP", "JPY", local_today)
+
+    assert (rate.rate, rate.rate_date, rate.live, rate.source) == (RATE, TODAY, False, MAIN)
+    assert rows(session_factory) == []
+    with pytest.raises(ValueError, match="future"):
+        await fx.historical("GBP", "JPY", TODAY + timedelta(days=2))
+
+
+async def test_a_day_that_has_begun_nowhere_yet_is_refused(
+    fx: FxService, a: Breakable, clock: ManualClock
+) -> None:
+    # 09:59 UTC is 23:59 of the same date at fourteen hours ahead: tomorrow is nowhere yet.
+    clock.moment = datetime(2026, 11, 13, 9, 59, tzinfo=UTC)
+    with pytest.raises(ValueError, match="future"):
+        await fx.historical("GBP", "JPY", TODAY + timedelta(days=1))
+
+    clock.moment = datetime(2026, 11, 13, 10, 0, tzinfo=UTC)
+    a.set_historical_rate("GBP", "JPY", TODAY + timedelta(days=1), RATE, rate_date=TODAY)
+    assert (await fx.historical("GBP", "JPY", TODAY + timedelta(days=1))).rate_date == TODAY
 
 
 @pytest.mark.parametrize("days_ago", [0, 1])
