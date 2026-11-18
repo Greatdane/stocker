@@ -35,6 +35,7 @@ def test_settings_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
         "HISTORY_REFETCH_DAYS",
         "HISTORY_INTRADAY_DAYS",
         "HISTORY_RECHECK_MINUTES",
+        "PAGE_REFRESH_SECONDS",
     ):
         monkeypatch.delenv(f"STOCKER_{name}", raising=False)
     s = Settings()
@@ -59,6 +60,7 @@ def test_settings_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
     assert s.history_intraday_days == 10
     assert s.history_recheck_minutes == 30
     assert s.daily_sync_hours == 24
+    assert s.page_refresh_seconds == 120
 
 
 @pytest.mark.parametrize("raw", ["", "   ", " , "])
@@ -144,6 +146,7 @@ def test_settings_bounds(monkeypatch: pytest.MonkeyPatch) -> None:
         ("history_intraday_days", 0),
         ("history_recheck_minutes", -1),
         ("daily_sync_hours", 0),
+        ("page_refresh_seconds", 29),
     ],
 )
 def test_data_layer_setting_outside_its_bounds_is_refused(field: str, value: int) -> None:
@@ -167,6 +170,7 @@ def test_data_layer_setting_outside_its_bounds_is_refused(field: str, value: int
         ("history_intraday_days", 1),
         ("history_recheck_minutes", 0),
         ("daily_sync_hours", 1),
+        ("page_refresh_seconds", 30),
     ],
 )
 def test_data_layer_setting_at_its_bound_is_accepted(field: str, value: int) -> None:

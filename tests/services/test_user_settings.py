@@ -1,19 +1,38 @@
-"""The user's own settings: the display currency, and whether dividends count in gains."""
+"""The user's own settings: the display currency, whether dividends count in gains, and
+what the screens read."""
+
+from collections.abc import Callable
+from typing import Any
 
 import pytest
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from stocker.db.models import Setting, User
-from stocker.db.session import LOCAL_USER_ID
+from stocker.db.session import LOCAL_USER_ID, ensure_local_user
+from stocker.services import user_settings
 from stocker.services.user_settings import (
     COUNT_DIVIDENDS_KEY,
     DEFAULT_DISPLAY_CURRENCY,
     DISPLAY_CURRENCY_KEY,
     count_dividends_in_gains,
     display_currency,
+    hidden_exchanges,
+    hidden_sections,
+    hide_sold_line,
     set_count_dividends_in_gains,
     set_display_currency,
+    set_hidden_exchanges,
+    set_hide_sold_line,
+    set_section_shown,
+    set_show_paid_gain,
+    set_theme,
+    set_time_zone,
+    set_up_is_red,
+    show_paid_gain,
+    theme,
+    time_zone,
+    up_is_red,
 )
 
 
@@ -71,3 +90,158 @@ def test_dividends_are_not_counted_in_gains_until_told(session: Session) -> None
     # The two settings are two rows: neither changes the other.
     set_display_currency(session, "GBP")
     assert count_dividends_in_gains(session) is False and display_currency(session) == "GBP"
+
+
+# --- what the screens read ---------------------------------------------------------------
+
+
+def stored(session: Session) -> dict[str, Any]:
+    return {row.key: row.value for row in session.scalars(select(Setting))}
+
+
+def test_each_setting_has_its_default_and_round_trips(session: Session) -> None:
+    assert theme(session) == "light"
+    assert up_is_red(session) is False
+    assert time_zone(session) == "UTC"
+    assert hidden_exchanges(session) == frozenset()
+    assert hide_sold_line(session) is False
+    assert hidden_sections(session) == frozenset()
+    assert show_paid_gain(session) is False
+    # Reading stores nothing, the local user included.
+    assert stored(session) == {} and session.get(User, LOCAL_USER_ID) is None
+
+    set_theme(session, "dark")
+    set_up_is_red(session, True)
+    set_time_zone(session, "Europe/Lisbon")
+    set_hidden_exchanges(session, ["XLON", "XETR", "XLON"])
+    set_hide_sold_line(session, True)
+    set_section_shown(session, "alerts", False)
+    set_section_shown(session, "pins", False)
+    set_show_paid_gain(session, True)
+    session.commit()
+    session.expire_all()
+
+    assert theme(session) == "dark"
+    assert up_is_red(session) is True
+    assert time_zone(session) == "Europe/Lisbon"
+    assert hidden_exchanges(session) == frozenset({"XLON", "XETR"})
+    assert hide_sold_line(session) is True
+    assert hidden_sections(session) == frozenset({"alerts", "pins"})
+    assert show_paid_gain(session) is True
+    # One row each, each under its own key, and what a list holds is in a fixed order.
+    assert stored(session) == {
+        "theme": "dark",
+        "up_is_red": True,
+        "time_zone": "Europe/Lisbon",
+        "hidden_exchanges": ["XETR", "XLON"],
+        "hide_sold_line": True,
+        "hidden_sections": ["alerts", "pins"],
+        "show_paid_gain": True,
+    }
+
+    set_theme(session, "system")
+    set_up_is_red(session, False)
+    set_time_zone(session, "UTC")
+    set_hidden_exchanges(session, [])
+    set_hide_sold_line(session, False)
+    set_section_shown(session, "alerts", True)
+    set_show_paid_gain(session, False)
+    assert theme(session) == "system"
+    assert up_is_red(session) is False
+    assert time_zone(session) == "UTC"
+    assert hidden_exchanges(session) == frozenset()
+    assert hide_sold_line(session) is False
+    assert hidden_sections(session) == frozenset({"pins"})
+    assert show_paid_gain(session) is False
+    assert len(stored(session)) == 7
+    # The earlier two settings are other rows: none of these touched them.
+    assert display_currency(session) == "USD" and count_dividends_in_gains(session) is False
+
+
+def test_showing_a_section_that_is_shown_and_hiding_one_twice_change_nothing(
+    session: Session,
+) -> None:
+    set_section_shown(session, "totals", True)
+    assert hidden_sections(session) == frozenset()
+    set_section_shown(session, "totals", False)
+    set_section_shown(session, "totals", False)
+    assert hidden_sections(session) == frozenset({"totals"})
+    assert stored(session)["hidden_sections"] == ["totals"]
+
+
+@pytest.mark.parametrize(
+    ("key", "wrong", "read", "default"),
+    [
+        ("theme", 7, theme, "light"),
+        ("theme", "sepia", theme, "light"),
+        ("theme", ["dark"], theme, "light"),
+        ("up_is_red", "yes", up_is_red, False),
+        ("up_is_red", 1, up_is_red, False),
+        ("time_zone", 7, time_zone, "UTC"),
+        ("time_zone", "Mars/Olympus_Mons", time_zone, "UTC"),
+        ("time_zone", "", time_zone, "UTC"),
+        ("time_zone", "../../etc/passwd", time_zone, "UTC"),
+        ("hidden_exchanges", "XLON", hidden_exchanges, frozenset()),
+        ("hidden_exchanges", {"XLON": True}, hidden_exchanges, frozenset()),
+        ("hidden_exchanges", ["XLON", 7], hidden_exchanges, frozenset()),
+        ("hide_sold_line", "on", hide_sold_line, False),
+        ("hidden_sections", "alerts", hidden_sections, frozenset()),
+        ("hidden_sections", ["alerts", "no such section"], hidden_sections, frozenset()),
+        ("hidden_sections", [["alerts"]], hidden_sections, frozenset()),
+        ("show_paid_gain", {"on": True}, show_paid_gain, False),
+    ],
+)
+def test_a_stored_setting_of_the_wrong_shape_reads_as_the_default(
+    session: Session, key: str, wrong: Any, read: Callable[[Session], Any], default: Any
+) -> None:
+    ensure_local_user(session)
+    session.add(Setting(user_id=LOCAL_USER_ID, key=key, value=wrong))
+    session.flush()
+    assert read(session) == default
+
+
+def test_a_section_can_be_hidden_over_a_stored_value_of_the_wrong_shape(session: Session) -> None:
+    ensure_local_user(session)
+    session.add(Setting(user_id=LOCAL_USER_ID, key="hidden_sections", value="alerts"))
+    session.flush()
+    set_section_shown(session, "watchlists", False)
+    assert hidden_sections(session) == frozenset({"watchlists"})
+
+
+@pytest.mark.parametrize("zone", ["Mars/Olympus_Mons", "", "GMT+25", "../../etc/passwd", " UTC"])
+def test_a_time_zone_nobody_knows_is_refused(session: Session, zone: str) -> None:
+    set_time_zone(session, "Asia/Tokyo")
+    with pytest.raises(ValueError):
+        set_time_zone(session, zone)
+    assert time_zone(session) == "Asia/Tokyo"
+
+
+def test_a_theme_or_a_section_nobody_knows_is_refused(session: Session) -> None:
+    with pytest.raises(ValueError):
+        set_theme(session, "sepia")  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        set_section_shown(session, "news", False)  # type: ignore[arg-type]
+    assert stored(session) == {}
+
+
+def test_hidden_exchanges_are_stored_as_they_are_written_for_an_exchange(session: Session) -> None:
+    set_hidden_exchanges(session, {"XNYS"})
+    assert hidden_exchanges(session) == frozenset({"XNYS"})
+    with pytest.raises(ValueError):
+        set_hidden_exchanges(session, ["XLON", ""])
+    assert hidden_exchanges(session) == frozenset({"XNYS"})
+
+
+def test_the_keys_are_named_once(session: Session) -> None:
+    keys = [
+        user_settings.THEME_KEY,
+        user_settings.UP_IS_RED_KEY,
+        user_settings.TIME_ZONE_KEY,
+        user_settings.HIDDEN_EXCHANGES_KEY,
+        user_settings.HIDE_SOLD_LINE_KEY,
+        user_settings.HIDDEN_SECTIONS_KEY,
+        user_settings.SHOW_PAID_GAIN_KEY,
+        DISPLAY_CURRENCY_KEY,
+        COUNT_DIVIDENDS_KEY,
+    ]
+    assert len(set(keys)) == len(keys)

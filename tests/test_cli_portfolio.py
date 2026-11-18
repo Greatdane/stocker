@@ -381,7 +381,18 @@ def test_nothing_on_the_command_line_calls_a_method_a_tax_method(run: CliRunner)
         *(["trade", action] for action in ("add", "list", "delete")),
         ["holdings"],
         ["settings"],
-        *(["settings", action] for action in ("display-currency", "count-dividends")),
+        *(
+            ["settings", action]
+            for action in (
+                "display-currency",
+                "count-dividends",
+                "theme",
+                "colours",
+                "time-zone",
+                "sold-line",
+                "exchanges",
+            )
+        ),
         ["split"],
         *(["split", action] for action in ("add", "correct", "ignore", "restore", "sync")),
     ):
@@ -716,6 +727,82 @@ def test_counting_dividends_is_switched_on_and_off(run: CliRunner) -> None:
     assert code == 0 and "Dividends are no longer counted in gains." in out
     assert "Dividends are not counted in gains." in run(["settings"])[1]
     assert run(["settings", "count-dividends", "maybe"])[0] == 2
+
+
+def test_settings_commands_for_theme_colours_and_time_zone(run: CliRunner) -> None:
+    code, out, err = run(["settings"])
+    assert code == 0 and err == ""
+    assert out.splitlines() == [
+        "Holdings and gains are shown in USD.",
+        "Dividends are not counted in gains.",
+        "The theme is light.",
+        "A rise is shown in green and a fall in red.",
+        "Times are shown in the time zone UTC.",
+        "The line for shares you sold is shown.",
+        "No exchange is hidden.",
+    ]
+
+    code, out, err = run(["settings", "theme", "dark"])
+    assert (code, out, err) == (0, "The theme is now dark.\n", "")
+    code, out, err = run(["settings", "colours", "red-up"])
+    assert (code, out, err) == (0, "A rise is now shown in red and a fall in green.\n", "")
+    code, out, err = run(["settings", "time-zone", "Europe/Lisbon"])
+    assert (code, out, err) == (0, "Times are now shown in the time zone Europe/Lisbon.\n", "")
+    assert run(["settings"])[1].splitlines()[2:5] == [
+        "The theme is dark.",
+        "A rise is shown in red and a fall in green.",
+        "Times are shown in the time zone Europe/Lisbon.",
+    ]
+
+    code, out, err = run(["settings", "theme", "system"])
+    assert (code, out, err) == (0, "The theme now follows your device.\n", "")
+    assert "The theme follows your device." in run(["settings"])[1]
+    assert run(["settings", "theme", "light"])[1] == "The theme is now light.\n"
+    code, out, err = run(["settings", "colours", "green-up"])
+    assert (code, out, err) == (0, "A rise is now shown in green and a fall in red.\n", "")
+    assert "A rise is shown in green and a fall in red." in run(["settings"])[1]
+
+    # What is not a choice is refused as any wrong argument is, and nothing changes.
+    assert run(["settings", "theme", "sepia"])[0] == 2
+    assert run(["settings", "colours", "blue-up"])[0] == 2
+    code, out, err = run(["settings", "time-zone", "Mars/Olympus_Mons"])
+    assert code == 2 and out == ""
+    assert "Mars/Olympus_Mons is not a time zone stocker knows" in err
+    assert "Europe/London" in err
+    shown = run(["settings"])[1]
+    assert "The theme is light." in shown and "the time zone Europe/Lisbon." in shown
+
+
+def test_settings_commands_for_the_sold_line_and_hidden_exchanges(run: CliRunner) -> None:
+    code, out, err = run(["settings", "sold-line", "off"])
+    assert (code, out, err) == (0, "The line for shares you sold is now hidden.\n", "")
+    assert "The line for shares you sold is hidden." in run(["settings"])[1]
+    code, out, err = run(["settings", "sold-line", "on"])
+    assert (code, out, err) == (0, "The line for shares you sold is now shown.\n", "")
+    assert "The line for shares you sold is shown." in run(["settings"])[1]
+    assert run(["settings", "sold-line", "maybe"])[0] == 2
+
+    # An exchange is named by its MIC, in any capitals.
+    code, out, err = run(["settings", "exchanges", "hide", "xlon"])
+    assert (code, out, err) == (0, "XLON is now hidden.\n", "")
+    assert run(["settings", "exchanges", "hide", "XETR"])[0] == 0
+    assert "Hidden exchanges: XETR, XLON." in run(["settings"])[1]
+    # Hiding what is hidden, and showing what is shown, change nothing and say so.
+    code, out, err = run(["settings", "exchanges", "hide", "XLON"])
+    assert (code, out, err) == (0, "XLON is hidden already.\n", "")
+    code, out, err = run(["settings", "exchanges", "show", "XLON"])
+    assert (code, out, err) == (0, "XLON is now shown.\n", "")
+    code, out, err = run(["settings", "exchanges", "show", "XLON"])
+    assert (code, out, err) == (0, "XLON is not hidden.\n", "")
+    assert "Hidden exchanges: XETR." in run(["settings"])[1]
+    assert run(["settings", "exchanges", "show", "XETR"])[0] == 0
+    assert "No exchange is hidden." in run(["settings"])[1]
+
+    code, out, err = run(["settings", "exchanges", "hide", "XQQQ"])
+    assert code == 1 and out == "" and "doesn't know the exchange XQQQ" in err
+    assert "No exchange is hidden." in run(["settings"])[1]
+    assert run(["settings", "exchanges", "conceal", "XLON"])[0] == 2
+    assert run(["settings", "exchanges", "hide"])[0] == 2
 
 
 # --- split -------------------------------------------------------------------------------

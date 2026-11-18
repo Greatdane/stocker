@@ -20,8 +20,8 @@ and the exchange rates its figures need, and stores no figure. Nothing else here
 a provider anything, but for the closing prices and rates a dividend is checked against.
 
 ``sync`` does at once what the scheduler does once a day: it fetches the splits and
-dividends of every instrument that is held, watched or has an alert, and then brings
-the stored daily prices of each up to date.
+dividends of every instrument that is held, watched, pinned or has an alert, and
+then brings the stored daily prices of each up to date.
 
 ``split`` works on stored instruments only, and stores none. A split that is added,
 corrected, ignored or restored changes what every holding of the instrument comes to
@@ -110,6 +110,7 @@ from stocker.services.instruments import (
     find_instrument,
     instrument_refs,
     ref_for_canonical,
+    unknown_exchange,
 )
 from stocker.services.portfolios import (
     PortfolioError,
@@ -1376,21 +1377,55 @@ async def run_settings(data: DataLayer, args: argparse.Namespace, out: TextIO) -
         None: _show_settings,
         "display-currency": _set_display_currency,
         "count-dividends": _set_count_dividends,
+        "theme": _set_theme,
+        "colours": _set_colours,
+        "time-zone": _set_time_zone,
+        "sold-line": _set_sold_line,
+        "exchanges": _set_exchange_hidden,
     }[args.action]
-    for line in await asyncio.to_thread(action, data, args):
+    try:
+        lines = await asyncio.to_thread(action, data, args)
+    except _UnknownExchange as error:
+        fail(str(error))
+        return FAILED
+    for line in lines:
         print(line, file=out)
     return OK
+
+
+class _UnknownExchange(LookupError):
+    """The exchange named is not one stocker knows. Its text is a sentence for the user."""
 
 
 def _show_settings(data: DataLayer, args: argparse.Namespace) -> list[str]:
     with data.session_factory() as session:
         currency = user_settings.display_currency(session)
         counted = user_settings.count_dividends_in_gains(session)
+        theme = user_settings.theme(session)
+        up_is_red = user_settings.up_is_red(session)
+        zone = user_settings.time_zone(session)
+        sold_hidden = user_settings.hide_sold_line(session)
+        hidden = sorted(user_settings.hidden_exchanges(session))
     return [
         _("Holdings and gains are shown in {currency}.").format(currency=currency),
         _("Dividends are counted in gains.")
         if counted
         else _("Dividends are not counted in gains."),
+        {
+            "light": _("The theme is light."),
+            "dark": _("The theme is dark."),
+            "system": _("The theme follows your device."),
+        }[theme],
+        _("A rise is shown in red and a fall in green.")
+        if up_is_red
+        else _("A rise is shown in green and a fall in red."),
+        _("Times are shown in the time zone {zone}.").format(zone=zone),
+        _("The line for shares you sold is hidden.")
+        if sold_hidden
+        else _("The line for shares you sold is shown."),
+        _("Hidden exchanges: {exchanges}.").format(exchanges=", ".join(hidden))
+        if hidden
+        else _("No exchange is hidden."),
     ]
 
 
@@ -1407,6 +1442,61 @@ def _set_count_dividends(data: DataLayer, args: argparse.Namespace) -> list[str]
     if on:
         return [_("Dividends are now counted in gains.")]
     return [_("Dividends are no longer counted in gains.")]
+
+
+def _set_theme(data: DataLayer, args: argparse.Namespace) -> list[str]:
+    theme: user_settings.Theme = args.theme
+    with _writing(data) as session:
+        user_settings.set_theme(session, theme)
+    return [
+        {
+            "light": _("The theme is now light."),
+            "dark": _("The theme is now dark."),
+            "system": _("The theme now follows your device."),
+        }[theme]
+    ]
+
+
+def _set_colours(data: DataLayer, args: argparse.Namespace) -> list[str]:
+    up_is_red = args.colours == "red-up"
+    with _writing(data) as session:
+        user_settings.set_up_is_red(session, up_is_red)
+    if up_is_red:
+        return [_("A rise is now shown in red and a fall in green.")]
+    return [_("A rise is now shown in green and a fall in red.")]
+
+
+def _set_time_zone(data: DataLayer, args: argparse.Namespace) -> list[str]:
+    with _writing(data) as session:
+        user_settings.set_time_zone(session, args.zone)
+    return [_("Times are now shown in the time zone {zone}.").format(zone=args.zone)]
+
+
+def _set_sold_line(data: DataLayer, args: argparse.Namespace) -> list[str]:
+    shown = args.switch == "on"
+    with _writing(data) as session:
+        user_settings.set_hide_sold_line(session, not shown)
+    if shown:
+        return [_("The line for shares you sold is now shown.")]
+    return [_("The line for shares you sold is now hidden.")]
+
+
+def _set_exchange_hidden(data: DataLayer, args: argparse.Namespace) -> list[str]:
+    mic = args.mic.upper()
+    hide = args.change == "hide"
+    with _writing(data) as session:
+        hidden = set(user_settings.hidden_exchanges(session))
+        # One that is hidden can always be shown again, known or not.
+        if data.exchanges.get(mic) is None and (hide or mic not in hidden):
+            raise _UnknownExchange(unknown_exchange(mic))
+        if hide == (mic in hidden):
+            if hide:
+                return [_("{exchange} is hidden already.").format(exchange=mic)]
+            return [_("{exchange} is not hidden.").format(exchange=mic)]
+        user_settings.set_hidden_exchanges(session, hidden ^ {mic})
+    if hide:
+        return [_("{exchange} is now hidden.").format(exchange=mic)]
+    return [_("{exchange} is now shown.").format(exchange=mic)]
 
 
 # --- watchlist ---------------------------------------------------------------------------

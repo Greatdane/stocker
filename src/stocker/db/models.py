@@ -1,4 +1,4 @@
-"""The tables behind instruments, alerts, notifications, the data layer and portfolios.
+"""The tables behind instruments, alerts, notifications, the data layer, portfolios and pins.
 
 Timestamps have no default on purpose: the caller passes the moment (from the
 ``Clock``), so tests decide what "now" is.
@@ -154,7 +154,8 @@ class NotificationLog(Base):
     alert_id: Mapped[int | None] = mapped_column(ForeignKey("alerts.id", ondelete="SET NULL"))
     sent_at: Mapped[datetime] = mapped_column(UtcDateTime)
     cause: Mapped[str] = mapped_column(String)
-    price: Mapped[Decimal] = mapped_column(DecimalText)
+    # Empty for a notification that is not about a price.
+    price: Mapped[Decimal | None] = mapped_column(DecimalText)
     channel: Mapped[str] = mapped_column(String)
     title: Mapped[str] = mapped_column(String)
     body: Mapped[str] = mapped_column(String)
@@ -473,3 +474,15 @@ class WatchlistItem(Base):
     sort_order: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     note: Mapped[str] = mapped_column(String, default="", server_default=text("''"))
     added_at: Mapped[datetime] = mapped_column(UtcDateTime)
+
+
+class DashboardPin(Base):
+    """One instrument pinned to the user's dashboard. It goes when the instrument is deleted."""
+
+    __tablename__ = "dashboard_pins"
+
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), primary_key=True)
+    instrument_id: Mapped[int] = mapped_column(
+        ForeignKey("instruments.id", ondelete="CASCADE"), primary_key=True
+    )
+    sort_order: Mapped[int] = mapped_column(Integer, default=0, server_default="0")

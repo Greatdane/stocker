@@ -148,6 +148,48 @@ async def test_api_entry_of_a_deleted_alert_has_no_currency_or_symbol(
     assert entry["price"] == "76.40"
 
 
+async def test_a_notification_without_a_price_is_listed_by_the_api_and_the_bell(
+    client: AsyncClient, add_entry: Callable[..., int], db: sessionmaker[Session]
+) -> None:
+    # One that is not about a price: it belongs to no alert and carries no price.
+    entry_id = add_entry(
+        cause="split_applied",
+        title="Made-up plc split 2 for 1",
+        body="Your 10 shares are now 20.",
+        price=None,
+    )
+    with db() as session:
+        assert session.get_one(NotificationLog, entry_id).price is None
+
+    (entry,) = (await client.get("/api/v1/notifications")).json()
+    assert entry == {
+        "id": entry_id,
+        "sent_at": "2026-01-02T15:00:00+00:00",
+        "cause": "split_applied",
+        "title": "Made-up plc split 2 for 1",
+        "body": "Your 10 shares are now 20.",
+        "price": None,
+        "currency": None,
+        "symbol": None,
+        "read": False,
+    }
+
+    bell = (await client.get("/notifications/bell")).text
+    assert 'data-unread="1"' in bell
+    assert '<div class="bell-title">Made-up plc split 2 for 1</div>' in bell
+    assert '<div class="bell-body">Your 10 shares are now 20.</div>' in bell
+    # It shows what the entry says and when, and no price in place of the one it lacks.
+    assert "None" not in bell and "null" not in bell
+
+    # Beside one that has a price, each is listed as it is, and both can be read.
+    add_entry(sent_at=NOW + timedelta(minutes=1))
+    priced, unpriced = (await client.get("/api/v1/notifications")).json()
+    assert (priced["price"], unpriced["price"]) == ("76.40", None)
+    r = await client.post("/notifications/read", headers=HTMX)
+    assert r.status_code == 200 and 'data-unread="0"' in r.text
+    assert "Made-up plc split 2 for 1" in r.text
+
+
 async def test_api_names_a_stock_by_its_ticker_whoever_prices_it(
     client: AsyncClient,
     add_alert: Callable[..., int],

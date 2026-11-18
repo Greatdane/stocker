@@ -29,6 +29,7 @@ from stocker.domain.lots import CostMethod, Side
 from stocker.domain.minor_units import MINOR_UNITS, major_currency_or_none
 from stocker.domain.types import Capability, InstrumentKind, Interval
 from stocker.i18n import _
+from stocker.services import user_settings
 from stocker.services.instruments import parse_canonical
 from stocker.web.pages import STATIC_DIR
 
@@ -567,7 +568,7 @@ def _holdings_commands(commands: "argparse._SubParsersAction[_Parser]") -> None:
     holdings.set_defaults(run=cli_portfolio.run_holdings)
 
     settings = commands.add_parser(
-        "settings", help=_("Show or change how holdings and gains are shown.")
+        "settings", help=_("Show or change how holdings, gains and the pages are shown.")
     )
     settings.set_defaults(run=cli_portfolio.run_settings)
     actions = settings.add_subparsers(dest="action")
@@ -583,6 +584,56 @@ def _holdings_commands(commands: "argparse._SubParsersAction[_Parser]") -> None:
     dividends.add_argument(
         "switch", choices=("on", "off"), help=_("Whether dividends are counted in gains.")
     )
+    theme = actions.add_parser("theme", help=_("Choose whether the pages are light or dark."))
+    theme.add_argument(
+        "theme",
+        choices=("light", "dark", "system"),
+        help=_("Light, dark, or system: whichever the device you read on is set to."),
+    )
+    colours = actions.add_parser(
+        "colours", help=_("Choose the colour a rise is shown in, and a fall.")
+    )
+    colours.add_argument(
+        "colours",
+        choices=("green-up", "red-up"),
+        help=_("green-up: a rise in green, a fall in red. red-up: the other way round."),
+    )
+    zone = actions.add_parser("time-zone", help=_("Choose the time zone times are shown in."))
+    zone.add_argument(
+        "zone",
+        type=_time_zone,
+        metavar="ZONE",
+        help=_("Its name: Europe/London, America/New_York, UTC."),
+    )
+    sold = actions.add_parser(
+        "sold-line", help=_("Show the line for shares you sold, or leave it off.")
+    )
+    sold.add_argument(
+        "switch", choices=("on", "off"), help=_("Whether the line for shares you sold is shown.")
+    )
+    exchanges = actions.add_parser(
+        "exchanges", help=_("Hide an exchange from the markets shown, or show it again.")
+    )
+    exchanges.add_argument(
+        "change", choices=("hide", "show"), help=_("Whether to hide the exchange or show it.")
+    )
+    exchanges.add_argument(
+        "mic",
+        metavar="MIC",
+        help=_("The exchange, by its code: XLON. `stocker exchanges` lists them."),
+    )
+
+
+def _time_zone(text: str) -> str:
+    """The name of a time zone, written as the time zone database has it."""
+    if not user_settings.is_time_zone(text):
+        raise argparse.ArgumentTypeError(
+            _(
+                "{text} is not a time zone stocker knows. Write its name, like "
+                "Europe/London or America/New_York."
+            ).format(text=text)
+        )
+    return text
 
 
 def _portfolio_commands(commands: "argparse._SubParsersAction[_Parser]") -> None:

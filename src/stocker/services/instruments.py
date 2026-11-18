@@ -24,6 +24,7 @@ from stocker.domain.types import InstrumentKind, SymbolInfo
 from stocker.i18n import _
 from stocker.providers.registry import Registry
 from stocker.providers.router import InstrumentRef
+from stocker.services.pins import pinned_instrument_ids
 from stocker.services.trades import held_instrument_ids
 from stocker.services.watchlists import watched_instrument_ids
 
@@ -122,13 +123,19 @@ def instrument_for_symbol(session: Session, provider_id: str, symbol: str) -> In
 
 
 def followed_instrument_ids(session: Session) -> set[int]:
-    """Every instrument somebody follows: held, watched, or with an alert.
+    """Every instrument somebody follows: held, watched, pinned, or with an alert.
 
     Held is any trade in any portfolio, sold out of since or not; watched is a place
-    on any watchlist; and an alert counts whatever its state.
+    on any watchlist; pinned is a place on the dashboard; and an alert counts
+    whatever its state.
     """
     alerted = set(session.scalars(select(Alert.instrument_id).distinct()))
-    return held_instrument_ids(session) | watched_instrument_ids(session) | alerted
+    return (
+        held_instrument_ids(session)
+        | watched_instrument_ids(session)
+        | pinned_instrument_ids(session)
+        | alerted
+    )
 
 
 def instrument_refs(session: Session, instrument_ids: Collection[int]) -> dict[int, InstrumentRef]:

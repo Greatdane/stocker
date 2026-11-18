@@ -145,6 +145,7 @@ stocker is set up with environment variables. All of them are optional.
 | `STOCKER_HISTORY_RECHECK_MINUTES` | `30` | Stored 30-minute and 5-minute prices whose newest bar is older than this many minutes are brought up to date before they are used. No stored price history, daily prices included, is asked for more often than this. `0` asks every time. |
 | `STOCKER_DAILY_SYNC_HOURS` | `24` | How often, in hours, stocker fetches the splits and dividends of every instrument you hold, watch or have an alert on, and then brings its stored daily prices up to date. It remembers when it last did, so a restart does not make it do so again before that many hours have passed; when it never has, it does so two minutes after it starts. A coin, an index or a currency pair has no splits or dividends: only its prices are fetched. The least it can be is `1`. |
 | `STOCKER_SPLIT_GUARD_MINUTES` | `30` | Before an alert fires on a price more than 40% away from the previous close, or on one whose previous close is not known, the stock's splits are fetched again if they were last fetched more than this many minutes ago. Whatever this is, they are fetched before the first alert of each day at the stock's exchange fires. The least it can be is `1`. |
+| `STOCKER_PAGE_REFRESH_SECONDS` | `120` | How often, in seconds, a page left open asks for its prices again. Asking again does not by itself send a request to a price source: a price younger than `STOCKER_QUOTE_CACHE_SECONDS` is used as it is. The least it can be is `30`. |
 
 With Docker Compose, put `STOCKER_ALLOWED_HOSTS` and `STOCKER_SECRET_KEY` in a
 file named `.env` beside `docker-compose.yml`:
@@ -214,9 +215,14 @@ exactly as one provider writes it goes under that provider's name in capitals:
 | `stocker trade list [PORTFOLIO] [CANONICAL]` | Trades as they were traded, with what each is now after any split | `stocker trade list "Broker A"` |
 | `stocker trade delete ID` | Delete a trade, unless a sell needs the shares it bought | `stocker trade delete 12` |
 | `stocker holdings [PORTFOLIO] [--in CCY]` | What is held, what it cost and what it has gained, for one portfolio or all, with the totals | `stocker holdings "Broker A" --in GBP` |
-| `stocker settings` | The currency holdings and gains are shown in, and whether dividends count in gains | `stocker settings` |
+| `stocker settings` | Every setting below, as it is now | `stocker settings` |
 | `stocker settings display-currency CCY` | Choose the currency holdings and gains are shown in (US dollars until told) | `stocker settings display-currency GBP` |
 | `stocker settings count-dividends on\|off` | Count the dividends received in the gains shown, or not | `stocker settings count-dividends on` |
+| `stocker settings theme light\|dark\|system` | Choose whether the pages are light or dark, or follow the device you read them on (light until told) | `stocker settings theme dark` |
+| `stocker settings colours green-up\|red-up` | Choose the colour a rise is shown in: green with a fall in red, or red with a fall in green (green until told) | `stocker settings colours red-up` |
+| `stocker settings time-zone ZONE` | Choose the time zone times are shown in, by its name (UTC until told) | `stocker settings time-zone Europe/London` |
+| `stocker settings sold-line on\|off` | Show the line for shares you sold, or leave it off (shown until told) | `stocker settings sold-line off` |
+| `stocker settings exchanges hide\|show MIC` | Hide an exchange from the markets shown, or show it again (none is hidden until told) | `stocker settings exchanges hide XLON` |
 | `stocker split add CANONICAL YYYY-MM-DD RATIO` | Add a split no provider reported, new shares for old | `stocker split add XNAS:TSLA 2022-08-25 3-for-1` |
 | `stocker split correct CANONICAL YYYY-MM-DD RATIO [--two-splits]` | Change the ratio of a stored split. `--two-splits` when one of the same ratio already applies within 7 days and they really are two | `stocker split correct XLON:VOD 2026-03-02 1-for-10` |
 | `stocker split ignore CANONICAL YYYY-MM-DD` | Stop a stored split from applying, without deleting it | `stocker split ignore XNAS:TSLA 2022-08-25` |

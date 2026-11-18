@@ -20,7 +20,8 @@ def notifications(request: Request, since: datetime | None = None) -> list[dict[
     """The in-app entries sent after ``since``, newest first, at most a hundred.
 
     ``symbol`` is the instrument's ticker, as the pages show it. It and
-    ``currency`` are null when the alert an entry belonged to has been deleted.
+    ``currency`` are null when the alert an entry belonged to has been deleted, or it
+    never belonged to one. ``price`` is null for an entry that is not about a price.
     """
     state = request.app.state
     query = (
@@ -44,8 +45,9 @@ def notifications(request: Request, since: datetime | None = None) -> list[dict[
                 "cause": entry.cause,
                 "title": entry.title,
                 "body": entry.body,
-                # A string, so that no client reads the price into a float.
-                "price": format(entry.price, "f"),
+                # A string, so that no client reads the price into a float. Null for an
+                # entry that is not about a price.
+                "price": None if entry.price is None else format(entry.price, "f"),
                 "currency": None if instrument is None else instrument.quote_currency,
                 "symbol": None if instrument is None else display_symbol(instrument),
                 "read": entry.read_at is not None,

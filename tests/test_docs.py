@@ -40,6 +40,7 @@ POLLING_SETTINGS = (
     "history_recheck_minutes",
     "split_guard_minutes",
     "daily_sync_hours",
+    "page_refresh_seconds",
 )
 NOT_POLLING = {
     "data_dir",
@@ -80,6 +81,15 @@ def test_polling_doc_states_each_default_as_the_code_has_it() -> None:
     assert set(stated) == {field.upper() for field in POLLING_SETTINGS}
     for field in POLLING_SETTINGS:
         assert int(stated[field.upper()]) == Settings.model_fields[field].default, field
+
+
+def test_the_page_refresh_is_described_where_settings_are() -> None:
+    default = Settings.model_fields["page_refresh_seconds"].default
+    assert f"| `STOCKER_PAGE_REFRESH_SECONDS` | `{default}` |" in README.read_text()
+    flowing = " ".join(POLLING.read_text().split())
+    # An open page asking again is not a request to a source: the quote cache decides that.
+    assert "An open page asks for its prices again" in flowing
+    assert "`STOCKER_QUOTE_CACHE_SECONDS` still decides whether a source is asked" in flowing
 
 
 def test_polling_doc_states_each_providers_limits_as_its_spec_has_them() -> None:

@@ -87,6 +87,13 @@ All of these are environment variables. None needs a change to the code.
 | `STOCKER_HISTORY_RECHECK_MINUTES` | `30` | No stored price history is asked for more often than this. | Longer: fewer requests, and charts that lag by up to that much. | History requests are refused: raise it. |
 | `STOCKER_DAILY_SYNC_HOURS` | `24` | How often the splits and dividends of everything you hold, watch or have an alert on are fetched, and its stored daily prices brought up to date. A restart does not start the wait again: stocker remembers when it last did this, by itself or because you ran `stocker sync`, and after a start it waits until that long has passed since then, or two minutes if that is later or it has never done it. A run that was cut short is tried again no sooner than 30 minutes after it began. At least 1. | Longer: fewer requests, and a split, a dividend or a day's closing price arrives later. An alert is still held back for a split on the day it takes effect: that check is made on its own. | Requests for splits, dividends or history are refused soon after stocker starts or once a day: raise it. |
 | `STOCKER_SPLIT_GUARD_MINUTES` | `30` | Before an alert fires on a price more than 40% from the previous close, or with no previous close, the stock's splits are fetched again if they were last fetched longer ago than this. They are always fetched before the first alert of a stock's day fires. At least 1. | Longer: fewer requests for splits while a price stays far from its previous close, and a split reported late in the day is noticed later. | Requests for splits are refused while a stock you watch swings widely: raise it. |
+| `STOCKER_PAGE_REFRESH_SECONDS` | `120` | How often a page left open asks for its prices again. At least 30. | Shorter: the prices on an open page are newer, up to what the quote cache allows, and stocker itself does more work. | Seldom, for the sake of a source: it is the quote cache that decides how often one is asked. Lower it together with `STOCKER_QUOTE_CACHE_SECONDS` if you want newer prices on screen. |
+
+An open page asks for its prices again every `STOCKER_PAGE_REFRESH_SECONDS`.
+That is a question to stocker, not to a source: `STOCKER_QUOTE_CACHE_SECONDS`
+still decides whether a source is asked, so several pages left open, or a
+shorter refresh, do not by themselves mean more requests than one per stock
+for each time the cache runs out.
 
 Each source also has its own limit, which stocker keeps to by itself. It is
 two numbers: how many requests a minute it may send over time, and how many it

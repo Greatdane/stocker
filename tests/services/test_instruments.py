@@ -42,6 +42,7 @@ from stocker.services.instruments import (
     repair_identities,
     resolve_identity,
 )
+from stocker.services.pins import add_pin, remove_pin
 from stocker.services.watchlists import add_item, create_watchlist
 
 NOW = datetime(2026, 3, 2, 9, 30, tzinfo=UTC)
@@ -805,6 +806,16 @@ def test_followed_is_held_or_watched_or_alerted(session: Session) -> None:
     )
     session.flush()
     assert followed_instrument_ids(session) == {held.id, watched.id, alerted.id}
+
+
+def test_a_pinned_instrument_is_followed(session: Session) -> None:
+    # So the daily sync covers what is pinned to the dashboard and nothing else holds.
+    pinned = money_data.instrument(session, kind="index", ticker="ZZZP")
+    money_data.instrument(session, ticker="ZZZN")
+    add_pin(session, pinned.id)
+    assert followed_instrument_ids(session) == {pinned.id}
+    remove_pin(session, pinned.id)
+    assert followed_instrument_ids(session) == set()
 
 
 def test_an_instrument_followed_three_ways_is_followed_once(session: Session) -> None:

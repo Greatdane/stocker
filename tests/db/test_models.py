@@ -7,7 +7,7 @@ from typing import Any
 import pytest
 from alembic.autogenerate import compare_metadata
 from alembic.migration import MigrationContext
-from sqlalchemy import Engine, create_engine, func, insert, inspect, select, text
+from sqlalchemy import Engine, create_engine, delete, func, insert, inspect, select, text
 from sqlalchemy.exc import DBAPIError, IntegrityError, StatementError
 from sqlalchemy.orm import Session
 
@@ -15,6 +15,7 @@ from stocker.config import Settings
 from stocker.db.base import Base
 from stocker.db.models import (
     Alert,
+    DashboardPin,
     Instrument,
     InstrumentSymbol,
     NotificationLog,
@@ -115,6 +116,7 @@ def test_migration_creates_all_tables(engine: Engine) -> None:
         "dividends",
         "watchlists",
         "watchlist_items",
+        "dashboard_pins",
     } <= set(inspect(engine).get_table_names())
 
 
@@ -123,7 +125,7 @@ def test_running_migrations_twice_is_harmless(engine: Engine) -> None:
     run_migrations(engine)
     with engine.connect() as connection:
         assert connection.execute(text("SELECT version_num FROM alembic_version")).all() == [
-            ("0004",)
+            ("0005",)
         ]
 
 
@@ -519,6 +521,53 @@ def test_notification_log_roundtrip(session: Session) -> None:
     assert log.delivered is False
     assert log.error == "timed out"
     assert log.read_at is None
+
+
+def test_a_notification_needs_no_price(session: Session) -> None:
+    # One that is not about a price: no alert, and no price either.
+    log = NotificationLog(
+        sent_at=NOW,
+        cause="split_applied",
+        channel="in_app",
+        title="A split",
+        body="Two for one.",
+        delivered=True,
+    )
+    session.add(log)
+    session.commit()
+    session.refresh(log)
+
+    assert log.price is None and log.alert_id is None
+
+
+def test_a_pin_is_one_per_user_and_instrument_and_goes_with_its_instrument(
+    session: Session,
+) -> None:
+    ensure_local_user(session)
+    first, second = _instrument(session), _instrument(session, ticker="ZZZP")
+    session.add(DashboardPin(user_id=1, instrument_id=first.id))
+    session.add(DashboardPin(user_id=1, instrument_id=second.id, sort_order=1))
+    session.commit()
+    # The place in the order is 0 unless told, with the ORM and without it.
+    assert session.get_one(DashboardPin, (1, first.id)).sort_order == 0
+    session.execute(delete(DashboardPin).where(DashboardPin.instrument_id == first.id))
+    session.execute(insert(DashboardPin).values(user_id=1, instrument_id=first.id))
+    session.commit()
+    assert session.get_one(DashboardPin, (1, first.id)).sort_order == 0
+
+    with pytest.raises(IntegrityError):
+        session.execute(insert(DashboardPin).values(user_id=1, instrument_id=first.id))
+    session.rollback()
+    with pytest.raises(IntegrityError):
+        session.execute(insert(DashboardPin).values(user_id=1, instrument_id=999))
+    session.rollback()
+    with pytest.raises(IntegrityError):
+        session.execute(insert(DashboardPin).values(user_id=999, instrument_id=second.id))
+    session.rollback()
+
+    session.delete(second)
+    session.commit()
+    assert [pin.instrument_id for pin in session.scalars(select(DashboardPin))] == [first.id]
 
 
 def test_setting_holds_json_under_user_and_key(session: Session) -> None:
