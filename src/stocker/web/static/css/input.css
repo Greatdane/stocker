@@ -8,7 +8,9 @@
  * light theme's. The dark theme, and red for a rise, are a few lines that give the
  * tokens other values (web/look.py), linked by every page after this file.
  * Colour is used only for meaning: green for up, red for down and for mistakes,
- * amber for alerts. Spacing and borders use logical properties, so the layout
+ * amber for alerts. Red for a rise swaps the colours of gains and losses only
+ * (--color-up, --color-down and their washes), never those of a mistake or a
+ * success (--color-error, --color-ok). Spacing and borders use logical properties, so the layout
  * follows the direction the language is written in.
  *
  * Layouts are one column on a phone. One width, 760 pixels (47.5rem), is where
@@ -64,6 +66,10 @@
   /* The pale green and the pale red behind a chip that says how far a price moved. */
   --color-up-wash: #e4f3ea;
   --color-down-wash: #fbe9e6;
+  /* A mistake and a success. The red of a fall and the green of a rise, but these
+     two stay as they are when red is chosen for a rise: only gains and losses swap. */
+  --color-error: #b83a2b;
+  --color-ok: #17794c;
 
   --font-sans: "IBM Plex Sans", system-ui, sans-serif;
 
@@ -182,7 +188,7 @@
     background: var(--color-faint);
   }
   .dot.open {
-    background: var(--color-up);
+    background: var(--color-ok);
   }
 
   /* ---- The bell ---- */
@@ -547,10 +553,10 @@
     font-weight: 600;
   }
   .row .result-ok {
-    color: var(--color-up);
+    color: var(--color-ok);
   }
   .row .result-failed {
-    color: var(--color-down);
+    color: var(--color-error);
   }
   .row .note:empty,
   .row .result:empty {
@@ -638,14 +644,14 @@
     font-weight: 500;
   }
   .input[aria-invalid="true"] {
-    border-color: var(--color-down);
+    border-color: var(--color-error);
   }
   .hint {
     color: var(--color-soft);
     font-size: var(--text-small);
   }
   .error {
-    color: var(--color-down);
+    color: var(--color-error);
     font-size: var(--text-small);
     font-weight: 500;
   }

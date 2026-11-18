@@ -27,6 +27,8 @@ LIGHT: Mapping[str, str] = MappingProxyType(
         "alert-wash": "#fbf0d9",
         "up-wash": "#e4f3ea",
         "down-wash": "#fbe9e6",
+        "error": "#b83a2b",
+        "ok": "#17794c",
     }
 )
 DARK: Mapping[str, str] = MappingProxyType(
@@ -43,10 +45,13 @@ DARK: Mapping[str, str] = MappingProxyType(
         "alert-wash": "#3a2c10",
         "up-wash": "#12301f",
         "down-wash": "#3a1a15",
+        "error": "#f0806c",
+        "ok": "#4cc38a",
     }
 )
 
-# With red for a rise, each of these takes the other's value. The arrows never change.
+# With red for a rise, each of these takes the other's value. The arrows never change,
+# and neither do "error" and "ok": a mistake stays red and a success green.
 _SWAPPED = {"up": "down", "down": "up", "up-wash": "down-wash", "down-wash": "up-wash"}
 _WHEN_THE_DEVICE_IS_DARK = "@media (prefers-color-scheme: dark)"
 

@@ -8,6 +8,7 @@ from httpx import AsyncClient
 from sqlalchemy.orm import Session, sessionmaker
 
 from stocker.services import user_settings
+from stocker.services.user_settings import Theme
 from stocker.web.look import DARK, LIGHT, look_css
 from stocker.web.pages import STATIC_DIR
 
@@ -83,6 +84,8 @@ def test_the_dark_values_are_the_ones_chosen() -> None:
         "alert-wash": "#3a2c10",
         "up-wash": "#12301f",
         "down-wash": "#3a1a15",
+        "error": "#f0806c",
+        "ok": "#4cc38a",
     }
 
 
@@ -94,7 +97,7 @@ def test_the_washes_behind_a_chip_are_the_mockups() -> None:
 @pytest.mark.parametrize("tokens", [LIGHT, DARK], ids=["light", "dark"])
 def test_text_can_be_read_on_the_sheet(tokens: Mapping[str, str]) -> None:
     assert contrast(tokens["ink"], tokens["sheet"]) >= 7
-    for name in ("soft", "up", "down"):
+    for name in ("soft", "up", "down", "error", "ok"):
         assert contrast(tokens[name], tokens["sheet"]) >= Decimal("4.5"), name
     # The alert colour draws lines and edges, and words only when they are bold or large.
     assert contrast(tokens["alert"], tokens["sheet"]) >= 3
@@ -235,3 +238,44 @@ def test_words_in_the_alert_colour_are_bold() -> None:
     count = re.search(r"\.bell-count \{([^{}]*)\}", css)
     assert count is not None
     assert "font-weight: 600;" in count[1]
+
+
+@pytest.mark.parametrize("tokens", [LIGHT, DARK], ids=["light", "dark"])
+def test_a_mistake_is_the_red_of_a_fall_and_a_success_the_green_of_a_rise(
+    tokens: Mapping[str, str],
+) -> None:
+    assert tokens["error"] == tokens["down"]
+    assert tokens["ok"] == tokens["up"]
+
+
+@pytest.mark.parametrize("theme", ["light", "dark", "system"])
+def test_red_for_up_leaves_mistakes_red_and_successes_green(theme: Theme) -> None:
+    plain = tokens_of(look_css(theme, up_is_red=False))
+    swapped = tokens_of(look_css(theme, up_is_red=True))
+    for name in ("error", "ok"):
+        assert swapped.get(name) == plain.get(name), name
+    # In full: whatever the look says of them, it is the theme's own red and green.
+    assert red_for_up(DARK)["error"] == DARK["error"] == "#f0806c"
+    assert red_for_up(DARK)["ok"] == DARK["ok"] == "#4cc38a"
+    assert "--color-error" not in look_css("light", up_is_red=True)
+    assert "--color-ok" not in look_css("light", up_is_red=True)
+    assert "--color-error:#f0806c" in look_css("dark", up_is_red=True)
+    assert "--color-ok:#4cc38a" in look_css("dark", up_is_red=True)
+
+
+def test_only_gains_and_losses_use_the_colours_that_swap() -> None:
+    css = re.sub(r"/\*.*?\*/", "", INPUT_CSS, flags=re.DOTALL)
+    using = {
+        selector.strip(): token
+        for selector, body in re.findall(r"([^{}]+)\{([^{}]*)\}", css)
+        for token in re.findall(r"var\(--color-(up|down|error|ok)\)", body)
+    }
+    assert using == {
+        ".up": "up",
+        ".down": "down",
+        ".dot.open": "ok",
+        ".row .result-ok": "ok",
+        ".row .result-failed": "error",
+        '.input[aria-invalid="true"]': "error",
+        ".error": "error",
+    }
