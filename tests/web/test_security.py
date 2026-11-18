@@ -1,6 +1,8 @@
+import re
 from collections.abc import AsyncIterator
 from typing import Any
 
+import fastapi.routing
 import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
@@ -409,3 +411,46 @@ async def test_security_headers_replace_any_the_app_set_itself(
     app.add_api_route("/framed", framed)
     r = await client.get("/framed")
     assert r.headers.get_list("x-frame-options") == ["DENY"]
+
+
+def every_route(app: FastAPI) -> list[tuple[str, set[str]]]:
+    """The path and the methods of each route the application answers, however it was added.
+
+    A router added with ``include_router`` is one entry of ``app.routes`` in the FastAPI
+    this runs on, and its routes are inside it: ``iter_route_contexts`` opens it, giving
+    each route its whole path. An older FastAPI lists every route in ``app.routes`` itself.
+    """
+    opened = getattr(fastapi.routing, "iter_route_contexts", None)
+    routes = app.routes if opened is None else opened(app.routes)
+    return [(route.path, set(route.methods or ())) for route in routes if route.path]
+
+
+async def test_every_state_changing_route_refuses_another_origin(app: FastAPI) -> None:
+    """No list to keep: a route is covered by being a route."""
+    aimed_at: set[tuple[str, str]] = set()
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://localhost") as c:
+        for template, methods in every_route(app):
+            path = re.sub(r"\{[^}]+\}", "1", template)
+            for method in sorted(methods & set(UNSAFE_METHODS)):
+                r = await c.request(method, path, headers={"Origin": "http://evil.example"})
+                assert r.status_code == 403, (method, path)
+                assert "another website" in r.text, (method, path)
+                aimed_at.add((method, path))
+    # The routes there were when this was written, to show that the walk finds routes.
+    # Later ones are found the same way and need no line here.
+    assert {
+        ("POST", "/alerts"),
+        ("POST", "/alerts/1/1"),
+        ("DELETE", "/alerts/1"),
+        ("POST", "/settings/notifiers"),
+        ("POST", "/settings/notifiers/1/test"),
+        ("DELETE", "/settings/notifiers/1"),
+        ("POST", "/notifications/read"),
+    } <= aimed_at
+
+
+def test_the_walk_finds_the_routes_of_an_included_router(app: FastAPI) -> None:
+    found = dict(every_route(app))
+    assert found["/healthz"] == {"GET"}
+    assert "DELETE" in found["/alerts/{alert_id}"]
+    assert "GET" in found["/chrome/look.css"]

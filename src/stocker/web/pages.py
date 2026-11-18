@@ -1,10 +1,17 @@
-"""What every page route needs: rendering a template, and telling HTMX from a plain request."""
+"""What every page route needs: rendering a template, telling HTMX from a plain request,
+and one way to write to the database."""
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
 from fastapi import Request
 from fastapi.responses import HTMLResponse, RedirectResponse
+from sqlalchemy import text
+from sqlalchemy.orm import Session
+
+from stocker.datalayer import DataLayer
 
 STATIC_DIR = Path(__file__).parent / "static"
 
@@ -22,3 +29,40 @@ def render(request: Request, template: str, status_code: int = 200, **context: A
 def see_other(path: str) -> RedirectResponse:
     """Send the browser to ``path`` with a GET, after a form was handled."""
     return RedirectResponse(path, status_code=303)
+
+
+def locale_of(request: Request) -> str:
+    """The locale every figure, date and time on the pages is written in."""
+    locale: str = request.app.state.settings.locale
+    return locale
+
+
+def data_of(request: Request) -> DataLayer:
+    """The application's one data layer: its services and its providers."""
+    data: DataLayer = request.app.state.data
+    return data
+
+
+@contextmanager
+def writing(request: Request) -> Iterator[Session]:
+    """A session that already holds the database's write lock, for a create, edit or delete.
+
+    The transaction opens with ``BEGIN IMMEDIATE``, so what is read inside cannot have
+    been changed by another writer before it is written back. It is committed on
+    leaving, before any response is rendered, and rolled back when an exception leaves.
+
+    Taking the lock waits while another writer holds it, and SQLite runs on the calling
+    thread. So use this only where blocking is allowed: in a plain ``def`` route, which
+    FastAPI runs in its thread pool, or inside a plain function passed to
+    ``asyncio.to_thread``. Never call it directly in an ``async def`` route: the wait
+    would hold up every other request. A route that must also await a service awaits
+    first, then does all of its writing in one ``asyncio.to_thread`` call.
+    """
+    with request.app.state.session_factory() as session:
+        session.execute(text("BEGIN IMMEDIATE"))
+        try:
+            yield session
+            session.commit()
+        except BaseException:
+            session.rollback()
+            raise

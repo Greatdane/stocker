@@ -15,7 +15,7 @@ from stocker.db.session import ensure_local_user, make_engine, make_session_fact
 from stocker.i18n import make_jinja_env
 from stocker.scheduler.jobs import daily_runs
 from stocker.scheduler.runner import AlreadyRunning, start_scheduler, stop_scheduler
-from stocker.web import routes_alerts, routes_api, routes_notifications
+from stocker.web import routes_alerts, routes_api, routes_chrome, routes_notifications
 from stocker.web.pages import STATIC_DIR
 from stocker.web.security import HostOriginMiddleware
 
@@ -115,6 +115,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(routes_alerts.router)
     app.include_router(routes_notifications.router)
     app.include_router(routes_api.router)
+    app.include_router(routes_chrome.router)
 
     @app.get("/healthz")
     async def healthz() -> dict[str, str]:

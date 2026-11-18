@@ -1,0 +1,83 @@
+{#
+  How every page prints a figure. The figures come worked out, rounded and written for
+  the locale (web/figures.py); these add the arrow, the colour and the brackets.
+
+  Import it where it is used:  {% import "_macros.html" as m %}
+
+  The arrow never stands alone: "up" or "down" is beside it in words, for whoever does
+  not see it, and the colour repeats it for whoever does. With red for a rise the
+  colours change and the arrows do not.
+#}
+
+{# A Money: "£3,280.00". #}
+{% macro money(m) -%}
+{{ m.text }}
+{%- endmacro %}
+
+{# A figure already written out, then what it is marked with, in brackets, when it is. #}
+{% macro marked(text, marks) -%}
+{{ text }}{% if marks.text %} <span class="mark">{% trans mark=marks.text %}({{ mark }}){% endtrans %}</span>{% endif %}
+{%- endmacro %}
+
+{# The arrow of a direction and the word for it. Nothing when the figure did not move. #}
+{% macro _arrow(direction) -%}
+{% if direction == "up" %}<span aria-hidden="true">▲</span> <span class="sr-only">{{ _("up") }}</span> {% elif direction == "down" %}<span aria-hidden="true">▼</span> <span class="sr-only">{{ _("down") }}</span> {% endif %}
+{%- endmacro %}
+
+{# A Change: the arrow, the amount, and the percentage in brackets when there is one. #}
+{% macro change(c) -%}
+<span class="change {{ c.direction }}">{{ _arrow(c.direction) }}{% if c.percent %}{% trans amount=c.money.text, percent=c.percent %}{{ amount }} ({{ percent }}){% endtrans %}{% else %}{{ c.money.text }}{% endif %}</span>
+{%- endmacro %}
+
+{# A Change as a chip: the percentage alone on a coloured wash, for what a price did today. #}
+{% macro chip(c) -%}
+{% if c.percent %}<span class="chip {{ c.direction }}">{{ _arrow(c.direction) }}{{ c.percent }}</span>{% endif %}
+{%- endmacro %}
+
+{# One part of a gain. A part that took away from the gain is in the colour of a fall. #}
+{% macro _part(p) -%}
+{% if p.direction == "down" %}<span class="down">{{ p.money.text }}</span>{% else %}{{ p.money.text }}{% endif %}
+{%- endmacro %}
+
+{#
+  A GainView: the total, its mark, then one sentence saying where it came from.
+  price_words is "prices" for a total over several stocks and "price" for one stock.
+  Each shape of the sentence is one message, so that a translator can order it freely.
+#}
+{% macro gain(g, price_words) -%}
+<div class="gain">{{ change(g.total) }}{% if g.marks.text %} <span class="mark">{% trans mark=g.marks.text %}({{ mark }}){% endtrans %}</span>{% endif %}</div>
+{% if g.parts -%}
+{% set kinds = g.parts|map(attribute="kind")|list -%}
+{% set price = _part(g.parts|selectattr("kind", "equalto", "price")|first) if "price" in kinds -%}
+{% set rates = _part(g.parts|selectattr("kind", "equalto", "fx")|first) if "fx" in kinds -%}
+{% set dividends = _part(g.parts|selectattr("kind", "equalto", "dividends")|first) if "dividends" in kinds -%}
+<div class="why">
+{%- if price_words == "price" -%}
+  {%- if "fx" in kinds and "dividends" in kinds -%}
+    {% trans %}{{ price }} from the share price, {{ rates }} from the exchange rate, {{ dividends }} from dividends{% endtrans %}
+  {%- elif "fx" in kinds -%}
+    {% trans %}{{ price }} from the share price, {{ rates }} from the exchange rate{% endtrans %}
+  {%- else -%}
+    {% trans %}{{ price }} from the share price, {{ dividends }} from dividends{% endtrans %}
+  {%- endif -%}
+{%- else -%}
+  {%- if "fx" in kinds and "dividends" in kinds -%}
+    {% trans %}{{ price }} from share prices, {{ rates }} from exchange rates, {{ dividends }} from dividends{% endtrans %}
+  {%- elif "fx" in kinds -%}
+    {% trans %}{{ price }} from share prices, {{ rates }} from exchange rates{% endtrans %}
+  {%- else -%}
+    {% trans %}{{ price }} from share prices, {{ dividends }} from dividends{% endtrans %}
+  {%- endif -%}
+{%- endif -%}
+</div>
+{%- endif %}
+{%- endmacro %}
+
+{# A price, in the stock's own currency first. The stock page fills this in. #}
+{% macro price(p) -%}
+{%- endmacro %}
+
+{# The one sentence a list shows when there is nothing in it. #}
+{% macro empty(sentence) -%}
+<p class="empty">{{ sentence }}</p>
+{%- endmacro %}

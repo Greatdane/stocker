@@ -4,9 +4,18 @@
  *                   -o src/stocker/web/static/css/app.css --minify
  *
  * The design tokens are defined once, in @theme below, and everything else
- * refers to them. Colour is used only for meaning: green for up, red for down
- * and for mistakes, amber for alerts. Spacing and borders use logical
- * properties, so the layout follows the direction the language is written in.
+ * refers to them: no rule outside @theme names a colour. The values here are the
+ * light theme's. The dark theme, and red for a rise, are a few lines that give the
+ * tokens other values (web/look.py), linked by every page after this file.
+ * Colour is used only for meaning: green for up, red for down and for mistakes,
+ * amber for alerts. Spacing and borders use logical properties, so the layout
+ * follows the direction the language is written in.
+ *
+ * Layouts are one column on a phone. One width, 760 pixels (47.5rem), is where
+ * they become columns side by side.
+ *
+ * The alert colour is for lines, edges and words that are bold or at least
+ * 17 pixels: on white it is a little short of the contrast small text needs.
  */
 
 @import "tailwindcss" source(none);
@@ -52,6 +61,9 @@
   --color-alert: #a8690c;
   /* The pale amber behind an alert-coloured chip or message. */
   --color-alert-wash: #fbf0d9;
+  /* The pale green and the pale red behind a chip that says how far a price moved. */
+  --color-up-wash: #e4f3ea;
+  --color-down-wash: #fbe9e6;
 
   --font-sans: "IBM Plex Sans", system-ui, sans-serif;
 
@@ -130,7 +142,29 @@
   .nav .here {
     font-weight: 500;
   }
+  /* The search box: a line of its own on a phone, under the navigation. */
+  .find {
+    order: 2;
+    flex: 1 1 100%;
+    font-size: var(--text-row);
+  }
+  .find .input {
+    background: var(--color-page);
+  }
+  .find .input::placeholder {
+    color: var(--color-soft);
+  }
+  /* The currency switch and the bell, at the far end of the first line. */
+  .tools {
+    display: flex;
+    align-items: center;
+    gap: 0.75rem;
+    margin-inline-start: auto;
+  }
   .markets {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem 1.625rem;
     min-block-size: 2.125rem;
     padding: 0.5rem var(--spacing-pad);
     background: var(--color-sheet);
@@ -138,11 +172,22 @@
     font-size: var(--text-small);
     color: var(--color-soft);
   }
+  /* Whether a market is open: filled in when it is. */
+  .dot {
+    display: inline-block;
+    inline-size: 0.4375rem;
+    block-size: 0.4375rem;
+    margin-inline-end: 0.375rem;
+    border-radius: 50%;
+    background: var(--color-faint);
+  }
+  .dot.open {
+    background: var(--color-up);
+  }
 
   /* ---- The bell ---- */
   .bell {
     position: relative;
-    margin-inline-start: auto;
     /* Keeps the bar the same height before the bell has loaded. */
     min-block-size: 1.75rem;
   }
@@ -219,14 +264,240 @@
 
   /* ---- The page and its one white sheet, divided by hairlines ---- */
   .page {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 1.25rem;
     max-inline-size: var(--container-page);
     margin-inline: auto;
     padding: var(--spacing-pad);
+  }
+  /* The place the banners load into takes no room while there are none. */
+  #banners:empty {
+    display: none;
   }
   .sheet {
     background: var(--color-sheet);
     border: 1px solid var(--color-rule);
     border-radius: var(--radius-sheet);
+  }
+  .foot {
+    max-inline-size: var(--container-page);
+    margin-inline: auto;
+    padding: 0 var(--spacing-pad) var(--spacing-pad);
+    color: var(--color-soft);
+    font-size: var(--text-small);
+  }
+
+  /* ---- Figures: which way, how far, and what they are made of ---- */
+  .up {
+    color: var(--color-up);
+  }
+  .down {
+    color: var(--color-down);
+  }
+  .change {
+    font-weight: 500;
+    white-space: nowrap;
+  }
+  .chip {
+    display: inline-block;
+    padding: 0.0625rem 0.4375rem;
+    border-radius: 0.3125rem;
+    font-size: var(--text-small);
+    font-weight: 500;
+    white-space: nowrap;
+  }
+  .chip.up {
+    background: var(--color-up-wash);
+  }
+  .chip.down {
+    background: var(--color-down-wash);
+  }
+  .chip.flat {
+    color: var(--color-soft);
+  }
+  /* What a figure is marked with: (estimated). */
+  .mark {
+    color: var(--color-soft);
+    font-size: var(--text-small);
+    font-weight: 400;
+  }
+  /* The sentence under a gain that says where it came from. */
+  .why {
+    color: var(--color-soft);
+    font-size: var(--text-small);
+  }
+  .why .down {
+    font-weight: 500;
+  }
+
+  /* ---- A sheet's heading line, and sheets side by side ---- */
+  .title {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 0.25rem 1rem;
+    padding: 1rem var(--spacing-pad) 0.75rem;
+  }
+  .title h2 {
+    font-size: var(--text-small);
+    font-weight: 500;
+    color: var(--color-soft);
+  }
+  .two {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 1.25rem;
+  }
+
+  /* ---- The totals across the top of the dashboard ---- */
+  .total {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    gap: 1.125rem 3.5rem;
+    padding: 1.5rem var(--spacing-pad);
+  }
+  .total .sum {
+    margin-block-start: 0.25rem;
+    font-size: 2.375rem;
+    font-weight: 500;
+    letter-spacing: -0.02em;
+    line-height: 1.05;
+  }
+  .total .fig {
+    margin-block-start: 0.25rem;
+    font-size: 1.125rem;
+    font-weight: 500;
+  }
+
+  /* ---- A list of lines, each with its figures at the far end ---- */
+  .list {
+    border-block-start: 1px solid var(--color-rule);
+  }
+  .list > * {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 0.125rem 0.875rem;
+    padding: 0.625rem var(--spacing-pad);
+    font-size: var(--text-row);
+  }
+  .list > * + * {
+    border-block-start: 1px solid var(--color-rule);
+  }
+  .list .end {
+    margin-inline-start: auto;
+    text-align: end;
+    white-space: nowrap;
+  }
+  .list .tick {
+    margin-inline-start: 0.25rem;
+    color: var(--color-faint);
+  }
+  .list small {
+    color: var(--color-soft);
+    font-size: var(--text-small);
+  }
+  .list b {
+    font-weight: 500;
+    color: var(--color-alert);
+  }
+
+  /* ---- Pinned stocks: as many cards across as fit ---- */
+  .pins {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(min(18.125rem, 100%), 1fr));
+    /* Each card draws its own far and lower edge; the last ones lie under the sheet's. */
+    margin-block-end: -1px;
+    margin-inline-end: -1px;
+    border-block-start: 1px solid var(--color-rule);
+    overflow: hidden;
+  }
+  .pin {
+    padding: 1.125rem var(--spacing-pad) 1rem;
+    border-block-end: 1px solid var(--color-rule);
+    border-inline-end: 1px solid var(--color-rule);
+  }
+
+  /* ---- Portfolios: a table-like grid, one line each ---- */
+  .ports > * {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0.125rem 0.875rem;
+  }
+
+  /* ---- The stock page: the chart, the side column, and the trades ---- */
+  .body {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    border-block-start: 1px solid var(--color-rule);
+  }
+  /* On a phone: the chart, then the position, key figures and alerts, and the trades last. */
+  .body > .chart {
+    order: 1;
+    min-inline-size: 0;
+    padding: 1rem var(--spacing-pad);
+  }
+  .body > .side {
+    order: 2;
+    min-inline-size: 0;
+    border-block-start: 1px solid var(--color-rule);
+  }
+  .body > .ledger {
+    order: 3;
+    min-inline-size: 0;
+    padding: 1rem var(--spacing-pad);
+    border-block-start: 1px solid var(--color-rule);
+  }
+  .side section {
+    padding: 1.125rem var(--spacing-pad);
+  }
+  .side section + section {
+    border-block-start: 1px solid var(--color-rule);
+  }
+  .side h2,
+  .ledger h2 {
+    margin-block-end: 0.625rem;
+    font-size: var(--text-small);
+    font-weight: 500;
+    color: var(--color-soft);
+  }
+  .ledger table {
+    inline-size: 100%;
+    border-collapse: collapse;
+    font-size: var(--text-row);
+  }
+  .ledger th {
+    padding-block: 0.375rem;
+    border-block-end: 1px solid var(--color-rule);
+    color: var(--color-soft);
+    font-size: var(--text-small);
+    font-weight: 500;
+    text-align: end;
+  }
+  .ledger td {
+    padding-block: 0.625rem;
+    text-align: end;
+  }
+  .ledger th:first-child,
+  .ledger td:first-child {
+    text-align: start;
+  }
+
+  /* ---- Key figures: a name and its figure on each line ---- */
+  dl {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 0.375rem 0.875rem;
+    font-size: var(--text-row);
+  }
+  dt {
+    color: var(--color-soft);
+  }
+  dd {
+    text-align: end;
   }
   .head {
     padding: 1.5rem var(--spacing-pad) 1.25rem;
@@ -429,10 +700,53 @@
     cursor: pointer;
   }
 
-  @media (min-width: 48rem) {
+  /* The one width at which a single column becomes columns side by side. */
+  @media (min-width: 47.5rem) {
     .nav {
       order: 0;
       flex-basis: auto;
+    }
+    .find {
+      order: 0;
+      flex: 0 1 17.5rem;
+      margin-inline-start: auto;
+    }
+    .tools {
+      margin-inline-start: 0;
+    }
+    .two {
+      grid-template-columns: repeat(auto-fit, minmax(21.25rem, 1fr));
+    }
+    .ports > * {
+      grid-template-columns: minmax(0, 2fr) repeat(3, minmax(0, 1fr));
+    }
+    .ports > * > :not(:first-child) {
+      text-align: end;
+    }
+    .body {
+      grid-template-columns: minmax(0, 1.6fr) minmax(20rem, 1fr);
+      grid-template-rows: auto 1fr;
+    }
+    .body > .chart {
+      grid-column: 1;
+      grid-row: 1;
+    }
+    .body > .ledger {
+      grid-column: 1;
+      grid-row: 2;
+    }
+    .body > .side {
+      grid-column: 2;
+      grid-row: 1 / span 2;
+      border-block-start: 0;
+      border-inline-start: 1px solid var(--color-rule);
+    }
+    /* Two names and two figures on each line. */
+    dl {
+      grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr) auto;
+    }
+    dl dd:nth-of-type(odd) {
+      margin-inline-end: 1.375rem;
     }
     .row {
       align-items: baseline;
