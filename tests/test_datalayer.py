@@ -248,6 +248,73 @@ async def test_demo_prices_are_always_fresh(
     await data.aclose()
 
 
+def _demo_ref(session_factory: sessionmaker[Session]) -> InstrumentRef:
+    with session_factory.begin() as session:
+        instrument = Instrument(
+            kind="share",
+            ticker="DEMO.A",
+            name="Made-up plc",
+            quote_currency="EUR",
+            quote_unit_scale=1,
+            created_at=NOON,
+        )
+        session.add(instrument)
+        session.flush()
+        return InstrumentRef(instrument.id, "share", None, {"fake": "DEMO.A"})
+
+
+async def test_the_layer_keeps_market_value_and_price_to_earnings(
+    settings: Settings, session_factory: sessionmaker[Session], clock: FixedClock
+) -> None:
+    data = build_data_layer(settings, clock, session_factory)
+    try:
+        ref = _demo_ref(session_factory)
+        assert data.fundamentals.stored(ref.instrument_id) is None
+
+        got = await data.fundamentals.refresh(ref)
+
+        assert got is not None and got == data.fundamentals.stored(ref.instrument_id)
+        assert (
+            got.market_cap,
+            got.market_cap_currency,
+            got.trailing_pe,
+            got.as_of,
+            got.source,
+        ) == (
+            Decimal("38190000000"),
+            "EUR",
+            Decimal("32.31"),
+            NOON,
+            "fake",
+        )
+        # Its day is the setting's.
+        assert settings.fundamentals_refresh_hours == 24
+        clock.moment += timedelta(hours=24)
+        assert not data.fundamentals.due(ref, got)
+        clock.moment += timedelta(minutes=1)
+        assert data.fundamentals.due(ref, got)
+    finally:
+        await data.aclose()
+
+
+async def test_closing_the_layer_lets_a_fetch_begun_for_a_page_finish(
+    settings: Settings, session_factory: sessionmaker[Session], clock: FixedClock
+) -> None:
+    data = build_data_layer(settings, clock, session_factory)
+    ref = _demo_ref(session_factory)
+    assert data.fake is not None
+
+    assert data.fundamentals.refresh_soon(ref) is True
+    # Nothing was waited for.
+    assert data.fake.calls == [] and data.fundamentals.pending(ref.instrument_id)
+
+    await data.aclose()
+
+    assert not data.fundamentals.pending(ref.instrument_id)
+    assert data.fake.calls == [("get_fundamentals", ("DEMO.A",))]
+    assert data.fundamentals.stored(ref.instrument_id) is not None
+
+
 async def test_real_setting_builds_the_registered_providers(
     real: Settings, session_factory: sessionmaker[Session], clock: FixedClock
 ) -> None:

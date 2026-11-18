@@ -41,6 +41,7 @@ POLLING_SETTINGS = (
     "split_guard_minutes",
     "daily_sync_hours",
     "page_refresh_seconds",
+    "fundamentals_refresh_hours",
 )
 NOT_POLLING = {
     "data_dir",
@@ -90,6 +91,17 @@ def test_the_page_refresh_is_described_where_settings_are() -> None:
     # An open page asking again is not a request to a source: the quote cache decides that.
     assert "An open page asks for its prices again" in flowing
     assert "`STOCKER_QUOTE_CACHE_SECONDS` still decides whether a source is asked" in flowing
+
+
+def test_how_often_market_value_is_asked_for_is_described_where_settings_are() -> None:
+    default = Settings.model_fields["fundamentals_refresh_hours"].default
+    assert f"| `STOCKER_FUNDAMENTALS_REFRESH_HOURS` | `{default}` |" in README.read_text()
+    flowing = " ".join(POLLING.read_text().split())
+    assert "at most one request a day for each stock whose page is opened" in flowing
+    guide = " ".join(GUIDE.read_text().split())
+    # The provider guide says who asks, and no longer that nobody does.
+    assert "Nothing asks for them yet" not in guide
+    assert "`STOCKER_FUNDAMENTALS_REFRESH_HOURS`" in guide
 
 
 def test_polling_doc_states_each_providers_limits_as_its_spec_has_them() -> None:

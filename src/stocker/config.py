@@ -66,6 +66,9 @@ class Settings(BaseSettings):
     # How often an open page asks for its prices again. The quote cache still decides
     # whether a source is asked. Never more often than every 30 seconds.
     page_refresh_seconds: int = Field(default=120, ge=30)
+    # A stock's market value and price to earnings are asked of their source when its
+    # page is opened and what is stored is older than this many hours, and no sooner.
+    fundamentals_refresh_hours: int = Field(default=24, ge=1)
 
     @field_validator("allowed_hosts", mode="before")
     @classmethod

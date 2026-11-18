@@ -15,7 +15,14 @@ from sqlalchemy.orm import Session
 
 from stocker.config import Settings
 from stocker.datalayer import build_data_layer
-from stocker.db.models import Alert, Instrument, InstrumentSymbol, QuoteCache, User
+from stocker.db.models import (
+    Alert,
+    FundamentalsRow,
+    Instrument,
+    InstrumentSymbol,
+    QuoteCache,
+    User,
+)
 from stocker.db.session import ensure_local_user, make_engine, run_migrations
 from stocker.main import create_app
 from stocker.providers.fake import FakeProvider, fake_spec
@@ -222,6 +229,16 @@ async def test_quotes_kept_too_long_are_deleted_at_start_without_the_scheduler(
                         fetched_at=now - age,
                     )
                 )
+                session.add(
+                    FundamentalsRow(
+                        instrument_id=instrument_id,
+                        market_cap=Decimal("1000000"),
+                        market_cap_currency="EUR",
+                        as_of=now - age,
+                        provider="made_up_short",
+                        fetched_at=now - age,
+                    )
+                )
     finally:
         engine.dispose()
 
@@ -231,8 +248,11 @@ async def test_quotes_kept_too_long_are_deleted_at_start_without_the_scheduler(
             assert app.state.scheduler is None
             with app.state.session_factory() as session:
                 assert session.scalars(select(QuoteCache.instrument_id)).all() == [2]
+                # A market value is its source's data like a price, and goes the same way.
+                assert session.scalars(select(FundamentalsRow.instrument_id)).all() == [2]
     assert [r.getMessage() for r in caplog.records] == [
-        "Stored quotes: 1 deleted, kept as long as their source allows"
+        "Stored quotes: 1 deleted, kept as long as their source allows",
+        "Stored market values: 1 deleted, kept as long as their source allows",
     ]
 
 
@@ -247,6 +267,23 @@ async def test_a_purge_that_fails_does_not_stop_the_start(
     async with app.router.lifespan_context(app):
         assert app.state.data is not None
     (warning,) = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert "OSError" in warning and "madeupmadeup5678" not in warning
+
+
+async def test_a_purge_of_market_values_that_fails_does_not_stop_the_start(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    async def purge_expired(self: object) -> int:
+        raise OSError("disk says madeupmadeup5678")
+
+    monkeypatch.setattr(
+        "stocker.services.fundamentals.FundamentalsService.purge_expired", purge_expired
+    )
+    app = create_app(settings)
+    async with app.router.lifespan_context(app):
+        assert app.state.data is not None
+    (warning,) = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert "market values" in warning
     assert "OSError" in warning and "madeupmadeup5678" not in warning
 
 

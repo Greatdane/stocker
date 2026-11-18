@@ -14,7 +14,15 @@ from sqlalchemy.orm import Session, sessionmaker
 from stocker.config import Settings
 from stocker.db.models import Instrument, InstrumentSymbol
 from stocker.domain.errors import ProviderError
-from stocker.domain.types import Bar, BarSeries, Capability, Dividend, Interval, Split
+from stocker.domain.types import (
+    Bar,
+    BarSeries,
+    Capability,
+    Dividend,
+    Fundamentals,
+    Interval,
+    Split,
+)
 from stocker.providers.fake import FakeProvider
 from stocker.providers.health import HealthBoard
 from stocker.providers.ratelimit import Limits, RateLimiter
@@ -40,8 +48,8 @@ class ManualClock:
     def now(self) -> datetime:
         return self.moment
 
-    def advance(self, *, days: float = 0, minutes: float = 0) -> None:
-        self.moment += timedelta(days=days, minutes=minutes)
+    def advance(self, *, days: float = 0, hours: float = 0, minutes: float = 0) -> None:
+        self.moment += timedelta(days=days, hours=hours, minutes=minutes)
 
 
 class Breakable(FakeProvider):
@@ -63,6 +71,12 @@ class Breakable(FakeProvider):
             self.calls.append(("get_dividends", (symbol, since)))
             raise self.broken["get_dividends"]
         return await super().get_dividends(symbol, since)
+
+    async def get_fundamentals(self, symbol: str) -> Fundamentals:
+        if "get_fundamentals" in self.broken:
+            self.calls.append(("get_fundamentals", (symbol,)))
+            raise self.broken["get_fundamentals"]
+        return await super().get_fundamentals(symbol)
 
 
 def named(provider_id: str, clock: ManualClock) -> Breakable:

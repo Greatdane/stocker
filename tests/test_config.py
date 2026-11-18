@@ -60,6 +60,7 @@ def test_settings_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
     assert s.history_intraday_days == 10
     assert s.history_recheck_minutes == 30
     assert s.daily_sync_hours == 24
+    assert s.fundamentals_refresh_hours == 24
     assert s.page_refresh_seconds == 120
 
 
@@ -146,6 +147,7 @@ def test_settings_bounds(monkeypatch: pytest.MonkeyPatch) -> None:
         ("history_intraday_days", 0),
         ("history_recheck_minutes", -1),
         ("daily_sync_hours", 0),
+        ("fundamentals_refresh_hours", 0),
         ("page_refresh_seconds", 29),
     ],
 )
@@ -170,6 +172,7 @@ def test_data_layer_setting_outside_its_bounds_is_refused(field: str, value: int
         ("history_intraday_days", 1),
         ("history_recheck_minutes", 0),
         ("daily_sync_hours", 1),
+        ("fundamentals_refresh_hours", 1),
         ("page_refresh_seconds", 30),
     ],
 )

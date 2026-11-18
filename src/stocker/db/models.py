@@ -486,3 +486,27 @@ class DashboardPin(Base):
         ForeignKey("instruments.id", ondelete="CASCADE"), primary_key=True
     )
     sort_order: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+
+
+class FundamentalsRow(Base):
+    """The latest market value and price to earnings a source gave for an instrument.
+
+    One row an instrument, replaced whole by each answer. An answer with no figure in
+    it is a row too: the source was asked, and is not asked again for a while. It goes
+    when the instrument is deleted.
+    """
+
+    __tablename__ = "fundamentals"
+
+    instrument_id: Mapped[int] = mapped_column(
+        ForeignKey("instruments.id", ondelete="CASCADE"), primary_key=True
+    )
+    # In the major unit of ``market_cap_currency``. Empty when the source had none.
+    market_cap: Mapped[Decimal | None] = mapped_column(DecimalText)
+    # An ISO code in its major unit. Empty exactly when ``market_cap`` is.
+    market_cap_currency: Mapped[str | None] = mapped_column(String)
+    trailing_pe: Mapped[Decimal | None] = mapped_column(DecimalText)
+    # When the source answered.
+    as_of: Mapped[datetime] = mapped_column(UtcDateTime)
+    provider: Mapped[str] = mapped_column(String)
+    fetched_at: Mapped[datetime] = mapped_column(UtcDateTime)

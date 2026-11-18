@@ -160,6 +160,11 @@ def start_scheduler(
         deleted = await data.quotes.purge_expired()
         if deleted:
             logger.info("Stored quotes: %d deleted, kept as long as their source allows", deleted)
+        deleted = await data.fundamentals.purge_expired()
+        if deleted:
+            logger.info(
+                "Stored market values: %d deleted, kept as long as their source allows", deleted
+            )
 
     # Each step of the daily job has a log of its own: a run of one forgets what it did
     # not look at, and neither looks at what the alert check or the other step does.

@@ -13,6 +13,7 @@ from stocker.i18n import (
     PriceError,
     _,
     currency_places,
+    format_compact_money,
     format_countdown,
     format_date,
     format_day,
@@ -39,6 +40,45 @@ def test_money_follows_locale() -> None:
     assert format_money(Decimal("69.36"), "EUR", "en_GB") == "€69.36"
     assert format_money(Decimal("69.36"), "EUR", "de_DE") == f"69,36{NBSP}€"
     assert format_money(Decimal("2845"), "JPY", "en_GB") == "JP¥2,845"
+
+
+def test_compact_money() -> None:
+    assert [
+        format_compact_money(Decimal(v), c, "en_GB")
+        for v, c in (
+            ("38190000000", "EUR"),
+            ("34371000000", "GBP"),
+            ("20000000000", "GBP"),
+            ("950000", "GBP"),
+        )
+    ] == ["€38.19B", "£34.37B", "£20B", "£950K"]
+
+
+def test_compact_money_follows_the_locale_and_keeps_the_sign() -> None:
+    assert format_compact_money(Decimal("38190000000"), "EUR", "de_DE") == (
+        f"38,19{NBSP}Mrd.{NBSP}€"
+    )
+    assert format_compact_money(Decimal("38190000000"), "EUR", "ja_JP") == "€381.9億"
+    assert format_compact_money(Decimal("-38190000000"), "EUR", "en_GB") == "-€38.19B"
+    assert format_compact_money(Decimal("1234500000000"), "USD", "en_US") == "$1.23T"
+
+
+def test_compact_money_too_small_to_shorten_is_written_as_money_is() -> None:
+    assert format_compact_money(Decimal("999.999"), "GBP", "en_GB") == "£1,000.00"
+    assert format_compact_money(Decimal("12.346"), "GBP", "en_GB") == "£12.35"
+    assert format_compact_money(Decimal("0"), "GBP", "en_GB") == "£0.00"
+    assert format_compact_money(Decimal("845"), "JPY", "en_GB") == "JP¥845"
+
+
+def test_compact_money_is_exact_arithmetic_and_refuses_what_is_not_a_number() -> None:
+    # Eighteen places and a figure no float holds: neither is turned into one on the way.
+    assert format_compact_money(Decimal("38190000000.000000000000000001"), "EUR", "en_GB") == (
+        "€38.19B"
+    )
+    assert format_compact_money(Decimal("9007199254740993"), "USD", "en_US") == "$9007.2T"
+    for odd in ("NaN", "Infinity", "-Infinity"):
+        with pytest.raises(ValueError):
+            format_compact_money(Decimal(odd), "EUR", "en_GB")
 
 
 def test_a_currency_has_its_own_number_of_decimals() -> None:

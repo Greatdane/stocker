@@ -7,8 +7,6 @@ value is made up.
 from typing import Any
 
 import pytest
-from alembic.autogenerate import compare_metadata
-from alembic.migration import MigrationContext
 from sqlalchemy import Engine, inspect, text
 from sqlalchemy.exc import IntegrityError
 from test_migration_0002 import (
@@ -74,9 +72,8 @@ def price_column(engine: Engine) -> dict[str, Any]:
     return next(c for c in inspect(engine).get_columns("notification_log") if c["name"] == "price")
 
 
-@pytest.fixture
-def at_0004(engine: Engine) -> Engine:
-    """A database at revision 0004 with a row in every table it has."""
+def fill_at_0004(engine: Engine) -> None:
+    """Bring an empty database to revision 0004 and put a row in every table it has."""
     run_migrations(engine, "0004")
     write(engine, "INSERT INTO users VALUES (1, 'local')")
     write(engine, "INSERT INTO instruments VALUES (?)", INSTRUMENT_0002)
@@ -95,6 +92,12 @@ def at_0004(engine: Engine) -> Engine:
     write(engine, "INSERT INTO watchlist_items VALUES (?)", WATCHLIST_ITEM)
     for table in OLD_TABLES:
         assert rows(engine, table) != [], table
+
+
+@pytest.fixture
+def at_0004(engine: Engine) -> Engine:
+    """A database at revision 0004 with a row in every table it has."""
+    fill_at_0004(engine)
     return engine
 
 
@@ -147,15 +150,8 @@ def test_a_notification_can_be_stored_without_a_price_only_after_the_upgrade(
     assert rows(at_0004, "notification_log")[-1][0] == 10
 
 
-def test_models_and_migrations_agree(engine: Engine) -> None:
-    run_migrations(engine)
-
-    assert version(engine) == REVISION
-    with engine.connect() as connection:
-        context = MigrationContext.configure(
-            connection, opts={"compare_type": True, "compare_server_default": True}
-        )
-        assert compare_metadata(context, Base.metadata) == []
+def test_the_models_have_this_revisions_tables() -> None:
+    # That the models and the newest revision agree is tested beside the newest revision.
     assert set(NEW_TABLES) <= set(Base.metadata.tables)
 
 

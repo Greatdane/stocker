@@ -493,6 +493,30 @@ async def test_purge_job_deletes_what_may_not_be_kept_and_says_so_only_then(
     assert line.startswith("Stored quotes: 3 deleted")
 
 
+async def test_purge_job_deletes_the_market_values_that_may_not_be_kept_too(
+    app: FastAPI,
+    enabled: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    counts = iter([0, 2])
+
+    async def purge_expired() -> int:
+        return next(counts)
+
+    monkeypatch.setattr(app.state.data.fundamentals, "purge_expired", purge_expired)
+    scheduler = start_scheduler(app.state, enabled, app.state.data, SystemClock())
+    try:
+        with caplog.at_level(logging.INFO, logger="stocker.scheduler.runner"):
+            await scheduler.get_job(PURGE_JOB_ID).func()
+            assert caplog.records == []
+            await scheduler.get_job(PURGE_JOB_ID).func()
+    finally:
+        await stop_scheduler(app.state)
+    (line,) = [r.getMessage() for r in caplog.records]
+    assert line.startswith("Stored market values: 2 deleted")
+
+
 @pytest.mark.parametrize("hours", [24, 6])
 async def test_the_daily_job_is_scheduled_with_its_interval_from_settings(
     app: FastAPI, enabled: Settings, hours: int

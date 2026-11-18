@@ -61,6 +61,10 @@ class PriceError(ValueError):
         self.message = message
 
 
+# No locale has a short form for an amount under a thousand.
+_SHORTENED_FROM = 1000
+
+
 @contextmanager
 def _room_for(value: Decimal) -> Iterator[None]:
     """Decimal arithmetic precise enough to format ``value``, however long it is.
@@ -93,6 +97,20 @@ def format_money(amount: Decimal, currency: str, locale: str) -> str:
             currency_digits=True,
             decimal_quantization=not is_small_and_precise,
         )
+
+
+def format_compact_money(amount: Decimal, currency: str, locale: str) -> str:
+    """Format a large ``amount`` shortly, as the locale does: ``€38.19B``, ``£20B``, ``£950K``.
+
+    At most two decimals of the shortened figure are kept, and none that are zero. For
+    a company's market value, where the last pound does not matter. An amount too
+    small to shorten (under a thousand) is written as ``format_money`` writes it.
+    Raises ``ValueError`` if ``amount`` is not finite.
+    """
+    with _room_for(amount):
+        if abs(amount) < _SHORTENED_FROM:
+            return format_money(amount, currency, locale)
+        return numbers.format_compact_currency(amount, currency, locale=locale, fraction_digits=2)
 
 
 def currency_places(currency: str) -> int:

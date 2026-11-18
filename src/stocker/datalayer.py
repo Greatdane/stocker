@@ -6,8 +6,9 @@ limiter, the health board, the router and the services that keep what was fetche
 (quotes, price history, splits and dividends, exchange rates) around them, the one
 that applies splits to alerts and stored history, the guard that has a stock's splits
 fetched before an alert on it fires, the one that keeps each portfolio's dividend
-entries, the one that works holdings and gains out from those, and the one that says
-whether an exchange is open.
+entries, the one that works holdings and gains out from those, the one that says
+whether an exchange is open, and the one that keeps each stock's market value and
+price to earnings.
 """
 
 import asyncio
@@ -40,6 +41,7 @@ from stocker.providers.router import ProviderRouter
 from stocker.services.calendars import CalendarService
 from stocker.services.corporate_actions import CorporateActionsService
 from stocker.services.dividends import DividendService
+from stocker.services.fundamentals import FundamentalsService
 from stocker.services.fx import FxService
 from stocker.services.history import HistoryService
 from stocker.services.holdings import HoldingsService
@@ -152,6 +154,8 @@ class DataLayer:
     # Whether an exchange is open. Its first answer for a calendar takes a second: ask it
     # from a worker thread.
     calendars: CalendarService
+    # Market value and price to earnings, fetched when a stock's page is looked at.
+    fundamentals: FundamentalsService
     # Set only when ``Settings.provider`` is ``fake``.
     fake: FakeProvider | None
     _settings: Settings = field(repr=False)
@@ -195,7 +199,10 @@ class DataLayer:
         self.router.reconfigure(wiring.providers, wiring.chains, wiring.probed)
 
     async def aclose(self) -> None:
-        """Let the health writes under way finish, and close what the layer opened."""
+        """Let the fetches begun for a page and the health writes under way finish, and
+        close what the layer opened."""
+        # The fetches first: one that fails changes a provider's health.
+        await self.fundamentals.settle()
         await self._recorder.settle()
         if self._owns_http:
             await self._http.aclose()
@@ -273,6 +280,7 @@ def build_data_layer(
             session_factory, quotes, fx, dividends, clock, exchanges=exchanges
         ),
         calendars=CalendarService(exchanges, settings.data_dir, clock),
+        fundamentals=FundamentalsService(router, session_factory, registry, settings, clock),
         fake=fake,
         _settings=settings,
         _clock=clock,

@@ -16,6 +16,7 @@ from stocker.db.base import Base
 from stocker.db.models import (
     Alert,
     DashboardPin,
+    FundamentalsRow,
     Instrument,
     InstrumentSymbol,
     NotificationLog,
@@ -117,6 +118,7 @@ def test_migration_creates_all_tables(engine: Engine) -> None:
         "watchlists",
         "watchlist_items",
         "dashboard_pins",
+        "fundamentals",
     } <= set(inspect(engine).get_table_names())
 
 
@@ -125,7 +127,7 @@ def test_running_migrations_twice_is_harmless(engine: Engine) -> None:
     run_migrations(engine)
     with engine.connect() as connection:
         assert connection.execute(text("SELECT version_num FROM alembic_version")).all() == [
-            ("0005",)
+            ("0006",)
         ]
 
 
@@ -568,6 +570,56 @@ def test_a_pin_is_one_per_user_and_instrument_and_goes_with_its_instrument(
     session.delete(second)
     session.commit()
     assert [pin.instrument_id for pin in session.scalars(select(DashboardPin))] == [first.id]
+
+
+def test_fundamentals_are_one_row_an_instrument_and_go_with_it(session: Session) -> None:
+    first, second = _instrument(session), _instrument(session, ticker="ZZZP")
+    session.add(
+        FundamentalsRow(
+            instrument_id=first.id,
+            market_cap=Decimal("38190000000.000000000000000001"),
+            market_cap_currency="EUR",
+            trailing_pe=Decimal("32.31"),
+            as_of=NOW,
+            provider="made_up",
+            fetched_at=NOW + timedelta(seconds=1),
+        )
+    )
+    # An answer with nothing in it is still a row.
+    session.add(
+        FundamentalsRow(instrument_id=second.id, as_of=NOW, provider="made_up", fetched_at=NOW)
+    )
+    session.commit()
+    session.expire_all()
+
+    row = session.get_one(FundamentalsRow, first.id)
+    assert (row.market_cap, row.market_cap_currency, row.trailing_pe) == (
+        Decimal("38190000000.000000000000000001"),
+        "EUR",
+        Decimal("32.31"),
+    )
+    assert (row.as_of, row.fetched_at, row.provider) == (NOW, NOW + timedelta(seconds=1), "made_up")
+    empty = session.get_one(FundamentalsRow, second.id)
+    assert (empty.market_cap, empty.market_cap_currency, empty.trailing_pe) == (None, None, None)
+
+    with pytest.raises(IntegrityError):
+        session.execute(
+            insert(FundamentalsRow).values(
+                instrument_id=first.id, as_of=NOW, provider="other", fetched_at=NOW
+            )
+        )
+    session.rollback()
+    with pytest.raises(IntegrityError):
+        session.execute(
+            insert(FundamentalsRow).values(
+                instrument_id=999, as_of=NOW, provider="made_up", fetched_at=NOW
+            )
+        )
+    session.rollback()
+
+    session.delete(second)
+    session.commit()
+    assert [r.instrument_id for r in session.scalars(select(FundamentalsRow))] == [first.id]
 
 
 def test_setting_holds_json_under_user_and_key(session: Session) -> None:

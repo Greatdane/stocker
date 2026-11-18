@@ -339,7 +339,9 @@ uv run pytest -q && uv run ruff check . && uv run ruff format --check . && uv ru
     and never writes them to price history;
   - the same terms decide whether a source may declare `fundamentals` at
     all: a market value is its data like a price, so one from a
-    `cache_24h` source may not be kept past 24 hours either;
+    `cache_24h` source may not be kept past 24 hours either. stocker
+    stops showing such a row and deletes it once it was fetched more than
+    24 hours ago;
   - a source whose terms ask for a credit declares `credit`. stocker then
     shows it in these places, and today in no others: on the command line,
     under the figures that source gave and in the `stocker providers`
@@ -386,10 +388,14 @@ uv run pytest -q && uv run ruff check . && uv run ruff format --check . && uv ru
   Yahoo states them divided by later splits; the provider undoes that.
 - **Market value and price to earnings** are read from the same batched
   request as prices, asked about one symbol: one row of the batched quote
-  call per stock whose page is opened, at most once a day. (Nothing asks for
-  them yet: the stock page that will is not built. The provider answers each
-  time it is asked; the once-a-day rule belongs to the service that will
-  store the answer.) If the batched request stops working they are read from
+  call per stock whose page is opened, at most once a day. The provider
+  answers each time it is asked; it is the service that stores the answer
+  which asks, and only when a stock's page is opened and what is stored is
+  older than `STOCKER_FUNDAMENTALS_REFRESH_HOURS` (24 by default). A stock
+  nobody opens is never asked about, the daily job does not ask, and a
+  request that failed is not made again for
+  `STOCKER_HISTORY_RECHECK_MINUTES`. See [polling.md](polling.md).
+  If the batched request stops working they are read from
   the library's slower description of one symbol, as a description is.
   Yahoo's own dividend yield is not taken.
 - **The unit of a market value, checked against the live service on

@@ -53,15 +53,20 @@ def stocker_logging() -> Iterator[None]:
 
 
 async def _purge_quotes(data: DataLayer) -> None:
-    """Delete the stored quotes that may not be kept any longer. Never stops the start."""
-    try:
-        deleted = await data.quotes.purge_expired()
-    except Exception as error:
-        # Only the class: a database error's text repeats the statement it could not run.
-        logger.warning("Stored quotes could not be looked through (%s)", type(error).__name__)
-        return
-    if deleted:
-        logger.info("Stored quotes: %d deleted, kept as long as their source allows", deleted)
+    """Delete the stored quotes and market values that may not be kept any longer.
+    Never stops the start."""
+    for what, purge in (
+        ("quotes", data.quotes.purge_expired),
+        ("market values", data.fundamentals.purge_expired),
+    ):
+        try:
+            deleted = await purge()
+        except Exception as error:
+            # Only the class: a database error's text repeats the statement it could not run.
+            logger.warning("Stored %s could not be looked through (%s)", what, type(error).__name__)
+            continue
+        if deleted:
+            logger.info("Stored %s: %d deleted, kept as long as their source allows", what, deleted)
 
 
 def _read_calendars(data: DataLayer) -> None:
