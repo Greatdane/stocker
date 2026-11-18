@@ -11,7 +11,7 @@ written by ``web/figures.py``.
 
 import asyncio
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime
 from decimal import Decimal
 from fractions import Fraction
@@ -604,7 +604,9 @@ def _now(row: Transaction, factor: Fraction, q: str, scale: int, locale: str) ->
 
 def _paid(trade: Trade, q: str, locale: str) -> str:
     """What a trade came to: the total that was typed, or else the one that follows
-    from what was, with its fees named when it had any."""
+    from what was, with its fees named when it had any. When its fees are in another
+    currency and no rate was typed, what the shares came to and the fees, each in its
+    own currency."""
     fees = format_money_in_full(trade.fees, trade.fee_currency, locale)
     if trade.paid_total is not None:
         total = format_money_in_full(trade.paid_total, trade.paid_currency, locale)
@@ -612,8 +614,13 @@ def _paid(trade: Trade, q: str, locale: str) -> str:
         try:
             came_to = amount_in_quote(trade, q, _NoRates())
         except NoRate:
-            # Its fees are in another currency and nothing says at what rate.
-            return _("{fees} fees").format(fees=fees)
+            # Its fees are in another currency and nothing says at what rate: there is
+            # no one total, so what the shares came to and the fees stand side by side.
+            shares = amount_in_quote(replace(trade, fees=Decimal(0)), q, _NoRates())
+            gross = figures.money(shares.value, q, locale=locale).text
+            if trade.side == "sell":
+                return _("{gross} less {fees} fees").format(gross=gross, fees=fees)
+            return _("{gross} plus {fees} fees").format(gross=gross, fees=fees)
         total = figures.money(came_to.value, q, locale=locale).text
     if trade.fees.is_zero():
         return total

@@ -17,7 +17,7 @@ from golden_dashboard import GoldenIds, store_golden_dashboard
 from sqlalchemy.orm import Session, sessionmaker
 
 from stocker.datalayer import DataLayer
-from stocker.db.models import Alert, CorporateAction, Instrument, Portfolio
+from stocker.db.models import Alert, CorporateAction, Instrument, Portfolio, Transaction
 from stocker.domain.errors import ProviderUnavailable
 from stocker.domain.types import Quote
 from stocker.providers.fake import FakeProvider
@@ -264,6 +264,26 @@ async def test_two_portfolios_add_up_and_the_switch_shows_one(
     assert b.cost_marks.text == "estimated"
 
 
+async def test_a_position_worked_out_in_part_shows_the_part_and_names_the_rest(
+    data: DataLayer, db: sessionmaker[Session], fake_provider: FakeProvider
+) -> None:
+    ids = golden(db, fake_provider)
+    # Ten more at the other broker, paid in euros on a day no source has a rate for.
+    trade(db, ids.b, ids.zzze, "buy", date(2024, 5, 1), "10", "50")
+    p = await position(data, db, ids.zzze, "GBP")
+    # Everything held is counted and valued: only the current rate is in that.
+    assert (p.headline, p.converted) == ("30 shares, €1,800.00", "£1,620.00")
+    # The gain is of the twenty at the first broker alone.
+    assert p.gain is not None
+    assert (p.gain.total.money.text, p.gain.marks.text) == ("£220.00", "")
+    # No cost in pounds stands beside it: that would be of a part, over all the shares.
+    assert (p.cost_line, p.cost_marks.text) == ("Cost €1,500.00, €50.00 each", "")
+    (problem,) = p.problems
+    assert "Made-up Euro Co in Broker B is left out of the gain since you bought." in problem
+    assert "It is worth £540.00 at today's price, which is not in the total." in problem
+    assert "for 1 May 2024" in problem
+
+
 async def test_a_portfolio_that_is_not_there_is_refused(
     data: DataLayer, db: sessionmaker[Session], fake_provider: FakeProvider
 ) -> None:
@@ -499,6 +519,37 @@ def test_a_sale_says_what_came_in_after_its_fees(
         got, sold, _bought = trade_rows(session, share, None, **AT)
     assert (sold.what, sold.paid) == ("Sold", "US$1,048.00 after US$2.00 fees")
     assert (got.what, got.paid) == ("Received", "US$190.00")
+
+
+def test_fees_in_another_currency_with_no_rate_typed_stand_beside_what_the_shares_came_to(
+    db: sessionmaker[Session], add_stock: AddStock
+) -> None:
+    account = portfolio(db)
+    share = add_stock("ZZZU", currency="USD")
+    with db.begin() as session:
+        for side, day in (("buy", date(2024, 2, 1)), ("sell", date(2024, 3, 1))):
+            # Stored as it is, past the checks of a typed trade: paid in pounds, its
+            # fees in pounds, and neither a total nor a rate to say what a pound bought.
+            session.add(
+                Transaction(
+                    user_id=1,
+                    portfolio_id=account,
+                    instrument_id=share.id,
+                    side=side,
+                    trade_date=day,
+                    quantity=D("10"),
+                    price=D("100"),
+                    fees=D("5"),
+                    fee_currency="GBP",
+                    paid_currency="GBP",
+                    created_at=NOW,
+                )
+            )
+    with db() as session:
+        sold, bought = trade_rows(session, share, None, **AT)
+    # The total cannot be said in one currency, and the shares are not left out of it.
+    assert (bought.paid, bought.rate) == ("US$1,000.00 plus £5.00 fees", None)
+    assert (sold.paid, sold.rate) == ("US$1,000.00 less £5.00 fees", None)
 
 
 # --- the alerts ----------------------------------------------------------------------------
