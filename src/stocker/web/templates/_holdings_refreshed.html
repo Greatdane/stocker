@@ -1,0 +1,10 @@
+{#
+  What the table is answered with when it asks for itself again: the table, which
+  HTMX puts in the place of the old one, and with it the totals and the allocation,
+  each sent to its own place. They are of the same prices as the rows, so the three
+  never disagree on a page.
+#}
+{% include "_holdings_table.html" %}
+{% set oob = true %}
+{% include "_totals.html" %}
+{% include "_donut.html" %}

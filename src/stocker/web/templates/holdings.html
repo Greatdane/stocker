@@ -1,0 +1,31 @@
+{#
+  The Holdings page: which portfolio, then what its holdings come to, a row for each,
+  and how what is held is spread. Every figure comes worked out and written
+  (web/holdings_view.py); nothing is added up here.
+
+  Which portfolio is shown is the address's to say, so each choice is a link.
+#}
+{% extends "base.html" %}
+{% import "_macros.html" as m %}
+{% block title %}{{ _("Holdings") }}{% endblock %}
+{% block content %}
+<div class="sheet">
+  <div class="head">
+    <h1>{{ _("Holdings") }}</h1>
+    {% if portfolios %}
+    <nav class="choice" aria-label="{{ _('Which portfolio is shown') }}">
+      <a href="{{ address(none, by) }}"{% if portfolio_id is none %} class="on" aria-current="true"{% endif %}>{{ _("All portfolios") }}</a>
+      {% for id, name in portfolios -%}
+      <a href="{{ address(id, by) }}"{% if id == portfolio_id %} class="on" aria-current="true"{% endif %}>{{ name }}</a>
+      {% endfor %}
+    </nav>
+    {% endif %}
+  </div>
+  {% if empty %}{{ m.empty(empty) }}{% endif %}
+</div>
+{% if not empty %}
+{% include "_totals.html" %}
+{% include "_holdings_table.html" %}
+{% include "_donut.html" %}
+{% endif %}
+{% endblock %}

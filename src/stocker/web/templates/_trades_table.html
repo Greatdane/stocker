@@ -4,9 +4,11 @@
   here, each row naming its own.
 
   The address to add a trade at is of the stock the trades are of.
+
+  A page that shows the trades of several stocks gives each its own id (trades_id).
 #}
 {% import "_macros.html" as m %}
-<section id="trades"{% if oob %} hx-swap-oob="true"{% endif %}>
+<section id="{{ trades_id|default('trades') }}"{% if oob %} hx-swap-oob="true"{% endif %}>
   <h2>{{ _("Your trades") }}</h2>
   {% if trades %}
   <div class="wide">

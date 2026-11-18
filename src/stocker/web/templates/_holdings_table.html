@@ -1,0 +1,99 @@
+{#
+  A row for each holding: what is held first, then what is all sold. Every figure
+  comes worked out and written (web/holdings_view.py). A figure that could not be
+  worked out leaves its place empty, and the row says under it which and why: no place
+  ever holds a nought that stands for "not known".
+
+  A cost is in the currency of the gain beside it, so that the value less the cost is
+  the gain; under it stand the cost in the stock's own currency, the cost of one share
+  and the way cost is worked out. Every price is printed by the one macro that prints
+  prices, with its source and its credit.
+
+  While a market is open this part asks for itself again, and is put in the place of
+  the old one. Each row opens to its trades, which are asked for when it is opened;
+  without scripts it opens to a link to the stock's own page.
+
+  On a phone a row is a block, and each figure carries the name of its column.
+#}
+{% import "_macros.html" as m %}
+{% set columns = 8 + (1 if portfolio_id is none else 0) + (1 if show_paid else 0) %}
+
+{# One figure of a row. Nothing at all is in it when there is nothing to say. #}
+{% macro cell(label) -%}
+{% set inside = caller()|trim -%}
+<td data-label="{{ label }}">{% if inside %}<div>{{ inside }}</div>{% endif %}</td>
+{%- endmacro %}
+
+{% macro holding(row) %}
+    <tbody>
+      <tr>
+        <th scope="row"><a href="{{ row.url }}">{{ row.name }}</a> <span class="tick">{{ row.ticker }}</span></th>
+        {% if portfolio_id is none %}{% call cell(_("Portfolio")) %}{{ row.portfolio }}{% endcall %}{% endif %}
+        {% call cell(_("Held")) %}{% if row.quantity %}{{ row.quantity }}{% endif %}{% endcall %}
+        {% call cell(_("Cost")) %}
+          {%- if row.cost %}{{ m.marked(row.cost.text, row.cost_marks) }}{% endif %}
+          {%- if row.cost_line %}<small title="{{ row.cost_line_in_full }}">{{ row.cost_line }}</small>{% endif %}
+        {%- endcall %}
+        {% call cell(_("Price")) %}{% if row.price %}{{ m.price(row.price) }}{% endif %}{% endcall %}
+        {% call cell(_("Value")) %}{% if row.value %}{{ m.money(row.value) }}{% endif %}{% endcall %}
+        {% call cell(_("Today")) %}{% if row.today %}{{ m.change(row.today) }}{% endif %}{% endcall %}
+        {% call cell(_("Since you bought")) %}
+          {%- if row.gain %}{{ m.gain(row.gain, "price") }}{% endif %}
+          {%- if row.sold %}<div class="sold"><span class="what">{{ _("From shares you sold") }}</span> {{ m.change(row.sold.total) }}{% if row.sold.marks.text %} <span class="mark">{% trans mark=row.sold.marks.text %}({{ mark }}){% endtrans %}</span>{% endif %}
+            {%- if row.sold.dividends %} <span class="why">{% trans amount=row.sold.dividends.text %}{{ amount }} of it from dividends{% endtrans %}</span>{% endif %}</div>{% endif %}
+        {%- endcall %}
+        {% call cell(_("Weight")) %}{% if row.weight %}{{ row.weight }}{% endif %}{% endcall %}
+        {% if show_paid %}{% call cell(_("In the currency paid")) %}
+          {%- if row.paid_gain %}{{ m.gain(row.paid_gain, "price") }}{% endif %}
+          {%- if row.paid_gain_note %}<span class="note">{{ row.paid_gain_note }}</span>{% endif %}
+        {%- endcall %}{% endif %}
+      </tr>
+      <tr class="under">
+        <td colspan="{{ columns }}">
+          {% if row.problem %}<p class="left-out">{{ row.problem }}</p>{% endif %}
+          <details hx-get="/holdings/{{ row.portfolio_id }}/{{ row.instrument_id }}/trades" hx-trigger="toggle once" hx-target="find .trades-here" hx-swap="innerHTML">
+            <summary class="act">{{ _("Trades") }}</summary>
+            <div class="trades-here ledger"><a class="act" href="{{ row.url }}?portfolio={{ row.portfolio_id }}#trades">{{ _("See its trades on its own page") }}</a></div>
+          </details>
+        </td>
+      </tr>
+    </tbody>
+{% endmacro %}
+
+<section id="holdings-table" class="sheet holdings"{% if refresh %} hx-get="{{ address(portfolio_id, by) }}" hx-trigger="every {{ refresh }}s" hx-swap="outerHTML"{% endif %}>
+  <div class="title">
+    <h2>{{ _("Your holdings") }}</h2>
+    {# What it does is done by the server, and the page is read again from what was stored. #}
+    <form method="post" action="/holdings/paid-gain">
+      <input type="hidden" name="on" value="{{ 0 if show_paid else 1 }}">
+      {% if portfolio_id is not none %}<input type="hidden" name="portfolio" value="{{ portfolio_id }}">{% endif %}
+      <input type="hidden" name="by" value="{{ by }}">
+      <button type="submit" class="act">{% if show_paid %}{{ _("Hide the gain in the currency paid") }}{% else %}{{ _("Show the gain in the currency paid") }}{% endif %}</button>
+    </form>
+  </div>
+  <div class="wide">
+    <table class="held">
+      <thead>
+        <tr>
+          <th scope="col">{{ _("Stock") }}</th>
+          {% if portfolio_id is none %}<th scope="col">{{ _("Portfolio") }}</th>{% endif %}
+          <th scope="col">{{ _("Held") }}</th>
+          <th scope="col">{{ _("Cost") }}</th>
+          <th scope="col">{{ _("Price") }}</th>
+          <th scope="col">{{ _("Value") }}</th>
+          <th scope="col">{{ _("Today") }}</th>
+          <th scope="col">{{ _("Since you bought") }}</th>
+          <th scope="col">{{ _("Weight") }}</th>
+          {% if show_paid %}<th scope="col">{{ _("In the currency paid") }}</th>{% endif %}
+        </tr>
+      </thead>
+      {% for row in held %}{{ holding(row) }}{% endfor %}
+      {% if gone %}
+      <tbody class="group">
+        <tr><th colspan="{{ columns }}" scope="rowgroup">{{ _("No longer held") }}</th></tr>
+      </tbody>
+      {% for row in gone %}{{ holding(row) }}{% endfor %}
+      {% endif %}
+    </table>
+  </div>
+</section>

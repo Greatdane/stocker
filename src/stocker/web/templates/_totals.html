@@ -1,0 +1,45 @@
+{#
+  What a set of holdings comes to (web/holdings_view.py, Totals): what they are worth,
+  what they cost, what today did, the gain with where it came from, what was made on
+  shares sold, and the dividends received. The Holdings page and the dashboard both
+  show it.
+
+  A figure nobody could work out is not here at all. The value, the cost, today and
+  the gain are of the holdings whose gain is whole; under the figures each holding
+  that is left out is named, with every reason, and then the credit the sources of
+  the prices ask for.
+#}
+{% import "_macros.html" as m %}
+<section id="totals" class="sheet total"{% if oob %} hx-swap-oob="true"{% endif %}>
+  {% if totals.worth %}
+  <div><h2>{{ _("Value") }}</h2><div class="sum">{{ m.money(totals.worth) }}</div></div>
+  <div><h2>{{ _("Cost") }}</h2><div class="fig">{{ m.marked(totals.cost.text, totals.cost_marks) }}</div></div>
+  {% if totals.today %}
+  <div><h2>{{ _("Today") }}</h2><div class="fig">{{ m.change(totals.today) }}</div></div>
+  {% endif %}
+  <div><h2>{{ _("Since you bought") }}</h2><div class="fig">{{ m.gain(totals.gain, "prices") }}</div></div>
+  {% endif %}
+  {% if totals.sold %}
+  <div><h2>{{ _("From shares you sold") }}</h2><div class="fig">{{ m.change(totals.sold.total) }}{% if totals.sold.marks.text %} <span class="mark">{% trans mark=totals.sold.marks.text %}({{ mark }}){% endtrans %}</span>{% endif %}</div>
+    {%- if totals.sold.dividends %}<div class="why">{% trans amount=totals.sold.dividends.text %}{{ amount }} of it from dividends{% endtrans %}</div>{% endif %}</div>
+  {% endif %}
+  {% if totals.dividends or totals.unconfirmed %}
+  <div><h2>{{ _("Dividends received") }}</h2>
+    {%- if totals.dividends %}<div class="fig">{{ m.marked(totals.dividends.text, totals.dividends_marks) }}</div>{% endif %}
+    {%- if totals.dividends and totals.dividends_counted %}<div class="why">{{ _("counted in the gains above") }}</div>{% endif %}
+    {%- if totals.unconfirmed %}<div class="why">{% trans count=totals.unconfirmed %}{{ count }} estimate you have not confirmed{% pluralize %}{{ count }} estimates you have not confirmed{% endtrans %}</div>{% endif %}</div>
+  {% endif %}
+  {% if totals.today_left_out or totals.left_out or totals.credits %}
+  <div class="notes">
+    {% for sentence in totals.today_left_out %}
+    <p class="left-out">{{ sentence }}</p>
+    {% endfor %}
+    {% for sentence in totals.left_out %}
+    <p class="left-out">{{ sentence }}</p>
+    {% endfor %}
+    {% for credit in totals.credits %}
+    <p class="left-out"><a class="credit" href="{{ credit.url }}" rel="noopener noreferrer">{{ credit.text }}</a></p>
+    {% endfor %}
+  </div>
+  {% endif %}
+</section>

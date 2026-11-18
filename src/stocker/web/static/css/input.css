@@ -1028,6 +1028,215 @@
     cursor: pointer;
   }
 
+  /* ---- The Holdings page: what it all comes to, a row for each holding, the spread ---- */
+  .head .choice {
+    margin-block: 0.75rem 0;
+  }
+  .total h2 {
+    font-size: var(--text-small);
+    font-weight: 500;
+    color: var(--color-soft);
+  }
+  /* Under the figures, the whole width: what they leave out, and whose prices they are. */
+  .total .notes {
+    flex-basis: 100%;
+  }
+  .total .left-out,
+  .holdings .left-out,
+  .allocation .left-out {
+    max-inline-size: 80ch;
+    color: var(--color-soft);
+    font-size: var(--text-small);
+  }
+  .total .left-out + .left-out {
+    margin-block-start: 0.25rem;
+  }
+  .total .credit {
+    text-decoration: underline;
+    text-underline-offset: 3px;
+  }
+  .allocation .left-out {
+    padding: 0 var(--spacing-pad) 0.875rem;
+  }
+  .title .choice {
+    margin-block-end: 0;
+  }
+  /* A table too wide for its place is moved sideways within it. */
+  .holdings .wide {
+    overflow-x: auto;
+  }
+  .held {
+    display: block;
+    inline-size: 100%;
+    border-collapse: collapse;
+    font-size: var(--text-row);
+  }
+  .held td > div {
+    min-inline-size: 0;
+  }
+  /* On a phone each holding is a block of lines, and each figure carries the name of
+     its column: the names across the top are for the table that comes with more room. */
+  .held > thead {
+    display: none;
+  }
+  .held > tbody {
+    display: block;
+    padding: 0.75rem var(--spacing-pad);
+    border-block-start: 1px solid var(--color-rule);
+  }
+  .held > tbody > tr {
+    display: block;
+  }
+  .held > tbody > tr > * {
+    display: flex;
+    justify-content: space-between;
+    gap: 1rem;
+    padding-block: 0.1875rem;
+    text-align: end;
+  }
+  .held > tbody > tr > td::before {
+    content: attr(data-label);
+    flex: none;
+    color: var(--color-soft);
+    font-size: var(--text-small);
+    text-align: start;
+  }
+  /* A figure nobody could work out takes no line at all. */
+  .held > tbody > tr > td:empty {
+    display: none;
+  }
+  .held > tbody > tr > th {
+    display: block;
+    font-weight: 500;
+    text-align: start;
+  }
+  /* A figure is never broken over two lines; what stands under one may be. */
+  .held td > div {
+    white-space: nowrap;
+  }
+  .held td small,
+  .held td .age,
+  .held td .why,
+  .held td .note,
+  .held td .extended,
+  .held td .price.none {
+    white-space: normal;
+  }
+  .held .tick {
+    margin-inline-start: 0.25rem;
+    color: var(--color-faint);
+    font-weight: 400;
+  }
+  .held small,
+  .held .note,
+  .held .sold {
+    display: block;
+    color: var(--color-soft);
+    font-size: var(--text-small);
+  }
+  .held .sold .change {
+    color: var(--color-ink);
+  }
+  .held .price .mine,
+  .held .price .note {
+    margin-inline-start: 0.375rem;
+  }
+  /* Under a row, its whole width: what is left out of it, and its trades. */
+  .held > tbody > .under > td {
+    display: block;
+    text-align: start;
+  }
+  .held > tbody > .under > td::before {
+    content: none;
+  }
+  .held .under .left-out {
+    margin-block-end: 0.375rem;
+  }
+  .held .trades-here {
+    padding-block: 0.625rem 0.25rem;
+    overflow-x: auto;
+  }
+  /* An amount below nothing keeps its sign beside it. */
+  .held .why .down {
+    white-space: nowrap;
+  }
+  /* "No longer held": a line between what is held and what was. */
+  .held > .group {
+    padding-block: 0.625rem;
+    background: var(--color-page);
+  }
+  .held > .group th {
+    color: var(--color-soft);
+    font-size: var(--text-small);
+  }
+
+  /* ---- The allocation: a ring, and a list that says the same ---- */
+  .donut {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    justify-items: center;
+    gap: 1rem 2.5rem;
+    padding: 0.5rem var(--spacing-pad) 1.25rem;
+  }
+  .donut svg {
+    inline-size: 11rem;
+    max-inline-size: 100%;
+  }
+  /* Steps of the ink colour, the largest group the darkest: colour is kept for meaning. */
+  .donut circle {
+    fill: none;
+    stroke: var(--color-ink);
+    stroke-width: 7;
+    stroke-opacity: var(--tone);
+  }
+  .donut ul {
+    inline-size: 100%;
+    max-inline-size: 32rem;
+    font-size: var(--text-row);
+  }
+  .donut li {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto 3.75rem;
+    align-items: baseline;
+    gap: 0.75rem;
+    padding-block: 0.3125rem;
+  }
+  .donut li + li {
+    border-block-start: 1px solid var(--color-rule);
+  }
+  .donut .key {
+    inline-size: 0.625rem;
+    block-size: 0.625rem;
+    border-radius: 0.125rem;
+    background: var(--color-ink);
+    opacity: var(--tone);
+  }
+  .donut .value {
+    color: var(--color-soft);
+  }
+  .donut .share {
+    font-weight: 500;
+    text-align: end;
+  }
+  .tone-0 {
+    --tone: 1;
+  }
+  .tone-1 {
+    --tone: 0.76;
+  }
+  .tone-2 {
+    --tone: 0.56;
+  }
+  .tone-3 {
+    --tone: 0.4;
+  }
+  .tone-4 {
+    --tone: 0.27;
+  }
+  .tone-5 {
+    --tone: 0.16;
+  }
+
   /* The one width at which a single column becomes columns side by side. */
   @media (min-width: 47.5rem) {
     .nav {
@@ -1096,6 +1305,62 @@
     .acts {
       justify-content: flex-end;
       margin-block-start: 0;
+    }
+    /* The holdings: a table, its figures at the far end of their columns. */
+    .held {
+      display: table;
+    }
+    .held > thead {
+      display: table-header-group;
+    }
+    .held > tbody {
+      display: table-row-group;
+      padding: 0;
+    }
+    .held > tbody > tr {
+      display: table-row;
+    }
+    .held > tbody > tr > th,
+    .held > tbody > tr > td,
+    .held > tbody > tr > td:empty {
+      display: table-cell;
+      padding-block: 0.625rem 0;
+      padding-inline: 0.875rem 0;
+      vertical-align: top;
+    }
+    .held > tbody > tr > td::before {
+      content: none;
+    }
+    .held > thead th {
+      padding-block: 0.375rem;
+      padding-inline: 0.875rem 0;
+      color: var(--color-soft);
+      font-size: var(--text-small);
+      font-weight: 500;
+      text-align: end;
+      white-space: nowrap;
+    }
+    .held > thead th:first-child,
+    .held > tbody > tr > th {
+      padding-inline-start: var(--spacing-pad);
+      text-align: start;
+    }
+    .held > thead th:last-child,
+    .held > tbody > tr > :last-child {
+      padding-inline-end: var(--spacing-pad);
+    }
+    .held > tbody > .under > td {
+      display: table-cell;
+      padding: 0.25rem var(--spacing-pad) 0.625rem;
+    }
+    .held > .group th {
+      padding-block: 0.5rem;
+    }
+    .donut {
+      grid-template-columns: auto minmax(0, 32rem);
+      justify-content: start;
+      justify-items: start;
+      align-items: center;
     }
   }
 }

@@ -161,7 +161,8 @@ NAV = [
 
 
 @pytest.mark.parametrize(
-    ("path", "here"), [("/alerts", "Alerts"), ("/settings/notifications", "Settings")]
+    ("path", "here"),
+    [("/alerts", "Alerts"), ("/settings/notifications", "Settings"), ("/holdings", "Holdings")],
 )
 async def test_every_page_has_the_nav_the_search_box_and_the_footer(
     client: AsyncClient, path: str, here: str

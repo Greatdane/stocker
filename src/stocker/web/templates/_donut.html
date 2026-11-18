@@ -1,0 +1,41 @@
+{#
+  How what is held is spread, over markets or over currencies: a ring drawn here, by
+  the server, and beside it a list that says the same in words and figures, so that it
+  reads without the picture. The lengths of the strokes come worked out
+  (web/holdings_view.py, Segment): the ring is 100 round, whatever its size.
+
+  The groups are steps of the ink colour: colour is kept for what it means. Only what
+  is in the total is in it, and what is left out is named under it.
+#}
+{% import "_macros.html" as m %}
+<section id="allocation" class="sheet allocation"{% if oob %} hx-swap-oob="true"{% endif %}>
+  <div class="title">
+    <h2>{{ _("Allocation") }}</h2>
+    <nav class="choice" aria-label="{{ _('What the allocation is by') }}">
+      <a href="{{ address(portfolio_id, 'market') }}"{% if by == "market" %} class="on" aria-current="true"{% endif %}>{{ _("By market") }}</a>
+      <a href="{{ address(portfolio_id, 'currency') }}"{% if by == "currency" %} class="on" aria-current="true"{% endif %}>{{ _("By currency") }}</a>
+    </nav>
+  </div>
+  {% if segments %}
+  <div class="donut">
+    <svg viewBox="0 0 42 42" role="img" aria-labelledby="allocation-title">
+      <title id="allocation-title">{% if by == "currency" %}{{ _("What you hold, by the currency each stock is in") }}{% else %}{{ _("What you hold, by the market each stock trades on") }}{% endif %}</title>
+      <g transform="rotate(-90 21 21)">
+        {% for segment in segments -%}
+        <circle class="tone-{{ segment.tone }}" cx="21" cy="21" r="16" pathLength="100" stroke-dasharray="{{ segment.dash }}" stroke-dashoffset="{{ segment.offset }}"/>
+        {% endfor %}
+      </g>
+    </svg>
+    <ul>
+      {% for segment in segments -%}
+      <li><span class="key tone-{{ segment.tone }}"></span><span class="name">{{ segment.name }}</span> <span class="value">{{ m.money(segment.value) }}</span> <span class="share">{{ segment.share }}</span></li>
+      {% endfor %}
+    </ul>
+  </div>
+  {% else %}
+  {{ m.empty(_("Nothing that is held is in the total, so there is no spread to show.")) }}
+  {% endif %}
+  {% for sentence in totals.left_out %}
+  <p class="left-out">{{ sentence }}</p>
+  {% endfor %}
+</section>
