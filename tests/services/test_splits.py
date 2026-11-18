@@ -1,0 +1,792 @@
+"""Splits: what one does to alert targets, to stored history and to holdings.
+
+The provider is a ``FakeProvider`` under a made-up id. Every symbol, price and split
+is made up, but for the dates and ratios of the two old splits of the golden cases,
+which are public facts.
+"""
+
+from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
+from typing import Literal
+from zoneinfo import ZoneInfo
+
+import money_data
+import pytest
+from sqlalchemy import select
+from sqlalchemy.orm import Session, sessionmaker
+from stored_data import (
+    MAIN,
+    NOON,
+    SYMBOL,
+    Breakable,
+    ManualClock,
+    bar,
+    day,
+    named,
+    series,
+    stored_ref,
+    wired,
+)
+
+from stocker.config import Settings
+from stocker.db.models import Alert, CorporateAction, Instrument, PriceBar, PriceSeries
+from stocker.db.session import ensure_local_user
+from stocker.domain.errors import ProviderUnavailable
+from stocker.domain.exchanges import load_exchange_table
+from stocker.domain.types import Split
+from stocker.providers.router import InstrumentRef
+from stocker.services.corporate_actions import CorporateActionsService
+from stocker.services.fx import FxService
+from stocker.services.history import HistoryService
+from stocker.services.holdings import HoldingsService
+from stocker.services.quotes import QuoteService
+from stocker.services.splits import (
+    ALERT_PLACES,
+    MANUAL,
+    SPLITTABLE,
+    SplitError,
+    SplitsService,
+    rescale_alerts,
+)
+
+D = Decimal
+NEW_YORK = ZoneInfo("America/New_York")
+SPLIT = Split(ex_date=date(2022, 8, 25), ratio_from=1, ratio_to=3, source=MAIN)
+OLD_SPLITS = [
+    Split(ex_date=date(2014, 6, 9), ratio_from=1, ratio_to=7, source=MAIN),
+    Split(ex_date=date(2020, 8, 31), ratio_from=1, ratio_to=4, source=MAIN),
+]
+# Before SPLIT.
+TYPED = datetime(2022, 8, 1, 12, 0, tzinfo=UTC)
+# Ten days before the clock's noon of 12 March 2026.
+A_MANUAL_DAY = date(2026, 3, 2)
+
+
+def add_alert(
+    session: Session,
+    instrument_id: int,
+    threshold: str,
+    created: datetime = TYPED,
+    status: Literal["active", "paused", "fired"] = "active",
+) -> Alert:
+    ensure_local_user(session)
+    alert = Alert(
+        user_id=1,
+        instrument_id=instrument_id,
+        direction="rises_to",
+        threshold=D(threshold),
+        original_threshold=D(threshold),
+        status=status,
+        created_at=created,
+    )
+    session.add(alert)
+    session.flush()
+    return alert
+
+
+def stored_alert(
+    session_factory: sessionmaker[Session],
+    instrument_id: int,
+    threshold: str,
+    created: datetime = TYPED,
+) -> int:
+    with session_factory.begin() as session:
+        return add_alert(session, instrument_id, threshold, created).id
+
+
+def target(
+    session_factory: sessionmaker[Session], alert_id: int
+) -> tuple[Decimal, Decimal, date | None]:
+    """The alert's target now, the one typed, and the split it is adjusted through."""
+    with session_factory() as session:
+        alert = session.get_one(Alert, alert_id)
+        return alert.threshold, alert.original_threshold, alert.split_adjusted_through
+
+
+def store_split(
+    session_factory: sessionmaker[Session], instrument_id: int, split: Split = SPLIT
+) -> None:
+    """The split's row and nothing else, as if the app had stopped before the rest."""
+    with session_factory.begin() as session:
+        session.add(
+            CorporateAction(
+                instrument_id=instrument_id,
+                type="split",
+                ex_date=split.ex_date,
+                ratio_from=split.ratio_from,
+                ratio_to=split.ratio_to,
+                source=split.source,
+                status="applied",
+                detected_at=NOON,
+            )
+        )
+
+
+def split_rows(
+    session_factory: sessionmaker[Session], instrument_id: int
+) -> list[tuple[date, int | None, int | None, str, str]]:
+    with session_factory() as session:
+        return [
+            (row.ex_date, row.ratio_from, row.ratio_to, row.source, row.status)
+            for row in session.scalars(
+                select(CorporateAction)
+                .where(
+                    CorporateAction.instrument_id == instrument_id,
+                    CorporateAction.type == "split",
+                )
+                .order_by(CorporateAction.ex_date)
+            )
+        ]
+
+
+def history_rows(session_factory: sessionmaker[Session]) -> tuple[int, int]:
+    """How many bars and how many series are stored."""
+    with session_factory() as session:
+        return (
+            len(session.scalars(select(PriceBar)).all()),
+            len(session.scalars(select(PriceSeries)).all()),
+        )
+
+
+async def store_history(history: HistoryService, fake: Breakable, ref: InstrumentRef) -> None:
+    fake.set_history(
+        SYMBOL, series([bar(day(11), "74.2"), bar(day(12), "75.0")], adjusted_through=NOON.date())
+    )
+    assert await history.refresh(ref, "1d") == 2
+
+
+@pytest.fixture
+def clock() -> ManualClock:
+    return ManualClock()
+
+
+@pytest.fixture
+def fake(clock: ManualClock) -> Breakable:
+    provider = named(MAIN, clock)
+    # Known to the provider, with no split and no dividend, until a test says otherwise.
+    provider.set_splits(SYMBOL, [])
+    return provider
+
+
+@pytest.fixture
+def history(
+    session_factory: sessionmaker[Session], settings: Settings, clock: ManualClock, fake: Breakable
+) -> HistoryService:
+    router, registry = wired(settings, clock, [fake])
+    return HistoryService(router, session_factory, registry, settings, clock)
+
+
+@pytest.fixture
+def splits(
+    session_factory: sessionmaker[Session],
+    settings: Settings,
+    clock: ManualClock,
+    fake: Breakable,
+    history: HistoryService,
+) -> SplitsService:
+    router, _registry = wired(settings, clock, [fake])
+    actions = CorporateActionsService(router, session_factory, history, clock)
+    return SplitsService(
+        session_factory, actions, history, load_exchange_table(settings.data_dir), settings, clock
+    )
+
+
+@pytest.fixture
+def holdings(
+    session_factory: sessionmaker[Session], settings: Settings, clock: ManualClock, fake: Breakable
+) -> HoldingsService:
+    router, registry = wired(settings, clock, [fake])
+    quotes = QuoteService(router, session_factory, registry, settings, clock)
+    fx = FxService(router, session_factory, settings, clock)
+    return HoldingsService(session_factory, quotes, fx, clock)
+
+
+@pytest.fixture
+def ref(session_factory: sessionmaker[Session]) -> InstrumentRef:
+    return stored_ref(session_factory)
+
+
+@pytest.fixture
+def instrument(session: Session) -> Instrument:
+    """A stored share, for the tests that need no service."""
+    return money_data.instrument(session)
+
+
+# --- rescaling alert targets --------------------------------------------------------------
+
+
+def test_a_three_for_one_split_turns_900_into_300_and_keeps_the_original(
+    session: Session, instrument: Instrument
+) -> None:
+    alert = add_alert(session, instrument.id, "900")
+    assert rescale_alerts(session, instrument.id, [SPLIT], UTC) == 1
+    assert (alert.threshold, alert.original_threshold, alert.split_adjusted_through) == (
+        D("300"),
+        D("900"),
+        date(2022, 8, 25),
+    )
+
+
+def test_rescaling_twice_changes_nothing_the_second_time(
+    session: Session, instrument: Instrument
+) -> None:
+    alert = add_alert(session, instrument.id, "900")
+    rescale_alerts(session, instrument.id, [SPLIT], UTC)
+    assert rescale_alerts(session, instrument.id, [SPLIT], UTC) == 0
+    assert alert.threshold == D("300")
+    # Nor after it was written and read back.
+    session.flush()
+    session.expire_all()
+    assert rescale_alerts(session, instrument.id, [SPLIT], UTC) == 0
+    assert (alert.threshold, alert.original_threshold) == (D("300"), D("900"))
+
+
+def test_the_first_sync_of_an_old_stock_rescales_nothing_typed_since(
+    session: Session, instrument: Instrument
+) -> None:
+    alert = add_alert(session, instrument.id, "300", datetime(2026, 11, 10, 9, 0, tzinfo=UTC))
+    assert rescale_alerts(session, instrument.id, OLD_SPLITS, UTC) == 0
+    assert (alert.threshold, alert.split_adjusted_through) == (D("300"), None)
+
+
+def test_only_the_splits_after_the_alert_was_typed_count(
+    session: Session, instrument: Instrument
+) -> None:
+    alert = add_alert(session, instrument.id, "300", datetime(2026, 11, 10, 9, 0, tzinfo=UTC))
+    recent = Split(ex_date=date(2026, 11, 16), ratio_from=1, ratio_to=2, source=MAIN)
+    assert rescale_alerts(session, instrument.id, [*OLD_SPLITS, recent], UTC) == 1
+    assert (alert.threshold, alert.original_threshold, alert.split_adjusted_through) == (
+        D("150"),
+        D("300"),
+        date(2026, 11, 16),
+    )
+
+
+def test_an_alert_typed_on_the_ex_date_is_not_scaled(
+    session: Session, instrument: Instrument
+) -> None:
+    # Typed against the new prices.
+    alert = add_alert(session, instrument.id, "900", datetime(2022, 8, 25, 0, 0, tzinfo=UTC))
+    assert rescale_alerts(session, instrument.id, [SPLIT], UTC) == 0
+    assert (alert.threshold, alert.split_adjusted_through) == (D("900"), None)
+
+
+def test_the_alerts_day_is_the_day_at_its_exchange(
+    session: Session, instrument: Instrument
+) -> None:
+    split = Split(ex_date=date(2026, 11, 16), ratio_from=1, ratio_to=2, source=MAIN)
+    # Half past midnight UTC on the 16th is still the 15th in New York.
+    typed = datetime(2026, 11, 16, 0, 30, tzinfo=UTC)
+    there = add_alert(session, instrument.id, "300", typed)
+    assert rescale_alerts(session, instrument.id, [split], NEW_YORK) == 1
+    assert there.threshold == D("150")
+
+    other = money_data.instrument(session, ticker="ZZZP")
+    here = add_alert(session, other.id, "300", typed)
+    assert rescale_alerts(session, other.id, [split], UTC) == 0
+    assert here.threshold == D("300")
+
+
+def test_a_consolidation_multiplies(session: Session, instrument: Instrument) -> None:
+    alert = add_alert(session, instrument.id, "0.50")
+    one_for_ten = Split(ex_date=date(2022, 8, 25), ratio_from=10, ratio_to=1, source=MAIN)
+    assert rescale_alerts(session, instrument.id, [one_for_ten], UTC) == 1
+    assert (alert.threshold, alert.original_threshold) == (D("5"), D("0.50"))
+
+
+def test_a_target_that_does_not_divide_evenly_is_kept_to_six_places(
+    session: Session, instrument: Instrument
+) -> None:
+    alert = add_alert(session, instrument.id, "100")
+    assert rescale_alerts(session, instrument.id, [SPLIT], UTC) == 1
+    assert alert.threshold == D("33.333333")
+    assert D("0.000001") == ALERT_PLACES
+
+
+def test_a_target_is_stored_without_zeros_it_was_not_typed_with(
+    session: Session, instrument: Instrument
+) -> None:
+    alert = add_alert(session, instrument.id, "900")
+    rescale_alerts(session, instrument.id, [SPLIT], UTC)
+    assert str(alert.threshold) == "300"
+
+
+def test_paused_and_fired_alerts_are_rescaled_too(session: Session, instrument: Instrument) -> None:
+    alerts = [
+        add_alert(session, instrument.id, "900", status=status)
+        for status in ("active", "paused", "fired")
+    ]
+    assert rescale_alerts(session, instrument.id, [SPLIT], UTC) == 3
+    assert [alert.threshold for alert in alerts] == [D("300")] * 3
+    assert [alert.status for alert in alerts] == ["active", "paused", "fired"]
+
+
+def test_a_later_split_scales_from_where_the_last_one_left_off(
+    session: Session, instrument: Instrument
+) -> None:
+    alert = add_alert(session, instrument.id, "900")
+    later = Split(ex_date=date(2024, 6, 10), ratio_from=1, ratio_to=2, source=MAIN)
+    assert rescale_alerts(session, instrument.id, [SPLIT], UTC) == 1
+    assert rescale_alerts(session, instrument.id, [SPLIT, later], UTC) == 1
+    assert (alert.threshold, alert.original_threshold, alert.split_adjusted_through) == (
+        D("150"),
+        D("900"),
+        date(2024, 6, 10),
+    )
+    assert rescale_alerts(session, instrument.id, [SPLIT, later], UTC) == 0
+
+
+def test_two_splits_at_once_scale_by_both(session: Session, instrument: Instrument) -> None:
+    alert = add_alert(session, instrument.id, "900")
+    later = Split(ex_date=date(2024, 6, 10), ratio_from=1, ratio_to=2, source=MAIN)
+    assert rescale_alerts(session, instrument.id, [later, SPLIT], UTC) == 1
+    assert (alert.threshold, alert.split_adjusted_through) == (D("150"), date(2024, 6, 10))
+
+
+def test_another_instruments_alerts_are_left_alone(
+    session: Session, instrument: Instrument
+) -> None:
+    other = money_data.instrument(session, ticker="ZZZP")
+    alert = add_alert(session, other.id, "900")
+    assert rescale_alerts(session, instrument.id, [SPLIT], UTC) == 0
+    assert alert.threshold == D("900")
+
+
+# --- a sync --------------------------------------------------------------------------------
+
+
+async def test_sync_stores_the_split_rescales_and_discards_history(
+    splits: SplitsService,
+    fake: Breakable,
+    history: HistoryService,
+    session_factory: sessionmaker[Session],
+    ref: InstrumentRef,
+    clock: ManualClock,
+) -> None:
+    alert_id = stored_alert(session_factory, ref.instrument_id, "900")
+    await store_history(history, fake, ref)
+    fake.set_splits(SYMBOL, [SPLIT])
+
+    synced = await splits.sync(ref)
+
+    assert synced.result.new_splits == (SPLIT,)
+    assert (synced.alerts_rescaled, synced.history_discarded) == (1, True)
+    assert target(session_factory, alert_id) == (D("300"), D("900"), SPLIT.ex_date)
+    assert history_rows(session_factory) == (0, 0)
+    assert splits.synced_at(ref.instrument_id) == clock.now()
+
+
+async def test_a_second_sync_rescales_nothing_and_discards_nothing(
+    splits: SplitsService,
+    fake: Breakable,
+    history: HistoryService,
+    session_factory: sessionmaker[Session],
+    ref: InstrumentRef,
+) -> None:
+    alert_id = stored_alert(session_factory, ref.instrument_id, "900")
+    fake.set_splits(SYMBOL, [SPLIT])
+    await splits.sync(ref)
+    await store_history(history, fake, ref)
+
+    synced = await splits.sync(ref)
+
+    assert synced.result.new_splits == ()
+    assert (synced.alerts_rescaled, synced.history_discarded) == (0, False)
+    assert target(session_factory, alert_id) == (D("300"), D("900"), SPLIT.ex_date)
+    # The split is years old: what is stored is on the right basis, and stays.
+    assert history_rows(session_factory) == (2, 1)
+
+
+async def test_the_first_sync_of_an_old_stock_leaves_a_new_alert_as_typed(
+    splits: SplitsService,
+    fake: Breakable,
+    session_factory: sessionmaker[Session],
+    ref: InstrumentRef,
+) -> None:
+    # Typed last week, at today's prices.
+    alert_id = stored_alert(session_factory, ref.instrument_id, "300", NOON - timedelta(days=7))
+    fake.set_splits(SYMBOL, OLD_SPLITS)
+
+    synced = await splits.sync(ref)
+
+    assert len(synced.result.new_splits) == 2 and synced.alerts_rescaled == 0
+    assert target(session_factory, alert_id) == (D("300"), D("300"), None)
+
+
+async def test_a_split_stored_without_its_rescale_is_caught_up_by_the_next_sync(
+    splits: SplitsService,
+    fake: Breakable,
+    session_factory: sessionmaker[Session],
+    ref: InstrumentRef,
+) -> None:
+    alert_id = stored_alert(session_factory, ref.instrument_id, "900")
+    store_split(session_factory, ref.instrument_id)
+    # The provider reports the same split, so nothing is new to the sync.
+    fake.set_splits(SYMBOL, [SPLIT])
+
+    synced = await splits.sync(ref)
+
+    assert synced.result.new_splits == ()
+    assert synced.alerts_rescaled == 1
+    assert target(session_factory, alert_id) == (D("300"), D("900"), SPLIT.ex_date)
+    assert (await splits.sync(ref)).alerts_rescaled == 0
+
+
+async def test_an_ignored_split_rescales_nothing(
+    splits: SplitsService,
+    fake: Breakable,
+    session_factory: sessionmaker[Session],
+    ref: InstrumentRef,
+) -> None:
+    alert_id = stored_alert(session_factory, ref.instrument_id, "900")
+    store_split(session_factory, ref.instrument_id)
+    with session_factory.begin() as session:
+        session.scalars(select(CorporateAction)).one().status = "ignored"
+    fake.set_splits(SYMBOL, [SPLIT])
+
+    assert (await splits.sync(ref)).alerts_rescaled == 0
+    assert target(session_factory, alert_id) == (D("900"), D("900"), None)
+
+
+async def test_a_sync_whose_splits_could_not_be_fetched_is_not_a_sync(
+    splits: SplitsService, fake: Breakable, ref: InstrumentRef
+) -> None:
+    fake.broken["get_splits"] = ProviderUnavailable("down")
+
+    synced = await splits.sync(ref)
+
+    assert isinstance(synced.result.splits_error, ProviderUnavailable)
+    assert splits.synced_at(ref.instrument_id) is None
+
+    # And once they can be, it is.
+    del fake.broken["get_splits"]
+    await splits.sync(ref)
+    assert splits.synced_at(ref.instrument_id) is not None
+
+
+async def test_a_sync_that_could_ask_nothing_raises_and_is_not_a_sync(
+    splits: SplitsService, fake: Breakable, ref: InstrumentRef
+) -> None:
+    fake.fail_all(ProviderUnavailable("down"))
+    with pytest.raises(ProviderUnavailable):
+        await splits.sync(ref)
+    assert splits.synced_at(ref.instrument_id) is None
+
+
+async def test_a_sync_whose_splits_failed_still_catches_up_from_what_is_stored(
+    splits: SplitsService,
+    fake: Breakable,
+    session_factory: sessionmaker[Session],
+    ref: InstrumentRef,
+) -> None:
+    alert_id = stored_alert(session_factory, ref.instrument_id, "900")
+    store_split(session_factory, ref.instrument_id)
+    fake.broken["get_splits"] = ProviderUnavailable("down")
+
+    assert (await splits.sync(ref)).alerts_rescaled == 1
+    assert target(session_factory, alert_id)[0] == D("300")
+
+
+async def test_history_is_discarded_each_time_for_seven_days_after_a_split(
+    splits: SplitsService,
+    clock: ManualClock,
+    fake: Breakable,
+    history: HistoryService,
+    session_factory: sessionmaker[Session],
+    ref: InstrumentRef,
+    settings: Settings,
+) -> None:
+    assert settings.history_refetch_days == 7
+    recent = Split(ex_date=NOON.date() - timedelta(days=3), ratio_from=1, ratio_to=2, source=MAIN)
+    store_split(session_factory, ref.instrument_id, recent)
+    await store_history(history, fake, ref)
+
+    assert await splits.refetch_recently_split(ref.instrument_id) is True
+    assert history_rows(session_factory) == (0, 0)
+
+    # The seventh day after the ex-date is the last.
+    clock.advance(days=4)
+    await store_history(history, fake, ref)
+    assert await splits.refetch_recently_split(ref.instrument_id) is True
+    clock.advance(days=1)
+    await store_history(history, fake, ref)
+    assert await splits.refetch_recently_split(ref.instrument_id) is False
+    assert history_rows(session_factory) == (2, 1)
+
+
+async def test_history_is_discarded_on_the_ex_date_itself_and_not_before_it(
+    splits: SplitsService, session_factory: sessionmaker[Session], ref: InstrumentRef
+) -> None:
+    today = Split(ex_date=NOON.date(), ratio_from=1, ratio_to=2, source=MAIN)
+    store_split(session_factory, ref.instrument_id, today)
+    assert await splits.refetch_recently_split(ref.instrument_id) is True
+
+    other = stored_ref(session_factory, "ZZZP")
+    tomorrow = Split(ex_date=NOON.date() + timedelta(days=1), ratio_from=1, ratio_to=2, source=MAIN)
+    store_split(session_factory, other.instrument_id, tomorrow)
+    assert await splits.refetch_recently_split(other.instrument_id) is False
+
+
+async def test_every_sync_in_the_week_after_a_split_discards_history(
+    splits: SplitsService,
+    fake: Breakable,
+    history: HistoryService,
+    session_factory: sessionmaker[Session],
+    ref: InstrumentRef,
+) -> None:
+    recent = Split(ex_date=NOON.date() - timedelta(days=3), ratio_from=1, ratio_to=2, source=MAIN)
+    fake.set_splits(SYMBOL, [recent])
+    await splits.sync(ref)
+    # Fetched while the provider had only the newest day on the new basis.
+    await store_history(history, fake, ref)
+
+    synced = await splits.sync(ref)
+
+    assert synced.result.new_splits == () and synced.history_discarded is True
+    assert history_rows(session_factory) == (0, 0)
+
+
+async def test_an_ignored_split_discards_no_history(
+    splits: SplitsService, session_factory: sessionmaker[Session], ref: InstrumentRef
+) -> None:
+    recent = Split(ex_date=NOON.date() - timedelta(days=3), ratio_from=1, ratio_to=2, source=MAIN)
+    store_split(session_factory, ref.instrument_id, recent)
+    with session_factory.begin() as session:
+        session.scalars(select(CorporateAction)).one().status = "ignored"
+    assert await splits.refetch_recently_split(ref.instrument_id) is False
+
+
+# --- a split typed by hand ----------------------------------------------------------------
+
+
+async def test_a_manual_split_discards_history_itself(
+    splits: SplitsService,
+    fake: Breakable,
+    history: HistoryService,
+    session_factory: sessionmaker[Session],
+    ref: InstrumentRef,
+) -> None:
+    await store_history(history, fake, ref)
+    alert_id = stored_alert(session_factory, ref.instrument_id, "900")
+
+    # On a date no provider reports.
+    assert await splits.add_manual(ref.instrument_id, A_MANUAL_DAY, 1, 3) == 1
+
+    assert history_rows(session_factory) == (0, 0)
+    assert split_rows(session_factory, ref.instrument_id) == [(A_MANUAL_DAY, 1, 3, MANUAL, MANUAL)]
+    assert target(session_factory, alert_id) == (D("300"), D("900"), A_MANUAL_DAY)
+
+
+async def test_a_manual_split_on_the_providers_own_date_is_never_new_to_a_sync_and_history_was_already_discarded(  # noqa: E501
+    splits: SplitsService,
+    fake: Breakable,
+    history: HistoryService,
+    session_factory: sessionmaker[Session],
+    ref: InstrumentRef,
+) -> None:
+    alert_id = stored_alert(session_factory, ref.instrument_id, "900")
+    await store_history(history, fake, ref)
+    await splits.add_manual(ref.instrument_id, SPLIT.ex_date, 1, 3)
+    assert history_rows(session_factory) == (0, 0)
+    assert target(session_factory, alert_id)[0] == D("300")
+
+    # Bars are fetched and stored again, and then the provider reports the same split.
+    await store_history(history, fake, ref)
+    fake.set_splits(SYMBOL, [SPLIT])
+    synced = await splits.sync(ref)
+
+    assert synced.result.new_splits == ()
+    # Scaled once, by the manual split, and not again by the provider's.
+    assert synced.alerts_rescaled == 0
+    assert target(session_factory, alert_id) == (D("300"), D("900"), SPLIT.ex_date)
+    # The row is still the user's.
+    assert split_rows(session_factory, ref.instrument_id) == [(SPLIT.ex_date, 1, 3, MANUAL, MANUAL)]
+
+
+async def test_ignore_correct_and_restore_each_discard_history(
+    splits: SplitsService,
+    fake: Breakable,
+    history: HistoryService,
+    session_factory: sessionmaker[Session],
+    ref: InstrumentRef,
+) -> None:
+    store_split(session_factory, ref.instrument_id)
+    instrument_id = ref.instrument_id
+
+    await store_history(history, fake, ref)
+    await splits.correct(instrument_id, SPLIT.ex_date, 1, 4)
+    assert history_rows(session_factory) == (0, 0)
+    # The provider that first reported it stays named; the row is now the user's.
+    assert split_rows(session_factory, instrument_id) == [(SPLIT.ex_date, 1, 4, MAIN, MANUAL)]
+
+    await store_history(history, fake, ref)
+    await splits.ignore(instrument_id, SPLIT.ex_date)
+    assert history_rows(session_factory) == (0, 0)
+    assert split_rows(session_factory, instrument_id) == [(SPLIT.ex_date, 1, 4, MAIN, "ignored")]
+
+    await store_history(history, fake, ref)
+    await splits.restore(instrument_id, SPLIT.ex_date)
+    assert history_rows(session_factory) == (0, 0)
+    assert split_rows(session_factory, instrument_id) == [(SPLIT.ex_date, 1, 4, MAIN, MANUAL)]
+
+
+async def test_a_sync_never_changes_a_split_the_user_decided_about(
+    splits: SplitsService,
+    fake: Breakable,
+    session_factory: sessionmaker[Session],
+    ref: InstrumentRef,
+) -> None:
+    fake.set_splits(SYMBOL, [SPLIT])
+    await splits.sync(ref)
+    await splits.correct(ref.instrument_id, SPLIT.ex_date, 1, 4)
+    await splits.sync(ref)
+    assert split_rows(session_factory, ref.instrument_id) == [(SPLIT.ex_date, 1, 4, MAIN, MANUAL)]
+    await splits.ignore(ref.instrument_id, SPLIT.ex_date)
+    await splits.sync(ref)
+    assert split_rows(session_factory, ref.instrument_id) == [
+        (SPLIT.ex_date, 1, 4, MAIN, "ignored")
+    ]
+
+
+async def test_ignoring_or_correcting_a_split_leaves_alerts_as_they_are(
+    splits: SplitsService, session_factory: sessionmaker[Session], ref: InstrumentRef
+) -> None:
+    alert_id = stored_alert(session_factory, ref.instrument_id, "900")
+    await splits.add_manual(ref.instrument_id, SPLIT.ex_date, 1, 3)
+    after = (D("300"), D("900"), SPLIT.ex_date)
+
+    await splits.correct(ref.instrument_id, SPLIT.ex_date, 1, 2)
+    assert target(session_factory, alert_id) == after
+    await splits.ignore(ref.instrument_id, SPLIT.ex_date)
+    assert target(session_factory, alert_id) == after
+    # Restored: it was worked into the alert once already, and is not again.
+    assert await splits.restore(ref.instrument_id, SPLIT.ex_date) == 0
+    assert target(session_factory, alert_id) == after
+
+
+async def test_restoring_a_split_ignored_before_it_was_ever_applied_rescales(
+    splits: SplitsService, session_factory: sessionmaker[Session], ref: InstrumentRef
+) -> None:
+    alert_id = stored_alert(session_factory, ref.instrument_id, "900")
+    store_split(session_factory, ref.instrument_id)
+    await splits.ignore(ref.instrument_id, SPLIT.ex_date)
+    assert target(session_factory, alert_id) == (D("900"), D("900"), None)
+    assert await splits.restore(ref.instrument_id, SPLIT.ex_date) == 1
+    assert target(session_factory, alert_id) == (D("300"), D("900"), SPLIT.ex_date)
+
+
+async def test_a_second_split_on_one_date_is_refused(
+    splits: SplitsService, session_factory: sessionmaker[Session], ref: InstrumentRef
+) -> None:
+    await splits.add_manual(ref.instrument_id, A_MANUAL_DAY, 1, 3)
+    with pytest.raises(SplitError) as refused:
+        await splits.add_manual(ref.instrument_id, A_MANUAL_DAY, 1, 2)
+    assert "split correct" in refused.value.message
+    # An ignored one is still one stored on that date.
+    await splits.ignore(ref.instrument_id, A_MANUAL_DAY)
+    with pytest.raises(SplitError):
+        await splits.add_manual(ref.instrument_id, A_MANUAL_DAY, 1, 2)
+    assert split_rows(session_factory, ref.instrument_id) == [
+        (A_MANUAL_DAY, 1, 3, MANUAL, "ignored")
+    ]
+
+
+@pytest.mark.parametrize("ratio", [(0, 3), (1, 1), (1, 10_001), (10_001, 1), (-1, 2), (3, 3)])
+async def test_a_ratio_that_is_no_split_is_refused(
+    splits: SplitsService,
+    fake: Breakable,
+    history: HistoryService,
+    session_factory: sessionmaker[Session],
+    ref: InstrumentRef,
+    ratio: tuple[int, int],
+) -> None:
+    await store_history(history, fake, ref)
+    with pytest.raises(SplitError):
+        await splits.add_manual(ref.instrument_id, A_MANUAL_DAY, *ratio)
+    store_split(session_factory, ref.instrument_id)
+    with pytest.raises(SplitError):
+        await splits.correct(ref.instrument_id, SPLIT.ex_date, *ratio)
+    # Nothing was written, and nothing discarded.
+    assert split_rows(session_factory, ref.instrument_id) == [
+        (SPLIT.ex_date, 1, 3, MAIN, "applied")
+    ]
+    assert history_rows(session_factory) == (2, 1)
+
+
+async def test_the_largest_ratio_is_taken(
+    splits: SplitsService, session_factory: sessionmaker[Session], ref: InstrumentRef
+) -> None:
+    await splits.add_manual(ref.instrument_id, A_MANUAL_DAY, 10_000, 1)
+    assert split_rows(session_factory, ref.instrument_id)[0][1:3] == (10_000, 1)
+
+
+async def test_a_split_in_the_future_is_refused(
+    splits: SplitsService, session_factory: sessionmaker[Session], ref: InstrumentRef
+) -> None:
+    with pytest.raises(SplitError) as refused:
+        await splits.add_manual(ref.instrument_id, NOON.date() + timedelta(days=1), 1, 3)
+    assert "future" in refused.value.message
+    assert split_rows(session_factory, ref.instrument_id) == []
+    # Today's is taken.
+    await splits.add_manual(ref.instrument_id, NOON.date(), 1, 3)
+
+
+async def test_a_split_that_is_not_stored_cannot_be_corrected_ignored_or_restored(
+    splits: SplitsService, ref: InstrumentRef
+) -> None:
+    with pytest.raises(SplitError) as refused:
+        await splits.correct(ref.instrument_id, A_MANUAL_DAY, 1, 3)
+    assert "split add" in refused.value.message
+    with pytest.raises(SplitError):
+        await splits.ignore(ref.instrument_id, A_MANUAL_DAY)
+    with pytest.raises(SplitError):
+        await splits.restore(ref.instrument_id, A_MANUAL_DAY)
+
+
+async def test_only_an_ignored_split_is_restored_and_only_once_ignored(
+    splits: SplitsService, session_factory: sessionmaker[Session], ref: InstrumentRef
+) -> None:
+    store_split(session_factory, ref.instrument_id)
+    with pytest.raises(SplitError):
+        await splits.restore(ref.instrument_id, SPLIT.ex_date)
+    assert split_rows(session_factory, ref.instrument_id)[0][4] == "applied"
+    await splits.ignore(ref.instrument_id, SPLIT.ex_date)
+    with pytest.raises(SplitError):
+        await splits.ignore(ref.instrument_id, SPLIT.ex_date)
+
+
+async def test_an_instrument_that_is_not_stored_or_cannot_split_is_refused(
+    splits: SplitsService, session_factory: sessionmaker[Session]
+) -> None:
+    with pytest.raises(SplitError):
+        await splits.add_manual(999, A_MANUAL_DAY, 1, 3)
+    with session_factory.begin() as session:
+        coin = money_data.instrument(session, kind="crypto", ticker="ZZZ-USD").id
+    with pytest.raises(SplitError):
+        await splits.add_manual(coin, A_MANUAL_DAY, 1, 3)
+    assert split_rows(session_factory, coin) == []
+    assert frozenset({"share", "etf", "fund"}) == SPLITTABLE
+
+
+async def test_holdings_follow_a_manual_split_and_an_ignored_one(
+    splits: SplitsService,
+    holdings: HoldingsService,
+    session_factory: sessionmaker[Session],
+    ref: InstrumentRef,
+) -> None:
+    with session_factory.begin() as session:
+        portfolio = money_data.portfolio(session)
+        share = session.get_one(Instrument, ref.instrument_id)
+        money_data.trade(session, portfolio, share, "buy", date(2026, 2, 2), 10, 50)
+
+    async def held() -> Decimal:
+        (holding,) = (await holdings.summary("EUR")).holdings
+        return holding.quantity
+
+    assert await held() == 10
+    await splits.add_manual(ref.instrument_id, A_MANUAL_DAY, 1, 3)
+    assert await held() == 30
+    await splits.ignore(ref.instrument_id, A_MANUAL_DAY)
+    assert await held() == 10
+    await splits.restore(ref.instrument_id, A_MANUAL_DAY)
+    assert await held() == 30

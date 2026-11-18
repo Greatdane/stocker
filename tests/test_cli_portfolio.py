@@ -17,9 +17,21 @@ from cli_runner import CliRunner
 from stocker import cli_portfolio
 from stocker.config import Settings
 from stocker.datalayer import DataLayer
-from stocker.db.models import CorporateAction, FxRateRow, Instrument, Portfolio, Transaction
-from stocker.db.session import make_engine, make_session_factory
-from stocker.domain.errors import ProviderError, RateLimited, SymbolNotSupported
+from stocker.db.models import (
+    Alert,
+    CorporateAction,
+    FxRateRow,
+    Instrument,
+    Portfolio,
+    Transaction,
+)
+from stocker.db.session import ensure_local_user, make_engine, make_session_factory
+from stocker.domain.errors import (
+    ProviderError,
+    ProviderUnavailable,
+    RateLimited,
+    SymbolNotSupported,
+)
 from stocker.domain.types import SymbolInfo
 
 ROOT = Path(__file__).parent.parent
@@ -362,6 +374,8 @@ def test_nothing_on_the_command_line_calls_a_method_a_tax_method(run: CliRunner)
         ["holdings"],
         ["settings"],
         *(["settings", action] for action in ("display-currency", "count-dividends")),
+        ["split"],
+        *(["split", action] for action in ("add", "correct", "ignore", "restore", "sync")),
     ):
         code, out, err = run([*command, "--help"])
         assert code == 0 and err == ""
@@ -623,3 +637,286 @@ def test_counting_dividends_is_switched_on_and_off(run: CliRunner) -> None:
     assert code == 0 and "Dividends are no longer counted in gains." in out
     assert "Dividends are not counted in gains." in run(["settings"])[1]
     assert run(["settings", "count-dividends", "maybe"])[0] == 2
+
+
+# --- split -------------------------------------------------------------------------------
+
+# A made-up split of DEMO.A that no provider reports, after the buy of ``BUY``.
+SPLIT_DAY = "2025-08-04"
+LEFT_AS_THEY_ARE = (
+    "Alerts already rescaled for this split are left as they are. Check the alerts on FAKE:DEMO.A."
+)
+
+
+def held(run: CliRunner) -> str:
+    """The line of ``holdings`` that says how many are held."""
+    code, out, _ = run(["holdings", "--in", "EUR"])
+    assert code == 0
+    return line_with(out, "Held:")
+
+
+def split_rows(tmp_path: Path) -> list[tuple[date, int | None, int | None, str, str]]:
+    with database(tmp_path) as session:
+        return [
+            (row.ex_date, row.ratio_from, row.ratio_to, row.source, row.status)
+            for row in session.scalars(
+                select(CorporateAction)
+                .where(CorporateAction.type == "split")
+                .order_by(CorporateAction.ex_date)
+            )
+        ]
+
+
+def add_alert(tmp_path: Path, threshold: str, created: datetime) -> None:
+    with database(tmp_path) as session:
+        ensure_local_user(session)
+        (stored,) = session.scalars(select(Instrument))
+        session.add(
+            Alert(
+                user_id=1,
+                instrument_id=stored.id,
+                direction="rises_to",
+                threshold=Decimal(threshold),
+                original_threshold=Decimal(threshold),
+                created_at=created,
+            )
+        )
+
+
+def targets(tmp_path: Path) -> list[tuple[str, str]]:
+    with database(tmp_path) as session:
+        return [
+            (str(alert.threshold), str(alert.original_threshold))
+            for alert in session.scalars(select(Alert).order_by(Alert.id))
+        ]
+
+
+def test_split_add_says_what_it_did_and_the_holding_follows(
+    broker: CliRunner, tmp_path: Path
+) -> None:
+    broker(BUY)
+    add_alert(tmp_path, "90", datetime(2025, 7, 15, 12, 0, tzinfo=UTC))
+    assert "10" in held(broker)
+
+    code, out, err = broker(["split", "add", "FAKE:DEMO.A", SPLIT_DAY, "3-for-1"])
+
+    assert code == 0 and err == ""
+    first, second = out.splitlines()
+    assert "FAKE:DEMO.A" in first and "3 for 1" in first and "4 Aug 2025" in first
+    assert "1" in second and "alert" in second.lower() and "typed" in second
+    assert "30" in held(broker)
+    assert split_rows(tmp_path)[-1] == (date(2025, 8, 4), 1, 3, "manual", "manual")
+    # The target follows the split, and what was typed is kept.
+    assert targets(tmp_path) == [("30", "90")]
+
+    # A consolidation is written the same way round: new for old.
+    code, out, err = broker(["split", "add", "FAKE:DEMO.A", "2025-10-06", "1-for-10"])
+    assert code == 0 and "1 for 10" in out
+    assert "3" in held(broker) and "30" not in held(broker)
+    assert targets(tmp_path) == [("300", "90")]
+
+
+def test_the_first_trade_in_a_stock_fetches_its_splits_before_it_is_checked(
+    broker: CliRunner, tmp_path: Path
+) -> None:
+    # DEMO.A gave 2 for 1 on 2 June 2025: ten bought before it are twenty after it.
+    buy = ["trade", "add", "Broker A", "FAKE:DEMO.A", "buy", "2025-05-01", "10", "50"]
+    code, out, err = broker(buy)
+    assert code == 0 and err == ""
+    assert len(out.splitlines()) == 1 and "now 20 at €25.00 each, after splits" in out
+    assert split_rows(tmp_path) == [(date(2025, 6, 2), 1, 2, "fake", "applied")]
+
+    sell = ["trade", "add", "Broker A", "FAKE:DEMO.A", "sell", "2025-07-01", "20", "30"]
+    code, out, err = broker(sell)
+    assert code == 0 and err == "" and count(tmp_path, Transaction) == 2
+    # Nothing is stored twice by the second sync.
+    assert len(split_rows(tmp_path)) == 1
+
+
+def test_crypto_is_traded_without_asking_for_splits(broker: CliRunner) -> None:
+    built: list[DataLayer] = []
+    broker.on_build.append(built.append)
+
+    def asked() -> set[str]:
+        (data,) = built
+        built.clear()
+        assert data.fake is not None
+        return {method for method, _args in data.fake.calls}
+
+    code, _, err = broker(
+        ["trade", "add", "Broker A", "CRYPTO:DEMO-USD", "buy", AFTER_THE_SPLIT, "0.5", "20000"]
+    )
+    assert code == 0 and err == ""
+    coin = asked()
+    assert "describe" in coin and not {"get_splits", "get_dividends"} & coin
+    # A share is asked for both.
+    assert broker(BUY)[0] == 0
+    assert {"get_splits", "get_dividends"} <= asked()
+
+
+def test_a_trade_is_stored_even_when_the_splits_cannot_be_fetched(
+    broker: CliRunner, tmp_path: Path
+) -> None:
+    note = (
+        "The splits and dividends of FAKE:DEMO.A could not be fetched just now. "
+        "They will be at the next sync."
+    )
+
+    async def down(symbol: str, since: date | None = None) -> list[object]:
+        raise ProviderUnavailable(SECRET)
+
+    def no_splits(data: DataLayer) -> None:
+        assert data.fake is not None
+        data.fake.get_splits = down  # type: ignore[method-assign,assignment]
+
+    broker.on_build.append(no_splits)
+    buy = ["trade", "add", "Broker A", "FAKE:DEMO.A", "buy", "2025-05-01", "10", "50"]
+    code, out, err = broker(buy)
+    assert code == 0 and err == ""
+    added, said = out.splitlines()
+    assert added.startswith("Added:") and "after splits" not in added and said == note
+    assert count(tmp_path, Transaction) == 1 and split_rows(tmp_path) == []
+
+    # Checked against the splits that are known: none. The refusal says they are missing.
+    sell = ["trade", "add", "Broker A", "FAKE:DEMO.A", "sell", "2025-07-01", "20", "30"]
+    code, out, err = broker(sell)
+    assert code == 1 and out == ""
+    assert "sells more than there is" in err and note in err and SECRET not in err
+
+    # The same when nothing at all can be asked: the instrument is stored by now.
+    fail_everything(broker, ProviderUnavailable(SECRET))
+    code, out, err = broker([*BUY])
+    assert code == 0 and err == "" and note in out and SECRET not in out
+    assert count(tmp_path, Transaction) == 2
+
+    # Once they can be fetched, the sell is covered.
+    broker.on_build.clear()
+    code, out, err = broker(sell)
+    assert code == 0 and err == "" and note not in out
+
+
+def test_split_ignore_says_that_alerts_are_left_as_they_are(
+    broker: CliRunner, tmp_path: Path
+) -> None:
+    broker(BUY)
+    add_alert(tmp_path, "90", datetime(2025, 7, 15, 12, 0, tzinfo=UTC))
+    broker(["split", "add", "FAKE:DEMO.A", SPLIT_DAY, "3-for-1"])
+
+    code, out, err = broker(["split", "ignore", "FAKE:DEMO.A", SPLIT_DAY])
+
+    assert code == 0 and err == ""
+    first, second = out.splitlines()
+    assert "FAKE:DEMO.A" in first and "4 Aug 2025" in first and "ignored" in first
+    assert second == LEFT_AS_THEY_ARE
+    assert "10" in held(broker)
+    assert split_rows(tmp_path)[-1][4] == "ignored"
+    assert targets(tmp_path) == [("30", "90")]
+
+    code, out, err = broker(["split", "restore", "FAKE:DEMO.A", SPLIT_DAY])
+    assert code == 0 and err == "" and "applies again" in out
+    assert "30" in held(broker)
+    # Not scaled a second time by the split it was scaled by before.
+    assert targets(tmp_path) == [("30", "90")]
+
+
+def test_split_correct_changes_the_ratio_and_says_that_alerts_are_left_as_they_are(
+    broker: CliRunner, tmp_path: Path
+) -> None:
+    broker(BUY)
+    broker(["split", "add", "FAKE:DEMO.A", SPLIT_DAY, "3-for-1"])
+    code, out, err = broker(["split", "correct", "FAKE:DEMO.A", SPLIT_DAY, "4-for-1"])
+    assert code == 0 and err == ""
+    first, second = out.splitlines()
+    assert "4 for 1" in first and second == LEFT_AS_THEY_ARE
+    assert "40" in held(broker)
+
+    # The provider's own split can be corrected too, and is the user's from then on.
+    code, out, err = broker(["split", "correct", "FAKE:DEMO.A", "2025-06-02", "3-for-2"])
+    assert code == 0
+    assert split_rows(tmp_path)[0] == (date(2025, 6, 2), 2, 3, "fake", "manual")
+    broker(["split", "sync", "FAKE:DEMO.A"])
+    assert split_rows(tmp_path)[0] == (date(2025, 6, 2), 2, 3, "fake", "manual")
+
+
+def test_split_sync_says_what_it_found(run: CliRunner, tmp_path: Path) -> None:
+    run(["portfolio", "add", "Broker A"])
+
+    def no_splits_yet(data: DataLayer) -> None:
+        assert data.fake is not None
+        data.fake.set_splits("DEMO.A", [])
+
+    run.on_build.append(no_splits_yet)
+    run(BUY)
+    add_alert(tmp_path, "90", datetime(2025, 5, 15, 12, 0, tzinfo=UTC))
+    run.on_build.clear()
+
+    code, out, err = run(["split", "sync", "FAKE:DEMO.A"])
+    assert code == 0 and err == ""
+    assert "FAKE:DEMO.A" in out and "New splits: 1" in out and "Alert targets scaled: 1" in out
+    assert "price history" in out
+    assert targets(tmp_path) == [("45", "90")]
+
+    code, out, err = run(["split", "sync", "FAKE:DEMO.A"])
+    assert code == 0 and "New splits: 0" in out and "Alert targets scaled: 0" in out
+    assert "price history" not in out
+    assert targets(tmp_path) == [("45", "90")]
+
+    fail_everything(run, RateLimited(SECRET))
+    code, out, err = run(["split", "sync", "FAKE:DEMO.A"])
+    assert code == 1 and out == "" and "FAKE:DEMO.A" in err and SECRET not in err
+
+
+def test_a_split_that_cannot_be_is_refused_in_a_sentence(broker: CliRunner, tmp_path: Path) -> None:
+    # Nothing was ever traded in it: it is not stored, and is not stored for this.
+    code, out, err = broker(["split", "add", "FAKE:DEMO.A", SPLIT_DAY, "3-for-1"])
+    assert code == 1 and out == "" and "FAKE:DEMO.A is not stored" in err
+    assert count(tmp_path, Instrument) == 0
+
+    broker(BUY)
+    assert broker(["split", "add", "FAKE:DEMO.A", SPLIT_DAY, "3-for-1"])[0] == 0
+    for command, words in (
+        (["split", "add", "FAKE:DEMO.A", SPLIT_DAY, "2-for-1"], "split correct"),
+        (["split", "add", "FAKE:DEMO.A", "2025-08-05", "1-for-1"], "have to differ"),
+        (["split", "add", "FAKE:DEMO.A", "2025-08-05", "10001-for-1"], "from 1 to 10,000"),
+        (["split", "add", "FAKE:DEMO.A", recent(-3), "2-for-1"], "future"),
+        (["split", "ignore", "FAKE:DEMO.A", "2025-08-05"], "No split of FAKE:DEMO.A"),
+        (["split", "restore", "FAKE:DEMO.A", SPLIT_DAY], "not ignored"),
+    ):
+        code, out, err = broker(command)
+        assert code == 1 and out == "" and words in err, command
+        assert len(err.splitlines()) == 1
+    assert len(split_rows(tmp_path)) == 2
+
+
+@pytest.mark.parametrize("written", ["3:1", "3", "3-for-", "three-for-one", "3 for 1", "3-FOR-1x"])
+def test_a_ratio_written_wrongly_is_refused_with_how_to_write_it(
+    broker: CliRunner, tmp_path: Path, written: str
+) -> None:
+    broker(BUY)
+    code, out, err = broker(["split", "add", "FAKE:DEMO.A", SPLIT_DAY, written])
+    assert code == 2 and out == "" and "3-for-1" in err and "1-for-10" in err
+    assert len(split_rows(tmp_path)) == 1
+
+
+def test_a_ratio_in_other_digits_is_not_read_as_a_number(broker: CliRunner) -> None:
+    broker(BUY)
+    written = f"{TEN_IN_OTHER_DIGITS}-for-1"
+    code, _, err = broker(["split", "add", "FAKE:DEMO.A", SPLIT_DAY, written])
+    assert code == 2 and "3-for-1" in err
+
+
+def test_every_split_sentence_is_extractable() -> None:
+    found = {
+        message
+        for _file, _line, message, _comments, _context in extract_from_dir(
+            str(ROOT / "src"), method_map=[("stocker/**.py", "python")]
+        )
+    }
+    assert (
+        "Alerts already rescaled for this split are left as they are. Check the alerts on {id}."
+        in found
+    )
+    assert (
+        "The splits and dividends of {id} could not be fetched just now. "
+        "They will be at the next sync." in found
+    )

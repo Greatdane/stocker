@@ -206,13 +206,18 @@ exactly as one provider writes it goes under that provider's name in capitals:
 | `stocker portfolio method NAME fifo\|average` | Change how a portfolio works out the cost of shares you sold | `stocker portfolio method "Broker A" average` |
 | `stocker portfolio rename OLD NEW` | Give a portfolio another name | `stocker portfolio rename "Broker A" Pension` |
 | `stocker portfolio delete NAME [--with-trades]` | Delete a portfolio; one with trades only when told | `stocker portfolio delete Pension --with-trades` |
-| `stocker trade add PORTFOLIO CANONICAL buy\|sell\|received YYYY-MM-DD QUANTITY PRICE [--fees N] [--fee-currency CCY] [--paid-currency CCY] [--paid-total N \| --fx-rate N] [--note TEXT]` | Add a trade, storing the instrument if it is new | `stocker trade add "Broker A" XLON:VOD buy 2026-11-06 100 0.7256 --fees 5` |
+| `stocker trade add PORTFOLIO CANONICAL buy\|sell\|received YYYY-MM-DD QUANTITY PRICE [--fees N] [--fee-currency CCY] [--paid-currency CCY] [--paid-total N \| --fx-rate N] [--note TEXT]` | Add a trade, storing the instrument if it is new and fetching the splits of a share or fund first | `stocker trade add "Broker A" XLON:VOD buy 2026-11-06 100 0.7256 --fees 5` |
 | `stocker trade list [PORTFOLIO] [CANONICAL]` | Trades as they were traded, with what each is now after any split | `stocker trade list "Broker A"` |
 | `stocker trade delete ID` | Delete a trade, unless a sell needs the shares it bought | `stocker trade delete 12` |
 | `stocker holdings [PORTFOLIO] [--in CCY]` | What is held, what it cost and what it has gained, for one portfolio or all, with the totals | `stocker holdings "Broker A" --in GBP` |
 | `stocker settings` | The currency holdings and gains are shown in, and whether dividends count in gains | `stocker settings` |
 | `stocker settings display-currency CCY` | Choose the currency holdings and gains are shown in (US dollars until told) | `stocker settings display-currency GBP` |
 | `stocker settings count-dividends on\|off` | Count the dividends received in the gains shown, or not | `stocker settings count-dividends on` |
+| `stocker split add CANONICAL YYYY-MM-DD RATIO` | Add a split no provider reported, new shares for old | `stocker split add XNAS:TSLA 2022-08-25 3-for-1` |
+| `stocker split correct CANONICAL YYYY-MM-DD RATIO` | Change the ratio of a stored split | `stocker split correct XLON:VOD 2026-03-02 1-for-10` |
+| `stocker split ignore CANONICAL YYYY-MM-DD` | Stop a stored split from applying, without deleting it | `stocker split ignore XNAS:TSLA 2022-08-25` |
+| `stocker split restore CANONICAL YYYY-MM-DD` | Make an ignored split apply again | `stocker split restore XNAS:TSLA 2022-08-25` |
+| `stocker split sync CANONICAL` | Fetch and store the splits and dividends of a stored instrument now | `stocker split sync XNAS:TSLA` |
 
 A quantity, a price or an amount given to `stocker trade add` is written with a
 full stop and no grouping (`1234.56`), whatever the locale, and is stored as
@@ -230,6 +235,15 @@ out, for want of a price or of a rate, is never shown as zero: it is left out
 of the totals, and a line under them says which holding and why. A rate is
 asked for as the pair that is needed and is never worked out from the opposite
 pair or from two others.
+
+A split is stored once and applied each time a figure is worked out: trades stay
+as they were traded. An alert's target is a price per share, so a split scales
+it, once, and the target as you typed it is kept. A split is written new shares
+for old: `3-for-1`, or `1-for-10` for a consolidation. One you add, correct,
+ignore or restore stays as you left it, whatever a provider reports later, and
+the stored price history of the instrument is fetched again. Ignoring or
+correcting a split does not undo what it already did to an alert's target:
+check the alerts on that instrument afterwards.
 
 An API key is never given as an argument, where the shell's history and other
 users of the machine could read it. `stocker providers key` asks for it without

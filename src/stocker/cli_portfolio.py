@@ -1,5 +1,5 @@
 """The commands that keep the portfolios and their trades, and show what they come to:
-``portfolio``, ``trade``, ``holdings`` and ``settings``.
+``portfolio``, ``trade``, ``holdings``, ``settings`` and ``split``.
 
 Each ``run_<command>`` takes the data layer, the parsed arguments and where to print,
 and returns the exit code. A command that changes something commits it before it
@@ -11,8 +11,15 @@ today's shares follows it, and says that it is after splits: a figure a split ma
 never shown as if it had been typed.
 
 ``trade add`` stores the instrument it names if it is not stored yet, as the alert
-page does. ``holdings`` asks for the prices and the exchange rates its figures need,
-and stores no figure. Nothing else here asks a provider anything.
+page does, and fetches the splits of a share or a fund before it checks the trade: a
+sell of shares that a split made is only covered once the split is stored. ``split
+sync`` fetches them for the asking. ``holdings`` asks for the prices and the exchange
+rates its figures need, and stores no figure. Nothing else here asks a provider anything.
+
+``split`` works on stored instruments only, and stores none. A split that is added,
+corrected, ignored or restored changes what every holding of the instrument comes to
+from then on, and no trade. Ignoring or correcting one leaves alert targets it has
+already scaled as they are, and the command says so.
 
 A figure ``holdings`` works out is rounded to its currency's decimals only as it is
 printed. A gain and its two parts are rounded together, so that the parts printed
@@ -58,6 +65,7 @@ from stocker.services.instruments import (
     CanonicalTaken,
     ensure_instrument,
     find_instrument,
+    instrument_refs,
     ref_for_canonical,
 )
 from stocker.services.portfolios import (
@@ -70,6 +78,7 @@ from stocker.services.portfolios import (
     rename_portfolio,
     set_cost_method,
 )
+from stocker.services.splits import SPLITTABLE, SplitError
 from stocker.services.trades import (
     NewTrade,
     TradeError,
@@ -271,6 +280,8 @@ def _delete_portfolio(data: DataLayer, args: argparse.Namespace) -> list[str]:
 
 
 async def run_trade(data: DataLayer, args: argparse.Namespace, out: TextIO) -> int:
+    # Said after the trade, or after its refusal, when the splits could not be fetched.
+    unsynced: str | None = None
     try:
         if args.action == "add":
             # Before the instrument is looked for: a slip in the portfolio's name
@@ -279,6 +290,13 @@ async def run_trade(data: DataLayer, args: argparse.Namespace, out: TextIO) -> i
             instrument = await stored_instrument(data, args.instrument)
             if instrument is None:
                 return FAILED
+            # Before the trade is checked: a sell of shares a split made is covered
+            # only once the split is stored.
+            if instrument.kind in SPLITTABLE and not await _splits_synced(data, instrument.id):
+                unsynced = _(
+                    "The splits and dividends of {id} could not be fetched just now. "
+                    "They will be at the next sync."
+                ).format(id=args.instrument)
             lines = await asyncio.to_thread(_add_trade, data, portfolio_id, instrument.id, args)
         elif args.action == "list":
             lines = await asyncio.to_thread(_list_trades, data, args)
@@ -286,10 +304,35 @@ async def run_trade(data: DataLayer, args: argparse.Namespace, out: TextIO) -> i
             lines = await asyncio.to_thread(_delete_trade, data, args)
     except (PortfolioError, TradeError) as error:
         fail(error.message)
+        if unsynced is not None:
+            # A sell may be refused only for want of a split that could not be fetched.
+            fail(unsynced)
         return FAILED
     for line in lines:
         print(line, file=out)
+    if unsynced is not None:
+        print(unsynced, file=out)
     return OK
+
+
+async def _splits_synced(data: DataLayer, instrument_id: int) -> bool:
+    """Fetch and apply the instrument's splits. False if they could not be fetched.
+
+    The trade goes on either way, checked against the splits already stored.
+    """
+    ref = await asyncio.to_thread(_ref, data, instrument_id)
+    if ref is None:
+        return False
+    try:
+        synced = await data.splits.sync(ref)
+    except ProviderError:
+        return False
+    return synced.result.splits_error is None
+
+
+def _ref(data: DataLayer, instrument_id: int) -> InstrumentRef | None:
+    with data.session_factory() as session:
+        return instrument_refs(session, [instrument_id]).get(instrument_id)
 
 
 def _portfolio_id(data: DataLayer, name: str) -> int:
@@ -716,6 +759,130 @@ def _left_out_line(data: DataLayer, holding: Holding, names: _Names) -> str:
             )
     reasons.extend(_missing_rate(data, rate) for rate in holding.missing_rates)
     return " ".join([what.format(**where), *reasons])
+
+
+# --- split -------------------------------------------------------------------------------
+
+
+async def run_split(data: DataLayer, args: argparse.Namespace, out: TextIO) -> int:
+    locale = data.settings.locale
+    canonical: str = args.instrument
+    instrument_id = await asyncio.to_thread(_stored_id, data, canonical)
+    if instrument_id is None:
+        fail(
+            _(
+                "{id} is not stored: splits are kept for instruments that have a trade or an alert."
+            ).format(id=canonical)
+        )
+        return FAILED
+    if args.action == "sync":
+        return await _sync_splits(data, canonical, instrument_id, out)
+
+    where = {"id": canonical, "date": format_date(args.date, locale)}
+    left_as_they_are = _(
+        "Alerts already rescaled for this split are left as they are. Check the alerts on {id}."
+    ).format(id=canonical)
+    try:
+        if args.action in ("add", "correct"):
+            ratio_from, ratio_to = args.ratio
+            ratio = {"new": _whole(ratio_to, data), "old": _whole(ratio_from, data)}
+            if args.action == "add":
+                scaled = await data.splits.add_manual(
+                    instrument_id, args.date, ratio_from, ratio_to
+                )
+                lines = [
+                    _(
+                        "{id} has a split of {new} for {old} on {date}. Its holdings "
+                        "follow it from now on."
+                    ).format(**where, **ratio),
+                    _scaled_line(data, scaled),
+                ]
+            else:
+                await data.splits.correct(instrument_id, args.date, ratio_from, ratio_to)
+                lines = [
+                    _("The split of {id} on {date} is now {new} for {old}.").format(
+                        **where, **ratio
+                    ),
+                    left_as_they_are,
+                ]
+        elif args.action == "ignore":
+            await data.splits.ignore(instrument_id, args.date)
+            lines = [
+                _(
+                    "The split of {id} on {date} is ignored: its holdings are worked out "
+                    "without it."
+                ).format(**where),
+                left_as_they_are,
+            ]
+        else:
+            scaled = await data.splits.restore(instrument_id, args.date)
+            lines = [
+                _("The split of {id} on {date} applies again.").format(**where),
+                _scaled_line(data, scaled),
+            ]
+    except SplitError as error:
+        fail(error.message)
+        return FAILED
+    for line in lines:
+        print(line, file=out)
+    return OK
+
+
+def _stored_id(data: DataLayer, canonical: str) -> int | None:
+    with data.session_factory() as session:
+        found = find_instrument(session, canonical)
+        return None if found is None else found.id
+
+
+def _scaled_line(data: DataLayer, count: int) -> str:
+    return _("Alert targets scaled by it: {count}. Each keeps the target as it was typed.").format(
+        count=_whole(count, data)
+    )
+
+
+async def _sync_splits(data: DataLayer, canonical: str, instrument_id: int, out: TextIO) -> int:
+    ref = await asyncio.to_thread(_ref, data, instrument_id)
+    if ref is None or ref.kind not in SPLITTABLE:
+        fail(
+            _("{id} is not a share or a fund, and only those split or pay dividends.").format(
+                id=canonical
+            )
+        )
+        return FAILED
+    try:
+        synced = await data.splits.sync(ref)
+    except ProviderError as error:
+        fail(problem(canonical, error))
+        return FAILED
+    result = synced.result
+    print(
+        _(
+            "{id}  New splits: {splits}  New dividends: {dividends}  Alert targets scaled: {alerts}"
+        ).format(
+            id=canonical,
+            splits=_whole(len(result.new_splits), data),
+            dividends=_whole(result.new_dividends, data),
+            alerts=_whole(synced.alerts_rescaled, data),
+        ),
+        file=out,
+    )
+    if synced.history_discarded:
+        print(
+            _("Its stored price history is discarded, and is fetched again when next needed."),
+            file=out,
+        )
+    code = OK
+    if result.splits_error is not None:
+        fail(_("The splits could not be fetched.") + " " + problem(canonical, result.splits_error))
+        code = FAILED
+    if result.dividends_error is not None:
+        fail(
+            _("The dividends could not be fetched.")
+            + " "
+            + problem(canonical, result.dividends_error)
+        )
+        code = FAILED
+    return code
 
 
 # --- settings ----------------------------------------------------------------------------

@@ -44,6 +44,9 @@ Command = Callable[[DataLayer, argparse.Namespace, TextIO], Awaitable[int]]
 DEFAULT_HISTORY_DAYS = 30
 # A number as the command line takes it: digits, and a full stop before any decimals.
 _NUMBER = re.compile(r"[0-9]+(\.[0-9]+)?")
+# A split as the command line takes it, new shares for old: 3-for-1. No number here is
+# long enough to be anything but a slip.
+_RATIO = re.compile(r"(?P<new>[0-9]{1,9})-for-(?P<old>[0-9]{1,9})")
 DEFAULT_SEARCH_LIMIT = 10
 
 
@@ -119,6 +122,22 @@ def _number(text: str) -> Decimal:
             ).format(text=text)
         )
     return Decimal(text)
+
+
+def _ratio(text: str) -> tuple[int, int]:
+    """A split as it is written, new shares for old: ``(ratio_from, ratio_to)``.
+
+    3-for-1 is ``(1, 3)``. Whether the two numbers make a split is not judged here.
+    """
+    written = _RATIO.fullmatch(text)
+    if written is None:
+        raise argparse.ArgumentTypeError(
+            _(
+                "{text} is not a split: write the new shares, -for- and the old ones, "
+                "like 3-for-1, or 1-for-10 for a consolidation."
+            ).format(text=text)
+        )
+    return int(written["old"]), int(written["new"])
 
 
 class _Parser(argparse.ArgumentParser):
@@ -305,7 +324,60 @@ def _parser() -> _Parser:
     _portfolio_commands(commands)
     _trade_commands(commands, instrument)
     _holdings_commands(commands)
+    _split_commands(commands, instrument)
     return parser
+
+
+def _split_commands(
+    commands: "argparse._SubParsersAction[_Parser]",
+    instrument: Callable[[argparse.ArgumentParser], None],
+) -> None:
+    split = commands.add_parser(
+        "split",
+        help=_("Add, correct, ignore or restore a stored split, or fetch an instrument's splits."),
+        description=_(
+            "The stored splits of an instrument are what its holdings and its alert "
+            "targets are scaled by. A split you add, correct, ignore or restore stays "
+            "as you left it: nothing fetched later changes it. Ignoring or correcting "
+            "a split leaves alert targets it has already scaled as they are."
+        ),
+    )
+    split.set_defaults(run=cli_portfolio.run_split)
+    actions = split.add_subparsers(dest="action", required=True)
+
+    def day(command: argparse.ArgumentParser) -> None:
+        command.add_argument(
+            "date",
+            type=_day,
+            metavar="YYYY-MM-DD",
+            help=_("The first day the shares traded as split: the ex-date."),
+        )
+
+    def ratio(command: argparse.ArgumentParser) -> None:
+        command.add_argument(
+            "ratio",
+            type=_ratio,
+            metavar="RATIO",
+            help=_("New shares for old: 3-for-1, or 1-for-10 for a consolidation."),
+        )
+
+    add = actions.add_parser("add", help=_("Add a split no provider reported."))
+    correct = actions.add_parser("correct", help=_("Change the ratio of a stored split."))
+    for command in (add, correct):
+        instrument(command)
+        day(command)
+        ratio(command)
+    ignore = actions.add_parser(
+        "ignore", help=_("Stop a stored split from applying, without deleting it.")
+    )
+    restore = actions.add_parser("restore", help=_("Make an ignored split apply again."))
+    for command in (ignore, restore):
+        instrument(command)
+        day(command)
+    sync = actions.add_parser(
+        "sync", help=_("Fetch the splits and dividends of a stored instrument now.")
+    )
+    instrument(sync)
 
 
 def _holdings_commands(commands: "argparse._SubParsersAction[_Parser]") -> None:

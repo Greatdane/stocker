@@ -3,8 +3,9 @@
 ``build_data_layer`` reads what the user chose (which providers are switched on, their
 keys, limits and chains), builds each provider that can be used, and wires the rate
 limiter, the health board, the router and the services that keep what was fetched
-(quotes, price history, splits and dividends, exchange rates) around them, and the one
-that works holdings and gains out from those.
+(quotes, price history, splits and dividends, exchange rates) around them, the one
+that applies splits to alerts and stored history, and the one that works holdings and
+gains out from those.
 """
 
 import asyncio
@@ -48,6 +49,7 @@ from stocker.services.provider_config import (
     write_health,
 )
 from stocker.services.quotes import QuoteService
+from stocker.services.splits import SplitsService
 
 logger = logging.getLogger(__name__)
 
@@ -136,6 +138,7 @@ class DataLayer:
     quotes: QuoteService
     history: HistoryService
     actions: CorporateActionsService
+    splits: SplitsService
     fx: FxService
     holdings: HoldingsService
     # Set only when ``Settings.provider`` is ``fake``.
@@ -239,6 +242,7 @@ def build_data_layer(
     history = HistoryService(router, session_factory, registry, settings, clock)
     quotes = QuoteService(router, session_factory, registry, settings, clock)
     fx = FxService(router, session_factory, settings, clock)
+    actions = CorporateActionsService(router, session_factory, history, clock)
     return DataLayer(
         registry=registry,
         exchanges=exchanges,
@@ -247,7 +251,8 @@ def build_data_layer(
         router=router,
         quotes=quotes,
         history=history,
-        actions=CorporateActionsService(router, session_factory, history, clock),
+        actions=actions,
+        splits=SplitsService(session_factory, actions, history, exchanges, settings, clock),
         fx=fx,
         holdings=HoldingsService(session_factory, quotes, fx, clock),
         fake=fake,
