@@ -7,6 +7,8 @@
     {% include "_chart.html" %}
   </div>
 </div>
+{# What the chart is first drawn from: the script reads it, and fetches only a later chart. #}
+<script type="application/json" id="chart-data">{{ data|tojson }}</script>
 {# The chart library, built with only what the chart uses, and the script that draws with it. #}
 <script src="/static/vendor/echarts.custom.min.js" defer></script>
 <script src="/static/js/chart.js" defer></script>

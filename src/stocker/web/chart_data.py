@@ -9,11 +9,14 @@ the market quotes them in, so a share quoted in pence is charted in pence. A bar
 is not stored is not a point: nothing is ever filled in with a zero.
 
 The stored bars have the splits up to their series' ``adjusted_through`` worked in.
-A trade is stored as traded, so its marker is put where the bars put that day: its
-price over the splits after its day, up to the day the bars are adjusted through. The
-cost per share and an alert's target are per share as shares are counted today, and
-are brought back by the splits the bars do not have yet. Known limit: a split typed
-by hand that the source of the bars does not know is taken to be in them.
+Until they are fetched again after a split, they are on the share basis of before it,
+while the cost per share, an alert's target and every other figure a page shows are as
+shares are counted today. So the chart is drawn on today's basis throughout: bars that
+a split is not worked into yet are divided by it (and their volume multiplied), a
+trade is put at its price over every split since its day, and the cost and the alerts
+are the user's own numbers, unchanged. Known limit: a split typed by hand that the
+source of the bars does not know is taken to be in them once its day is past the day
+they are adjusted through.
 """
 
 import asyncio
@@ -106,7 +109,7 @@ class Point:
 class Marker:
     # The ``t`` of the point it sits on.
     t: str
-    # Where the bars put that day: the trade's price over the splits since.
+    # As shares are counted today: the trade's price over the splits since.
     price: str
     side: Side
     # "Bought 40", "Sold 5", "Received 2": the count as shares are counted today.
@@ -200,6 +203,11 @@ async def chart_data(
     key = _key_of(range_)
 
     bars = _shaped(await _bars(data, asked.ref, interval, start, now), range_, zone)
+    if bars:
+        through = await asyncio.to_thread(data.history.adjusted_through, instrument.id, interval)
+        # The splits that apply and are not worked into these bars yet.
+        behind = Fraction(1) if through is None else split_factor(asked.splits, through)
+        bars = [_as_counted_today(bar, behind) for bar in bars]
     if not bars:
         return ChartData(
             range=range_,
@@ -210,7 +218,7 @@ async def chart_data(
             compared=None,
             empty=_("There is no price history to show just now."),
             note=None,
-            title=_title(instrument.name, None, range_),
+            title=chart_title(instrument.name, None, range_),
             summary=None,
         )
 
@@ -242,7 +250,10 @@ async def chart_data(
         ]
     rate = await _rate(data, currency, display, mine)
     quote = await _quote(data, asked.ref, mine, currency) if range_ == "1D" else None
-    previous_close = None if quote is None else quote.prev_close
+    previous_close = None
+    if quote is not None and quote.prev_close is not None:
+        # With the bars it is set beside: on today's basis.
+        previous_close = from_fraction(Fraction(quote.prev_close) / behind)
 
     points = tuple(
         Point(
@@ -261,15 +272,10 @@ async def chart_data(
     markers: tuple[Marker, ...] = ()
     lines: tuple[Line, ...] = ()
     if compared is None:
-        through = await asyncio.to_thread(data.history.adjusted_through, instrument.id, interval)
         if interval == "1d":
             # A trade has a date and no time: it is marked where a point is a day or more.
-            markers = _markers(
-                asked.trades, asked.splits, through, bars, key, unit, interval, locale
-            )
-        lines = _lines(
-            mine, asked.alerts, asked.splits, through, previous_close, currency, scale, locale
-        )
+            markers = _markers(asked.trades, asked.splits, bars, key, unit, interval, locale)
+        lines = _lines(mine, asked.alerts, previous_close, currency, scale, locale)
 
     first, last = bars[0], bars[-1]
     return ChartData(
@@ -281,7 +287,7 @@ async def chart_data(
         compared=compared,
         empty=None,
         note=note,
-        title=_title(instrument.name, None if compared is None else compared.name, range_),
+        title=chart_title(instrument.name, None if compared is None else compared.name, range_),
         summary=_("From {first} on {first_day} to {last} on {last_day}.").format(
             first=format_quoted(first.close, currency, scale, locale),
             first_day=whens[0],
@@ -471,31 +477,35 @@ def _range_tab(range_: Range) -> str:
     return _("Max")
 
 
-def _range_words(range_: Range) -> str:
-    """A range as it is said in the middle of a sentence: "over 6 months"."""
-    if range_ == "1D":
-        return _("1 day")
-    if range_ == "5D":
-        return _("5 days")
-    if range_ == "1M":
-        return _("1 month")
-    if range_ == "6M":
-        return _("6 months")
-    if range_ == "YTD":
-        return _("the year so far")
-    if range_ == "1Y":
-        return _("1 year")
-    if range_ == "5Y":
-        return _("5 years")
-    return _("all the time there are prices for")
+def chart_title(name: str, other: str | None, range_: Range) -> str:
+    """What the picture is, for whoever cannot see it: a whole sentence for each range.
 
-
-def _title(name: str, other: str | None, range_: Range) -> str:
+    With ``other`` it is the two compared. No range is put into a sentence as a
+    fragment: a language may say each one differently.
+    """
     if other is None:
-        return _("Price chart of {name} over {range}").format(name=name, range=_range_words(range_))
-    return _("Change of {name} and {other} over {range}, in percent").format(
-        name=name, other=other, range=_range_words(range_)
-    )
+        alone = {
+            "1D": _("Price chart of {name} over the last day"),
+            "5D": _("Price chart of {name} over the last 5 days"),
+            "1M": _("Price chart of {name} over the last month"),
+            "6M": _("Price chart of {name} over the last 6 months"),
+            "YTD": _("Price chart of {name} since the start of the year"),
+            "1Y": _("Price chart of {name} over the last year"),
+            "5Y": _("Price chart of {name} over the last 5 years"),
+            "MAX": _("Price chart of {name} over all the time there are prices for"),
+        }
+        return alone[range_].format(name=name)
+    compared = {
+        "1D": _("Change of {name} and {other} over the last day, in percent"),
+        "5D": _("Change of {name} and {other} over the last 5 days, in percent"),
+        "1M": _("Change of {name} and {other} over the last month, in percent"),
+        "6M": _("Change of {name} and {other} over the last 6 months, in percent"),
+        "YTD": _("Change of {name} and {other} since the start of the year, in percent"),
+        "1Y": _("Change of {name} and {other} over the last year, in percent"),
+        "5Y": _("Change of {name} and {other} over the last 5 years, in percent"),
+        "MAX": _("Change of {name} and {other} over all the time there are prices for, in percent"),
+    }
+    return compared[range_].format(name=name, other=other)
 
 
 # --- what is stored ------------------------------------------------------------------------
@@ -586,6 +596,24 @@ def _shaped(bars: list[Bar], range_: Range, zone: str) -> list[Bar]:
     if range_ in _THINNED:
         return thin(bars, _THINNED[range_])
     return bars
+
+
+def _as_counted_today(bar: Bar, behind: Fraction) -> Bar:
+    """``bar`` as it would be stored once the splits it is ``behind`` by are worked in.
+
+    Each price is divided by them and the volume multiplied, to the nearest share.
+    """
+    if behind == 1:
+        return bar
+    with maths():
+        return Bar(
+            ts=bar.ts,
+            open=from_fraction(Fraction(bar.open) / behind),
+            high=from_fraction(Fraction(bar.high) / behind),
+            low=from_fraction(Fraction(bar.low) / behind),
+            close=from_fraction(Fraction(bar.close) / behind),
+            volume=None if bar.volume is None else round(Fraction(bar.volume) * behind),
+        )
 
 
 def _week(day: date) -> tuple[int, int]:
@@ -719,7 +747,6 @@ async def _quote(
 def _markers(
     trades: Sequence[Trade],
     splits: Sequence[Split],
-    through: date | None,
     bars: Sequence[Bar],
     key: Callable[[datetime], Any],
     unit: int,
@@ -740,10 +767,10 @@ def _markers(
         if at == len(keys) or (at == 0 and keys[0] != wanted):
             continue
         with maths():
-            # On the bars' basis: only the splits worked into them.
-            price = from_fraction(Fraction(trade.price) / split_factor(splits, day, through))
-            # As the shares are counted today.
-            count = from_fraction(Fraction(trade.quantity) * split_factor(splits, day))
+            # Both as shares are counted today, as the bars are drawn.
+            since = split_factor(splits, day)
+            price = from_fraction(Fraction(trade.price) / since)
+            count = from_fraction(Fraction(trade.quantity) * since)
         markers.append(
             Marker(
                 t=_t(bars[at], interval),
@@ -780,30 +807,25 @@ def _cost_and_shares(holdings: Sequence[Holding]) -> tuple[Decimal, Decimal] | N
 def _lines(
     mine: Sequence[Holding],
     alerts: Sequence[tuple[AlertDirection, Decimal]],
-    splits: Sequence[Split],
-    through: date | None,
     previous_close: Decimal | None,
     currency: str,
     scale: int,
     locale: str,
 ) -> tuple[Line, ...]:
-    """The cost, then each alert, then the previous close when it was asked for."""
+    """The cost, then each alert, then the previous close when it was asked for.
+
+    The cost and the targets are the user's own figures, per share as shares are
+    counted today, which is the basis the bars are drawn on.
+    """
     unit = scale if (currency, scale) in QUOTED_PATTERNS else 1
-    # What a price per share of today is multiplied by to be where the bars are: the
-    # splits that apply and are not worked into them yet.
-    behind = Fraction(1) if through is None else split_factor(splits, through)
     lines = []
     totals = _cost_and_shares(mine)
     if totals is not None:
-        cost, shares = totals
-        with maths():
-            each = from_fraction(Fraction(cost) * behind / Fraction(shares))
+        each = divide(*totals)
         cut, _full = figures.per_share(each, currency, unit_scale=scale, locale=locale)
         lines.append(Line("cost", _plain(each, unit), _("Cost {price}").format(price=cut)))
     held = any(holding.quantity > 0 for holding in mine)
-    for direction, threshold in alerts:
-        with maths():
-            target = from_fraction(Fraction(threshold) * behind)
+    for direction, target in alerts:
         said = _alert_line(direction, held).format(
             price=format_quoted(target, currency, scale, locale)
         )

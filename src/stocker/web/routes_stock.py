@@ -2,8 +2,9 @@
 the chart. The position and the trades are added to the same sheet.
 
 The chart is on the page as a place for it, with the links that change it and one
-sentence saying what it shows. What it is drawn from is fetched by the page's script
-from the JSON route here.
+sentence saying what it shows. What it is first drawn from is in the page itself, so
+the chart is worked out once for a page; the JSON route here is for a chart changed
+afterwards, with scripts on.
 """
 
 import asyncio
@@ -136,7 +137,8 @@ async def stock_page(
         locale=locale_of(request),
         holding=held,
     )
-    return render(request, "stock.html", stock=header, chart=chart)
+    # The chart's numbers go with the page, so it is drawn with no second asking.
+    return render(request, "stock.html", stock=header, chart=chart, data=asdict(chart.data))
 
 
 @router.get("/stocks/{instrument_id}/chart.json")

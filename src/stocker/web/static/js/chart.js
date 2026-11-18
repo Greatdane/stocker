@@ -11,8 +11,8 @@
 // Colours are read from the page's CSS tokens each time a chart is drawn, so the
 // dark theme and red for a rise are followed, and nothing here names a colour.
 //
-// The page marks where a chart goes with data-chart, and says in data-url where its
-// numbers are, in data-kind whether it is a line or candles, and with data-volume
+// The page marks where a chart goes with data-chart and carries the numbers of its
+// first chart itself; it says in data-url where the numbers of a later one are, in data-kind whether it is a line or candles, and with data-volume
 // that the volume pane is wanted. A link in the chart is followed by HTMX, which puts
 // a new chart element in the place of the old one: each new one is drawn as it comes.
 (function () {
@@ -293,16 +293,31 @@
     if (state) state.chart.setOption(option(state.payload, el, colours()), true);
   }
 
+  // What the page itself carries for its first chart, taken away once read: a chart
+  // put in its place later has other numbers, and those are fetched.
+  function carried() {
+    const held = document.getElementById('chart-data');
+    if (!held) return null;
+    held.remove();
+    try {
+      return JSON.parse(held.textContent);
+    } catch {
+      return null;
+    }
+  }
+
   async function load(el) {
     drawn.set(el, null);
-    let payload;
-    try {
-      const answer = await fetch(el.dataset.url);
-      if (!answer.ok) throw new Error();
-      payload = await answer.json();
-    } catch {
-      instead(el, '[data-chart-failed]');
-      return;
+    let payload = carried();
+    if (!payload) {
+      try {
+        const answer = await fetch(el.dataset.url);
+        if (!answer.ok) throw new Error();
+        payload = await answer.json();
+      } catch {
+        instead(el, '[data-chart-failed]');
+        return;
+      }
     }
     if (!el.isConnected) return;
     if (payload.points.length === 0) {

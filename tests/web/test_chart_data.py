@@ -27,6 +27,7 @@ from stocker.web.chart_data import (
     Line,
     alert_label,
     chart_data,
+    chart_title,
     cost_per_share,
     thin,
 )
@@ -206,7 +207,7 @@ async def test_six_months_of_daily_bars_with_labels_in_both_currencies(
     assert d.points[-1].label == "2 Jan 2026 · €69.36 ≈ £58.12" and d.points[-1].c == "69.36"
     assert d.points[-1].v == 100
     assert d.empty is None and d.compared is None
-    assert d.title == "Price chart of Made-up Wagen AG over 6 months"
+    assert d.title == "Price chart of Made-up Wagen AG over the last 6 months"
     assert d.summary == "From €64.20 on 2 Jul 2025 to €69.36 on 2 Jan 2026."
 
 
@@ -410,7 +411,7 @@ async def test_one_day_has_the_previous_close_and_no_trade_markers(
     assert Line("previous_close", "68.84", "Previous close €68.84") in d.lines
     assert [line.kind for line in d.lines] == ["cost", "previous_close"]
     assert d.direction == "up"
-    assert d.title == "Price chart of Made-up Wagen AG over 1 day"
+    assert d.title == "Price chart of Made-up Wagen AG over the last day"
 
 
 async def test_one_day_is_up_or_down_against_the_previous_close_not_the_open(
@@ -467,23 +468,99 @@ async def test_a_buy_before_a_split_is_marked_at_its_price_as_shares_count_today
     assert (m.t, m.side) == ("2025-12-22", "buy")
 
 
-async def test_a_split_the_bars_do_not_have_worked_in_does_not_move_a_marker_or_a_line(
+async def test_bars_a_split_is_not_worked_into_yet_are_drawn_as_shares_count_today(
     data: DataLayer, db: sessionmaker[Session], add_stock: AddStock, fake_provider: FakeProvider
 ) -> None:
     vow = add_stock("ZZZV.DE")
     # The bars were adjusted through the 29th: the 3-for-1 of the 30th is not in them.
-    serve(fake_provider, "ZZZV.DE", a_month(), adjusted_through=date(2025, 12, 29))
+    stored = [
+        bar(DAYS[0], "60", open_="57", high="63", low="54", volume=100),
+        bar(DAYS[1], "61"),
+        bar(DAYS[2], "62"),
+        bar(DAYS[3], "63"),
+        bar(DAYS[4], "69.36", volume=None),
+    ]
+    serve(fake_provider, "ZZZV.DE", stored, adjusted_through=date(2025, 12, 29))
     trade(db, vow, "buy", date(2025, 12, 22), "20", "200")
     split(db, vow, date(2025, 12, 23), 5)
     split(db, vow, date(2025, 12, 30), 3)
     alert(db, vow, "rises_to", "30")
     d = await chart_data(data, vow, "1M", "EUR", locale="en_GB")
+    # Every bar is a third of what is stored, and its volume three times.
+    first = d.points[0]
+    assert (first.o, first.h, first.l, first.c, first.v) == ("19", "21", "18", "20", 300)
+    assert d.points[-1].c == "23.12" and d.points[-1].v is None
+    assert d.points[-1].label == "2 Jan 2026 · €23.12"
+    assert d.summary == "From €20.00 on 22 Dec 2025 to €23.12 on 2 Jan 2026."
+    # The trade is where today's shares put it: 200 over both splits.
     (m,) = d.markers
-    # The price is on the bars' basis; the count is as the shares are counted today.
-    assert (m.label, m.price) == ("Bought 300", "40")
-    # 4000 for 300 shares is 13.33 each today, and 40 each as the bars count them.
-    assert Line("cost", "40", "Cost €40.00") in d.lines
-    assert Line("alert", "90", "Sell €90.00") in d.lines
+    assert (m.label, D(m.price).quantize(D("0.0001"))) == ("Bought 300", D("13.3333"))
+    # The cost and the alert are the user's own numbers, as every other page has them.
+    (cost, target) = d.lines
+    assert (cost.kind, cost.label) == ("cost", "Cost €13.3333")
+    assert D(cost.price).quantize(D("0.0001")) == D("13.3333")
+    assert target == Line("alert", "30", "Sell €30.00")
+
+
+async def test_the_previous_close_is_on_todays_basis_with_the_bars(
+    data: DataLayer, db: sessionmaker[Session], add_stock: AddStock, fake_provider: FakeProvider
+) -> None:
+    vow = add_stock("ZZZV.DE")
+    fake_provider.set_quote("ZZZV.DE", D("69.36"), "EUR", prev_close=D("60"))
+    serve(
+        fake_provider,
+        "ZZZV.DE",
+        minutes(TODAY, 8, 3, 5, "67.36"),
+        interval="5m",
+        adjusted_through=date(2025, 12, 29),
+    )
+    split(db, vow, date(2025, 12, 30), 3)
+    d = await chart_data(data, vow, "1D", "EUR", locale="en_GB")
+    assert d.points[-1].c == "23.12"
+    assert d.lines == (Line("previous_close", "20", "Previous close €20.00"),)
+    assert d.direction == "up"
+
+
+@pytest.mark.parametrize(
+    ("range_", "title", "versus"),
+    [
+        ("1D", "the last day", "the last day"),
+        ("5D", "the last 5 days", "the last 5 days"),
+        ("1M", "the last month", "the last month"),
+        ("6M", "the last 6 months", "the last 6 months"),
+        ("1Y", "the last year", "the last year"),
+        ("5Y", "the last 5 years", "the last 5 years"),
+    ],
+)
+def test_each_range_has_its_own_whole_title(range_: Any, title: str, versus: str) -> None:
+    assert chart_title("Volkswagen", None, range_) == f"Price chart of Volkswagen over {title}"
+    assert (
+        chart_title("Volkswagen", "DAX", range_)
+        == f"Change of Volkswagen and DAX over {versus}, in percent"
+    )
+
+
+def test_the_titles_of_the_year_so_far_and_of_everything() -> None:
+    assert chart_title("Volkswagen", None, "YTD") == (
+        "Price chart of Volkswagen since the start of the year"
+    )
+    assert chart_title("Volkswagen", "DAX", "YTD") == (
+        "Change of Volkswagen and DAX since the start of the year, in percent"
+    )
+    assert chart_title("Volkswagen", None, "MAX") == (
+        "Price chart of Volkswagen over all the time there are prices for"
+    )
+    assert chart_title("Volkswagen", "DAX", "MAX") == (
+        "Change of Volkswagen and DAX over all the time there are prices for, in percent"
+    )
+
+
+def test_no_range_is_put_into_a_title_as_a_fragment() -> None:
+    source = (STATIC_DIR.parent / "chart_data.py").read_text(encoding="utf-8")
+    assert "{range}" not in source
+    # Sixteen whole sentences: eight ranges, alone and compared.
+    assert len(re.findall(r'_\(\s*"Price chart of \{name\} ', source)) == 8
+    assert len(re.findall(r'_\(\s*"Change of \{name\} and \{other\} ', source)) == 8
 
 
 async def test_a_split_that_has_not_begun_moves_nothing(
@@ -814,3 +891,10 @@ def test_the_chart_script_takes_its_colours_from_the_page() -> None:
         assert token in script, token
     # No colour of its own: red for a rise and the dark theme are the page's to say.
     assert re.search(r"#[0-9a-fA-F]{3,8}\b|rgba?\(", _COMMENT.sub("", script)) is None
+
+
+def test_the_chart_script_draws_first_from_what_the_page_carries() -> None:
+    script = CHART_JS.read_text(encoding="utf-8")
+    # The page's own copy is read once and taken away; only a later chart is fetched.
+    assert "getElementById('chart-data')" in script and "JSON.parse" in script
+    assert script.index("getElementById('chart-data')") < script.index("fetch(")

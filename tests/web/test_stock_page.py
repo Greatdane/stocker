@@ -4,6 +4,7 @@ Every opening time here is a fact about the exchange it names, checked against t
 calendar library on 2026-11-19. Times are in UTC. Every symbol is made up.
 """
 
+import json
 import re
 import threading
 from collections.abc import Callable
@@ -720,7 +721,7 @@ async def test_the_chart_is_a_picture_with_a_name_and_a_sentence_for_who_cannot_
 ) -> None:
     with time_machine.travel(NOW, tick=False):
         text = unescape((await client.get(f"/stocks/{charted.id}?range=1M")).text)
-    assert 'role="img" aria-label="Price chart of Made-up Wagen AG over 1 month"' in text
+    assert 'role="img" aria-label="Price chart of Made-up Wagen AG over the last month"' in text
     assert '<p class="summary">From €64.20 on 30 Dec 2025 to €69.36 on 2 Jan 2026.</p>' in text
     # The chart is in the left column of the page's body, and its scripts come with it.
     assert re.search(r'<div class="body">\s*<div class="chart" id="chart"', text)
@@ -767,7 +768,8 @@ async def test_comparing_names_both_and_offers_to_stop(
     # Two lines of percentages have no candles.
     assert "Candles" not in text
     assert (
-        'aria-label="Change of Made-up Wagen AG and Made-up Index over 1 month, in percent"' in text
+        'aria-label="Change of Made-up Wagen AG and Made-up Index over the last month, in percent"'
+        in text
     )
 
 
@@ -793,3 +795,53 @@ async def test_the_chart_uses_the_holdings_the_page_already_has(
     with time_machine.travel(NOW, tick=False):
         r = await client.get(f"/stocks/{charted.id}?range=1M")
     assert r.status_code == 200 and asked == [("GBP",)]
+
+
+EMBEDDED = re.compile(r'<script type="application/json" id="chart-data">(.*?)</script>', re.DOTALL)
+
+
+async def test_the_page_carries_what_its_chart_is_first_drawn_from(
+    client: AsyncClient, charted: Instrument
+) -> None:
+    with time_machine.travel(NOW, tick=False):
+        page = (await client.get(f"/stocks/{charted.id}?range=1M")).text
+        answer = (await client.get(f"/stocks/{charted.id}/chart.json?range=1M")).json()
+        swapped = await client.get(
+            f"/stocks/{charted.id}?range=1M", headers={"HX-Request": "true", "HX-Target": "chart"}
+        )
+    (carried,) = EMBEDDED.findall(page)
+    # Exactly what the route would have answered, so nothing need be fetched to draw it.
+    assert json.loads(carried) == answer
+    assert answer["points"][-1]["label"] == "2 Jan 2026 · €69.36 ≈ £58.12"
+    # A chart swapped in later is fetched: the page's copy is of the first one only.
+    assert "chart-data" not in swapped.text
+
+
+async def test_a_stock_name_cannot_break_out_of_the_chart_data_in_the_page(
+    client: AsyncClient, db: sessionmaker[Session], add_stock: AddStock, fake_provider: FakeProvider
+) -> None:
+    set_up(db)
+    attack = "</script><script>alert(1)</script>"
+    stock = add_stock("ZZZX", attack)
+    bars(fake_provider, "ZZZX", TWO_DAYS, "EUR")
+    with time_machine.travel(NOW, tick=False):
+        page = (await client.get(f"/stocks/{stock.id}?range=1M")).text
+    assert "<script>alert(1)" not in page and attack not in page
+    (carried,) = EMBEDDED.findall(page)
+    assert "<" not in carried and ">" not in carried
+    # And it is still the name, for whoever reads the data.
+    assert json.loads(carried)["title"] == f"Price chart of {attack} over the last month"
+
+
+async def test_a_history_that_cannot_be_had_is_asked_for_once_for_a_page(
+    client: AsyncClient, add_stock: AddStock, fake_provider: FakeProvider
+) -> None:
+    stock = add_stock("ZZZV.DE", "Made-up Wagen AG")
+    fake_provider.fail_all(ProviderUnavailable("down"))
+    page = (await client.get(f"/stocks/{stock.id}")).text
+    asked = [call for call in fake_provider.calls if call[0] == "get_history"]
+    assert len(asked) == 1
+    # The page carries the answer, empty as it is, so its script asks nobody again.
+    (carried,) = EMBEDDED.findall(page)
+    assert json.loads(carried)["points"] == []
+    assert json.loads(carried)["empty"] == "There is no price history to show just now."
