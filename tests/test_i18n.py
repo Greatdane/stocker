@@ -7,7 +7,9 @@ from jinja2 import FileSystemLoader
 from markupsafe import Markup
 
 from stocker.config import Settings
+from stocker.domain.minor_units import MINOR_UNITS
 from stocker.i18n import (
+    QUOTED_PATTERNS,
     PriceError,
     _,
     currency_places,
@@ -16,6 +18,7 @@ from stocker.i18n import (
     format_money_in_full,
     format_number,
     format_percent,
+    format_quoted,
     format_when,
     make_jinja_env,
     parse_price,
@@ -266,3 +269,47 @@ def test_templates_know_the_language_and_its_direction() -> None:
     assert make_jinja_env(Settings(locale="ar_EG")).from_string(page).render() == (
         "<html lang='ar-EG' dir='rtl'>"
     )
+
+
+def test_a_price_is_written_the_way_its_market_quotes_it() -> None:
+    assert format_quoted(Decimal("0.742"), "GBP", 100, "en_GB") == "74.2p"
+    assert format_quoted(Decimal("11.24"), "GBP", 100, "en_GB") == "1,124p"
+    assert format_quoted(Decimal("0.008"), "GBP", 100, "en_GB") == "0.8p"
+    assert format_quoted(Decimal("0.742"), "GBP", 1, "en_GB") == "£0.742"
+    # No pattern: the major form.
+    assert format_quoted(Decimal("5"), "CHF", 100, "en_GB") == format_money(
+        Decimal("5"), "CHF", "en_GB"
+    )
+
+
+def test_a_quoted_price_drops_the_zeros_at_its_end() -> None:
+    # Pre-flight ruling 47: 74.2p and 80p, never 74.20p or 80.00p.
+    assert format_quoted(Decimal("0.7420"), "GBP", 100, "en_GB") == "74.2p"
+    assert format_quoted(Decimal("0.80"), "GBP", 100, "en_GB") == "80p"
+    assert format_quoted(Decimal("0.8000"), "GBP", 100, "en_GB") == "80p"
+    assert format_quoted(Decimal("0"), "GBP", 100, "en_GB") == "0p"
+
+
+def test_a_quoted_price_keeps_every_digit_and_follows_the_locale() -> None:
+    eighteen = Decimal("0.123456789012345678")
+    assert format_quoted(eighteen, "GBP", 100, "en_GB") == "12.3456789012345678p"
+    assert format_quoted(Decimal("11.245"), "GBP", 100, "de_DE") == "1.124,5p"
+    assert format_quoted(Decimal("-0.004"), "GBP", 100, "en_GB") == "-0.4p"
+    with pytest.raises(ValueError):
+        format_quoted(Decimal("NaN"), "GBP", 100, "en_GB")
+
+
+def test_each_minor_unit_is_written_in_its_own_way() -> None:
+    assert format_quoted(Decimal("1.5"), "ZAR", 100, "en_GB") == "150c"
+    assert format_quoted(Decimal("1.234"), "ILS", 100, "en_GB") == "123.4 ag."
+    assert format_quoted(Decimal("0.2505"), "KWD", 1000, "en_GB") == "250.5 fils"
+    # Pounds are quoted in hundredths only: a scale that is not theirs has no pattern.
+    assert format_quoted(Decimal("0.742"), "GBP", 1000, "en_GB") == "£0.742"
+
+
+def test_every_minor_unit_stocker_knows_has_a_pattern() -> None:
+    assert {(major, scale) for major, scale in MINOR_UNITS.values()} <= set(QUOTED_PATTERNS)
+    # And every unit listed is one the formatter really writes: not the major form.
+    for major, scale in QUOTED_PATTERNS:
+        one = Decimal(1)
+        assert format_quoted(one, major, scale, "en_GB") != format_money(one, major, "en_GB")

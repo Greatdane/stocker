@@ -16,6 +16,7 @@ from babel import Locale, dates, numbers
 from jinja2 import Environment, FileSystemLoader
 
 from stocker.config import Settings
+from stocker.domain.exact import maths
 
 TEMPLATES_DIR = Path(__file__).parent / "web" / "templates"
 
@@ -24,6 +25,13 @@ _PERCENT_PLACES = Decimal("0.01")
 # The longest price a user may type: digits before and after the decimal point.
 MAX_PRICE_INTEGER_DIGITS = 12
 MAX_PRICE_DECIMAL_PLACES = 18
+
+
+# The units smaller than a currency that some market quotes its prices in, each as its
+# currency and how many of the unit make one of it. `_quoted_pattern` writes each one.
+QUOTED_PATTERNS: frozenset[tuple[str, int]] = frozenset(
+    {("GBP", 100), ("ZAR", 100), ("ILS", 100), ("KWD", 1000)}
+)
 
 
 def _(message: str) -> str:
@@ -96,6 +104,50 @@ def format_money_in_full(amount: Decimal, currency: str, locale: str) -> str:
         return numbers.format_currency(
             amount, currency, locale=locale, currency_digits=True, decimal_quantization=False
         )
+
+
+def _quoted_pattern(currency: str, unit_scale: int) -> str | None:
+    """How a price in the unit that is ``unit_scale`` to one of ``currency`` is written.
+
+    None for a unit there is no way of writing. Each pattern is spelt out here, so that
+    each is found for translation and comes with what its unit is.
+    """
+    unit = (currency, unit_scale)
+    if unit == ("GBP", 100):
+        # Translators: a price in British pence, a hundredth of a pound: "74.2p".
+        return _("{amount}p")
+    if unit == ("ZAR", 100):
+        # Translators: a price in South African cents, a hundredth of a rand: "150c".
+        return _("{amount}c")
+    if unit == ("ILS", 100):
+        # Translators: a price in Israeli agorot, a hundredth of a shekel: "123.4 ag.".
+        return _("{amount} ag.")
+    if unit == ("KWD", 1000):
+        # Translators: a price in Kuwaiti fils, a thousandth of a dinar: "250.5 fils".
+        return _("{amount} fils")
+    return None
+
+
+def format_quoted(price: Decimal, currency: str, unit_scale: int, locale: str) -> str:
+    """Format a price per share the way its market quotes it: ``74.2p`` for 0.742 pounds.
+
+    ``price`` is in the major unit of ``currency``, as every stored price is, and
+    ``unit_scale`` is how many of the quoted unit make one of it. In the quoted unit
+    the price keeps every digit it has, and no zeros at its end. Quoted in the major
+    unit, or in a unit there is no way of writing, it is as ``format_money`` has it.
+
+    It is for a price per share only: a total is always in the major unit.
+    Raises ``ValueError`` if ``price`` is not finite.
+    """
+    pattern = None if unit_scale == 1 else _quoted_pattern(currency, unit_scale)
+    if pattern is None:
+        return format_money(price, currency, locale)
+    with maths():
+        quoted = (price * unit_scale).normalize()
+    if quoted.is_zero():
+        # Never a zero below nothing.
+        quoted = abs(quoted)
+    return pattern.format(amount=format_number(quoted, locale, MAX_PRICE_DECIMAL_PLACES))
 
 
 def format_number(value: Decimal, locale: str, max_places: int = 8) -> str:
