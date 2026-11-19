@@ -716,8 +716,10 @@ def test_a_range_of_another_day_than_today_is_named_by_its_day() -> None:
     # Looked at on a Saturday: the last day there are figures of was Friday.
     friday = replace(ALL_FIGURES, day=date(2025, 11, 14), day_is_today=False)
     rows = dict(key_figure_rows(friday, None, a_stock(), "GBP", None, locale="en_GB"))
-    assert "Today's range" not in rows
+    assert "Today's range" not in rows and "Open" not in rows
     assert rows["Range on Friday 14 November"] == "€59.00 to €61.00"
+    # The open is of the same day, and says so the same way.
+    assert rows["Open on Friday 14 November"] == "€59.50"
     # A range nobody can say the day of is not shown as today's.
     undated = replace(ALL_FIGURES, day=None, day_is_today=False)
     labels = [

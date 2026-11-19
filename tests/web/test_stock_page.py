@@ -25,13 +25,11 @@ from stocker.datalayer import DataLayer
 from stocker.db.models import Alert, CorporateAction, Instrument, Transaction
 from stocker.domain.errors import ProviderUnavailable
 from stocker.domain.exchanges import load_exchange_table
-from stocker.domain.gains import Rate
-from stocker.domain.types import Bar, BarSeries, Fundamentals, Quote
+from stocker.domain.types import Bar, BarSeries, Fundamentals
 from stocker.providers.fake import FakeProvider
 from stocker.providers.registry import Credit
 from stocker.services import portfolios, user_settings
 from stocker.services.calendars import ExchangeStatus
-from stocker.services.holdings import Holding
 from stocker.web import stock_view
 from stocker.web.prices import NoPrice, PriceView
 from stocker.web.stock_view import StockHeader, state_line, stock_header, stock_url
@@ -526,47 +524,6 @@ async def test_a_stock_nobody_holds_asks_for_no_holdings(
 
     monkeypatch.setattr(data.holdings, "summary", never)
     assert (await client.get(f"/stocks/{stock.id}")).status_code == 200
-
-
-def _holding(instrument_id: int, quote: Quote | None, rate: Rate | None) -> Holding:
-    return Holding(
-        portfolio_id=1,
-        instrument_id=instrument_id,
-        quote_currency="EUR",
-        method="fifo",
-        quantity=D("3"),
-        cost_in_quote=None,
-        cost_price=None,
-        quote=quote,
-        live_rate=rate,
-        gain=None,
-        realised=None,
-        problems=(),
-    )
-
-
-async def test_a_header_given_a_holding_asks_no_source_for_a_price(
-    data: DataLayer, add_stock: AddStock, fake_provider: FakeProvider
-) -> None:
-    stock = add_stock("ZZZV.DE", "Made-up Wagen AG")
-    quote = Quote(
-        instrument_id=stock.id,
-        price=D("69.36"),
-        currency="EUR",
-        prev_close=None,
-        as_of=NOW,
-        market_state=None,
-        source="fake",
-    )
-    held = _holding(stock.id, quote, Rate(D("0.838"), date(2026, 1, 2)))
-    header = await stock_header(data, stock, "GBP", "UTC", locale="en_GB", holding=held)
-    assert isinstance(header.price, PriceView)
-    assert (header.price.own, header.price.converted) == ("€69.36", "£58.12")
-    # A holding no price came for says so, and still nobody is asked again.
-    unpriced = _holding(stock.id, None, None)
-    without = await stock_header(data, stock, "GBP", "UTC", locale="en_GB", holding=unpriced)
-    assert without.price == NoPrice("No price could be had for it just now.")
-    assert fake_provider.calls == []
 
 
 async def test_a_header_is_put_together_from_its_parts(
@@ -1515,6 +1472,7 @@ async def test_on_a_saturday_the_range_is_named_as_fridays(
 
     assert "Today's range" not in rows
     assert rows["Range on Friday 2 January"] == "€59.00 to €61.00"
+    assert rows["Open on Friday 2 January"] == "€59.50"
     # Fetched after the close: the day's own volume.
     assert rows["Volume"] == "1.24M"
 

@@ -238,15 +238,22 @@ def test_words_in_the_alert_colour_are_bold() -> None:
         for selector, body in re.findall(r"([^{}]+)\{([^{}]*)\}", css)
         if re.search(r"(?<![-\w])color: var\(--color-alert\);", body)
     }
-    # The bell is a drawing. The count beside it takes its colour, and is checked below.
+    # The bell is a drawing. The count beside it is checked below.
     bell = rules.pop('.bell-button:not([data-unread="0"])')
     assert "font-weight" not in bell
     assert len(rules) >= 5
     for selector, body in rules.items():
         assert "font-weight: 600;" in body, selector
-    count = re.search(r"\.bell-count \{([^{}]*)\}", css)
+
+
+@pytest.mark.parametrize("tokens", [LIGHT, DARK], ids=["light", "dark"])
+def test_the_count_beside_the_bell_is_in_ink_on_its_wash(tokens: Mapping[str, str]) -> None:
+    # In the bell's alert colour it would be 3.96 to 1 on its wash in light.
+    count = re.search(r"\.bell-count \{([^{}]*)\}", INPUT_CSS)
     assert count is not None
-    assert "font-weight: 600;" in count[1]
+    assert "color: var(--color-ink);" in count[1]
+    assert "background: var(--color-alert-wash);" in count[1]
+    assert contrast(tokens["ink"], tokens["alert-wash"]) >= 7
 
 
 @pytest.mark.parametrize("tokens", [LIGHT, DARK], ids=["light", "dark"])

@@ -253,6 +253,8 @@
   .bell-count {
     padding: 0 0.4375rem;
     border-radius: var(--radius-control);
+    /* Ink, not the bell's alert colour, which is short of 4.5 to 1 on this wash. */
+    color: var(--color-ink);
     background: var(--color-alert-wash);
     font-size: var(--text-small);
     font-weight: 600;

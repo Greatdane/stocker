@@ -72,10 +72,7 @@ from stocker.web.figures import Change, GainView, Marks, Money, SoldView
 
 # Where a stock's page is: kept in ``pages``, and still to be had from here.
 from stocker.web.pages import stock_url as stock_url
-from stocker.web.prices import NoPrice, PriceView, price_view, price_views
-
-# As far as a typed value goes: a third of a price has no last digit.
-_SMALLEST_PLACE = Decimal(1).scaleb(-18)
+from stocker.web.prices import NoPrice, PriceView, price_views
 
 
 @dataclass(frozen=True)
@@ -96,16 +93,13 @@ async def stock_header(
     zone: str,
     *,
     locale: str,
-    holding: Holding | None = None,
     price: PriceView | NoPrice | None = None,
 ) -> StockHeader:
     """The top of a stock's page, with times in ``zone`` beside the exchange's own.
 
-    ``holding`` is the stock as somebody holds it, from one ``HoldingsService.summary``
-    in ``display``: the price is then the one that holding was valued at, at the rate it
-    was valued at, and nothing is asked for again. ``price`` is the price already put
-    together, by a page that asked for the quote itself. Without either the quote and
-    the rate are asked for here.
+    ``price`` is the price already put together, by a page that has the quote: the one
+    a holding was valued at, at the rate it was valued at, when the stock is held.
+    Without it the quote and the rate are asked for here.
 
     The exchange's state is asked for on a worker thread: a calendar's first reading
     takes seconds.
@@ -113,14 +107,8 @@ async def stock_header(
     now = data.clock.now()
     status = await asyncio.to_thread(data.calendars.status_of, instrument.kind, instrument.mic, now)
     exchange = None if instrument.mic is None else data.exchanges.get(instrument.mic)
-    if price is not None:
-        pass
-    elif holding is None:
+    if price is None:
         price = (await price_views(data, [instrument], display, locale=locale))[instrument.id]
-    else:
-        price = price_view(
-            holding.quote, instrument, display, holding.live_rate, data=data, locale=locale
-        )
     return StockHeader(
         instrument_id=instrument.id,
         name=instrument.name,
@@ -634,7 +622,7 @@ def key_figure_rows(
         return _("{low} to {high}").format(low=price(low), high=price(high))
 
     found: list[tuple[str, str | None]] = [
-        (_("Open"), None if figures.open is None else price(figures.open)),
+        (_open(figures, locale), None if figures.open is None else price(figures.open)),
         (
             _("Previous close"),
             None if figures.previous_close is None else price(figures.previous_close),
@@ -657,6 +645,13 @@ def key_figure_rows(
         ),
     ]
     return [(label, value) for label, value in found if label and value is not None]
+
+
+def _open(figures: KeyFigures, locale: str) -> str:
+    """What the open is called: by its day when that is not today, as the range is."""
+    if figures.day_is_today or figures.day is None:
+        return _("Open")
+    return _("Open on {day}").format(day=format_weekday_and_day(figures.day, locale))
 
 
 def _day_range(figures: KeyFigures, locale: str) -> str:
