@@ -1,7 +1,8 @@
 {#
   The stocks on the watchlists that moved most today, up or down, each once, with a
   link to each list. A row's price is the stock's own, with the display currency
-  beside it, and under them where it came from and when. The rows are short, so
+  beside it and the day of its rate when that is not a current one, and under them
+  where it came from and when. The rows are short, so
   the credit the sources of their prices ask for is said once, under them.
 #}
 {% import "_macros.html" as m %}
@@ -23,7 +24,7 @@
       <span class="end">
         {%- if row.price.sentence is defined %}<small>{{ row.price.sentence }}</small>
         {%- else %}<span>{{ row.price.own }}</span>
-          {%- if row.price.converted %} <small>{% if row.price.same_money %}{{ row.price.converted }}{% else %}{% trans converted=row.price.converted %}≈ {{ converted }}{% endtrans %}{% endif %}</small>{% endif %}
+          {%- if row.price.converted or row.price.converted_note %} <small>{{ m.beside(row.price) }}</small>{% endif %}
           {%- if row.change %} {{ m.chip(row.change) }}{% endif %}
         {%- endif %}</span>
       {%- if row.price.source_line is defined %}

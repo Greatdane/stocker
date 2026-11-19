@@ -1,4 +1,5 @@
 import re
+from dataclasses import replace
 from decimal import Decimal
 from html import unescape
 from pathlib import Path
@@ -11,8 +12,10 @@ from jinja2 import Environment
 from stocker.config import Settings
 from stocker.i18n import make_jinja_env
 from stocker.web import figures
+from stocker.web.dashboard_view import MoverRow
 from stocker.web.figures import GainView, Marks, Money, Part
 from stocker.web.pages import STATIC_DIR
+from stocker.web.prices import PriceView
 
 TEMPLATES = Path(STATIC_DIR).parent / "templates"
 
@@ -392,3 +395,31 @@ def test_what_a_provider_named_is_escaped_in_an_empty_state(env: Environment) ->
 
 def test_the_price_macro_is_there_for_the_stock_page_to_fill(env: Environment) -> None:
     assert callable(macros(env).price)
+
+
+def test_a_movers_price_at_a_days_rate_says_which_day_as_a_pin_card_does(
+    env: Environment,
+) -> None:
+    price = PriceView(
+        own="€69.36",
+        converted="£58.12",
+        same_money=False,
+        converted_note="at the rate of 17 Nov 2026",
+        change=None,
+        source_line="at 14:05 CET, from Fake",
+        credit=None,
+        extended=None,
+    )
+    row = MoverRow(1, "Made-up", "ZZZV", "/stocks/1", price, None)
+    movers = words(
+        env.get_template("_dashboard_movers.html").render(movers=[row], lists=[], mover_credits=[])
+    )
+    assert "€69.36 ≈ £58.12 at the rate of 17 Nov 2026" in movers
+    # With no rate at all, the note stands where the second price would.
+    none = replace(price, converted=None, converted_note="no exchange rate to GBP just now")
+    alone = words(
+        env.get_template("_dashboard_movers.html").render(
+            movers=[replace(row, price=none)], lists=[], mover_credits=[]
+        )
+    )
+    assert "€69.36 no exchange rate to GBP just now" in alone

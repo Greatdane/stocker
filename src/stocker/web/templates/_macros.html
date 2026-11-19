@@ -95,6 +95,16 @@
 {%- endif %}
 {%- endmacro %}
 
+{#
+  What stands beside a price in a short row or a card: the display currency's figure,
+  and the note on its rate (which day's, or that there is none). The whole ``price``
+  above says the same at length.
+#}
+{% macro beside(p) -%}
+{%- if p.converted %}{% if p.same_money %}{{ p.converted }}{% else %}{% trans converted=p.converted %}≈ {{ converted }}{% endtrans %}{% endif %}{% endif %}
+{%- if p.converted_note %}{% if p.converted %} {% endif %}<span class="note">{{ p.converted_note }}</span>{% endif %}
+{%- endmacro %}
+
 {# The one sentence a list shows when there is nothing in it. #}
 {% macro empty(sentence) -%}
 <p class="empty">{{ sentence }}</p>

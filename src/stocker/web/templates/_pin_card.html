@@ -19,8 +19,7 @@
     <div>
       <div class="px">{{ card.price.own }}</div>
       <div class="conv">
-        {%- if card.price.converted %}{% if card.price.same_money %}{{ card.price.converted }}{% else %}{% trans converted=card.price.converted %}≈ {{ converted }}{% endtrans %}{% endif %}{% endif %}
-        {%- if card.price.converted_note %} <span class="note">{{ card.price.converted_note }}</span>{% endif %}
+        {{- m.beside(card.price) }}
         {%- if card.price.change %} {{ m.chip(card.price.change) }}{% endif %}</div>
       <small class="age">{{ card.price.source_line }}</small>
       {%- if card.price.extended %}
