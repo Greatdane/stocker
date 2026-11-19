@@ -19,7 +19,7 @@ from httpx import AsyncClient
 from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
-from stocker.db.models import Instrument, Transaction
+from stocker.db.models import Alert, Instrument, Transaction
 from stocker.domain.types import SearchHit
 from stocker.providers.fake import FakeProvider
 from stocker.services import user_settings
@@ -113,6 +113,27 @@ async def test_cards_for_a_held_stock_and_one_only_watched(
     # Where each price came from and when is there to be read.
     assert said.count("from Fake") == 2
     assert "Pin another stock" in said and 'href="/search?then=pin"' in r.text
+
+
+async def test_a_card_says_a_target_the_price_has_passed_is_reached(
+    client: AsyncClient, db: sessionmaker[Session], fake_provider: FakeProvider
+) -> None:
+    risen = stock(db, fake_provider, "ZZZR", "102")
+    with db.begin() as session:
+        session.add(
+            Alert(
+                user_id=1,
+                instrument_id=risen,
+                direction="rises_to",
+                threshold=D("100"),
+                original_threshold=D("100"),
+                status="active",
+                created_at=NOW,
+            )
+        )
+    pin(db, risen)
+    said = text_of((await client.get("/dashboard/pins", headers=HX)).text)
+    assert "Watch US$100.00 Target reached" in said and "away" not in said
 
 
 async def test_a_card_with_no_price_still_shows_and_says_so(

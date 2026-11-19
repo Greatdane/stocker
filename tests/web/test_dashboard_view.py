@@ -333,9 +333,9 @@ async def test_alerts_are_sorted_by_how_close_they_are(
     near, count, _waiting = await alerts_near(data, locale="en_GB")
     assert count == 4
     assert [(a.name, a.label, a.target, a.away, a.percent) for a in near] == [
-        ("Made-up Electric", "Watch", "at US$400.00", "US$9.16 away", "2.34%"),
-        ("Made-up Cars", "Buy", "at JP¥2,700", "JP¥145 away", "5.1%"),
-        ("Made-up Motors", "Watch", "at €76.00", "€6.64 away", "9.57%"),
+        ("Made-up Electric", "Watch", "US$400.00", "US$9.16 away", "2.34%"),
+        ("Made-up Cars", "Buy", "JP¥2,700", "JP¥145 away", "5.1%"),
+        ("Made-up Motors", "Watch", "€76.00", "€6.64 away", "9.57%"),
     ]
     assert [a.url for a in near] == [f"/stocks/{tesla}", f"/stocks/{toyo}", f"/stocks/{vw}"]
     assert [a.ticker for a in near] == ["ZZZT", "ZZZY", "ZZZV"]
@@ -355,7 +355,7 @@ async def test_an_alert_on_a_stock_held_is_to_sell_and_one_with_no_price_is_not_
     near, count, _waiting = await alerts_near(data, locale="en_GB")
     assert count == 2
     assert [(a.name, a.label, a.target, a.away, a.percent) for a in near] == [
-        ("Made-up Dollar Co", "Sell", "at US$125.00", "US$5.00 away", "4.17%")
+        ("Made-up Dollar Co", "Sell", "US$125.00", "US$5.00 away", "4.17%")
     ]
     # Both are waiting for a price, though only one could be had.
     assert (await alerts_near(data, locale="en_GB")).waiting == 2
@@ -372,7 +372,7 @@ async def test_a_pence_share_is_near_its_alert_in_pence(
     fake_provider.set_quote("ZZZP", D("74.2"), "GBp")
     stored_alert(db, pence, "rises_to", "0.80")
     near, _count, _waiting = await alerts_near(data, locale="en_GB")
-    assert [(a.target, a.away, a.percent) for a in near] == [("at 80p", "5.8p away", "7.82%")]
+    assert [(a.target, a.away, a.percent) for a in near] == [("80p", "5.8p away", "7.82%")]
 
 
 @pytest.mark.usefixtures("frozen")

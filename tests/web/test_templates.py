@@ -356,6 +356,24 @@ def test_each_parts_sentence_is_one_message_for_a_translator(env: Environment) -
     } <= messages
 
 
+def test_a_near_alert_is_one_message_for_each_direction_and_whether_held(
+    env: Environment,
+) -> None:
+    # Pre-flight ruling 84: never what it is for and its target put side by side.
+    source = (TEMPLATES / "_dashboard_alerts.html").read_text(encoding="utf-8")
+    messages = {
+        message[0] if isinstance(message, tuple) else message
+        for _line, _function, message in env.extract_translations(source)
+    }
+    assert {
+        "<b>Sell</b> at %(target)s",
+        "<b>Warn me</b> at %(target)s",
+        "<b>Watch</b> at %(target)s",
+        "<b>Buy</b> at %(target)s",
+    } <= messages
+    assert "<b>%(label)s</b> %(target)s" not in messages
+
+
 def test_a_gain_with_no_parts_is_the_total_alone(env: Environment) -> None:
     html = str(macros(env).gain(gain(), "prices"))
     assert words(html) == "▲ up £142.10 (6.97%)"

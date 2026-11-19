@@ -594,6 +594,21 @@ def test_alerts_say_how_far_away_they_are(db: sessionmaker[Session], add_stock: 
     ]
 
 
+def test_a_price_at_or_past_a_target_has_reached_it(
+    db: sessionmaker[Session], add_stock: AddStock
+) -> None:
+    # Pre-flight ruling 84: one rule, taking the direction, on every page.
+    share = add_stock("ZZZV.DE")
+    alert(db, share.id, "rises_to", "60")
+    alert(db, share.id, "falls_to", "69.36")
+    alert(db, share.id, "falls_to", "60")
+    assert [line.away for line in lines(db, share, quote("69.36"), held=False)] == [
+        "Target reached",
+        "Target reached",
+        "€9.36 away (13.49%)",
+    ]
+
+
 def test_an_alert_without_a_price_says_no_distance(
     db: sessionmaker[Session], add_stock: AddStock
 ) -> None:

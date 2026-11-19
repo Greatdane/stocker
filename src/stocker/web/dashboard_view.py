@@ -23,7 +23,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from stocker.datalayer import DataLayer
-from stocker.db.models import Alert, Instrument, NotificationLog
+from stocker.db.models import Alert, AlertDirection, Instrument, NotificationLog
 from stocker.domain.exact import divide, maths
 from stocker.domain.gains import Gain
 from stocker.domain.lots import CostMethod
@@ -33,6 +33,7 @@ from stocker.providers.registry import Credit
 from stocker.providers.router import InstrumentRef
 from stocker.services import pins, user_settings, watchlists
 from stocker.services.alert_dispatch import IN_APP_CHANNEL
+from stocker.services.alert_eval import target_met
 from stocker.services.calendars import ExchangeStatus
 from stocker.services.holdings import Holding, Summary
 from stocker.services.instruments import display_symbol, instrument_refs
@@ -45,7 +46,7 @@ from stocker.web.figures import Change, Direction, Marks, Money, SoldView
 from stocker.web.holdings_view import Names, Totals
 from stocker.web.pages import stock_url
 from stocker.web.prices import NoPrice, PriceView, quotes_and_views
-from stocker.web.stock_view import away, counted_dividends
+from stocker.web.stock_view import away, counted_dividends, distance
 
 # The room a small chart is drawn in, and how far its line stays from the top and bottom.
 SPARK_WIDTH = 110
@@ -95,8 +96,8 @@ class NearAlert:
     target: str
     # "€6.64 away (9.57%)", "5.8p away (7.82%)".
     away: str
-    # The distance as a part of the price, never signed: what "nearest" is sorted by.
-    # None when the price is nothing.
+    # The distance as a part of the price, never signed, and 0 once the target is
+    # reached: what "nearest" is sorted by. None when the price is nothing.
     fraction: Decimal | None
 
 
@@ -109,7 +110,8 @@ def nearest_alert(
     the targets are in. ``held`` is whether any of the stock is held, which says what
     an alert is for, and ``unit_scale`` the instrument's ``quote_unit_scale``: a share
     quoted in pence has its target and its distance in pence. Of two as near as each
-    other, the one made first.
+    other, the one made first. A target the price is at or past is nearer than any
+    still to be reached, and says so: "Target reached".
 
     None with no active alert, and with no price: there is nothing to be near to.
     """
@@ -118,17 +120,27 @@ def nearest_alert(
     waiting = [alert for alert in alerts if alert.status == "active" and alert.kind == "price"]
     if not waiting:
         return None
-    with maths():
-        nearest = min(waiting, key=lambda alert: (abs(alert.threshold - quote.price), alert.id))
-        distance = abs(nearest.threshold - quote.price)
+
+    def how_near(alert: Alert) -> tuple[Decimal, int]:
+        if target_met(alert.direction, alert.threshold, quote.price):
+            return Decimal(0), alert.id
+        with maths():
+            return abs(alert.threshold - quote.price), alert.id
+
+    nearest = min(waiting, key=how_near)
+    far = distance(
+        nearest.direction, nearest.threshold, quote.price, quote.currency, unit_scale, locale
+    )
     return NearAlert(
         label=alert_label(nearest.direction, held),
         # Never rounded to the currency's decimals: a target a split made has more.
-        target=figures.per_share(
+        target=figures.price(
             nearest.threshold, quote.currency, unit_scale=unit_scale, locale=locale
-        )[0],
-        away=away(nearest.threshold, quote.price, quote.currency, unit_scale, locale),
-        fraction=None if quote.price.is_zero() else divide(distance, quote.price),
+        ),
+        away=away(
+            nearest.direction, nearest.threshold, quote.price, quote.currency, unit_scale, locale
+        ),
+        fraction=far.fraction,
     )
 
 
@@ -594,8 +606,12 @@ class AlertNear:
     name: str
     ticker: str
     url: str
-    # What it is for, and its target: "Sell", "at $400.00".
+    # What it is for, told from its direction and whether the stock is held: "Sell".
     label: str
+    direction: AlertDirection
+    held: bool
+    # Its target, as every page writes a price: "$400.00". The page says it in one
+    # sentence keyed by the direction and whether the stock is held: "Sell at $400.00".
     target: str
     # How far the price is from the target, and what part of the price that is:
     # "$9.16 away", "2.34%". In pence for a share quoted in pence. A price already at
@@ -697,19 +713,13 @@ async def alerts_near(
             or quote.price.is_zero()
         ):
             continue
-        with maths():
-            distance = alert.threshold - quote.price
         scale = instrument.quote_unit_scale
-        reached = distance <= 0 if alert.direction == "rises_to" else distance >= 0
-        change = figures.price_change(
-            distance, quote.currency, scale, of=quote.price, locale=locale
-        )
-        target = figures.per_share(
-            alert.threshold, quote.currency, unit_scale=scale, locale=locale
-        )[0]
+        far = distance(alert.direction, alert.threshold, quote.price, quote.currency, scale, locale)
+        is_held = alert.instrument_id in held
         found.append(
             (
-                Decimal(0) if reached else divide(abs(distance), quote.price),
+                # Never None: a price of nothing is passed over above.
+                far.fraction or Decimal(0),
                 alert.id,
                 AlertNear(
                     alert_id=alert.id,
@@ -717,14 +727,18 @@ async def alerts_near(
                     name=instrument.name,
                     ticker=display_symbol(instrument),
                     url=stock_url(instrument.id),
-                    label=alert_label(alert.direction, alert.instrument_id in held),
-                    target=_("at {target}").format(target=target),
+                    label=alert_label(alert.direction, is_held),
+                    direction=alert.direction,
+                    held=is_held,
+                    target=figures.price(
+                        alert.threshold, quote.currency, unit_scale=scale, locale=locale
+                    ),
                     away=(
                         _("Target reached")
-                        if reached
-                        else _("{amount} away").format(amount=change.money.text)
+                        if far.reached
+                        else _("{amount} away").format(amount=far.amount)
                     ),
-                    percent=None if reached else change.percent,
+                    percent=far.percent,
                     credit=data.quotes.price_credit(quote.source),
                 ),
             )

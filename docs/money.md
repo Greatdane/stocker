@@ -485,6 +485,15 @@ decimal places, is in the cell's tooltip, and it is the full figure, never the
 cut one, that every total is worked out from. A trade's price is shown in full,
 as it was typed.
 
+How far a price is from an alert's target is a difference of two prices, and
+is written the same way, with the part of the price it is: `€6.64 away
+(9.57%)`. Once the price is at the target or past it, the way the alert waits
+for it (at or above for one that waits for a rise, at or below for a fall),
+the dashboard, the stock's page, the watchlists and the pinned stocks all say
+`Target reached` instead, and an alert that has reached its target counts as
+the nearest to firing. It is the test an alert fires by; an active alert
+still fires only on a price fresh enough to fire on.
+
 ### Weights and the allocation
 
 The weight of each holding, and the allocation by market or by currency, are

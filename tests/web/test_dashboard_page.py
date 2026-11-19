@@ -229,6 +229,36 @@ async def test_alerts_are_sorted_by_how_close_they_are(
     assert "All alerts (2)" in said and 'href="/alerts"' in alerts
 
 
+async def test_each_near_alert_is_said_in_one_sentence_by_its_direction_and_whether_held(
+    client: AsyncClient, db: sessionmaker[Session], fake_provider: FakeProvider
+) -> None:
+    ids = golden(db, fake_provider)
+    watched = stock(db, fake_provider, "ZZZW", "10")
+    with db.begin() as session:
+        for instrument_id, direction, threshold in (
+            (ids.zzze, "rises_to", "70"),
+            (ids.zzze, "falls_to", "55"),
+            (watched, "rises_to", "11"),
+            (watched, "falls_to", "9.5"),
+        ):
+            session.add(
+                Alert(
+                    user_id=1,
+                    instrument_id=instrument_id,
+                    direction=direction,
+                    threshold=D(threshold),
+                    original_threshold=D(threshold),
+                    status="active",
+                    created_at=NOW,
+                )
+            )
+    alerts = section((await client.get("/")).text, "alerts")
+    said = text_of(alerts)
+    assert "Sell at €70.00" in said and "Warn me at €55.00" in said
+    assert "Watch at US$11.00" in said and "Buy at US$9.50" in said
+    assert "<b>Sell</b> at €70.00" in unescape(alerts)
+
+
 async def test_a_fired_alert_is_listed_under_fired_recently_and_not_among_the_near(
     client: AsyncClient, db: sessionmaker[Session], fake_provider: FakeProvider
 ) -> None:

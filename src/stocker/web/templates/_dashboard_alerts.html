@@ -14,7 +14,12 @@
   <div class="list">
     {% for alert in near %}
     <div><span><a href="{{ alert.url }}">{{ alert.name }}</a><span class="tick">{{ alert.ticker }}</span></span>
-      <span>{% trans label=alert.label, target=alert.target %}<b>{{ label }}</b> {{ target }}{% endtrans %}</span>
+      <span>
+        {%- if alert.direction == "rises_to" and alert.held %}{% trans target=alert.target %}<b>Sell</b> at {{ target }}{% endtrans %}
+        {%- elif alert.direction == "rises_to" %}{% trans target=alert.target %}<b>Watch</b> at {{ target }}{% endtrans %}
+        {%- elif alert.held %}{% trans target=alert.target %}<b>Warn me</b> at {{ target }}{% endtrans %}
+        {%- else %}{% trans target=alert.target %}<b>Buy</b> at {{ target }}{% endtrans %}{% endif -%}
+      </span>
       <span class="end">{{ alert.away }}{% if alert.percent %} <small>{{ alert.percent }}</small>{% endif %}</span></div>
     {% endfor %}
   </div>

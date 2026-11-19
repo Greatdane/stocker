@@ -541,6 +541,12 @@ async def test_the_rows_can_be_sorted_by_name_change_and_distance(
     # What is not a way of sorting is the list's own order.
     assert await order("&sort=price") == [c.id, a.id, b.id, d.id]
 
+    # A target the price has passed is nearer than any it has still to reach.
+    alert(db, b.id, "falls_to", "102")
+    assert await order("&sort=away") == [b.id, c.id, a.id, d.id]
+    row = text_of(row_of((await client.get(f"/watchlists?list={makers}")).text, b.id))
+    assert "Buy US$102.00 Target reached" in row and "away" not in row
+
     page = unescape((await client.get(f"/watchlists?list={makers}&sort=change")).text)
     assert f'<a href="/watchlists?list={makers}&sort=name">By name</a>' in page
     assert (
