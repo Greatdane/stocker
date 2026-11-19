@@ -532,7 +532,8 @@ from the stored daily prices, and from nothing a source has not given:
 - the open, the previous close and the day's range. While the market is open,
   and after it closes until the day's whole prices are stored, the range is
   widened by the price shown and the volume is left out. The range is called
-  today's only when it is of today at the exchange; otherwise it names its day;
+  today's only when it is of today at the exchange; otherwise it, and the open,
+  name their day;
 - the range of the last 365 days, today included;
 - the **trailing dividend yield**: every dividend with an ex-date in the last
   365 days, today included, as one share held today received it, over the
