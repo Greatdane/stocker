@@ -1,10 +1,23 @@
 {#
-  What the table is answered with when it asks for itself again: the table, which
-  HTMX puts in the place of the old one, and with it the totals and the allocation,
-  each sent to its own place. They are of the same prices as the rows, so the three
-  never disagree on a page.
+  What the table is answered with when it asks for itself again. Each part is sent to
+  its own place, and the table's own place is left as it is.
+
+  With the rows the page has (``same_rows``): each row's figures and the line under it
+  that says what it is left out of, and never what else is under it, so that a trade
+  open there or a question a trade asked is not lost. A row is a part of a table, so
+  it is sent in a template, which HTMX takes it out of. Otherwise, the whole table.
+  With either, the totals and the allocation: they are of the same prices as the rows,
+  so the three never disagree on a page.
 #}
-{% include "_holdings_table.html" %}
+{% import "_holdings_rows.html" as parts with context %}
 {% set oob = true %}
+{% if same_rows %}
+{% for row in held + gone %}
+<template>{{ parts.figures(row, oob=true) }}</template>
+{{ parts.problem(row, oob=true) }}
+{% endfor %}
+{% else %}
+{% include "_holdings_table.html" %}
+{% endif %}
 {% include "_totals.html" %}
 {% include "_donut.html" %}

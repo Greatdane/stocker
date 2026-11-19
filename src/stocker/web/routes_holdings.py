@@ -54,7 +54,7 @@ from stocker.services.portfolios import (
     set_cost_method,
 )
 from stocker.web import holdings_view
-from stocker.web.holdings_view import By, Names
+from stocker.web.holdings_view import By, HoldingRow, Names
 from stocker.web.pages import data_of, is_htmx, locale_of, render, see_other, writing
 from stocker.web.stock_view import TradesAt, trade_rows
 
@@ -62,6 +62,8 @@ router = APIRouter()
 
 # The ``id`` of the table's part of the page, which asks for itself again.
 TABLE_ID = "holdings-table"
+# What HTMX takes to mean that a part that asks for itself again is to stop.
+_STOP_ASKING = 286
 # The ``id`` of all of the page that depends on the portfolios: what a change to one
 # is answered with.
 PAGE_ID = "holdings-page"
@@ -290,10 +292,39 @@ async def _page(
         "segments": holdings_view.allocation(summary, names, by, data.exchanges, locale=locale),
         "refresh": refresh,
     }
+    figures["layout"] = _layout(figures["held"], figures["gone"], asked.show_paid)
+    # In the address, not in hx-vals, which every request from inside the table (a
+    # trade form among them) would carry too.
+    page = address(portfolio, by)
+    figures["refresh_address"] = (
+        f"{page}{'&' if '?' in page else '?'}{urlencode({'rows': figures['layout']})}"
+    )
     if strict and is_htmx(request) and request.headers.get("HX-Target") == TABLE_ID:
-        # The table asked for itself again: the figures alone, each for its own place.
-        return render(request, "_holdings_refreshed.html", **figures)
+        # The table asked for itself again: the figures alone, each for its own place,
+        # and row by row when the page has the same rows, so that nothing open under a
+        # row is lost. With nothing left that can move, 286 tells it to stop asking.
+        same = request.query_params.get("rows") == figures["layout"]
+        return render(
+            request,
+            "_holdings_refreshed.html",
+            200 if refresh else _STOP_ASKING,
+            **figures,
+            same_rows=same,
+        )
     return render(request, template, status_code, **figures)
+
+
+def _layout(held: list[HoldingRow], gone: list[HoldingRow], show_paid: bool) -> str:
+    """Which rows a table has, in order, and of how many columns: "p:1-2,1-3|2-4".
+
+    A table that asks for itself again sends it back, and is answered row by row only
+    when it is still so.
+    """
+
+    def keys(rows: list[HoldingRow]) -> str:
+        return ",".join(f"{row.portfolio_id}-{row.instrument_id}" for row in rows)
+
+    return f"{'p' if show_paid else ''}:{keys(held)}|{keys(gone)}"
 
 
 @router.post("/holdings/paid-gain")

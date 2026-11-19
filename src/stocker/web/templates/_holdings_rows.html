@@ -1,0 +1,61 @@
+{#
+  The parts of one row of the Holdings table, for the table and for what it is
+  answered with when it asks for itself again: the row's figures, the line under it
+  that says what it is left out of, and the two together with its trades. Imported
+  with the page's context: which portfolio is shown, and whether the gain in the
+  currency paid is.
+#}
+{% import "_macros.html" as m %}
+{% set columns = 8 + (1 if portfolio_id is none else 0) + (1 if show_paid else 0) %}
+
+{# One figure of a row. Nothing at all is in it when there is nothing to say. #}
+{% macro cell(label) -%}
+{% set inside = caller()|trim -%}
+<td data-label="{{ label }}">{% if inside %}<div>{{ inside }}</div>{% endif %}</td>
+{%- endmacro %}
+
+{# The figures of one row: what a refresh sends again, to their place. #}
+{% macro figures(row, oob=false) -%}
+      <tr id="held-{{ row.portfolio_id }}-{{ row.instrument_id }}"{% if oob %} hx-swap-oob="true"{% endif %}>
+        <th scope="row"><a href="{{ row.url }}">{{ row.name }}</a> <span class="tick">{{ row.ticker }}</span></th>
+        {% if portfolio_id is none %}{% call cell(_("Portfolio")) %}{{ row.portfolio }}{% endcall %}{% endif %}
+        {% call cell(_("Held")) %}{% if row.quantity %}{{ row.quantity }}{% endif %}{% endcall %}
+        {% call cell(_("Cost")) %}
+          {%- if row.cost %}{{ m.marked(row.cost.text, row.cost_marks) }}{% endif %}
+          {%- if row.cost_line %}<small title="{{ row.cost_line_in_full }}">{{ row.cost_line }}</small>{% endif %}
+        {%- endcall %}
+        {% call cell(_("Price")) %}{% if row.price %}{{ m.price(row.price) }}{% endif %}{% endcall %}
+        {% call cell(_("Value")) %}{% if row.value %}{{ m.money(row.value) }}{% endif %}{% endcall %}
+        {% call cell(_("Today")) %}{% if row.today %}{{ m.change(row.today) }}{% endif %}{% endcall %}
+        {% call cell(_("Since you bought")) %}
+          {%- if row.gain %}{{ m.gain(row.gain, "price") }}{% endif %}
+          {%- if row.sold %}<div class="sold"><span class="what">{{ _("From shares you sold") }}</span> {{ m.change(row.sold.total) }}{% if row.sold.marks.text %} <span class="mark">{% trans mark=row.sold.marks.text %}({{ mark }}){% endtrans %}</span>{% endif %}
+            {%- if row.sold.dividends %} <span class="why">{% trans amount=row.sold.dividends.text %}{{ amount }} of it from dividends{% endtrans %}</span>{% endif %}</div>{% endif %}
+        {%- endcall %}
+        {% call cell(_("Weight")) %}{% if row.weight %}{{ row.weight }}{% endif %}{% endcall %}
+        {% if show_paid %}{% call cell(_("In the currency paid")) %}
+          {%- if row.paid_gain %}{{ m.gain(row.paid_gain, "price") }}{% endif %}
+          {%- if row.paid_gain_note %}<span class="note">{{ row.paid_gain_note }}</span>{% endif %}
+        {%- endcall %}{% endif %}
+      </tr>
+{%- endmacro %}
+
+{# Which totals a row is not in, and why: under it, and sent again with its figures. #}
+{% macro problem(row, oob=false) -%}
+<div id="held-{{ row.portfolio_id }}-{{ row.instrument_id }}-problem"{% if oob %} hx-swap-oob="true"{% endif %}>{% if row.problem %}<p class="left-out">{{ row.problem }}</p>{% endif %}</div>
+{%- endmacro %}
+
+{% macro holding(row) %}
+    <tbody>
+      {{- figures(row) }}
+      <tr class="under">
+        <td colspan="{{ columns }}">
+          {{ problem(row) }}
+          <details hx-get="/holdings/{{ row.portfolio_id }}/{{ row.instrument_id }}/trades?by={{ by }}{% if portfolio_id is not none %}&amp;shown={{ portfolio_id }}{% endif %}" hx-trigger="toggle once" hx-target="find .trades-here" hx-swap="innerHTML">
+            <summary class="act">{{ _("Trades") }}</summary>
+            <div class="trades-here ledger"><a class="act" href="{{ row.url }}?portfolio={{ row.portfolio_id }}#trades">{{ _("See its trades on its own page") }}</a></div>
+          </details>
+        </td>
+      </tr>
+    </tbody>
+{% endmacro %}

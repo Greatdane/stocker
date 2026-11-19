@@ -228,9 +228,9 @@ async def test_the_table_asks_for_itself_again_while_a_market_is_open(
     with time_machine.travel(FRIDAY, tick=False):
         open_ = (await client.get(f"/holdings?portfolio={ids.b}&by=currency")).text
         # New York is open: the page's default, 120 seconds.
-        assert (
-            f'hx-get="/holdings?portfolio={ids.b}&amp;by=currency" hx-trigger="every 120s"' in open_
-        )
+        table = open_.split('<section id="holdings-table"', 1)[1].split(">", 1)[0]
+        assert f'hx-get="/holdings?portfolio={ids.b}&amp;by=currency&amp;rows=' in table
+        assert 'hx-trigger="every 120s"' in table
         # Frankfurt and Tokyo have closed: their prices will not change.
         quiet = (await client.get(f"/holdings?portfolio={ids.a}")).text
         assert 'hx-trigger="every' not in quiet
@@ -239,19 +239,59 @@ async def test_the_table_asks_for_itself_again_while_a_market_is_open(
         assert 'hx-trigger="every' not in closed
 
 
+REFRESH = {**HX, "HX-Target": "holdings-table"}
+ROWS = re.compile(r'hx-get="/holdings[^"]*[?;]rows=([^"&]*)"')
+
+
 async def test_what_the_table_asks_for_is_the_figures_alone_each_to_its_place(
     client: AsyncClient, db: sessionmaker[Session], fake_provider: FakeProvider
 ) -> None:
-    golden(db, fake_provider)
+    ids = golden(db, fake_provider)
     fake_provider.set_quote("ZZZE", D("61"), "EUR", prev_close=D("59.40"))
-    r = await client.get("/holdings", headers={**HX, "HX-Target": "holdings-table"})
+    with time_machine.travel(FRIDAY, tick=False):
+        page = (await client.get("/holdings")).text
+        table = page.split('<section id="holdings-table"', 1)[1].split(">", 1)[0]
+        # Nothing it is answered with goes in its own place: each figure goes to its own.
+        assert 'hx-swap="none"' in table
+        (rows,) = ROWS.findall(table)
+        r = await client.get(f"/holdings?rows={rows}", headers=REFRESH)
     assert r.status_code == 200 and "<html" not in r.text and "<header" not in r.text
-    # The table, and with it the totals and the allocation, which are of the same prices.
-    assert r.text.lstrip().startswith('<section id="holdings-table"')
+    # Each row's figures, and not what is under it: a trade form open there, or the
+    # question a price a hundred times out asks, is left as it is.
+    assert 'id="holdings-table"' not in r.text
+    assert 'class="under"' not in r.text and "<details" not in r.text
+    assert "<form" not in r.text.split('<section id="totals"', 1)[0]
+    assert f'<template><tr id="held-{ids.a}-{ids.zzze}" hx-swap-oob="true">' in r.text
+    assert f'<div id="held-{ids.a}-{ids.zzze}-problem" hx-swap-oob="true">' in r.text
+    # With them the totals and the allocation, which are of the same prices.
     assert '<section id="totals" class="sheet total" hx-swap-oob="true">' in r.text
     assert '<section id="allocation" class="sheet allocation" hx-swap-oob="true">' in r.text
     # 20 more pounds' worth of the euro share: 18 at the rate now.
     assert "£3,298.00" in r.text and "€61.00" in r.text
+
+
+async def test_a_table_whose_rows_have_changed_is_sent_whole_and_one_that_cannot_move_stops(
+    client: AsyncClient, db: sessionmaker[Session], fake_provider: FakeProvider
+) -> None:
+    ids = golden(db, fake_provider)
+    with time_machine.travel(FRIDAY, tick=False):
+        page = (await client.get("/holdings")).text
+        (rows,) = ROWS.findall(page)
+        # Another stock bought since: there is a row the page has no place for.
+        buy(db, ids.b, ids.zzze, date(2024, 5, 1), "1", "50")
+        r = await client.get(f"/holdings?rows={rows}", headers=REFRESH)
+    assert r.status_code == 200
+    assert r.text.lstrip().startswith('<section id="holdings-table"')
+    assert 'hx-swap-oob="true"' in r.text.split(">", 1)[0]
+    assert '<section id="totals" class="sheet total" hx-swap-oob="true">' in r.text
+
+    # A page left open from Friday into Saturday, when nothing can move: the answer
+    # says to stop asking (286), and its figures are still put in their places.
+    with time_machine.travel(FRIDAY, tick=False):
+        (rows,) = ROWS.findall((await client.get("/holdings")).text)
+    with time_machine.travel(SATURDAY, tick=False):
+        r = await client.get(f"/holdings?rows={rows}", headers=REFRESH)
+    assert r.status_code == 286 and "<template><tr id=" in r.text
 
 
 async def test_the_allocation_is_a_picture_and_a_list_that_says_the_same(
