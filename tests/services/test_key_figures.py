@@ -372,6 +372,55 @@ async def test_a_bar_from_the_middle_of_the_day_is_widened_by_a_later_price(
     assert (closed.day_low, closed.day_high, closed.volume) == (D("59"), D("62"), None)
 
 
+async def test_an_answer_with_no_bars_does_not_make_a_mornings_bar_the_whole_day(
+    data: DataLayer,
+    fake: FakeProvider,
+    session_factory: sessionmaker[Session],
+    clock: FixedClock,
+) -> None:
+    zzzk = stock(session_factory)
+    morning = datetime(2026, 1, 2, 10, 0, tzinfo=UTC)
+    clock.moment = morning
+    await keep(data, fake, zzzk, [bar(TODAY, "59", "61", open_="59.5", volume=400)])
+
+    # After the close the source answers, but with nothing: the morning's bar is all there is.
+    clock.moment = NOW
+    await keep(data, fake, zzzk, [])
+    await data.history.refresh(ref_of(zzzk), "1d")
+    assert data.history.answered_at(zzzk.id, "1d") == morning
+
+    got = await key_figures(data, zzzk, quote(zzzk, "62"))
+    assert (got.day_low, got.day_high, got.volume) == (D("59"), D("62"), None)
+
+
+async def test_when_a_source_answered_is_read_before_the_bars_it_vouches_for(
+    data: DataLayer,
+    fake: FakeProvider,
+    session_factory: sessionmaker[Session],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A fetch that ends between the two reads then leaves the bars newer than the time
+    # says, never a time that vouches for bars older than it.
+    zzzk = stock(session_factory)
+    await keep(data, fake, zzzk, [bar(TODAY, "59", "61")])
+    read: list[str] = []
+    history = data.history
+    stored_bars, answered_at = history.stored_bars, history.answered_at
+
+    def bars_read(*args: Any) -> list[Bar]:
+        read.append("bars")
+        return stored_bars(*args)
+
+    def time_read(*args: Any) -> datetime | None:
+        read.append("answered")
+        return answered_at(*args)
+
+    monkeypatch.setattr(history, "stored_bars", bars_read)
+    monkeypatch.setattr(history, "answered_at", time_read)
+    await key_figures(data, zzzk, quote(zzzk, "60"))
+    assert read == ["answered", "bars"]
+
+
 async def test_a_bar_answered_after_the_close_is_the_days_own(
     data: DataLayer, fake: FakeProvider, session_factory: sessionmaker[Session]
 ) -> None:

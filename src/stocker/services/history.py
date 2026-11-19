@@ -83,6 +83,9 @@ class HistoryService:
         # memory only: after a restart each series is simply asked for once more.
         self._asked_at: dict[tuple[int, Interval], datetime] = {}
         self._answered_at: dict[tuple[int, Interval], datetime] = {}
+        # When a source last answered with bars that were written: an answer with no
+        # bars says nothing about the newest stored one.
+        self._written_at: dict[tuple[int, Interval], datetime] = {}
         # The stored series whose last fetch failed, each with the class of what it
         # failed with, so that a long outage is logged once.
         self._failing: dict[tuple[int, Interval], type[Exception]] = {}
@@ -217,14 +220,14 @@ class HistoryService:
         return self._read(instrument_id, interval, start, end)
 
     def answered_at(self, instrument_id: int, interval: Interval) -> datetime | None:
-        """When a source last answered for the stored series, and its newest bar was
-        written as the source then had it.
+        """When a source last answered for the stored series with bars, and its newest
+        bar was written as the source then had it. An answer with no bars is not counted.
 
         Kept in memory only: None for a series never fetched, and after a restart
         until it is fetched again. So a newest bar may be older than this says, and
         is never newer.
         """
-        return self._answered_at.get((instrument_id, interval))
+        return self._written_at.get((instrument_id, interval))
 
     def adjusted_through(self, instrument_id: int, interval: Interval) -> date | None:
         """The day up to which splits are worked into the stored bars. None if none are stored.
@@ -293,14 +296,14 @@ class HistoryService:
             self._storable(newer)
             bars = _in_order(newer.bars)
             if not bars:
-                self._answered(key, now)
+                self._answered(key, now, written=False)
                 return await asyncio.to_thread(self._count, instrument_id, interval)
             if _continues(stored, newer.source, bars):
                 count = await asyncio.to_thread(
                     self._add, instrument_id, interval, stored, bars, now
                 )
                 if count is not None:
-                    self._answered(key, now)
+                    self._answered(key, now, written=True)
                     return count
 
         whole = await self._router.history(ref, interval, self._whole_start(interval, now), now)
@@ -314,11 +317,13 @@ class HistoryService:
             # Nothing is written over what is stored: a provider with nothing to say
             # just now is likelier than a history that vanished.
             count = await asyncio.to_thread(self._count, instrument_id, interval)
-        self._answered(key, now)
+        self._answered(key, now, written=bool(bars))
         return count
 
-    def _answered(self, key: tuple[int, Interval], now: datetime) -> None:
+    def _answered(self, key: tuple[int, Interval], now: datetime, *, written: bool) -> None:
         self._answered_at[key] = now
+        if written:
+            self._written_at[key] = now
         self._failing.pop(key, None)
 
     def _storable(self, series: BarSeries) -> None:

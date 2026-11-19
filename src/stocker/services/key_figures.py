@@ -210,9 +210,12 @@ def trailing_yield(
 def _read(data: DataLayer, instrument_id: int, today: date) -> _Stored:
     """For a worker thread: it reads the database."""
     first = today - _YEAR_BEGINS
+    # Before the bars: a fetch that ends in between then makes the bars newer than it
+    # says, never older.
+    answered_at = data.history.answered_at(instrument_id, "1d")
     return _Stored(
         bars=data.history.stored_bars(instrument_id, "1d", _midnight(first), _midnight(today)),
-        answered_at=data.history.answered_at(instrument_id, "1d"),
+        answered_at=answered_at,
         adjusted_through=data.history.adjusted_through(instrument_id, "1d"),
         splits=data.actions.splits(instrument_id),
         dividends=data.actions.dividends(instrument_id),

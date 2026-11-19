@@ -227,7 +227,12 @@ reports within 7 days of it, at any ratio, is taken for that same split.
 A split is stored from the day it takes effect at the stock's exchange, and
 counts from that day: not before, even when a source lists it earlier. A split
 that has not begun scales no holding and no alert target, so an alert is never
-measured against tomorrow's shares at today's price.
+measured against tomorrow's shares at today's price. There is one short gap the
+other way: from midnight at the exchange on the split's ex-date until the
+exchange opens, the shares and the alert targets are on the new basis while
+the price is still yesterday's. No alert fires on that price, since
+yesterday's close is more than an hour old by then, but the pages show the
+mixed basis until the open.
 
 `stocker split restore` and `stocker split correct` keep to the same rule. Each
 refuses to make a split apply within 7 days of another of the same ratio that

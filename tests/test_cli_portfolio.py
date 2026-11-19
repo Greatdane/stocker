@@ -1571,6 +1571,40 @@ def test_holdings_shows_dividends_received_as_its_own_line(broker: CliRunner) ->
     assert "no source had an exchange rate into GBP for their day when asked: 1." in left
 
 
+def test_dividends_are_said_to_be_counted_only_as_far_as_they_are_in_a_gain_printed(
+    broker: CliRunner,
+) -> None:
+    # DEMO.A's 5 euros are in its gain; DEMO.B's 7, with no price for it, are in none.
+    assert broker(BUY)[0] == 0
+    dividend_b = ["dividend", "add", "Broker A", "FAKE:DEMO.B", "2025-10-20", "0.7", "10", "7"]
+    assert (
+        broker(["trade", "add", "Broker A", "FAKE:DEMO.B", "buy", "2025-09-01", "10", "2"])[0] == 0
+    )
+    assert broker([*dividend_b, "--currency", "EUR"])[0] == 0
+    assert broker(["settings", "count-dividends", "on"])[0] == 0
+
+    def no_price_for_b(data: DataLayer) -> None:
+        assert data.fake is not None
+        data.fake.fail("DEMO.B", ProviderUnavailable(SECRET))
+
+    broker.on_build.append(no_price_for_b)
+    code, out, err = broker(["holdings", "--in", "EUR"])
+    assert code == 0 and SECRET not in out + err
+    lines = out.splitlines()
+    total = next(i for i, line in enumerate(lines) if line.startswith("All portfolios"))
+    (received,) = [line.strip() for line in lines[total:] if "Dividends received" in line]
+    assert received.startswith("Dividends received: €12.00  €5.00 of it counted in the gains above")
+    assert "  counted in the gains above" not in received
+
+    # With DEMO.A's trade gone, no gain is printed at all, so none of them are in one.
+    assert broker(["trade", "delete", "1"])[0] == 0
+    code, out, err = broker(["holdings", "--in", "EUR"])
+    lines = out.splitlines()
+    total = next(i for i, line in enumerate(lines) if line.startswith("All portfolios"))
+    (received,) = [line.strip() for line in lines[total:] if "Dividends received" in line]
+    assert "counted in the gains above" not in received
+
+
 def test_ids_are_written_as_they_are_listed(broker: CliRunner, tmp_path: Path) -> None:
     assert broker(BUY)[0] == 0
     with database(tmp_path) as session:

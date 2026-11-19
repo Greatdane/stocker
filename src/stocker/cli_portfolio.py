@@ -852,7 +852,8 @@ def _total_lines(data: DataLayer, summary: Summary, portfolio: str | None) -> li
     """What the holdings come to. A total no holding has a figure for is not printed."""
     display = summary.display
     lines = []
-    if any(holding.gain is not None for holding in summary.holdings):
+    with_gain = any(holding.gain is not None for holding in summary.holdings)
+    if with_gain:
         lines.append(_("Value: {value}").format(value=_money(data, summary.gain.value, display)))
         lines.append(
             # At the rates of the days it was paid, unless it was paid in this currency.
@@ -876,9 +877,19 @@ def _total_lines(data: DataLayer, summary: Summary, portfolio: str | None) -> li
         )
     with maths():
         of_sold = _counted(summary, summary.realised_with_dividends - summary.realised.gain)
-    if of_sold is not None or any(holding.realised is not None for holding in summary.holdings):
+    sold_printed = of_sold is not None or any(
+        holding.realised is not None for holding in summary.holdings
+    )
+    if sold_printed:
         lines.append(_sold_line(data, summary.realised, of_sold))
     received = summary.dividends
+    # Only as far as they are in a line printed: those of a holding left out are in none.
+    with maths():
+        in_lines = Decimal(0)
+        if with_gain and summary.parts.counted:
+            in_lines += summary.parts.dividends
+        if sold_printed and of_sold is not None:
+            in_lines += of_sold.value
     if not received.amount.is_zero() or received.unconfirmed:
         pieces = [
             _received_line(
@@ -891,8 +902,14 @@ def _total_lines(data: DataLayer, summary: Summary, portfolio: str | None) -> li
                 ),
             )
         ]
-        if summary.parts.counted:
+        if not received.amount.is_zero() and in_lines == received.amount:
             pieces.append(_("counted in the gains above"))
+        elif not in_lines.is_zero() and not received.amount.is_zero():
+            pieces.append(
+                _("{amount} of it counted in the gains above").format(
+                    amount=_money(data, in_lines, display)
+                )
+            )
         if received.unconfirmed:
             pieces.append(
                 _("estimates you have not confirmed: {count}").format(
