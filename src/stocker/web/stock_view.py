@@ -497,34 +497,41 @@ def _cost(
         divide(*totals), q, unit_scale=instrument.quote_unit_scale, locale=locale
     )[0]
     costs = [holding.cost_in_quote for holding in held if holding.cost_in_quote is not None]
-    estimated = any(cost.estimated for cost in costs)
-    provisional = any(cost.provisional for cost in costs)
+    own_marks = figures.marks(
+        estimated=any(cost.estimated for cost in costs),
+        provisional=any(cost.provisional for cost in costs),
+    )
     methods = {holding.method for holding in held}
     method = method_name(next(iter(methods))) if len(methods) == 1 else None
     if gain is None or display == q:
-        # One currency: the cost is said once.
+        # One currency: the cost is said once, with what either way of it is marked with.
         cost = own if gain is None else gain.cost.text
+        marks = own_marks
         if gain is not None:
-            estimated = estimated or gain.cost_marks.estimated
-            provisional = provisional or gain.cost_marks.provisional
+            marks = figures.marks(
+                estimated=own_marks.estimated or gain.cost_marks.estimated,
+                provisional=own_marks.provisional or gain.cost_marks.provisional,
+            )
         if method is None:
             line = _("Cost {cost}, {each} each").format(cost=cost, each=each)
         else:
             line = _("Cost {cost}, {each} each, worked out by: {method}").format(
                 cost=cost, each=each, method=method
             )
+        return line, marks
+    # Two currencies: the line is marked as the cost in the currency of the gain is, and
+    # the cost in the stock's own currency carries its own marks beside it, as on the
+    # Holdings page.
+    beside = figures.marked(own, own_marks)
+    if method is None:
+        line = _("Cost {cost} ({own}, {each} each)").format(
+            cost=gain.cost.text, own=beside, each=each
+        )
     else:
-        estimated = estimated or gain.cost_marks.estimated
-        provisional = provisional or gain.cost_marks.provisional
-        if method is None:
-            line = _("Cost {cost} ({own}, {each} each)").format(
-                cost=gain.cost.text, own=own, each=each
-            )
-        else:
-            line = _("Cost {cost} ({own}, {each} each, worked out by: {method})").format(
-                cost=gain.cost.text, own=own, each=each, method=method
-            )
-    return line, figures.marks(estimated=estimated, provisional=provisional)
+        line = _("Cost {cost} ({own}, {each} each, worked out by: {method})").format(
+            cost=gain.cost.text, own=beside, each=each, method=method
+        )
+    return line, gain.cost_marks
 
 
 # --- the key figures -----------------------------------------------------------------------

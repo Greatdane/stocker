@@ -20,14 +20,16 @@ from sqlalchemy.orm import Session, sessionmaker
 from stocker.datalayer import DataLayer
 from stocker.db.models import Alert, CorporateAction, Instrument, Portfolio, Transaction
 from stocker.domain.errors import ProviderUnavailable
-from stocker.domain.gains import Rate
+from stocker.domain.gains import Amount, Gain, Rate
 from stocker.domain.types import Fundamentals, Quote
 from stocker.providers.fake import FakeProvider
 from stocker.providers.registry import Credit
 from stocker.services import user_settings
 from stocker.services.dividends import add_manual
+from stocker.services.holdings import Holding
 from stocker.services.key_figures import KeyFigures
 from stocker.services.portfolios import PortfolioError
+from stocker.web import figures, holdings_view, stock_view
 from stocker.web.stock_view import (
     AlertLine,
     PositionView,
@@ -888,3 +890,51 @@ def test_the_view_carries_the_rows_the_note_and_what_to_say_of_nothing() -> None
     bare = view(worth=None)
     assert bare.rows == () and bare.note is None
     assert bare.empty == "There are no key figures for this just now."
+
+
+def test_each_cost_carries_its_own_marks_on_both_pages() -> None:
+    # Not a case stored trades make (a cost in the stock's own currency is estimated only
+    # when the one in the currency shown is too), but the two figures are marked apart:
+    # the pounds as the gain has them, the euros beside them as they are themselves.
+    zzze = Instrument(kind="share", mic="XETR", ticker="ZZZE", name="Made-up", quote_currency="EUR")
+    zzze.quote_unit_scale = 1
+    held = Holding(
+        portfolio_id=1,
+        instrument_id=1,
+        quote_currency="EUR",
+        method="fifo",
+        quantity=D(20),
+        cost_in_quote=Amount(D("1000"), "EUR", estimated=True),
+        cost_price=D(50),
+        quote=None,
+        live_rate=None,
+        gain=None,
+        realised=None,
+        problems=(),
+    )
+    gain = figures.gain_view(
+        Gain("GBP", value=D("1080"), cost=D("860"), cost_at_live=D("900")),
+        in_parts=True,
+        locale="en_GB",
+    )
+    line, marks = stock_view._cost([held], gain, zzze, "GBP", "en_GB")
+    assert (line, marks.text) == (
+        f"Cost £860.00 (€1,000.00 (estimated), €50.00 each, worked out by: {FIFO})",
+        "",
+    )
+    cost, cost_marks, _each, under, _in_full = holdings_view._cost(held, gain, zzze, "GBP", "en_GB")
+    assert cost is not None and (cost.text, cost_marks.text) == ("£860.00", "")
+    assert under == f"€1,000.00 (estimated), €50.00 each, {FIFO}"
+
+    # The other way round, which trades do make: the pounds are marked, the euros not.
+    estimated = figures.gain_view(
+        Gain("GBP", value=D("1080"), cost=D("860"), cost_at_live=D("900"), estimated=True),
+        in_parts=True,
+        locale="en_GB",
+    )
+    exact = replace(held, cost_in_quote=Amount(D("1000"), "EUR"))
+    line, marks = stock_view._cost([exact], estimated, zzze, "GBP", "en_GB")
+    assert (line, marks.text) == (
+        f"Cost £860.00 (€1,000.00, €50.00 each, worked out by: {FIFO})",
+        "estimated",
+    )

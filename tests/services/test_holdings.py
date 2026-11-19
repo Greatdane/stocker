@@ -42,6 +42,7 @@ from stocker.services.holdings import (
     MissingRate,
     Summary,
     day_change_of,
+    figures_missing,
 )
 from stocker.services.portfolios import PortfolioError, set_cost_method
 from stocker.services.quotes import QuoteService
@@ -505,6 +506,45 @@ async def test_fees_that_need_a_rate_there_is_none_for_leave_the_cost_out(
         True,
         D("1006.25"),
     )
+
+
+async def test_a_holding_with_a_problem_is_always_missing_a_figure(
+    holdings: HoldingsService, session_factory: sessionmaker[Session], fake: NoRates
+) -> None:
+    # Pre-flight ruling 83. Fees that need a rate no source has, in the currency paid in,
+    # in the stock's own and in a third; a sale of some; and every rate source down. The
+    # gain goes through the same rates as the cost in the stock's own currency, so a
+    # problem never leaves both gains standing, and the page never says a holding is
+    # left out of a gain it is in.
+    with session_factory.begin() as session:
+        share = money_data.instrument(session)
+        mine = money_data.portfolio(session)
+        money_data.trade(
+            session,
+            mine,
+            share,
+            "buy",
+            date(2024, 2, 1),
+            10,
+            100,
+            fees=D("5"),
+            fee_currency="GBP",
+            paid_currency="GBP",
+        )
+        money_data.trade(session, mine, share, "sell", date(2024, 3, 1), 4, 110)
+    fake.set_quote("ZZZT", D("120"))
+    fake.set_rate("USD", "GBP", D("0.8"))
+    fake.set_rate("USD", "EUR", D("0.9"))
+    seen = 0
+    for down in (False, True):
+        fake.rates_down = down
+        for display in ("USD", "GBP", "EUR"):
+            summary = await holdings.summary(display)
+            for holding in summary.left_out:
+                assert holding.problems
+                assert figures_missing(holding) != (False, False), (display, down)
+                seen += 1
+    assert seen == 6
 
 
 async def test_a_trade_dated_today_is_provisional_and_nothing_is_stored(

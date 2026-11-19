@@ -157,6 +157,16 @@ def marks(*, estimated: bool, provisional: bool) -> Marks:
     return Marks(estimated, provisional, text)
 
 
+def marked(text: str, marks: Marks) -> str:
+    """A figure with its marks after it in brackets, for one that stands inside a sentence.
+
+    A figure on its own line is marked by the template, which styles the mark.
+    """
+    if not marks.text:
+        return text
+    return _("{figure} ({mark})").format(figure=text, mark=marks.text)
+
+
 def change(value: Decimal, currency: str, *, of: Decimal | None = None, locale: str) -> Change:
     """A total that went up or down: its size, its direction and, of ``of``, its percentage.
 

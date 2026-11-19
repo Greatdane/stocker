@@ -541,9 +541,7 @@ def _cost(
     marks = in_quote_marks if gain is None else gain.cost_marks
     beside: str | None = None
     if own is not None and gain is not None and display != q:
-        beside = own.text
-        if in_quote_marks.text:
-            beside = _("{figure} ({mark})").format(figure=own.text, mark=in_quote_marks.text)
+        beside = figures.marked(own.text, in_quote_marks)
     method = method_name(holding.method)
     return (
         cost,
