@@ -469,15 +469,21 @@ value printed less the cost printed is still the gain printed. The line under
 the totals that names it says what it is worth: "It is worth £1,080.00 at
 today's price, which is not in the total."
 
-### A cost per share
+### A price per share
 
-A cost per share is cut for reading and held in full. On the page it is shown
-to the currency's decimals and two more, and never fewer than four, when it is
-1 or more, and to six significant digits when it is less: the 13.333… of
-"Splits" above shows as `US$13.3333`, and £20 as `£20.00`. Zeros at the end
-beyond the currency's decimals are dropped. The full figure, to 18 decimal
-places, is in the cell's tooltip, and it is the full figure, never the cut
-one, that every total is worked out from.
+Every price per share on the pages is cut for reading the same way: a price,
+the price before the open or after the close, a close on the chart, a cost per
+share, an alert's target and how far the price is from it, and a day's change.
+It is shown to the currency's decimals and two more, and never fewer than four,
+when it is 1 or more, and to six significant digits when it is less: the
+13.333… of "Splits" above shows as `US$13.3333` on the chart's line, in the
+list of alerts and on the stock's page alike, a price of 2,845.5 yen as
+`JP¥2,845.5` and never rounded to 2,846, and £20 as `£20.00`. Zeros at the end
+beyond the currency's decimals are dropped. So one price is one string on
+every page. A cost per share is also held in full: the full figure, to 18
+decimal places, is in the cell's tooltip, and it is the full figure, never the
+cut one, that every total is worked out from. A trade's price is shown in full,
+as it was typed.
 
 ### Weights and the allocation
 

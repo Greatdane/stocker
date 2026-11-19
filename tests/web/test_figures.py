@@ -305,10 +305,10 @@ def test_a_move_of_one_or_more_is_not_rounded_to_the_currency_either() -> None:
     assert price_change(D("5.12345"), "CHF", 100, of=None, locale="en_GB").money.text == (
         "CHF5.1234"
     )
-    # In its market's unit a move keeps every digit, as before.
-    assert price_change(D("1.23456"), "GBP", 100, of=None, locale="en_GB").money.text == (
-        "123.456p"
-    )
+    # In its market's unit a move is cut as a price is (ruling 82), and keeps no noise.
+    assert price_change(D("1.23456"), "GBP", 100, of=None, locale="en_GB").money.text == ("123.46p")
+    away = price_change(D("0.011333333333333333"), "GBP", 100, of=None, locale="en_GB")
+    assert away.money.text == "1.13333p"
 
 
 def test_a_price_that_did_not_move_is_flat_and_only_then() -> None:

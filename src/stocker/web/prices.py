@@ -33,7 +33,6 @@ from stocker.i18n import (
     currency_places,
     format_date,
     format_money_in_full,
-    format_quoted,
     format_time,
     format_when,
     format_zone,
@@ -42,6 +41,7 @@ from stocker.providers.registry import Credit
 from stocker.providers.router import InstrumentRef
 from stocker.services.instruments import instrument_refs
 from stocker.services.ratebook import RateBook
+from stocker.web import figures
 from stocker.web.figures import Change, price_change
 
 # The zone a time is given in when the stock trades on no exchange.
@@ -129,7 +129,7 @@ def price_view(
     )
     exchange = _exchange(instrument, data.exchanges)
     return PriceView(
-        own=format_quoted(quote.price, currency, scale, locale),
+        own=figures.price(quote.price, currency, unit_scale=scale, locale=locale),
         converted=converted,
         same_money=same_money,
         converted_note=note,
@@ -263,10 +263,8 @@ def converted_price(
     if display == currency:
         if scale == 1 or (currency, scale) not in QUOTED_PATTERNS:
             return None, False, None
-        # The same money in pounds beside the pence: every digit of it, and no more.
-        with maths():
-            in_major = price.normalize()
-        return format_money_in_full(in_major, currency, locale), True, None
+        # The same money in pounds beside the pence, cut as the pence are.
+        return figures.price(price, currency, locale=locale), True, None
     if rate is None:
         return None, False, _("no exchange rate to {currency} just now").format(currency=display)
     with maths():
@@ -322,7 +320,9 @@ def _extended(quote: Quote, scale: int, exchange: Exchange | None, locale: str) 
         return None
     zone = _NO_EXCHANGE_ZONE if exchange is None else exchange.timezone
     said = {
-        "price": format_quoted(quote.extended_price, quote.currency, scale, locale),
+        "price": figures.price(
+            quote.extended_price, quote.currency, unit_scale=scale, locale=locale
+        ),
         "time": format_time(quote.extended_as_of, locale, zone),
     }
     if quote.extended_session == "pre":

@@ -49,7 +49,6 @@ from stocker.i18n import (
     format_day,
     format_month,
     format_percent,
-    format_quoted,
     format_time,
     format_when,
     format_zone,
@@ -290,9 +289,9 @@ async def chart_data(
         note=note,
         title=chart_title(instrument.name, None if compared is None else compared.name, range_),
         summary=_("From {first} on {first_day} to {last} on {last_day}.").format(
-            first=format_quoted(first.close, currency, scale, locale),
+            first=figures.price(first.close, currency, unit_scale=scale, locale=locale),
             first_day=whens[0],
-            last=format_quoted(last.close, currency, scale, locale),
+            last=figures.price(last.close, currency, unit_scale=scale, locale=locale),
             last_day=whens[-1],
         ),
     )
@@ -683,7 +682,7 @@ def _label(
     locale: str,
 ) -> str:
     """What the hover says of a point: when, its close, and that in the display currency."""
-    price = format_quoted(close, currency, scale, locale)
+    price = figures.price(close, currency, unit_scale=scale, locale=locale)
     converted, same_money, _note = converted_price(close, currency, scale, display, rate, locale)
     if converted is None:
         return _("{when} · {price}").format(when=when, price=price)
@@ -805,17 +804,17 @@ def _lines(
     totals = cost_and_shares(mine)
     if totals is not None:
         each = divide(*totals)
-        cut, _full = figures.per_share(each, currency, unit_scale=scale, locale=locale)
+        cut = figures.price(each, currency, unit_scale=scale, locale=locale)
         lines.append(Line("cost", _plain(each, unit), _("Cost {price}").format(price=cut)))
     held = any(holding.quantity > 0 for holding in mine)
     for direction, target in alerts:
         said = _alert_line(direction, held).format(
-            price=format_quoted(target, currency, scale, locale)
+            price=figures.price(target, currency, unit_scale=scale, locale=locale)
         )
         lines.append(Line("alert", _plain(target, unit), said))
     if previous_close is not None:
         said = _("Previous close {price}").format(
-            price=format_quoted(previous_close, currency, scale, locale)
+            price=figures.price(previous_close, currency, unit_scale=scale, locale=locale)
         )
         lines.append(Line("previous_close", _plain(previous_close, unit), said))
     return tuple(lines)

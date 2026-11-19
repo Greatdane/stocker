@@ -11,11 +11,10 @@ A test holds the two against each other.
 
 Two kinds of amount are kept apart. A total (a value, a cost, a gain, a day's change of
 a holding) is rounded to the decimals its currency is written with: ``money`` and
-``change``. A cost per share, and the difference of two prices, is not rounded to them,
-as a move of 0.4p would vanish: ``per_share`` and ``price_change``. A quoted price
-itself is neither of those. ``format_quoted`` writes it (``web/prices.py``): in the
-major unit to the currency's decimals, as ``format_money`` does, since a source's price
-can carry noise beyond them; in a smaller unit, and below one, with every digit it has.
+``change``. A price per share is not rounded to them, as a move of 0.4p would vanish
+and a price of 2,845.5 yen would be 2,846: ``price`` writes every one, a quote, a cost
+per share, a target and the difference of two prices alike, cut for reading, so that
+the same price is the same string on every page. ``per_share`` gives it in full too.
 
 Nothing here reads the database or the clock, and nothing here knows about HTML: the
 arrow, the colour and the brackets round a mark are the templates'.
@@ -181,16 +180,10 @@ def price_change(
     Never rounded to the currency's decimals, where a move of 0.4p would be nothing and
     one of 12.5 yen would be 12. The direction is of the exact figure and is flat only
     at exactly zero, and ``Change.money.amount`` is the exact size, in the major unit of
-    ``currency``. The size is written as its market quotes prices: in a smaller unit
-    with every digit it has (``format_quoted``), and otherwise in the major unit, cut as
-    a per-share cost is cut for reading.
+    ``currency``. The size is written as ``price`` writes a price.
     """
     size = abs(value)
-    if _quoted_in_a_smaller_unit(currency, unit_scale):
-        text = format_quoted(size, currency, unit_scale, locale)
-    else:
-        # Not ``format_money``, which rounds to the currency's decimals.
-        text = format_money_in_full(_cut_for_reading(size, currency), currency, locale)
+    text = price(size, currency, unit_scale=unit_scale, locale=locale)
     return Change(_direction(value), Money(text, size, currency), _percent(value, of, locale))
 
 
@@ -323,19 +316,31 @@ def per_share(
     smaller unit (``unit_scale`` above 1) both are rounded so and then written in that
     unit: 0.7664 pounds is ``76.64p``.
     """
-    cut = _cut_for_reading(value, currency)
     with maths():
         full = value.quantize(_SMALLEST_PLACE)
-    if _quoted_in_a_smaller_unit(currency, unit_scale):
-        return (
-            format_quoted(cut, currency, unit_scale, locale),
-            format_quoted(full, currency, unit_scale, locale),
-        )
-    # Not ``format_quoted``, whose major form rounds to the currency's decimals.
     return (
-        format_money_in_full(cut, currency, locale),
-        format_money_in_full(full, currency, locale),
+        price(value, currency, unit_scale=unit_scale, locale=locale),
+        _as_quoted(full, currency, unit_scale, locale),
     )
+
+
+def price(value: Decimal, currency: str, *, unit_scale: int = 1, locale: str) -> str:
+    """A price per share, or a difference of two, cut for reading, as its market quotes it.
+
+    The one way every page writes one: a quote, the price before the open, a close on
+    the chart, a cost per share, an alert's target and how far a price is from it. So
+    the same price is the same string wherever it is. ``value`` is in the major unit
+    of ``currency``; cut as ``per_share`` says.
+    """
+    return _as_quoted(_cut_for_reading(value, currency), currency, unit_scale, locale)
+
+
+def _as_quoted(value: Decimal, currency: str, unit_scale: int, locale: str) -> str:
+    """``value`` written in the unit its market quotes in, with every digit it has."""
+    if _quoted_in_a_smaller_unit(currency, unit_scale):
+        return format_quoted(value, currency, unit_scale, locale)
+    # Not ``format_quoted``, whose major form rounds to the currency's decimals.
+    return format_money_in_full(value, currency, locale)
 
 
 def quantity(value: Decimal, *, locale: str) -> str:

@@ -308,6 +308,77 @@ async def test_the_page_prints_no_approximately_sign_between_pence_and_pounds(
     assert "0.8p (1.09%)" in text
 
 
+def an_alert(db: sessionmaker[Session], instrument_id: int, direction: Any, threshold: str) -> None:
+    with db.begin() as session:
+        session.add(
+            Alert(
+                user_id=1,
+                instrument_id=instrument_id,
+                direction=direction,
+                threshold=D(threshold),
+                original_threshold=D(threshold),
+                status="active",
+                created_at=NOW,
+            )
+        )
+
+
+async def test_a_price_per_share_is_written_the_same_wherever_it_is(
+    client: AsyncClient,
+    db: sessionmaker[Session],
+    add_stock: AddStock,
+    fake_provider: FakeProvider,
+) -> None:
+    # Yen are written with no decimals, so a price of 2,790.5 rounded would be 2,790.
+    set_up(db, display="JPY")
+    fake_provider.set_quote("ZZZJ.T", D("2790.5"), "JPY", prev_close=D("2845.5"))
+    stock = add_stock("ZZZJ.T", "Made-up Kabushiki", currency="JPY")
+    an_alert(db, stock.id, "rises_to", "2845.5")
+    page = (await client.get(f"/stocks/{stock.id}")).text
+    assert '<span class="now">JP¥2,790.5</span>' in unescape(page)
+    assert figures_of(page)["Previous close"] == "JP¥2,845.5"
+    assert "Watch when it rises to JP¥2,845.5 JP¥55 away" in words(page)
+    listed = words((await client.get("/alerts")).text)
+    assert "Watch when it rises to JP¥2,845.5" in listed
+
+
+async def test_how_far_a_price_in_pence_is_from_a_target_is_cut_for_reading(
+    client: AsyncClient,
+    db: sessionmaker[Session],
+    add_stock: AddStock,
+    fake_provider: FakeProvider,
+) -> None:
+    set_up(db)
+    fake_provider.set_quote("ZZZP.L", D("74.2"), "GBp", prev_close=D("73.4"))
+    stock = add_stock("ZZZP.L", "Made-up Pence plc", currency="GBP", scale=100)
+    # A target a split of 3 for 1 left with every place it can have.
+    an_alert(db, stock.id, "rises_to", "0.753333333333333333")
+    text = words((await client.get(f"/stocks/{stock.id}")).text)
+    assert "Watch when it rises to 75.3333p 1.13333p away" in text
+    assert "333333333" not in text
+
+
+async def test_a_target_is_the_same_on_the_chart_and_in_the_list_of_alerts(
+    client: AsyncClient,
+    db: sessionmaker[Session],
+    add_stock: AddStock,
+    fake_provider: FakeProvider,
+) -> None:
+    set_up(db, display="USD")
+    fake_provider.set_quote("ZZZU", D("12.50"), "USD")
+    stock = add_stock("ZZZU", "Made-up Inc", currency="USD")
+    bars(fake_provider, "ZZZU", {date(2025, 12, 30): "12.40", date(2026, 1, 2): "12.50"}, "USD")
+    an_alert(db, stock.id, "rises_to", "13.333333333333333333")
+    with time_machine.travel(NOW, tick=False):
+        chart = (await client.get(f"/stocks/{stock.id}/chart.json?range=1M")).json()
+    (line,) = [line for line in chart["lines"] if line["kind"] == "alert"]
+    assert line["label"] == "Watch US$13.3333"
+    assert "Watch when it rises to US$13.3333" in words((await client.get("/alerts")).text)
+    assert "Watch when it rises to US$13.3333" in words(
+        (await client.get(f"/stocks/{stock.id}")).text
+    )
+
+
 async def test_with_no_rate_the_page_says_so_and_shows_no_second_price(
     client: AsyncClient,
     db: sessionmaker[Session],

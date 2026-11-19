@@ -19,7 +19,7 @@ from stocker.db.session import LOCAL_USER_ID
 from stocker.domain.errors import ProviderError, SymbolNotSupported
 from stocker.domain.exchanges import ExchangeTable
 from stocker.domain.types import Quote, SymbolInfo
-from stocker.i18n import PriceError, _, format_money, format_number, parse_price
+from stocker.i18n import PriceError, _, format_number, parse_price
 from stocker.providers.registry import Credit
 from stocker.providers.router import InstrumentRef
 from stocker.services.alert_eval import target_met
@@ -32,7 +32,8 @@ from stocker.services.instruments import (
     resolve_identity,
 )
 from stocker.services.quotes import QuoteService
-from stocker.web.pages import is_htmx, render, see_other
+from stocker.web import figures
+from stocker.web.pages import is_htmx, locale_of, render, see_other
 
 router = APIRouter()
 
@@ -55,7 +56,8 @@ class AlertRow:
     ticker: str
     currency: str
     direction: AlertDirection
-    threshold: Decimal
+    # The target, written as every page writes a price per share.
+    target: str
     status: AlertStatus
     note: str
     last_fired_at: datetime | None
@@ -87,34 +89,41 @@ class _Stock:
 
     ticker: str
     currency: str
+    # How many of the unit its market quotes in make one of ``currency``.
+    unit_scale: int
     # Set when the symbol is not stored yet: the alert's instrument is settled when it is saved.
     info: SymbolInfo | None
     # What the stock's current price is asked under.
     ref: InstrumentRef
 
 
-def _row(alert: Alert, instrument: Instrument) -> AlertRow:
+def _row(alert: Alert, instrument: Instrument, locale: str) -> AlertRow:
     return AlertRow(
         id=alert.id,
         name=instrument.name,
         ticker=display_symbol(instrument),
         currency=instrument.quote_currency,
         direction=alert.direction,
-        threshold=alert.threshold,
+        target=figures.price(
+            alert.threshold,
+            instrument.quote_currency,
+            unit_scale=instrument.quote_unit_scale,
+            locale=locale,
+        ),
         status=alert.status,
         note=alert.note,
         last_fired_at=alert.last_fired_at,
     )
 
 
-def _load_rows(session_factory: sessionmaker[Session]) -> list[AlertRow]:
+def _load_rows(session_factory: sessionmaker[Session], locale: str) -> list[AlertRow]:
     with session_factory() as session:
         found = session.execute(
             select(Alert, Instrument)
             .join(Instrument, Instrument.id == Alert.instrument_id)
             .order_by(Alert.id)
         ).all()
-        return [_row(alert, instrument) for alert, instrument in found]
+        return [_row(alert, instrument, locale) for alert, instrument in found]
 
 
 def _stored_stock(
@@ -128,6 +137,7 @@ def _stored_stock(
         return _Stock(
             ticker=display_symbol(instrument),
             currency=instrument.quote_currency,
+            unit_scale=instrument.quote_unit_scale,
             info=None,
             ref=instrument_refs(session, [instrument.id])[instrument.id],
         )
@@ -170,11 +180,18 @@ def _described_stock(
             {provider_id: info.symbol},
         )
         if joined is None:
-            return _Stock(ticker=info.symbol, currency=info.currency, info=info, ref=typed)
+            return _Stock(
+                ticker=info.symbol,
+                currency=info.currency,
+                unit_scale=info.unit_scale,
+                info=info,
+                ref=typed,
+            )
         stored = instrument_refs(session, [joined.id])[joined.id]
         return _Stock(
             ticker=display_symbol(joined),
             currency=joined.quote_currency,
+            unit_scale=joined.quote_unit_scale,
             info=info,
             ref=stored if provider_id in stored.symbols else typed,
         )
@@ -254,14 +271,14 @@ async def _current_quote(quotes: QuoteService, ref: InstrumentRef) -> Quote | No
 
 def _form_response(request: Request, form: AlertForm, status_code: int) -> HTMLResponse:
     """The form again, with its messages: in its panel for HTMX, in the whole page otherwise."""
-    rows = _load_rows(request.app.state.session_factory)
+    rows = _load_rows(request.app.state.session_factory, locale_of(request))
     template = "_alerts_panel.html" if is_htmx(request) else "alerts.html"
     return render(request, template, status_code, alerts=rows, form=form)
 
 
 @router.get(ALERTS_PATH)
 def alerts_page(request: Request) -> HTMLResponse:
-    rows = _load_rows(request.app.state.session_factory)
+    rows = _load_rows(request.app.state.session_factory, locale_of(request))
     return render(request, "alerts.html", alerts=rows, form=AlertForm())
 
 
@@ -324,7 +341,9 @@ async def create_alert(
                 "Price from {source}. Save it anyway?"
             ).format(
                 ticker=stock.ticker,
-                price=format_money(current.price, stock.currency, locale),
+                price=figures.price(
+                    current.price, stock.currency, unit_scale=stock.unit_scale, locale=locale
+                ),
                 source=data.quotes.source_name(current.source),
             )
             asking = replace(
@@ -348,7 +367,7 @@ async def create_alert(
     )
     if not is_htmx(request):
         return see_other(ALERTS_PATH)
-    rows = await run_in_threadpool(_load_rows, state.session_factory)
+    rows = await run_in_threadpool(_load_rows, state.session_factory, locale_of(request))
     return render(request, "_alerts_panel.html", alerts=rows, form=AlertForm())
 
 
@@ -373,7 +392,7 @@ def change_status(
         if alert.status == before:
             alert.status = after
         session.commit()
-        row = _row(alert, session.get_one(Instrument, alert.instrument_id))
+        row = _row(alert, session.get_one(Instrument, alert.instrument_id), locale_of(request))
     if is_htmx(request):
         return render(request, "_alert_row.html", alert=row)
     return see_other(ALERTS_PATH)
