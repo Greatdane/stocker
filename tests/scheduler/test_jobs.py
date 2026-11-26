@@ -2141,8 +2141,8 @@ class MeddlingGuard(SplitGuard):
         self._meanwhile()
         return await self._guard.check(ref)
 
-    def run_over(self, asked: Collection[int]) -> None:
-        self._guard.run_over(asked)
+    def run_over(self, asked: Collection[int], priced: Collection[int]) -> None:
+        self._guard.run_over(asked, priced)
 
 
 @pytest.mark.parametrize("meanwhile", ["paused", "deleted"])
@@ -3173,32 +3173,45 @@ async def test_the_guard_gives_up_after_an_hour(
     ]
 
 
+HELD = CheckResult(checked=0, fired=0, failures=1)
+
+
+async def held_at_every_run(
+    check: Callable[[str], Any], first: str, last: str, expected: CheckResult = HELD
+) -> None:
+    """Check every two minutes from ``first`` to ``last``, held back each time."""
+    moment = at(first)
+    while moment <= at(last):
+        assert await check(f"{moment:%H:%M}") == expected, moment
+        moment += timedelta(minutes=2)
+
+
 async def test_the_guard_starts_counting_again_after_an_answer(market: Market) -> None:
     # Two alerts on one stock that is far from its previous close all day.
     stock = market.stock("ZZZN")
     first = market.alert(stock, "400")
     second = market.alert(stock, "420")
     market.provider.splits_error = ProviderUnavailable("no answer")
+    price = "412"
 
-    async def check(clock_time: str, price: str) -> CheckResult:
+    async def check(clock_time: str) -> CheckResult:
         return await market.check_at(clock_time, "ZZZN", price, prev="200", guarded=True)
 
     # The first is held, the second is not due.
-    assert await check("14:40", "412") == CheckResult(checked=1, fired=0, failures=1)
+    assert await check("14:40") == CheckResult(checked=1, fired=0, failures=1)
     # The source answers: no split. The first fires, with nothing more to say.
     market.provider.splits_error = None
     market.provider.set_splits("ZZZN", [])
-    assert await check("14:42", "412") == CheckResult(checked=2, fired=1, failures=0)
+    assert await check("14:42") == CheckResult(checked=2, fired=1, failures=0)
     assert market.alert_row(first).status == "fired"
     assert "could not be checked" not in market.bodies()[0]
 
     # Past the half hour the splits are good for, the source is away again, and the
     # second is due: held from now, not from 14:40.
     market.provider.splits_error = ProviderUnavailable("no answer")
-    assert await check("15:20", "425") == CheckResult(checked=0, fired=0, failures=1)
-    assert await check("15:42", "425") == CheckResult(checked=0, fired=0, failures=1)
-    assert await check("16:18", "425") == CheckResult(checked=0, fired=0, failures=1)
-    assert await check("16:20", "425") == CheckResult(checked=1, fired=1, failures=0)
+    price = "425"
+    await held_at_every_run(check, "15:20", "16:18")
+    assert await check("16:20") == CheckResult(checked=1, fired=1, failures=0)
     assert market.alert_row(second).status == "fired"
     assert market.bodies()[1].endswith(
         "Its splits could not be checked first, so a split may be behind this."
@@ -3208,23 +3221,119 @@ async def test_the_guard_starts_counting_again_after_an_answer(market: Market) -
 async def test_a_run_in_which_the_alert_was_not_due_starts_the_count_again(
     market: Market,
 ) -> None:
-    # Ruling 106: the hour is one of being held at every run.
+    # Ruling 106: the hour is one of being held at every run that had a price.
+    alert_id = market.alert(market.stock("ZZZN"), "400")
+    market.provider.splits_error = ProviderUnavailable("no answer")
+    price = "412"
+
+    async def check(clock_time: str) -> CheckResult:
+        return await market.check_at(clock_time, "ZZZN", price, prev="395", guarded=True)
+
+    assert await check("14:40") == HELD
+    # Below the target: nothing is due, and nothing is asked about the splits.
+    price = "399"
+    assert await check("14:42") == CheckResult(checked=1, fired=0, failures=0)
+    price = "412"
+    # An hour after the first time is not yet one after the second.
+    await held_at_every_run(check, "14:44", "15:42")
+    assert market.alert_row(alert_id).status == "active"
+    assert await check("15:44") == CheckResult(checked=1, fired=1, failures=0)
+
+
+async def test_runs_without_a_price_do_not_start_the_count_again(market: Market) -> None:
+    # R-T8b. A source that refuses the splits is left alone for a while, and then has
+    # no price either: every other run cannot judge the alert, and asks nothing.
+    alert_id = market.alert(market.stock("ZZZN"), "400")
+    market.provider.splits_error = ProviderUnavailable("no answer")
+    moment = at("14:40")
+    while moment < at("15:40"):
+        assert await market.check_at(f"{moment:%H:%M}", "ZZZN", "412", "395", guarded=True) == HELD
+        market.clock.moment = moment + timedelta(minutes=2)
+        market.provider.fail("ZZZN", ProviderUnavailable("left alone"))
+        assert await market.check(guarded=True) == HELD
+        moment += timedelta(minutes=4)
+    assert market.alert_row(alert_id).status == "active"
+
+    fired = await market.check_at("15:40", "ZZZN", "412", "395", guarded=True)
+
+    assert fired == CheckResult(checked=1, fired=1, failures=0)
+    assert market.bodies()[0].endswith(
+        "Its splits could not be checked first, so a split may be behind this."
+    )
+
+
+async def test_a_run_in_which_no_price_could_be_fetched_at_all_does_not_start_it_again(
+    market: Market,
+) -> None:
+    market.alert(market.stock("ZZZN"), "400")
+    market.provider.splits_error = ProviderUnavailable("no answer")
+
+    async def check(clock_time: str) -> CheckResult:
+        return await market.check_at(clock_time, "ZZZN", "412", prev="395", guarded=True)
+
+    await held_at_every_run(check, "14:40", "15:08")
+    market.provider.fail_all(RuntimeError("not a provider's answer"))  # type: ignore[arg-type]
+    assert await check("15:10") == HELD
+    market.provider.fail_all(None)
+    await held_at_every_run(check, "15:12", "15:38")
+    assert await check("15:40") == CheckResult(checked=1, fired=1, failures=0)
+
+
+async def test_a_night_without_prices_does_not_let_the_morning_alert_through(
+    market: Market,
+) -> None:
+    # R-T8b. Held until the close; the prices of the night are old ones, so no run
+    # clears the count. The first hold of the next morning starts the hour again.
     alert_id = market.alert(market.stock("ZZZN"), "400")
     market.provider.splits_error = ProviderUnavailable("no answer")
 
-    async def check(clock_time: str, price: str) -> CheckResult:
-        return await market.check_at(clock_time, "ZZZN", price, prev="395", guarded=True)
+    async def check(clock_time: str) -> CheckResult:
+        return await market.check_at(clock_time, "ZZZN", "412", prev="395", guarded=True)
 
-    held = CheckResult(checked=0, fired=0, failures=1)
-    assert await check("14:40", "412") == held
-    # Below the target: nothing is due, and nothing is asked about the splits.
-    assert await check("14:42", "399") == CheckResult(checked=1, fired=0, failures=0)
-    assert await check("14:44", "412") == held
-    # An hour after the first time, and not yet one after the second.
-    assert await check("15:40", "412") == held
-    assert await check("15:42", "412") == held
+    await held_at_every_run(check, "20:30", "20:58")
+    # The close, still the price at one in the morning: too old to judge anything on.
+    market.clock.moment = at("01:00", "2026-03-05")
+    market.price("ZZZN", "412", prev="395", as_of=at("21:00"))
+    assert await market.check(guarded=True) == CheckResult(checked=1, fired=0, failures=0)
+
+    market.clock.moment = at("14:40", "2026-03-05")
+    market.price("ZZZN", "412", prev="395")
+    assert await market.check(guarded=True) == HELD
     assert market.alert_row(alert_id).status == "active"
-    assert await check("15:44", "412") == CheckResult(checked=1, fired=1, failures=0)
+
+
+async def test_a_fault_in_the_guard_leaves_the_count_as_it_was(market: Market) -> None:
+    alert_id = market.alert(market.stock("ZZZN"), "400")
+    market.provider.splits_error = ProviderUnavailable("no answer")
+    faulty = False
+
+    def fault() -> None:
+        if faulty:
+            raise RuntimeError("no provider's answer")
+
+    guard = MeddlingGuard(market.guard, fault)
+
+    async def check(clock_time: str) -> CheckResult:
+        market.clock.moment = at(clock_time)
+        market.price("ZZZN", "412", prev="395")
+        return await check_alerts_once(
+            market.session_factory,
+            market.quotes,
+            market.settings,
+            market.clock,
+            [market.phone],
+            guard=guard,
+            calendars=market.calendars,
+            exchanges=market.exchanges,
+        )
+
+    await held_at_every_run(check, "14:40", "15:08")
+    faulty = True
+    assert await check("15:10") == HELD
+    faulty = False
+    await held_at_every_run(check, "15:12", "15:38")
+    assert market.alert_row(alert_id).status == "active"
+    assert await check("15:40") == CheckResult(checked=1, fired=1, failures=0)
 
 
 async def test_a_days_move_fires_unchecked_once_the_guard_has_given_up(market: Market) -> None:
@@ -3235,7 +3344,7 @@ async def test_a_days_move_fires_unchecked_once_the_guard_has_given_up(market: M
     async def check(clock_time: str) -> CheckResult:
         return await market.check_at(clock_time, "ZZZD", "94.90", prev="100", guarded=True)
 
-    assert await check("15:00") == CheckResult(checked=0, fired=0, failures=1)
+    await held_at_every_run(check, "15:00", "15:58")
     assert await check("16:00") == CheckResult(checked=1, fired=1, failures=0)
     assert market.bodies() == [
         "ZZZD is down 5.1% today, at US$94.90. Your alert is for a move of 5% in a day. "

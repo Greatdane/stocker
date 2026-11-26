@@ -88,6 +88,8 @@ SPLIT_NOTICE_DAYS = 30
 SPLITTABLE: frozenset[InstrumentKind] = frozenset({"share", "etf", "fund"})
 # A price further than this share of the previous close from it may be a split's doing.
 SPLIT_GUARD_MOVE = Decimal("0.40")
+# See ``SplitGuard._hold_gap``.
+_LEAST_HOLD_GAP = timedelta(minutes=10)
 # What asking for an instrument's splits before an alert fires came to. ``checked``: they
 # are up to date. ``try_later``: they could not be fetched this time. ``cannot_know``: no
 # provider in use has them, now or later. ``gave_up``: they could not be fetched this time
@@ -927,8 +929,9 @@ class SplitGuard:
         self._settings = settings
         self._clock = clock
         # For each instrument whose splits could not be fetched when last asked for:
-        # when that began. In memory only: after a restart the wait starts again.
-        self._held_since: dict[int, datetime] = {}
+        # when that began, and when it was last so. In memory only: after a restart
+        # the wait starts again.
+        self._held: dict[int, tuple[datetime, datetime]] = {}
 
     def wanted(self, ref: InstrumentRef, quote: Quote) -> bool:
         """Whether the splits of ``ref`` are to be fetched before an alert fires on ``quote``.
@@ -973,15 +976,20 @@ class SplitGuard:
 
         ``gave_up`` in place of ``try_later`` once that has been the answer for
         ``Settings.split_guard_hold_minutes``, counted from the first of them: an alert
-        that never fires is worse than one that fires without this check. Either of
-        the other answers starts the count again, and so does a run of the alert check
-        in which nothing was asked about the instrument (``run_over``): the wait is
-        one of being held without a break, so an old failure does not let a later
-        alert through at once.
+        that never fires is worse than one that fires without this check. The wait is
+        one of being held without a break, so that an old failure does not let a later
+        alert through at once. The count starts again:
+
+        * with either of the other answers;
+        * after a run of the alert check that had a price for the instrument and
+          asked nothing about it (``run_over``);
+        * when the last ``try_later`` was longer ago than ``_hold_gap``: a night, a
+          weekend, or a stretch with no price to judge an alert on.
 
         The answer goes by the first error the providers gave, as the router reports
-        it. Anything that is not a provider's error is raised, and leaves the count
-        as it was.
+        it. Anything that is not a provider's error is raised, and is no answer: it
+        leaves the count as it was, as long as the caller names the instrument
+        among those it asked about when the run is over.
         """
         try:
             synced = await self._splits.sync(ref)
@@ -993,26 +1001,38 @@ class SplitGuard:
             ref.instrument_id, "checked" if failed is None else _unanswered(failed)
         )
 
-    def run_over(self, asked: Collection[int]) -> None:
-        """Note that a run of the alert check is over, in which ``check`` was called
-        for the instruments ``asked`` and for no other.
+    def run_over(self, asked: Collection[int], priced: Collection[int]) -> None:
+        """Note that a run of the alert check is over.
 
-        Whatever else was being held is not held any more: its count starts again
-        the next time its splits cannot be fetched.
+        ``asked`` are the instruments ``check`` was called for in it, whatever came
+        of the call. ``priced`` are those it had a price for that an alert can be
+        judged on. One that had such a price and was not asked about is not held any
+        more: no alert on it was due, and its count starts again the next time its
+        splits cannot be fetched. One without such a price is left as it is: nothing
+        could be judged, so nothing is known of it.
         """
-        self._held_since = {
-            instrument_id: since
-            for instrument_id, since in self._held_since.items()
-            if instrument_id in asked
-        }
+        for instrument_id in priced:
+            if instrument_id not in asked:
+                self._held.pop(instrument_id, None)
+
+    def _hold_gap(self) -> timedelta:
+        """The longest time between two ``try_later`` that are one wait.
+
+        Three checks, and no less than ten minutes: a few runs without a price in
+        between do not break a wait, and a night does.
+        """
+        return max(3 * timedelta(seconds=self._settings.alert_interval_seconds), _LEAST_HOLD_GAP)
 
     def _counted(self, instrument_id: int, answer: SplitCheck) -> SplitCheck:
         """``answer``, or ``gave_up`` for a ``try_later`` that has lasted too long."""
         if answer != "try_later":
-            self._held_since.pop(instrument_id, None)
+            self._held.pop(instrument_id, None)
             return answer
         now = self._clock.now()
-        since = self._held_since.setdefault(instrument_id, now)
+        since, last = self._held.get(instrument_id, (now, now))
+        if now - last > self._hold_gap():
+            since = now
+        self._held[instrument_id] = (since, now)
         if now - since >= timedelta(minutes=self._settings.split_guard_hold_minutes):
             return "gave_up"
         return answer

@@ -268,6 +268,8 @@ class _SplitChecks:
         self._guard = guard
         self._failure_log = failure_log
         self._answers: dict[int, SplitCheck] = {}
+        # Every instrument the guard was asked about, one it raised for included.
+        self._asked: set[int] = set()
 
     async def before_firing(
         self, ref: InstrumentRef, quote: Quote, symbol: str
@@ -279,6 +281,7 @@ class _SplitChecks:
         answer = self._answers.get(ref.instrument_id)
         if answer is not None or self._guard is None or not self._guard.wanted(ref, quote):
             return answer
+        self._asked.add(ref.instrument_id)
         answer = self._answers[ref.instrument_id] = await self._guard.check(ref)
         if answer == "cannot_know":
             self._failure_log.failing(
@@ -295,13 +298,15 @@ class _SplitChecks:
             self._failure_log.working(_splits_subject(symbol))
         return answer
 
-    def over(self) -> None:
+    def over(self, priced: Collection[int]) -> None:
         """Tell the guard that this run is over, and what it was asked in it.
 
-        What it was not asked about in a whole run, it is not holding any more.
+        ``priced`` are the instruments the run had a price for that an alert can be
+        judged on. What had one and was not asked about is not held any more; what
+        had none is left as it was.
         """
         if self._guard is not None:
-            self._guard.run_over(self._answers.keys())
+            self._guard.run_over(self._asked, priced)
 
 
 class _FollowedCosts:
@@ -553,8 +558,8 @@ async def check_alerts_once(
             failure_log.failing(
                 _FETCH_SUBJECT, f"failed, alerts were not checked ({type(exc).__name__})"
             )
-            # No alert was due, so nothing was asked about any stock's splits.
-            split_checks.over()
+            # There was no price to judge anything on: what the guard holds, it holds.
+            split_checks.over(())
             # What waits from an earlier run is still due.
             await _send_what_is_due(session_factory, settings, clock, notifiers, resolve)
             return CheckResult(checked=0, fired=0, failures=len(alerts))
@@ -733,7 +738,13 @@ async def check_alerts_once(
         failure_log.working(subject)
 
     failure_log.forget_all_but(current)
-    split_checks.over()
+    split_checks.over(
+        [
+            instrument_id
+            for instrument_id, sitting in sittings.items()
+            if now - sitting.quote.as_of <= MAX_QUOTE_AGE
+        ]
+    )
     await _send_what_is_due(session_factory, settings, clock, notifiers, resolve)
     return CheckResult(
         checked=checked,

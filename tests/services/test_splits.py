@@ -79,6 +79,7 @@ from stocker.services.splits import (
     SplitError,
     SplitGuard,
     SplitsService,
+    SplitSync,
     rescale_alerts,
     stored_splits,
 )
@@ -2526,15 +2527,24 @@ def minutes_later(clock: ManualClock, minutes: int) -> None:
     clock.moment = NOON + timedelta(minutes=minutes)
 
 
+async def held_every_two_minutes(
+    guard: SplitGuard, clock: ManualClock, ref: InstrumentRef, first: int, last: int
+) -> None:
+    """Asked every two minutes from ``first`` to ``last`` minutes after noon, as the
+    alert check asks, and held each time."""
+    for minute in range(first, last + 1, 2):
+        minutes_later(clock, minute)
+        assert await guard.check(ref) == "try_later", minute
+        guard.run_over([ref.instrument_id], [ref.instrument_id])
+
+
 async def test_the_guard_gives_up_once_it_has_held_for_an_hour(
     guard: SplitGuard, fake: Breakable, clock: ManualClock, ref: InstrumentRef
 ) -> None:
     # G28, from noon: 58 minutes is held, 60 is not.
     fake.broken["get_splits"] = ProviderUnavailable("down")
 
-    assert await guard.check(ref) == "try_later"
-    minutes_later(clock, 58)
-    assert await guard.check(ref) == "try_later"
+    await held_every_two_minutes(guard, clock, ref, 0, 58)
     minutes_later(clock, 60)
     assert await guard.check(ref) == "gave_up"
     # And goes on giving up, for as long as it is asked and gets no answer.
@@ -2579,7 +2589,7 @@ async def test_an_answer_starts_the_hour_again(
 ) -> None:
     down = ProviderUnavailable("down")
     fake.broken["get_splits"] = down
-    assert await guard.check(ref) == "try_later"
+    await held_every_two_minutes(guard, clock, ref, 0, 28)
 
     minutes_later(clock, 30)
     if error is None:
@@ -2588,37 +2598,111 @@ async def test_an_answer_starts_the_hour_again(
         fake.broken["get_splits"] = error
     assert await guard.check(ref) == answer
 
-    # Down again: an hour from now, not from noon.
+    # Down again two minutes later: an hour from then, not from noon.
     fake.broken["get_splits"] = down
-    minutes_later(clock, 61)
-    assert await guard.check(ref) == "try_later"
-    minutes_later(clock, 120)
-    assert await guard.check(ref) == "try_later"
-    minutes_later(clock, 121)
+    await held_every_two_minutes(guard, clock, ref, 32, 90)
+    minutes_later(clock, 92)
     assert await guard.check(ref) == "gave_up"
 
 
-async def test_a_run_that_did_not_ask_starts_the_hour_again(
+async def test_a_run_with_a_price_that_did_not_ask_starts_the_hour_again(
     guard: SplitGuard, fake: Breakable, clock: ManualClock, ref: InstrumentRef
 ) -> None:
-    # Ruling 106: the hour is one of holding without a break.
+    # Ruling 106 as amended: the hour is one of being held at every run that could judge.
     fake.broken["get_splits"] = ProviderUnavailable("down")
-    assert await guard.check(ref) == "try_later"
-    # A run that asked about it leaves the count alone.
-    guard.run_over([ref.instrument_id])
-    minutes_later(clock, 30)
-    assert await guard.check(ref) == "try_later"
-    guard.run_over([ref.instrument_id])
+    await held_every_two_minutes(guard, clock, ref, 0, 30)
 
-    # A run in which no alert on it was due: nothing was asked.
+    # A run in which the stock had a price and no alert on it was due.
     minutes_later(clock, 32)
-    guard.run_over([])
+    guard.run_over([], [ref.instrument_id])
 
-    minutes_later(clock, 300)
+    await held_every_two_minutes(guard, clock, ref, 34, 92)
+    minutes_later(clock, 94)
+    assert await guard.check(ref) == "gave_up"
+
+
+async def test_a_run_without_a_price_leaves_the_hour_running(
+    guard: SplitGuard, fake: Breakable, clock: ManualClock, ref: InstrumentRef
+) -> None:
+    # A source that refuses the splits is left alone, and then has no price either:
+    # every other run asks nothing. That is no reason to start again.
+    fake.broken["get_splits"] = ProviderUnavailable("down")
+    for minute in range(0, 60, 4):
+        minutes_later(clock, minute)
+        assert await guard.check(ref) == "try_later", minute
+        guard.run_over([ref.instrument_id], [ref.instrument_id])
+        minutes_later(clock, minute + 2)
+        guard.run_over([], [])
+
+    minutes_later(clock, 60)
+    assert await guard.check(ref) == "gave_up"
+
+
+async def test_a_night_between_two_holds_starts_the_hour_again(
+    guard: SplitGuard, fake: Breakable, clock: ManualClock, ref: InstrumentRef
+) -> None:
+    # Held until 16:59, and no price all night: no run cleared the count. Held again
+    # at 09:30, sixteen and a half hours on, is the first minute of a new wait.
+    fake.broken["get_splits"] = ProviderUnavailable("down")
+    await held_every_two_minutes(guard, clock, ref, 241, 299)
+    for minute in range(301, 1290, 60):
+        minutes_later(clock, minute)
+        guard.run_over([], [])
+
+    minutes_later(clock, 1290)
     assert await guard.check(ref) == "try_later"
-    minutes_later(clock, 359)
-    assert await guard.check(ref) == "try_later"
-    minutes_later(clock, 360)
+    await held_every_two_minutes(guard, clock, ref, 1292, 1348)
+    minutes_later(clock, 1350)
+    assert await guard.check(ref) == "gave_up"
+
+
+async def test_the_gap_that_starts_the_hour_again_grows_with_the_time_between_checks(
+    splits: SplitsService,
+    fake: Breakable,
+    clock: ManualClock,
+    ref: InstrumentRef,
+    settings: Settings,
+) -> None:
+    # Checked every ten minutes: half an hour without being held is the gap, not ten.
+    slow = SplitGuard(
+        splits,
+        load_exchange_table(settings.data_dir),
+        settings.model_copy(update={"alert_interval_seconds": 600}),
+        clock,
+    )
+    fake.broken["get_splits"] = ProviderUnavailable("down")
+
+    for minute in (0, 30, 60):
+        minutes_later(clock, minute)
+        assert await slow.check(ref) == ("gave_up" if minute == 60 else "try_later")
+    minutes_later(clock, 91)
+    assert await slow.check(ref) == "try_later"
+
+
+async def test_a_fault_in_the_sync_leaves_the_hour_running(
+    guard: SplitGuard,
+    splits: SplitsService,
+    fake: Breakable,
+    clock: ManualClock,
+    ref: InstrumentRef,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake.broken["get_splits"] = ProviderUnavailable("down")
+    await held_every_two_minutes(guard, clock, ref, 0, 28)
+
+    async def faulty(ref: InstrumentRef) -> SplitSync:
+        raise RuntimeError("no provider's answer")
+
+    minutes_later(clock, 30)
+    with monkeypatch.context() as patched:
+        patched.setattr(splits, "sync", faulty)
+        with pytest.raises(RuntimeError):
+            await guard.check(ref)
+    # The run asked, and got no answer of either kind.
+    guard.run_over([ref.instrument_id], [ref.instrument_id])
+
+    await held_every_two_minutes(guard, clock, ref, 32, 58)
+    minutes_later(clock, 60)
     assert await guard.check(ref) == "gave_up"
 
 
