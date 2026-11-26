@@ -36,7 +36,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta, tzinfo
 from decimal import Decimal
-from typing import Concatenate, Final, Literal
+from typing import Any, Concatenate, Final, Literal
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import select, text
@@ -54,7 +54,13 @@ from stocker.domain.types import InstrumentKind, Quote, Split
 from stocker.i18n import _, format_date, format_number, ngettext
 from stocker.providers.base import Notifier
 from stocker.providers.router import InstrumentRef, nobody_to_ask
-from stocker.services.alert_dispatch import IN_APP_CHANNEL, deliver, load_notifiers
+from stocker.services.alert_dispatch import (
+    IN_APP_CHANNEL,
+    Channel,
+    enqueue,
+    saved_channels,
+    stock_link,
+)
 from stocker.services.corporate_actions import (
     SAME_SPLIT_DAYS,
     CorporateActionsService,
@@ -63,6 +69,7 @@ from stocker.services.corporate_actions import (
     same_split,
 )
 from stocker.services.history import HistoryService
+from stocker.services.instruments import display_symbol
 from stocker.services.portfolios import list_portfolios
 from stocker.services.trades import as_trade, trades_of
 
@@ -270,6 +277,7 @@ class _Notice:
     """What was written into the app about one split, as plain values: the row itself
     belongs to a session that is closed by the time it is sent on."""
 
+    instrument_id: int
     title: str
     body: str
     sent_at: datetime
@@ -297,8 +305,9 @@ class SplitsService:
 
     One operation at a time for an instrument: a second one waits.
 
-    ``notifiers`` are where the notice of a split is sent beside the app. None means
-    the saved ones, loaded each time there is something to send and not before.
+    ``notifiers`` are where the notice of a split is to be sent beside the app, each
+    by its channel's name. None means every saved notifier that is enabled. Nothing is
+    sent from here: a notice is left waiting for each place (see ``_send_on``).
     """
 
     def __init__(
@@ -336,12 +345,11 @@ class SplitsService:
 
         A split that is new to this sync, took effect within ``SPLIT_NOTICE_DAYS`` days,
         and changed a holding or an alert target is announced: written into the app, and
-        then sent to each notifier (see ``_write_notices``). It is written as soon as
-        the targets are scaled: the split is new to this sync alone, so nothing that
-        can go wrong afterwards may come between. It is sent once the instrument is
-        free again, so a notifier that is slow to answer holds up nobody who waits for
-        the instrument, and it is sent also when the sync fails after writing it.
-        Nothing about a notice fails the sync.
+        then left waiting to be sent to each notifier (see ``_write_notices`` and
+        ``_send_on``). It is written as soon as the targets are scaled: the split is new
+        to this sync alone, so nothing that can go wrong afterwards may come between. It
+        is left waiting also when the sync fails after writing it. A sync sends nothing
+        itself and waits for no notifier. Nothing about a notice fails the sync.
 
         Raises what ``CorporateActionsService.sync`` raises: the provider's error when
         neither question could be asked, and ``ValueError`` for an instrument that is
@@ -363,7 +371,7 @@ class SplitsService:
                     notices=len(notices),
                 )
         except Exception:
-            # What was written is this caller's to send, and no later sync will.
+            # What was written is this caller's to leave waiting, and no later sync will.
             await self._send_on(notices)
             raise
         await self._send_on(notices)
@@ -488,46 +496,77 @@ class SplitsService:
             return []
 
     async def _send_on(self, notices: Sequence[_Notice]) -> None:
-        """Send each notice this caller wrote to every notifier, as an alert's is sent.
+        """Leave each notice this caller wrote waiting to be sent to every notifier.
 
-        ``deliver`` logs one row for each notifier, a failure with its error, and never
-        raises. Nothing is tried again: were the app to stop before this, the phone
-        misses the notice and the app still shows it. Sending it twice is what must not
-        happen, and only the caller that wrote a notice ever sends it.
+        Nothing is sent from here, and no notifier is waited for: one row for each
+        place is written, in a worker thread, and whoever next sends what is due
+        (``outbox.deliver_due_once``) sends it, and tries again when it fails. Only the
+        caller that wrote a notice ever leaves it waiting, so it is never sent twice
+        over. Were the app to stop before this, the phone misses the notice and the app
+        still shows it. Never raises.
         """
         if not notices:
             return
         try:
-            notifiers = self._notifiers
-            if notifiers is None:
-                notifiers = await asyncio.to_thread(self._saved_notifiers)
-            if not notifiers:
-                return
-            # A session of its own, and an entry that belongs to no session: nothing
-            # here is read back from a row another session wrote.
-            with self._session_factory() as session:
-                for notice in notices:
-                    entry = NotificationLog(
-                        alert_id=None,
-                        sent_at=notice.sent_at,
-                        cause=SPLIT_CAUSE,
-                        price=None,
-                        channel=IN_APP_CHANNEL,
-                        title=notice.title,
-                        body=notice.body,
-                        delivered=True,
-                    )
-                    await deliver(session, entry, notifiers)
+            await asyncio.to_thread(self._enqueue_notices, notices)
         except Exception as error:
-            # Only the class: the text may repeat a notifier's address.
+            # Only the class: a database error's text repeats the row it could not write.
             logger.warning(
-                "The notice of a split could not be sent to the notifiers (%s)",
+                "The notice of a split could not be left for the notifiers (%s)",
                 type(error).__name__,
             )
 
-    def _saved_notifiers(self) -> list[Notifier]:
-        with self._session_factory() as session:
-            return load_notifiers(session, self._settings)
+    def _enqueue_notices(self, notices: Sequence[_Notice]) -> None:
+        """One waiting row for each notice and each place, in one transaction.
+
+        The places are the notifiers this service was given, each by its channel's
+        name, or else every saved notifier that is enabled.
+        """
+        with _writing(self._session_factory) as session:
+            channels: Sequence[Channel]
+            if self._notifiers is None:
+                channels = saved_channels(session)
+            else:
+                names = dict.fromkeys(notifier.channel for notifier in self._notifiers)
+                channels = [Channel(notifier_id=None, name=name, kind="apprise") for name in names]
+            if not channels:
+                return
+            for notice in notices:
+                instrument = session.get(Instrument, notice.instrument_id)
+                # An entry that belongs to no session: it only says what the rows say.
+                entry = NotificationLog(
+                    alert_id=None,
+                    sent_at=notice.sent_at,
+                    cause=SPLIT_CAUSE,
+                    price=None,
+                    channel=IN_APP_CHANNEL,
+                    title=notice.title,
+                    body=notice.body,
+                    delivered=True,
+                )
+                enqueue(session, entry, channels, self._payload(instrument, notice))
+
+    def _payload(self, instrument: Instrument | None, notice: _Notice) -> dict[str, Any]:
+        """What a webhook is sent for ``notice``, in the shape an alert's firing has."""
+        return {
+            "event": "split",
+            "cause": SPLIT_CAUSE,
+            "stock": None
+            if instrument is None
+            else {
+                "symbol": display_symbol(instrument),
+                "name": instrument.name,
+                "currency": instrument.quote_currency,
+            },
+            "alert": None,
+            "target": None,
+            "price": None,
+            "time": notice.sent_at.astimezone(UTC).isoformat(),
+            "note": "",
+            "link": stock_link(notice.instrument_id, self._settings.public_url),
+            "title": notice.title,
+            "body": notice.body,
+        }
 
     def _write_notices(self, instrument_id: int, new_splits: Sequence[Split]) -> list[_Notice]:
         """Write one entry into the app for each of ``new_splits`` worth announcing.
@@ -592,7 +631,9 @@ class SplitsService:
                         delivered=True,
                     )
                 )
-                written.append(_Notice(title=title, body=body, sent_at=now))
+                written.append(
+                    _Notice(instrument_id=instrument_id, title=title, body=body, sent_at=now)
+                )
         return written
 
     def _notice(

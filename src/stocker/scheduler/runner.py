@@ -135,6 +135,7 @@ def start_scheduler(
             clock,
             failure_log=failure_log,
             guard=data.split_guard,
+            resolve=data.notifier_for,
         )
         logger.info(
             "Alert check: %d checked, %d fired, %d could not be checked",

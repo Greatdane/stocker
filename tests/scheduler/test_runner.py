@@ -10,6 +10,7 @@ from sqlalchemy import select
 
 from stocker.clock import SystemClock
 from stocker.config import Settings
+from stocker.datalayer import DataLayer
 from stocker.db.models import (
     Alert,
     Instrument,
@@ -18,10 +19,11 @@ from stocker.db.models import (
     PriceBar,
     Setting,
 )
+from stocker.db.models import Notifier as NotifierRow
 from stocker.domain.errors import ProviderUnavailable
 from stocker.domain.types import Bar, BarSeries, InstrumentKind, Split, SymbolInfo
 from stocker.main import create_app
-from stocker.providers.fake import FakeProvider
+from stocker.providers.fake import FakeNotifier, FakeProvider
 from stocker.scheduler.jobs import DAILY_COMPLETED_KEY, DAILY_STARTED_KEY, DailyRuns, daily_runs
 from stocker.scheduler.runner import (
     ALERT_JOB_ID,
@@ -34,6 +36,7 @@ from stocker.scheduler.runner import (
     start_scheduler,
     stop_scheduler,
 )
+from stocker.services.outbox import Due
 from stocker.services.splits import SPLIT_CAUSE
 
 
@@ -176,6 +179,65 @@ async def test_scheduled_job_checks_alerts_against_the_app_database(
     with app.state.session_factory() as session:
         assert session.scalars(select(Alert.status)).all() == ["fired"]
         assert session.scalars(select(NotificationLog.channel)).all() == ["in_app"]
+
+
+async def test_scheduled_job_sends_what_fired_through_the_layers_own_notifiers(
+    app: FastAPI,
+    enabled: Settings,
+    fake_provider: FakeProvider,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = datetime.now(UTC)
+    with app.state.session_factory.begin() as session:
+        instrument = Instrument(
+            kind="share",
+            ticker="GOOD",
+            name="Good plc",
+            quote_currency="EUR",
+            quote_unit_scale=1,
+            created_at=now,
+        )
+        session.add(instrument)
+        session.flush()
+        session.add(InstrumentSymbol(instrument_id=instrument.id, provider="fake", symbol="GOOD"))
+        session.add(
+            Alert(
+                user_id=1,
+                instrument_id=instrument.id,
+                direction="rises_to",
+                threshold=Decimal("5"),
+                original_threshold=Decimal("5"),
+                created_at=now,
+            )
+        )
+        # Never unsealed here: the layer's own lookup is stood in for.
+        saved = NotifierRow(user_id=1, kind="apprise", name="phone", address_sealed="sealed")
+        session.add(saved)
+        session.flush()
+        saved_id = saved.id
+    phone = FakeNotifier(channel="phone")
+    asked: list[int | None] = []
+
+    def notifier_for(self: DataLayer, due: Due) -> FakeNotifier:
+        asked.append(due.notifier_id)
+        return phone
+
+    monkeypatch.setattr(DataLayer, "notifier_for", notifier_for)
+    fake_provider.set_quote("GOOD", Decimal("10"), "EUR")
+    scheduler = start_scheduler(app.state, enabled, app.state.data, SystemClock())
+    try:
+        await scheduler.get_job(ALERT_JOB_ID).func()
+    finally:
+        await stop_scheduler(app.state)
+
+    assert asked == [saved_id]
+    assert [title for title, _body, _url in phone.sent] == ["Good plc reached €10.00"]
+    with app.state.session_factory() as session:
+        rows = session.scalars(select(NotificationLog).order_by(NotificationLog.id)).all()
+        assert [(row.channel, row.delivered) for row in rows] == [
+            ("in_app", True),
+            ("phone", True),
+        ]
 
 
 async def test_scheduled_job_fetches_a_stocks_splits_before_it_fires_an_alert_on_it(

@@ -7,7 +7,6 @@ message is to be sent, so a firing and what is owed for it are stored together
 or not at all. Sending happens afterwards and can never undo or repeat it.
 """
 
-import contextlib
 import logging
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -18,14 +17,11 @@ from typing import Any
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
-from stocker.config import Settings
 from stocker.db.models import Alert, Instrument, NotificationLog, NotifierKind
 from stocker.db.models import Notifier as NotifierRow
 from stocker.i18n import _, format_credit, format_percent, format_price, format_when
-from stocker.providers.base import Notifier
-from stocker.providers.notify.apprise_notifier import AppriseNotifier
 from stocker.providers.registry import Credit
-from stocker.secrets import SecretError, mask, unseal
+from stocker.secrets import mask
 from stocker.services.alert_eval import Fire, Rearm
 from stocker.services.instruments import display_symbol
 
@@ -370,63 +366,3 @@ def redact(error_text: str, address: str | None) -> str:
     if separator and rest:
         redacted = redacted.replace(rest, "…")
     return redacted
-
-
-async def deliver(session: Session, entry: NotificationLog, notifiers: list[Notifier]) -> None:
-    """Send ``entry`` through every notifier, logging one row per notifier.
-
-    A notifier that fails is recorded with its error and the rest still send.
-    A row that cannot be written is given up on, and the rest still send.
-    Neither failure raises from here.
-    """
-    alert_id, sent_at, cause, price = entry.alert_id, entry.sent_at, entry.cause, entry.price
-    title, body = entry.title, entry.body
-    for notifier in notifiers:
-        error: str | None = None
-        try:
-            await notifier.send(title, body)
-        except Exception as exc:
-            error = redact(f"{type(exc).__name__}: {exc}", notifier.address)
-            logger.warning("Notification through %s was not delivered: %s", notifier.channel, error)
-        try:
-            session.add(
-                NotificationLog(
-                    alert_id=alert_id,
-                    sent_at=sent_at,
-                    cause=cause,
-                    price=price,
-                    channel=notifier.channel,
-                    title=title,
-                    body=body,
-                    delivered=error is None,
-                    error=error,
-                )
-            )
-            session.commit()
-        except Exception as exc:
-            # Only the class name: a database error's text repeats the row it could not write.
-            logger.warning(
-                "The log entry for the notification through %s could not be saved (%s)",
-                notifier.channel,
-                type(exc).__name__,
-            )
-            with contextlib.suppress(Exception):
-                session.rollback()
-
-
-def load_notifiers(session: Session, settings: Settings) -> list[Notifier]:
-    """Build a notifier for each enabled Apprise row, with its address unsealed."""
-    rows = session.scalars(
-        select(NotifierRow)
-        .where(NotifierRow.enabled, NotifierRow.kind == "apprise")
-        .order_by(NotifierRow.id)
-    ).all()
-    notifiers: list[Notifier] = []
-    for row in rows:
-        try:
-            address = unseal(row.address_sealed, settings)
-        except SecretError as exc:
-            logger.warning("Notifier %r is skipped: %s", row.name, exc)
-            continue
-        notifiers.append(AppriseNotifier(row.name, address))
-    return notifiers

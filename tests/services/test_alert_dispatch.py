@@ -1,7 +1,8 @@
 import logging
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from decimal import Decimal
-from typing import Literal
+from typing import Any, Literal
 
 import pytest
 from sqlalchemy import select
@@ -13,23 +14,22 @@ from stocker.db.models import Alert, Instrument, NotificationLog, User
 from stocker.db.models import Notifier as NotifierRow
 from stocker.db.session import ensure_local_user
 from stocker.domain.errors import DeliveryError
+from stocker.providers.base import Notifier
 from stocker.providers.fake import FakeNotifier
 from stocker.providers.registry import Credit
-from stocker.secrets import seal
 from stocker.services import alert_dispatch
 from stocker.services.alert_dispatch import (
     AlreadyFired,
     Channel,
     StaleEvaluation,
-    deliver,
     enqueue,
-    load_notifiers,
     rearm,
     record_fire,
     saved_channels,
     stock_link,
 )
 from stocker.services.alert_eval import Cause, Fire, Rearm
+from stocker.services.outbox import Sent, deliver_due_once
 
 CREATED = datetime(2026, 3, 1, 9, 0, tzinfo=UTC)
 QUOTED = datetime(2026, 3, 4, 11, 58, tzinfo=UTC)
@@ -180,13 +180,49 @@ def test_a_credit_comes_before_the_note(session: Session, instrument: Instrument
     assert second == "Sell half"
 
 
-async def test_a_credit_is_sent_to_every_notifier(session: Session, alert: Alert) -> None:
-    entry = record_fire(session, fire_for(alert), NOW, LOCALE, source_name="Nobody", credit=CREDIT)
+class At:
+    """A clock that says it is ``moment``."""
+
+    def __init__(self, moment: datetime) -> None:
+        self.moment = moment
+
+    def now(self) -> datetime:
+        return self.moment
+
+
+def places(*notifiers: Notifier) -> list[Channel]:
+    """A place to send to for each of ``notifiers``, none of them a saved one."""
+    return [Channel(None, notifier.channel, "apprise") for notifier in notifiers]
+
+
+async def send_due(
+    session_factory: sessionmaker[Session], settings: Settings, *notifiers: Notifier
+) -> Sent:
+    """Send what is waiting at ``NOW`` through ``notifiers``, each by its channel's name."""
+    named = {notifier.channel: notifier for notifier in notifiers}
+    return await deliver_due_once(
+        session_factory, settings, At(NOW), resolve=lambda due: named.get(due.channel)
+    )
+
+
+async def test_a_credit_is_sent_to_every_notifier(
+    session: Session, session_factory: sessionmaker[Session], settings: Settings, alert: Alert
+) -> None:
     phone, desk = FakeNotifier(channel="phone"), FakeNotifier(channel="desk")
-    await deliver(session, entry, [phone, desk])
+    record_fire(
+        session,
+        fire_for(alert),
+        NOW,
+        LOCALE,
+        source_name="Nobody",
+        credit=CREDIT,
+        channels=places(phone, desk),
+    )
+    await send_due(session_factory, settings, phone, desk)
     for notifier in (phone, desk):
         (sent,) = notifier.sent
         assert sent[1].endswith("Prices by Nobody (https://example.invalid)")
+    session.expire_all()
     rows = session.scalars(select(NotificationLog).order_by(NotificationLog.id)).all()
     assert [row.channel for row in rows] == ["in_app", "phone", "desk"]
     assert all("Prices by Nobody (https://example.invalid)" in row.body for row in rows)
@@ -845,34 +881,39 @@ def test_record_fire_refuses_a_session_with_unsaved_changes(session: Session, al
     assert session.scalars(select(NotificationLog)).all() == []
 
 
-async def test_deliver_sends_to_every_notifier_and_logs_each(
-    session: Session, entry: NotificationLog
+async def test_a_firing_is_sent_to_every_place_and_each_row_says_so(
+    session: Session, session_factory: sessionmaker[Session], settings: Settings, alert: Alert
 ) -> None:
     phone = FakeNotifier(channel="phone")
     email = FakeNotifier(channel="email")
-    await deliver(session, entry, [phone, email])
+    entry = record_fire(
+        session, fire_for(alert), NOW, LOCALE, source_name="Yahoo", channels=places(phone, email)
+    )
+    # Nothing is sent by firing: it waits.
+    assert phone.sent == [] and email.sent == []
 
+    sent = await send_due(session_factory, settings, phone, email)
+
+    assert sent == Sent(delivered=2, failed=0, given_up=0)
     assert phone.sent == [(entry.title, entry.body, None)]
     assert email.sent == [(entry.title, entry.body, None)]
-    rows = session.scalars(select(NotificationLog).order_by(NotificationLog.id)).all()
-    assert [row.channel for row in rows] == ["in_app", "phone", "email"]
-    for row in rows[1:]:
-        assert row.delivered is True and row.error is None
-        assert (row.alert_id, row.sent_at) == (entry.alert_id, entry.sent_at)
-        assert (row.title, row.body) == (entry.title, entry.body)
-        assert (row.price, row.cause) == (entry.price, entry.cause)
-
-
-async def test_deliver_commits(
-    session: Session, session_factory: sessionmaker[Session], entry: NotificationLog
-) -> None:
-    await deliver(session, entry, [FakeNotifier(channel="phone")])
     with session_factory() as other:
-        assert len(other.scalars(select(NotificationLog)).all()) == 2
+        rows = other.scalars(select(NotificationLog).order_by(NotificationLog.id)).all()
+        assert [row.channel for row in rows] == ["in_app", "phone", "email"]
+        for row in rows[1:]:
+            assert row.delivered is True and row.error is None
+            assert (row.attempts, row.next_attempt_at) == (1, None)
+            assert (row.alert_id, row.sent_at) == (entry.alert_id, entry.sent_at)
+            assert (row.title, row.body) == (entry.title, entry.body)
+            assert (row.price, row.cause) == (entry.price, entry.cause)
 
 
 async def test_failed_channel_is_logged_and_others_still_send(
-    session: Session, entry: NotificationLog, caplog: pytest.LogCaptureFixture
+    session: Session,
+    session_factory: sessionmaker[Session],
+    settings: Settings,
+    alert: Alert,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     bad = FakeNotifier(
         channel="phone",
@@ -880,8 +921,13 @@ async def test_failed_channel_is_logged_and_others_still_send(
         fail_with=DeliveryError(f"refused by {SECRET_ADDRESS}"),
     )
     good = FakeNotifier(channel="email")
+    record_fire(
+        session, fire_for(alert), NOW, LOCALE, source_name="Yahoo", channels=places(bad, good)
+    )
     with caplog.at_level(logging.DEBUG):
-        await deliver(session, entry, [bad, good])
+        sent = await send_due(session_factory, settings, bad, good)
+    assert sent == Sent(delivered=1, failed=1, given_up=0)
+    session.expire_all()
     rows = {r.channel: r for r in session.scalars(select(NotificationLog)).all()}
     assert rows["phone"].delivered is False
     assert rows["phone"].error is not None
@@ -893,31 +939,55 @@ async def test_failed_channel_is_logged_and_others_still_send(
 
 
 async def test_address_without_its_scheme_is_redacted_too(
-    session: Session, entry: NotificationLog, caplog: pytest.LogCaptureFixture
+    session: Session,
+    session_factory: sessionmaker[Session],
+    settings: Settings,
+    alert: Alert,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     bad = FakeNotifier(
         channel="phone",
         address=SECRET_ADDRESS,
         fail_with=DeliveryError("could not reach ntfy.sh/secret-topic"),
     )
-    await deliver(session, entry, [bad])
+    record_fire(session, fire_for(alert), NOW, LOCALE, source_name="Yahoo", channels=places(bad))
+    with caplog.at_level(logging.DEBUG):
+        await send_due(session_factory, settings, bad)
+    session.expire_all()
     rows = {r.channel: r for r in session.scalars(select(NotificationLog)).all()}
     assert rows["phone"].error is not None and "secret-topic" not in rows["phone"].error
     assert "secret-topic" not in caplog.text
 
 
-async def test_deliver_never_raises_whatever_the_notifier_does(
-    session: Session, entry: NotificationLog, caplog: pytest.LogCaptureFixture
+async def test_sending_never_raises_whatever_the_notifier_does(
+    session: Session,
+    session_factory: sessionmaker[Session],
+    settings: Settings,
+    alert: Alert,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     class Broken:
         channel = "phone"
         address: str | None = SECRET_ADDRESS
 
-        async def send(self, title: str, body: str, *, url: str | None = None) -> None:
+        async def send(
+            self,
+            title: str,
+            body: str,
+            *,
+            url: str | None = None,
+            payload: Mapping[str, Any] | None = None,
+        ) -> None:
             raise RuntimeError(f"bug while talking to {SECRET_ADDRESS}")
 
+    broken = Broken()
     good = FakeNotifier(channel="email")
-    await deliver(session, entry, [Broken(), good])
+    record_fire(
+        session, fire_for(alert), NOW, LOCALE, source_name="Yahoo", channels=places(broken, good)
+    )
+    with caplog.at_level(logging.DEBUG):
+        await send_due(session_factory, settings, broken, good)  # does not raise
+    session.expire_all()
     rows = {r.channel: r for r in session.scalars(select(NotificationLog)).all()}
     assert rows["phone"].delivered is False
     assert rows["phone"].error is not None
@@ -925,36 +995,6 @@ async def test_deliver_never_raises_whatever_the_notifier_does(
     assert "secret-topic" not in rows["phone"].error
     assert "secret-topic" not in caplog.text
     assert len(good.sent) == 1
-
-
-async def test_log_row_that_cannot_be_saved_does_not_stop_the_other_notifiers(
-    session: Session,
-    entry: NotificationLog,
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    phone = FakeNotifier(channel="phone", address=SECRET_ADDRESS)
-    email = FakeNotifier(channel="email")
-    real_commit = session.commit
-    commits = 0
-
-    def commit_failing_once() -> None:
-        nonlocal commits
-        commits += 1
-        if commits == 1:
-            raise OperationalError("INSERT", {"address": SECRET_ADDRESS}, Exception("locked"))
-        real_commit()
-
-    monkeypatch.setattr(session, "commit", commit_failing_once)
-
-    await deliver(session, entry, [phone, email])  # does not raise
-
-    assert len(phone.sent) == 1 and len(email.sent) == 1
-    channels = session.scalars(select(NotificationLog.channel).order_by(NotificationLog.id)).all()
-    assert channels == ["in_app", "email"]
-    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
-    assert len(warnings) == 1 and "phone" in warnings[0].getMessage()
-    assert "secret-topic" not in caplog.text
 
 
 def add_notifier_row(
@@ -970,39 +1010,3 @@ def add_notifier_row(
     session.add(row)
     session.commit()
     return row
-
-
-def test_load_notifiers_unseals_enabled_apprise_rows(
-    session: Session, user: User, settings: Settings
-) -> None:
-    keyed = settings.model_copy(update={"secret_key": "a long passphrase"})
-    add_notifier_row(session, "phone", seal("ntfy://ntfy.example/one", keyed))
-    add_notifier_row(session, "off", seal("ntfy://ntfy.example/two", keyed), enabled=False)
-    add_notifier_row(session, "hook", seal("https://hooks.example/x", keyed), kind="webhook")
-    add_notifier_row(session, "email", seal("mailto://someone.example", keyed))
-
-    notifiers = load_notifiers(session, keyed)
-
-    assert [(n.channel, n.address) for n in notifiers] == [
-        ("phone", "ntfy://ntfy.example/one"),
-        ("email", "mailto://someone.example"),
-    ]
-
-
-def test_load_notifiers_skips_a_row_it_cannot_unseal(
-    session: Session, user: User, settings: Settings, caplog: pytest.LogCaptureFixture
-) -> None:
-    keyed = settings.model_copy(update={"secret_key": "a long passphrase"})
-    lost = seal("ntfy://ntfy.example/quiet-topic", keyed)
-    add_notifier_row(session, "phone", lost)
-    add_notifier_row(session, "email", seal("mailto://someone.example", settings))
-
-    with caplog.at_level(logging.DEBUG):
-        notifiers = load_notifiers(session, settings)  # no key any more
-
-    assert [n.channel for n in notifiers] == ["email"]
-    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
-    assert len(warnings) == 1 and "phone" in warnings[0].getMessage()
-    assert lost not in caplog.text
-    assert lost.removeprefix("fernet:") not in caplog.text
-    assert "someone.example" not in caplog.text

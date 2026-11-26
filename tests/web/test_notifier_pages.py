@@ -1,3 +1,4 @@
+from collections.abc import Mapping
 from html import unescape
 from typing import Any
 
@@ -191,7 +192,14 @@ async def test_send_test_reports_delivery_and_logs_nothing(
 ) -> None:
     sent: list[tuple[str | None, str, str]] = []
 
-    async def send(self: AppriseNotifier, title: str, body: str, *, url: str | None = None) -> None:
+    async def send(
+        self: AppriseNotifier,
+        title: str,
+        body: str,
+        *,
+        url: str | None = None,
+        payload: Mapping[str, Any] | None = None,
+    ) -> None:
         sent.append((self.address, title, body))
 
     monkeypatch.setattr(AppriseNotifier, "send", send)
@@ -212,7 +220,14 @@ async def test_send_test_reports_delivery_and_logs_nothing(
 async def test_send_test_reports_failure_without_the_address(
     client: AsyncClient, db: sessionmaker[Session], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    async def send(self: AppriseNotifier, title: str, body: str, *, url: str | None = None) -> None:
+    async def send(
+        self: AppriseNotifier,
+        title: str,
+        body: str,
+        *,
+        url: str | None = None,
+        payload: Mapping[str, Any] | None = None,
+    ) -> None:
         raise DeliveryError(f"Could not post to {self.address} (ntfy.sh/my-secret-topic)")
 
     monkeypatch.setattr(AppriseNotifier, "send", send)

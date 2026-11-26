@@ -7,9 +7,10 @@ which are public facts.
 
 import asyncio
 import logging
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
-from typing import Literal
+from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
 import money_data
@@ -36,9 +37,11 @@ from stocker.db.models import (
     CorporateAction,
     Instrument,
     NotificationLog,
+    NotifierKind,
     PriceBar,
     PriceSeries,
 )
+from stocker.db.models import Notifier as NotifierRow
 from stocker.db.session import ensure_local_user
 from stocker.domain.errors import (
     AuthError,
@@ -54,13 +57,15 @@ from stocker.domain.types import Quote, Split
 from stocker.providers.base import Notifier
 from stocker.providers.fake import FakeNotifier
 from stocker.providers.router import InstrumentRef
+from stocker.secrets import seal
 from stocker.services import splits as splits_module
-from stocker.services.alert_dispatch import IN_APP_CHANNEL
+from stocker.services.alert_dispatch import IN_APP_CHANNEL, Channel
 from stocker.services.corporate_actions import CorporateActionsService
 from stocker.services.dividends import DividendService
 from stocker.services.fx import FxService
 from stocker.services.history import HistoryService
 from stocker.services.holdings import HoldingsService
+from stocker.services.outbox import Sent, deliver_due_once
 from stocker.services.portfolios import find_portfolio
 from stocker.services.quotes import QuoteService
 from stocker.services.splits import (
@@ -232,6 +237,25 @@ def build_service(
 @pytest.fixture
 def phone() -> FakeNotifier:
     return FakeNotifier(channel="phone")
+
+
+SendDue = Callable[..., Awaitable[Sent]]
+
+
+@pytest.fixture
+def send_due(
+    session_factory: sessionmaker[Session], settings: Settings, clock: ManualClock
+) -> SendDue:
+    """Sends what is waiting now through the notifiers it is given, each by its
+    channel's name: a sync sends nothing itself."""
+
+    async def send(*notifiers: Notifier) -> Sent:
+        named = {notifier.channel: notifier for notifier in notifiers}
+        return await deliver_due_once(
+            session_factory, settings, clock, resolve=lambda due: named.get(due.channel)
+        )
+
+    return send
 
 
 @pytest.fixture
@@ -1560,6 +1584,7 @@ async def test_a_new_split_of_a_held_stock_is_announced_once(
     ref: InstrumentRef,
     clock: ManualClock,
     phone: FakeNotifier,
+    send_due: SendDue,
 ) -> None:
     buy(session_factory, ref, 100)
     stored_alert(session_factory, ref.instrument_id, "900", LAST_MONTH)
@@ -1576,6 +1601,11 @@ async def test_a_new_split_of_a_held_stock_is_announced_once(
     )
     assert (row.price, row.alert_id, row.read_at, row.channel) == (None, None, None, "in_app")
     assert (row.cause, row.delivered, row.error, row.sent_at) == (SPLIT_CAUSE, True, None, NOON)
+    # Nothing is sent by the sync: the notice waits for whoever sends what is due.
+    assert phone.sent == []
+    (waiting,) = log_rows(session_factory, phone.channel)
+    assert (waiting.delivered, waiting.attempts, waiting.next_attempt_at) == (False, 0, NOON)
+    assert await send_due(phone) == Sent(delivered=1, failed=0, given_up=0)
     assert phone.sent == [(row.title, row.body, None)]
     (pushed,) = log_rows(session_factory, phone.channel)
     assert (pushed.title, pushed.body, pushed.cause) == (row.title, row.body, SPLIT_CAUSE)
@@ -1588,6 +1618,7 @@ async def test_a_new_split_of_a_held_stock_is_announced_once(
 
     again = await splits.sync(ref)
     assert again.notices == 0
+    await send_due(phone)
     assert len(log_rows(session_factory, IN_APP_CHANNEL)) == 1 and len(phone.sent) == 1
 
 
@@ -1630,11 +1661,13 @@ async def test_a_split_is_announced_up_to_thirty_days_after_its_ex_date(
     phone: FakeNotifier,
     days_ago: int,
     announced: int,
+    send_due: SendDue,
 ) -> None:
     buy(session_factory, ref, 100)
     ex_date = NOON.date() - timedelta(days=days_ago)
     fake.set_splits(SYMBOL, [Split(ex_date=ex_date, ratio_from=1, ratio_to=3, source=MAIN)])
     assert (await splits.sync(ref)).notices == announced
+    await send_due(phone)
     assert len(phone.sent) == announced
 
 
@@ -1815,7 +1848,7 @@ async def test_a_notice_that_cannot_be_written_does_not_fail_the_sync(
     assert "RuntimeError" in caplog.text and "ZZZT" not in caplog.text
 
 
-async def test_notifiers_that_cannot_be_loaded_leave_the_notice_in_the_app(
+async def test_notifiers_that_cannot_be_read_leave_the_notice_in_the_app(
     session_factory: sessionmaker[Session],
     settings: Settings,
     clock: ManualClock,
@@ -1825,10 +1858,10 @@ async def test_notifiers_that_cannot_be_loaded_leave_the_notice_in_the_app(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    def refuse(*_args: object) -> list[Notifier]:
+    def refuse(*_args: object) -> list[Channel]:
         raise RuntimeError("ntfy://secret-topic")
 
-    monkeypatch.setattr(splits_module, "load_notifiers", refuse)
+    monkeypatch.setattr(splits_module, "saved_channels", refuse)
     service = build_service(session_factory, settings, clock, fake, history, None)
     buy(session_factory, ref, 100)
     fake.set_splits(SYMBOL, [NEW_SPLIT])
@@ -1847,10 +1880,12 @@ async def test_one_split_is_pushed_once_across_restarts_and_resyncs(
     history: HistoryService,
     ref: InstrumentRef,
     phone: FakeNotifier,
+    send_due: SendDue,
 ) -> None:
     buy(session_factory, ref, 100)
     fake.set_splits(SYMBOL, [NEW_SPLIT])
     await splits.sync(ref)
+    await send_due(phone)
     await splits.sync(ref)
     # A restart: a new service, with nothing in memory.
     again = build_service(session_factory, settings, clock, fake, history, [phone])
@@ -1859,6 +1894,7 @@ async def test_one_split_is_pushed_once_across_restarts_and_resyncs(
     await again.sync(ref)
     await again.restore(ref.instrument_id, EX_DATE)
     await again.sync(ref)
+    await send_due(phone)
 
     assert len(phone.sent) == 1
     assert len(log_rows(session_factory, IN_APP_CHANNEL)) == 1
@@ -1903,6 +1939,7 @@ async def test_a_notice_already_sent_elsewhere_is_no_notice_in_the_app(
     session_factory: sessionmaker[Session],
     ref: InstrumentRef,
     phone: FakeNotifier,
+    send_due: SendDue,
 ) -> None:
     """Only the row in the app stands for "announced": a row of a push does not."""
     buy(session_factory, ref, 100)
@@ -1920,7 +1957,9 @@ async def test_a_notice_already_sent_elsewhere_is_no_notice_in_the_app(
             )
         )
     fake.set_splits(SYMBOL, [NEW_SPLIT])
-    assert (await splits.sync(ref)).notices == 1 and len(phone.sent) == 1
+    assert (await splits.sync(ref)).notices == 1
+    await send_due(phone)
+    assert len(phone.sent) == 1
 
 
 async def test_two_processes_syncing_at_once_announce_a_split_once(
@@ -1932,6 +1971,7 @@ async def test_two_processes_syncing_at_once_announce_a_split_once(
     history: HistoryService,
     ref: InstrumentRef,
     phone: FakeNotifier,
+    send_due: SendDue,
 ) -> None:
     buy(session_factory, ref, 100)
     fake.set_splits(SYMBOL, [NEW_SPLIT])
@@ -1941,6 +1981,7 @@ async def test_two_processes_syncing_at_once_announce_a_split_once(
     first, second = await asyncio.gather(splits.sync(ref), other.sync(ref))
 
     assert sorted([first.notices, second.notices]) == [0, 1]
+    await send_due(phone)
     assert len(phone.sent) == 1
     assert len(log_rows(session_factory, IN_APP_CHANNEL)) == 1
     assert len(log_rows(session_factory, phone.channel)) == 1
@@ -1954,6 +1995,7 @@ async def test_a_push_that_fails_is_logged_as_an_alerts_is_and_the_others_still_
     history: HistoryService,
     ref: InstrumentRef,
     phone: FakeNotifier,
+    send_due: SendDue,
 ) -> None:
     address = "ntfy://made-up-topic-name"
     broken = FakeNotifier(
@@ -1968,6 +2010,7 @@ async def test_a_push_that_fails_is_logged_as_an_alerts_is_and_the_others_still_
     synced = await service.sync(ref)
 
     assert synced.notices == 1
+    assert await send_due(broken, phone) == Sent(delivered=1, failed=1, given_up=0)
     (failed,) = log_rows(session_factory, broken.channel)
     (sent,) = log_rows(session_factory, phone.channel)
     assert (failed.delivered, sent.delivered) == (False, True)
@@ -1976,7 +2019,7 @@ async def test_a_push_that_fails_is_logged_as_an_alerts_is_and_the_others_still_
     assert (failed.cause, failed.price, failed.alert_id) == (SPLIT_CAUSE, None, None)
     assert (failed.title, failed.body) == (TITLE, BODY)
     assert phone.sent == [(TITLE, BODY, None)]
-    # A failed push is not tried again: the notice is in the app.
+    # No sync leaves it waiting a second time: the one row is what is tried again.
     assert (await service.sync(ref)).notices == 0
     assert len(log_rows(session_factory, broken.channel)) == 1
 
@@ -1996,60 +2039,120 @@ async def test_with_no_notifier_saved_the_notice_is_in_the_app_alone(
     assert [row.channel for row in log_rows(session_factory)] == [IN_APP_CHANNEL]
 
 
-async def test_the_saved_notifiers_are_loaded_only_when_there_is_something_to_send(
+def save_notifier(
+    session_factory: sessionmaker[Session],
+    settings: Settings,
+    name: str,
+    address: str,
+    kind: NotifierKind = "apprise",
+    enabled: bool = True,
+) -> int:
+    with session_factory.begin() as session:
+        ensure_local_user(session)
+        saved = NotifierRow(
+            user_id=1,
+            kind=kind,
+            name=name,
+            address_sealed=seal(address, settings),
+            enabled=enabled,
+        )
+        session.add(saved)
+        session.flush()
+        return saved.id
+
+
+async def test_with_none_given_a_notice_waits_for_every_saved_notifier_that_is_switched_on(
     session_factory: sessionmaker[Session],
     settings: Settings,
     clock: ManualClock,
     fake: Breakable,
     history: HistoryService,
     ref: InstrumentRef,
-    phone: FakeNotifier,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    loads: list[int] = []
-
-    def saved(*_args: object) -> list[Notifier]:
-        loads.append(1)
-        return [phone]
-
-    monkeypatch.setattr(splits_module, "load_notifiers", saved)
+    phone_id = save_notifier(session_factory, settings, "phone", "ntfy://made-up-topic-name")
+    save_notifier(session_factory, settings, "off", "ntfy://another-made-up", enabled=False)
+    hook_id = save_notifier(
+        session_factory, settings, "house", "https://ha.example/api/webhook/s3cr3t", "webhook"
+    )
     service = build_service(session_factory, settings, clock, fake, history, None)
-    # Nothing new, then an old split of a stock that is not held: no address is unsealed.
+    # Nothing new, then an old split of a stock that is not held: nothing waits.
     await service.sync(ref)
     fake.set_splits(SYMBOL, [SPLIT])
     await service.sync(ref)
-    assert loads == []
+    assert log_rows(session_factory) == []
 
     buy(session_factory, ref, 100)
     fake.set_splits(SYMBOL, [SPLIT, NEW_SPLIT])
-    await service.sync(ref)
-    assert loads == [1] and phone.sent == [(TITLE, BODY, None)]
+    assert (await service.sync(ref)).notices == 1
+
+    in_app, phone, hook = log_rows(session_factory)
+    assert (in_app.channel, phone.channel, hook.channel) == (IN_APP_CHANNEL, "phone", "house")
+    assert (phone.notifier_id, hook.notifier_id) == (phone_id, hook_id)
+    for waiting in (phone, hook):
+        assert (waiting.title, waiting.body, waiting.cause) == (TITLE, BODY, SPLIT_CAUSE)
+        assert (waiting.delivered, waiting.attempts, waiting.next_attempt_at) == (False, 0, NOON)
+        assert (waiting.alert_id, waiting.price, waiting.error) == (None, None, None)
+    # Only a webhook is sent more than the words.
+    assert phone.payload is None
+    assert hook.payload == {
+        "event": "split",
+        "cause": "split_applied",
+        "stock": {"symbol": "ZZZT", "name": "Made-up plc", "currency": "EUR"},
+        "alert": None,
+        "target": None,
+        "price": None,
+        "time": NOON.isoformat(),
+        "note": "",
+        "link": f"/stocks/{ref.instrument_id}",
+        "title": TITLE,
+        "body": BODY,
+    }
 
 
-async def test_the_push_is_sent_once_the_instrument_is_free_again(
+async def test_a_sync_leaves_its_notice_waiting_once_the_instrument_is_free_and_sends_nothing(
     session_factory: sessionmaker[Session],
     settings: Settings,
     clock: ManualClock,
     fake: Breakable,
     history: HistoryService,
     ref: InstrumentRef,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A notifier that is slow to answer holds up no one who waits for the instrument."""
-    locked_while_sending: list[bool] = []
-    written_before_sending: list[int] = []
+    """A sync waits for no notifier, and nobody who waits for the instrument waits for
+    the rows to be written."""
+    locked_while_leaving: list[bool] = []
+    written_before_leaving: list[int] = []
 
-    class Watching(FakeNotifier):
-        async def send(self, title: str, body: str, *, url: str | None = None) -> None:
-            locked_while_sending.append(service._lock(ref.instrument_id).locked())
-            written_before_sending.append(len(log_rows(session_factory, IN_APP_CHANNEL)))
-            await super().send(title, body, url=url)
+    class NeverAsked(FakeNotifier):
+        async def send(
+            self,
+            title: str,
+            body: str,
+            *,
+            url: str | None = None,
+            payload: Mapping[str, Any] | None = None,
+        ) -> None:
+            raise AssertionError("a sync sends nothing")
 
-    service = build_service(session_factory, settings, clock, fake, history, [Watching("slow")])
+    slow = NeverAsked("slow")
+    service = build_service(session_factory, settings, clock, fake, history, [slow])
+    leave = service._enqueue_notices
+
+    def watching(notices: Sequence[object]) -> None:
+        locked_while_leaving.append(service._lock(ref.instrument_id).locked())
+        written_before_leaving.append(len(log_rows(session_factory, IN_APP_CHANNEL)))
+        leave(notices)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(service, "_enqueue_notices", watching)
     buy(session_factory, ref, 100)
     fake.set_splits(SYMBOL, [NEW_SPLIT])
     await service.sync(ref)
-    # The entry in the app is committed first: the caller that wrote it is the one to send.
-    assert (locked_while_sending, written_before_sending) == ([False], [1])
+    # The entry in the app is committed first: the caller that wrote it is the one to
+    # leave it waiting.
+    assert (locked_while_leaving, written_before_leaving) == ([False], [1])
+    (waiting,) = log_rows(session_factory, "slow")
+    assert (waiting.notifier_id, waiting.delivered, waiting.attempts) == (None, False, 0)
+    assert waiting.payload is None
 
 
 async def test_a_split_that_has_not_happened_yet_changes_nothing_until_its_day(
@@ -2060,6 +2163,7 @@ async def test_a_split_that_has_not_happened_yet_changes_nothing_until_its_day(
     ref: InstrumentRef,
     clock: ManualClock,
     phone: FakeNotifier,
+    send_due: SendDue,
 ) -> None:
     buy(session_factory, ref, 100)
     alert_id = stored_alert(session_factory, ref.instrument_id, "900", LAST_MONTH)
@@ -2084,7 +2188,9 @@ async def test_a_split_that_has_not_happened_yet_changes_nothing_until_its_day(
         "ZZZT split 3 for 1 on 13 Mar 2026. Your 100 shares are now 300, "
         "and 1 alert target was moved."
     ]
-    assert (await splits.sync(ref)).notices == 0 and len(phone.sent) == 1
+    assert (await splits.sync(ref)).notices == 0
+    await send_due(phone)
+    assert len(phone.sent) == 1
 
 
 async def test_a_future_split_an_older_version_stored_scales_nothing_before_its_day(
@@ -2116,6 +2222,7 @@ async def test_a_split_listed_twice_in_one_answer_scales_the_shares_once(
     session_factory: sessionmaker[Session],
     ref: InstrumentRef,
     phone: FakeNotifier,
+    send_due: SendDue,
 ) -> None:
     buy(session_factory, ref, 100)
     two_days_before = Split(ex_date=date(2026, 3, 9), ratio_from=1, ratio_to=3, source=MAIN)
@@ -2126,6 +2233,7 @@ async def test_a_split_listed_twice_in_one_answer_scales_the_shares_once(
     assert synced.result.new_splits == (two_days_before,)
     # Three times as many, not nine.
     assert await held(holdings) == D("300")
+    await send_due(phone)
     assert synced.notices == 1 and len(phone.sent) == 1
 
 
@@ -2136,6 +2244,7 @@ async def test_a_corrected_split_reported_again_a_day_later_is_not_applied_twice
     session_factory: sessionmaker[Session],
     ref: InstrumentRef,
     phone: FakeNotifier,
+    send_due: SendDue,
 ) -> None:
     buy(session_factory, ref, 100)
     fake.set_splits(SYMBOL, [NEW_SPLIT])
@@ -2150,6 +2259,7 @@ async def test_a_corrected_split_reported_again_a_day_later_is_not_applied_twice
     assert synced.result.new_splits == () and synced.notices == 0
     assert await held(holdings) == D("200")
     assert shown(session_factory, ref.instrument_id) == ["changed"]
+    await send_due(phone)
     assert len(phone.sent) == 1
 
 
@@ -2161,9 +2271,11 @@ async def test_a_split_is_announced_before_its_history_is_fetched_again(
     ref: InstrumentRef,
     phone: FakeNotifier,
     monkeypatch: pytest.MonkeyPatch,
+    send_due: SendDue,
 ) -> None:
     """Were the app to stop after the split is stored, it is never new again: so the
-    notice is written as soon as the targets are, and is sent whatever comes after."""
+    notice is written as soon as the targets are, and is left to be sent whatever
+    comes after."""
     buy(session_factory, ref, 100)
     fake.set_splits(SYMBOL, [NEW_SPLIT])
     discard = history.discard
@@ -2181,6 +2293,7 @@ async def test_a_split_is_announced_before_its_history_is_fetched_again(
         await splits.sync(ref)
 
     assert bodies(session_factory) == [BODY]
+    await send_due(phone)
     assert phone.sent == [(TITLE, BODY, None)]
 
 

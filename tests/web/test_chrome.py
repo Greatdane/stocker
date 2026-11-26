@@ -19,14 +19,14 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from stocker.datalayer import DataLayer
 from stocker.db.models import Instrument, InstrumentSymbol, NotificationLog, Transaction
+from stocker.db.models import Notifier as NotifierRow
+from stocker.db.session import ensure_local_user
 from stocker.domain.errors import ProviderUnavailable, RateLimited
 from stocker.domain.exchanges import Exchange, ExchangeTable, load_exchange_table
 from stocker.domain.types import Split
-from stocker.providers.base import Notifier
-from stocker.providers.fake import FakeNotifier, FakeProvider
+from stocker.providers.fake import FakeProvider
 from stocker.providers.health import Health
 from stocker.services import pins, portfolios, user_settings, watchlists
-from stocker.services import splits as splits_module
 from stocker.services.calendars import CalendarService, ExchangeStatus
 from stocker.services.instruments import instrument_refs
 from stocker.services.splits import SPLIT_CAUSE
@@ -493,10 +493,12 @@ async def test_the_banner_shows_the_notice_once_however_many_channels_it_went_to
     db: sessionmaker[Session],
     fake_provider: FakeProvider,
     follow: Follow,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    saved: list[Notifier] = [FakeNotifier(channel="phone"), FakeNotifier(channel="mail")]
-    monkeypatch.setattr(splits_module, "load_notifiers", lambda *_args: saved)
+    with db.begin() as session:
+        ensure_local_user(session)
+        for name in ("phone", "mail"):
+            # Never unsealed: a sync leaves the notice waiting and sends nothing.
+            session.add(NotifierRow(user_id=1, kind="apprise", name=name, address_sealed="sealed"))
 
     said = await a_held_stock_splits(data, db, fake_provider, follow)
 

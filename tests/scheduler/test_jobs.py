@@ -2,10 +2,10 @@ import asyncio
 import dataclasses
 import logging
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
-from typing import Literal, get_args
+from typing import Any, Literal, get_args
 
 import pytest
 from sqlalchemy import select
@@ -64,12 +64,14 @@ from stocker.scheduler.jobs import (
     sync_actions_once,
 )
 from stocker.secrets import seal
+from stocker.services import outbox
 from stocker.services.alert_dispatch import AlreadyFired, record_fire
 from stocker.services.alert_eval import Fire
 from stocker.services.corporate_actions import CorporateActionsService
 from stocker.services.dividends import DividendService, RefreshResult, entries
 from stocker.services.fx import FxService
 from stocker.services.history import DAILY_START, HistoryService
+from stocker.services.outbox import Due
 from stocker.services.portfolios import create_portfolio
 from stocker.services.provider_config import Chains
 from stocker.services.quotes import QuoteService
@@ -615,7 +617,12 @@ async def test_notifiers_are_loaded_from_the_database_when_none_are_given(
     sent: list[tuple[str, str | None, str]] = []
 
     async def record_send(
-        self: AppriseNotifier, title: str, body: str, *, url: str | None = None
+        self: AppriseNotifier,
+        title: str,
+        body: str,
+        *,
+        url: str | None = None,
+        payload: Mapping[str, Any] | None = None,
     ) -> None:
         sent.append((self.channel, self.address, title))
 
@@ -809,33 +816,211 @@ async def test_alert_that_cannot_be_fired_does_not_stop_the_rest(
     assert "quiet-topic" not in caplog.text
 
 
-async def test_alert_whose_delivery_raises_does_not_stop_the_rest(
+async def test_an_alert_whose_message_cannot_be_sent_does_not_stop_the_rest(
     session_factory: sessionmaker[Session],
     fake_provider: RecordingProvider,
     quotes: QuoteService,
     settings: Settings,
     clock: FixedClock,
-    phone: FakeNotifier,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     instrument_id = add_instrument(session_factory, "GOOD")
     first = add_alert(session_factory, instrument_id, "5")
     second = add_alert(session_factory, instrument_id, "6")
     fake_provider.set_quote("GOOD", Decimal("10"), "EUR")
-    real_deliver = jobs.deliver
 
-    async def deliver(session: Session, entry: NotificationLog, *args: object) -> None:
-        if entry.alert_id == first:
-            raise RuntimeError("delivery fell over")
-        await real_deliver(session, entry, *args)  # type: ignore[arg-type]
+    class FallsOverOnce(FakeNotifier):
+        async def send(
+            self,
+            title: str,
+            body: str,
+            *,
+            url: str | None = None,
+            payload: Mapping[str, Any] | None = None,
+        ) -> None:
+            if not fell_over:
+                fell_over.append(title)
+                raise RuntimeError("delivery fell over")
+            await super().send(title, body, url=url, payload=payload)
 
-    monkeypatch.setattr(jobs, "deliver", deliver)
+    fell_over: list[str] = []
+    phone = FallsOverOnce(channel="phone")
 
     result = await check_alerts_once(session_factory, quotes, settings, clock, [phone])
 
-    assert (result.fired, result.failures) == (1, 1)
-    assert status_of(session_factory, second) == "fired"
+    # Sending is no part of firing: both fired, and the one that arrived is sent once.
+    assert (result.fired, result.failures) == (2, 0)
+    assert (status_of(session_factory, first), status_of(session_factory, second)) == (
+        "fired",
+        "fired",
+    )
+    assert len(fell_over) == 1 and len(phone.sent) == 1
+    pushes = [row for row in log_rows(session_factory) if row.channel == "phone"]
+    assert sorted((row.delivered, row.error) for row in pushes if row.delivered) == [(True, None)]
+    (failed,) = [row for row in pushes if not row.delivered]
+    assert failed.error == "RuntimeError: delivery fell over"
+    assert failed.next_attempt_at == clock.now() + timedelta(minutes=1)
+
+
+async def test_nothing_is_sent_until_every_alert_is_checked(
+    session_factory: sessionmaker[Session],
+    fake_provider: RecordingProvider,
+    quotes: QuoteService,
+    settings: Settings,
+    clock: FixedClock,
+) -> None:
+    instrument_id = add_instrument(session_factory, "GOOD")
+    first = add_alert(session_factory, instrument_id, "5")
+    second = add_alert(session_factory, instrument_id, "6")
+    fake_provider.set_quote("GOOD", Decimal("10"), "EUR")
+    seen: list[tuple[str, str]] = []
+
+    class Looking(FakeNotifier):
+        async def send(
+            self,
+            title: str,
+            body: str,
+            *,
+            url: str | None = None,
+            payload: Mapping[str, Any] | None = None,
+        ) -> None:
+            statuses = await asyncio.to_thread(
+                lambda: (status_of(session_factory, first), status_of(session_factory, second))
+            )
+            seen.append(statuses)
+            await super().send(title, body, url=url, payload=payload)
+
+    phone = Looking(channel="phone")
+
+    result = await check_alerts_once(session_factory, quotes, settings, clock, [phone])
+
+    assert result.fired == 2
+    assert seen == [("fired", "fired"), ("fired", "fired")]
+    assert len(phone.sent) == 2
+
+
+async def test_a_firing_for_given_notifiers_waits_under_each_ones_name(
+    session_factory: sessionmaker[Session],
+    fake_provider: RecordingProvider,
+    quotes: QuoteService,
+    settings: Settings,
+    clock: FixedClock,
+) -> None:
+    # A saved notifier is no place for a firing that was given its own.
+    with session_factory.begin() as session:
+        session.add(
+            NotifierRow(
+                user_id=1,
+                kind="apprise",
+                name="saved",
+                address_sealed=seal(SECRET_ADDRESS, settings),
+            )
+        )
+    add_alert(session_factory, add_instrument(session_factory, "GOOD"), "5")
+    fake_provider.set_quote("GOOD", Decimal("10"), "EUR")
+    phone, desk = FakeNotifier(channel="phone"), FakeNotifier(channel="desk")
+
+    result = await check_alerts_once(session_factory, quotes, settings, clock, [phone, desk])
+
+    assert result.fired == 1
+    assert len(phone.sent) == 1 and len(desk.sent) == 1
+    assert [
+        (row.channel, row.notifier_id, row.delivered, row.attempts)
+        for row in log_rows(session_factory)
+    ] == [("in_app", None, True, 0), ("phone", None, True, 1), ("desk", None, True, 1)]
+
+
+async def test_a_message_that_failed_is_sent_by_a_later_check_and_the_alert_fires_no_more(
+    session_factory: sessionmaker[Session],
+    fake_provider: RecordingProvider,
+    quotes: QuoteService,
+    settings: Settings,
+    clock: FixedClock,
+) -> None:
+    alert_id = add_alert(session_factory, add_instrument(session_factory, "GOOD"), "5")
+    fake_provider.set_quote("GOOD", Decimal("10"), "EUR")
+    broken = FakeNotifier(channel="phone", fail_with=DeliveryError("refused"))
+    phone = FakeNotifier(channel="phone")
+
+    first = await check_alerts_once(session_factory, quotes, settings, clock, [broken])
+    # Not yet due again: half a minute on, nothing is tried.
+    clock.moment += timedelta(seconds=30)
+    await check_alerts_once(session_factory, quotes, settings, clock, [phone])
+    assert phone.sent == []
+    clock.moment += timedelta(seconds=30)
+    later = await check_alerts_once(session_factory, quotes, settings, clock, [phone])
+
+    assert (first.fired, later.fired) == (1, 0)
+    assert status_of(session_factory, alert_id) == "fired"
     assert len(phone.sent) == 1
+    rows = log_rows(session_factory)
+    assert [(row.channel, row.delivered, row.attempts, row.error) for row in rows] == [
+        ("in_app", True, 0, None),
+        ("phone", True, 2, None),
+    ]
+
+
+async def test_what_waits_is_sent_though_no_price_could_be_fetched(
+    session_factory: sessionmaker[Session],
+    fake_provider: RecordingProvider,
+    quotes: QuoteService,
+    settings: Settings,
+    clock: FixedClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    add_alert(session_factory, add_instrument(session_factory, "GOOD"), "5")
+    fake_provider.set_quote("GOOD", Decimal("10"), "EUR")
+    broken = FakeNotifier(channel="phone", fail_with=DeliveryError("refused"))
+    await check_alerts_once(session_factory, quotes, settings, clock, [broken])
+    add_alert(session_factory, add_instrument(session_factory, "NEXT"), "5")
+
+    async def fall_over(*_args: object, **_kwargs: object) -> QuoteBatch:
+        raise RuntimeError("made-up")
+
+    monkeypatch.setattr(quotes, "get", fall_over)
+    clock.moment += timedelta(minutes=1)
+    phone = FakeNotifier(channel="phone")
+
+    result = await check_alerts_once(session_factory, quotes, settings, clock, [phone])
+
+    assert result == CheckResult(checked=0, fired=0, failures=1)
+    assert len(phone.sent) == 1
+
+
+async def test_the_check_sends_through_the_resolve_it_is_given(
+    session_factory: sessionmaker[Session],
+    fake_provider: RecordingProvider,
+    quotes: QuoteService,
+    settings: Settings,
+    clock: FixedClock,
+) -> None:
+    with session_factory.begin() as session:
+        saved = NotifierRow(
+            user_id=1, kind="apprise", name="phone", address_sealed=seal(SECRET_ADDRESS, settings)
+        )
+        session.add(saved)
+        session.flush()
+        saved_id = saved.id
+    add_alert(session_factory, add_instrument(session_factory, "GOOD"), "5")
+    fake_provider.set_quote("GOOD", Decimal("10"), "EUR")
+    phone = FakeNotifier(channel="phone")
+    asked: list[tuple[int | None, str, str]] = []
+
+    def resolve(due: Due) -> FakeNotifier:
+        # Where the database may be read: never on the event loop.
+        asked.append((due.notifier_id, due.channel, threading.current_thread().name))
+        return phone
+
+    result = await check_alerts_once(session_factory, quotes, settings, clock, resolve=resolve)
+
+    assert result.fired == 1
+    assert len(phone.sent) == 1
+    ((notifier_id, channel, thread),) = asked
+    assert (notifier_id, channel) == (saved_id, "phone")
+    assert thread != threading.main_thread().name
+    assert [(row.channel, row.delivered) for row in log_rows(session_factory)] == [
+        ("in_app", True),
+        ("phone", True),
+    ]
 
 
 async def test_stored_target_too_long_to_be_a_price_does_not_block_a_later_alert(
@@ -1158,7 +1343,7 @@ async def test_the_check_leaves_the_cache_age_to_each_provider(
     assert len(fake_provider.batches) == 1
 
 
-async def test_notifiers_are_loaded_once_per_run(
+async def test_a_run_that_has_nothing_to_send_unseals_no_address(
     session_factory: sessionmaker[Session],
     fake_provider: RecordingProvider,
     quotes: QuoteService,
@@ -1166,28 +1351,50 @@ async def test_notifiers_are_loaded_once_per_run(
     clock: FixedClock,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    sent: list[str] = []
+
+    async def record_send(
+        self: AppriseNotifier,
+        title: str,
+        body: str,
+        *,
+        url: str | None = None,
+        payload: Mapping[str, Any] | None = None,
+    ) -> None:
+        sent.append(title)
+
+    monkeypatch.setattr(AppriseNotifier, "send", record_send)
+    unsealed: list[int] = []
+    real_unseal = outbox.unseal
+
+    def counting(sealed: str, settings: Settings) -> str:
+        unsealed.append(1)
+        return real_unseal(sealed, settings)
+
+    monkeypatch.setattr(outbox, "unseal", counting)
+    with session_factory.begin() as session:
+        session.add(
+            NotifierRow(
+                user_id=1,
+                kind="apprise",
+                name="phone",
+                address_sealed=seal(SECRET_ADDRESS, settings),
+            )
+        )
     instrument_id = add_instrument(session_factory, "GOOD")
     add_alert(session_factory, instrument_id, "5")
     add_alert(session_factory, instrument_id, "6")
     fake_provider.set_quote("GOOD", Decimal("10"), "EUR")
-    phone = FakeNotifier(channel="phone")
-    loads: list[int] = []
-
-    def load_notifiers(session: Session, _settings: Settings) -> list[FakeNotifier]:
-        loads.append(1)
-        return [phone]
-
-    monkeypatch.setattr(jobs, "load_notifiers", load_notifiers)
 
     first = await check_alerts_once(session_factory, quotes, settings, clock)
     assert first.fired == 2
-    assert len(phone.sent) == 2
-    assert len(loads) == 1
+    assert len(sent) == 2
+    assert len(unsealed) == 2
 
-    # A run that fires nothing has no use for them, and does not load them.
+    # A run that fires nothing, with nothing waiting, has no use for an address.
     second = await check_alerts_once(session_factory, quotes, settings, clock)
     assert second.fired == 0
-    assert len(loads) == 1
+    assert len(sent) == 2 and len(unsealed) == 2
 
 
 class SecondProvider(FakeProvider):

@@ -1,16 +1,17 @@
 """What the scheduler runs, each as one pass that can be run by hand as well.
 
-The alert check: fetch prices, fire what is due, send the messages. And the two steps
+The alert check: fetch prices, fire what is due, send what is waiting to be sent. And the two steps
 of the daily job: fetch the splits and dividends of every instrument somebody follows,
 then bring the stored daily prices of each up to date.
 """
 
 import asyncio
 import logging
-from collections.abc import Collection
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 
+import httpx
 from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -25,15 +26,15 @@ from stocker.providers.registry import Credit
 from stocker.providers.router import InstrumentRef
 from stocker.services.alert_dispatch import (
     AlreadyFired,
+    Channel,
     StaleEvaluation,
-    deliver,
-    load_notifiers,
     record_fire,
 )
 from stocker.services.alert_eval import AlertView, Fire, Rearm, evaluate
 from stocker.services.dividends import DividendService
 from stocker.services.history import HistoryService, NotStorable
 from stocker.services.instruments import followed_instrument_ids, instrument_refs
+from stocker.services.outbox import Due, Resolve, deliver_due_once, saved_notifiers
 from stocker.services.quotes import QuoteService
 from stocker.services.splits import (
     SPLITTABLE,
@@ -180,47 +181,57 @@ class _SplitChecks:
         return answer
 
 
-class _Notifiers:
-    """The notifiers of one run: those it was given, else the saved ones, loaded once.
+def _by_name(notifiers: Sequence[Notifier]) -> Resolve:
+    """A ``Resolve`` over ``notifiers``, each found by its channel's name. Reads nothing.
 
-    Loaded when the first alert fires, so a run that fires nothing unseals no address.
+    The first of a name, when two have one. None for a row waiting for any other place.
     """
+    named: dict[str, Notifier] = {}
+    for notifier in notifiers:
+        named.setdefault(notifier.channel, notifier)
 
-    def __init__(self, given: list[Notifier] | None, settings: Settings) -> None:
-        self._notifiers = given
-        self._settings = settings
+    def resolve(due: Due) -> Notifier | None:
+        return named.get(due.channel)
 
-    def get(self, session: Session) -> list[Notifier]:
-        if self._notifiers is None:
-            self._notifiers = load_notifiers(session, self._settings)
-        return self._notifiers
+    return resolve
 
 
-async def _fire(
+def _given_channels(notifiers: Sequence[Notifier] | None) -> list[Channel] | None:
+    """The places a firing is to be sent when the check was given ``notifiers``.
+
+    One for each name. None when it was given none: the saved ones are used.
+    """
+    if notifiers is None:
+        return None
+    names = dict.fromkeys(notifier.channel for notifier in notifiers)
+    return [Channel(notifier_id=None, name=name, kind="apprise") for name in names]
+
+
+def _fire(
     session_factory: sessionmaker[Session],
     fire: Fire,
     now: datetime,
     settings: Settings,
     source_name: str,
     credit: Credit | None,
-    notifiers: _Notifiers,
+    channels: Sequence[Channel] | None,
 ) -> bool:
-    """Record ``fire`` and send its messages. False if the alert turned out not to be due.
+    """Record ``fire``, with a row for each place it is to be sent. For a worker thread.
 
+    False if the alert turned out not to be due. Nothing is sent from here.
     ``credit`` is what the source of the price asks to have shown beside it, if anything.
+    ``channels`` are the places to send it; None for every saved notifier that is enabled.
     """
     with session_factory() as session:
         try:
-            # No place is handed over: until what waits is sent from the rows themselves,
-            # ``deliver`` sends, and a row beside it would be a second message owed.
-            entry = record_fire(
+            record_fire(
                 session,
                 fire,
                 now,
                 settings.locale,
                 source_name=source_name,
                 credit=credit,
-                channels=(),
+                channels=channels,
                 public_url=settings.public_url,
             )
         except AlreadyFired:
@@ -229,8 +240,38 @@ async def _fire(
         except StaleEvaluation:
             # The alert was edited meanwhile; the next run evaluates it as it now is.
             return False
-        await deliver(session, entry, notifiers.get(session))
     return True
+
+
+async def _send_what_is_due(
+    session_factory: sessionmaker[Session],
+    settings: Settings,
+    clock: Clock,
+    notifiers: Sequence[Notifier] | None,
+    resolve: Resolve | None,
+) -> None:
+    """Send every notification that is due, whatever it is about. Never raises.
+
+    Through ``notifiers`` when the check was given them, each by its channel's name;
+    else through ``resolve``; and with neither, through the saved notifiers, over a
+    client that lives no longer than this.
+    """
+    if notifiers is not None:
+        await deliver_due_once(session_factory, settings, clock, resolve=_by_name(notifiers))
+    elif resolve is not None:
+        await deliver_due_once(session_factory, settings, clock, resolve=resolve)
+    else:
+        try:
+            async with httpx.AsyncClient() as http:
+                await deliver_due_once(
+                    session_factory,
+                    settings,
+                    clock,
+                    resolve=saved_notifiers(session_factory, settings, http),
+                )
+        except Exception as error:
+            # Only the class: nothing that failed here is the check's to answer for.
+            logger.warning("What is waiting could not be sent (%s)", type(error).__name__)
 
 
 def _cause(error: Exception | type[Exception]) -> str:
@@ -257,8 +298,17 @@ async def check_alerts_once(
     *,
     failure_log: FailureLog | None = None,
     guard: SplitGuard | None = None,
+    resolve: Resolve | None = None,
 ) -> CheckResult:
-    """Check every active alert once. ``notifiers=None`` uses the saved notifiers.
+    """Check every active alert once, then send every notification that is due.
+
+    A firing is written with one row for each place it is to be sent, and nothing is
+    sent while the alerts are checked. When all are checked, what is due is sent once
+    (``outbox.deliver_due_once``): this run's firings, and whatever else waits, an
+    earlier failure that is due again included. Given ``notifiers``, a firing is to be
+    sent to those, each found by its channel's name. Given none, it is to be sent to
+    the saved notifiers, found through ``resolve``, or, without one, built here over a
+    client of this run's own.
 
     With a ``guard``, an alert whose target the price has met is not fired at once when
     the guard wants the stock's splits fetched first: on the day a split takes effect
@@ -309,6 +359,8 @@ async def check_alerts_once(
             failure_log.failing(
                 _FETCH_SUBJECT, f"failed, alerts were not checked ({type(exc).__name__})"
             )
+            # What waits from an earlier run is still due.
+            await _send_what_is_due(session_factory, settings, clock, notifiers, resolve)
             return CheckResult(checked=0, fired=0, failures=len(alerts))
     failure_log.working(_FETCH_SUBJECT)
 
@@ -351,7 +403,7 @@ async def check_alerts_once(
             failure_log.failing(subject, "not available (the provider did not answer for it)")
 
     now = clock.now()
-    run_notifiers = _Notifiers(notifiers, settings)
+    channels = _given_channels(notifiers)
     split_checks = _SplitChecks(guard, failure_log)
     checked = fired = failures = 0
     for alert in alerts:
@@ -394,7 +446,8 @@ async def check_alerts_once(
                     # the time it is now, so a price that grew too old meanwhile fires nothing.
                     view = await asyncio.to_thread(_stored_view, session_factory, alert.view.id)
                     fire = None if view is None else _firing(evaluate(view, quote, clock.now()))
-            if fire is not None and await _fire(
+            if fire is not None and await asyncio.to_thread(
+                _fire,
                 session_factory,
                 fire,
                 now,
@@ -402,7 +455,7 @@ async def check_alerts_once(
                 quotes.source_name(quote.source),
                 # Whatever the spec of the provider that supplied this quote asks for.
                 quotes.price_credit(quote.source),
-                run_notifiers,
+                channels,
             ):
                 fired += 1
         except Exception as exc:
@@ -414,6 +467,7 @@ async def check_alerts_once(
         failure_log.working(subject)
 
     failure_log.forget_all_but(current)
+    await _send_what_is_due(session_factory, settings, clock, notifiers, resolve)
     return CheckResult(checked=checked, fired=fired, failures=failures)
 
 
