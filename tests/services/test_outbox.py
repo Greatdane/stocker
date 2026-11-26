@@ -6,7 +6,7 @@ from typing import Any
 
 import httpx
 import pytest
-from sqlalchemy import delete, select, text
+from sqlalchemy import delete, select, text, update
 from sqlalchemy.orm import Session, sessionmaker
 
 from stocker.config import Settings
@@ -27,6 +27,7 @@ from stocker.services.outbox import (
     Due,
     Resolve,
     Sent,
+    SwitchedOff,
     build_notifier,
     claim_due,
     deliver_due_once,
@@ -333,6 +334,47 @@ async def test_a_removed_notifier_is_given_up_on(
     stored = row(sf)
     assert not stored.delivered and stored.next_attempt_at is None
     assert stored.error == "The place this was to be sent to is gone."
+
+
+async def test_a_switched_off_notifier_is_given_up_on(
+    sf: sessionmaker[Session], settings: Settings, clock: SetClock
+) -> None:
+    channel = save_notifier(sf, settings, "webhook", "house", WEBHOOK_ADDRESS)
+    fired(sf, channel)
+    with sf.begin() as session:
+        session.execute(update(NotifierRow).values(enabled=False))
+    seen: list[httpx.Request] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
+        resolve = saved_notifiers(sf, settings, http)
+        sent = await deliver_due_once(sf, settings, clock, resolve=resolve)
+        assert sent == Sent(delivered=0, failed=0, given_up=1)
+        stored = row(sf, "house")
+        assert not stored.delivered and stored.next_attempt_at is None and stored.attempts == 1
+        assert stored.error == "The place this was to be sent to is switched off."
+        # Switched on again, it is not sent after all: it was given up.
+        with sf.begin() as session:
+            session.execute(update(NotifierRow).values(enabled=True))
+        clock.moment = at("23:59")
+        assert await deliver_due_once(sf, settings, clock, resolve=resolve) == Sent(0, 0, 0)
+    assert seen == []
+
+
+def test_the_resolver_says_a_switched_off_notifier_is_switched_off(
+    sf: sessionmaker[Session], settings: Settings
+) -> None:
+    channel = save_notifier(sf, settings, "apprise", "phone", "ntfy://ntfy.example/quiet-topic")
+    fired(sf, channel)
+    with sf.begin() as session:
+        session.execute(update(NotifierRow).values(enabled=False))
+    (due,) = claim_due(sf, FIRED, None)
+    with pytest.raises(SwitchedOff) as raised:
+        saved_notifiers(sf, settings, httpx.AsyncClient())(due)
+    assert "ntfy" not in str(raised.value)
 
 
 async def test_an_address_that_cannot_be_unsealed_is_given_up_on(

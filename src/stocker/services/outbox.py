@@ -75,12 +75,20 @@ class Sent:
     # Not delivered, and to be tried again.
     failed: int
     # Not delivered, and never to be tried again: it failed for the last time, or the
-    # place it was to be sent to is gone.
+    # place it was to be sent to is gone or switched off.
     given_up: int
 
 
-# The notifier a claimed row goes through, or None when there is none any more. Called
-# only on ``deliver_due_once``'s worker thread, so it may read the database.
+class SwitchedOff(Exception):
+    """What a ``Resolve`` raises for a row whose notifier is saved but switched off.
+
+    The message never names the notifier's address.
+    """
+
+
+# The notifier a claimed row goes through, or None when there is none any more. It
+# raises ``SwitchedOff`` when there is one and it is switched off. Called only on
+# ``deliver_due_once``'s worker thread, so it may read the database.
 Resolve = Callable[[Due], Notifier | None]
 
 
@@ -144,7 +152,8 @@ def saved_notifiers(
 
     What it returns reads the row's notifier and unseals its address, so it is for a
     worker thread. It gives None for a row that names no saved notifier, one whose
-    notifier was removed, and one whose address cannot be unsealed.
+    notifier was removed, and one whose address cannot be unsealed, and raises
+    ``SwitchedOff`` for one whose notifier was switched off after the row was written.
     """
 
     def resolve(due: Due) -> Notifier | None:
@@ -154,6 +163,8 @@ def saved_notifiers(
             row = session.get(NotifierRow, due.notifier_id)
             if row is None:
                 return None
+            if not row.enabled:
+                raise SwitchedOff(f"notifier {row.id} is switched off")
             kind, name, sealed = row.kind, row.name, row.address_sealed
         try:
             address = unseal(sealed, settings)
@@ -171,8 +182,10 @@ def saved_notifiers(
 class _Claimed:
     due: Due
     notifier: Notifier | None
-    # The class of what ``resolve`` raised, if it raised.
+    # The class of what ``resolve`` raised, if it raised anything but ``SwitchedOff``.
     unresolved: str | None = None
+    # ``resolve`` raised ``SwitchedOff``.
+    switched_off: bool = False
 
 
 @dataclass(frozen=True)
@@ -193,6 +206,8 @@ def _claim_and_resolve(
     for due in claim_due(session_factory, now, public_url):
         try:
             claimed.append(_Claimed(due, resolve(due)))
+        except SwitchedOff:
+            claimed.append(_Claimed(due, None, switched_off=True))
         except Exception as error:
             # The row is claimed, so this was a try: it comes round again.
             claimed.append(_Claimed(due, None, unresolved=type(error).__name__))
@@ -215,6 +230,11 @@ async def _send(claimed: _Claimed, timeout: int, link_is_whole: bool) -> _Result
             claimed.unresolved,
         )
         return _Result(due, "failed", claimed.unresolved)
+    if claimed.switched_off:
+        logger.warning(
+            "Notification through %s is given up: the channel is switched off", due.channel
+        )
+        return _Result(due, "gone", _("The place this was to be sent to is switched off."))
     if notifier is None:
         logger.warning("Notification through %s is given up: the channel is gone", due.channel)
         return _Result(due, "gone", _("The place this was to be sent to is gone."))
@@ -278,7 +298,7 @@ async def deliver_due_once(
     The rows are claimed first, then all sent at once, each with
     ``Settings.notify_timeout_seconds`` to arrive in, so a notifier that does not
     answer holds up no other. ``resolve`` is called on a worker thread. A row it gives
-    None for is given up at once. Nothing raises from here.
+    None for, or says is switched off, is given up at once. Nothing raises from here.
     """
     try:
         claimed = await asyncio.to_thread(
