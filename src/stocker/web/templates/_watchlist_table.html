@@ -58,7 +58,7 @@
             {%- if row.spark %}<svg class="spark {{ row.direction }}" viewBox="0 0 {{ spark_width }} {{ spark_height }}" width="{{ spark_width }}" height="{{ spark_height }}" role="img" aria-label="{{ row.spark_says }}"><polyline points="{{ row.spark }}"/></svg>{% endif %}
           {%- endcall %}
           {% call cell(_("Nearest alert")) %}
-            {%- if row.alert %}{% trans label=row.alert.label, target=row.alert.target %}{{ label }} {{ target }}{% endtrans %}<small>{{ row.alert.progress.text }}</small>{% endif %}
+            {%- if row.alert %}{{ row.alert.text }}<small>{{ row.alert.progress.text }}</small>{% endif %}
           {%- endcall %}
           {% call cell(_("Note")) %}{% if row.note %}<span class="note">{{ row.note }}</span>{% endif %}{% endcall %}
           {% if shown %}

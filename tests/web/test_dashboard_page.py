@@ -94,6 +94,7 @@ def alert_on(
     direction: str = "rises_to",
     follow: str | None = None,
     known: bool = True,
+    armed: bool = True,
 ) -> int:
     with db.begin() as session:
         row = Alert(
@@ -107,6 +108,8 @@ def alert_on(
             created_at=NOW,
             follow_pct=None if follow is None else D(follow),
             target_known=known,
+            armed=armed,
+            after_fire="spend" if armed else "keep",
         )
         session.add(row)
         session.flush()
@@ -632,3 +635,25 @@ async def test_a_days_move_from_another_days_price_names_that_day(
     said = text_of(section((await client.get("/")).text, "alerts"))
     assert "moved 1.8% of 5% on 31 Dec 2025 price from 31 Dec 2025, 20:59 UTC" in said
     assert "today" not in said
+
+
+async def test_an_alert_that_has_fired_and_waits_is_not_among_the_closest(
+    client: AsyncClient, db: sessionmaker[Session], fake_provider: FakeProvider
+) -> None:
+    risen = stock(db, fake_provider, "ZZZR", "102")
+    other = stock(db, fake_provider, "ZZZO", "10")
+    # Past its target, fired, and waiting for the price to move back.
+    alert_on(db, risen, "100", armed=False)
+    said = text_of(section((await client.get("/")).text, "alerts"))
+    # Not one can fire: said so, and not that none is waiting, nor that no price was had.
+    assert "Every alert that is switched on has fired, and waits before it can fire again." in said
+    assert "Target reached" not in said and "Made-up ZZZR" not in said
+    assert "No alert is waiting for a price." not in said and "No price could be had" not in said
+    assert "All alerts (1)" in said
+    # Beside ones that can fire: those alone, of its own stock and of another.
+    alert_on(db, risen, "110")
+    alert_on(db, other, "11")
+    said = text_of(section((await client.get("/")).text, "alerts"))
+    assert "Made-up ZZZR ZZZR Watch at US$110.00 US$8.00 away 7.84%" in said
+    assert "Made-up ZZZO ZZZO Watch at US$11.00" in said
+    assert "Target reached" not in said and "US$100.00" not in said and "Every alert" not in said

@@ -110,6 +110,7 @@ def alert(
     *,
     follow: str | None = None,
     known: bool = True,
+    armed: bool = True,
 ) -> None:
     with db.begin() as session:
         session.add(
@@ -127,6 +128,8 @@ def alert(
                 created_at=FRIDAY,
                 follow_pct=None if follow is None else D(follow),
                 target_known=known,
+                armed=armed,
+                after_fire="spend" if armed else "keep",
             )
         )
 
@@ -662,7 +665,7 @@ async def test_a_watchlist_row_and_a_pin_card_name_the_nearest_alert_of_any_kind
     row = text_of(row_of(page, follows.id))
     assert "Watch US$72.00 US$2.64 away (3.81%)" in row
     row = text_of(row_of(page, waits.id))
-    assert "Watch 20% above your cost No cost to follow just now" in row
+    assert "Watch when it rises 20% above your cost No cost to follow just now" in row
     assert "US$72.00" not in row and "Target reached" not in row
     # Read as the alert reads it: 4% of 5%, and not reached on the split alone.
     row = text_of(row_of(page, splits.id))
@@ -673,7 +676,7 @@ async def test_a_watchlist_row_and_a_pin_card_name_the_nearest_alert_of_any_kind
 
     assert "Moves 5% in a day moved 4.5% of 5% today" in cards
     assert "Watch US$72.00 US$2.64 away (3.81%)" in cards
-    assert "Watch 20% above your cost No cost to follow just now" in cards
+    assert "Watch when it rises 20% above your cost No cost to follow just now" in cards
     assert "Moves 5% in a day moved 4% of 5% today" in cards
 
 
@@ -688,3 +691,75 @@ async def test_a_days_move_from_another_days_price_names_that_day_on_a_row(
         page = (await client.get(f"/watchlists?list={makers}")).text
     row = text_of(row_of(page, stock.id))
     assert "moved 1.8% of 5% on 6 Mar 2026" in row and "today" not in row
+
+
+async def test_an_alert_that_has_fired_and_waits_is_not_the_nearest_on_a_row_or_a_card(
+    client: AsyncClient, db: sessionmaker[Session], add_stock: AddStock, fake_provider: FakeProvider
+) -> None:
+    waits, both, plain = (
+        add_stock(f"ZZZ{letter}", f"Made-up {letter}", currency="USD", mic="XNYS")
+        for letter in "WBP"
+    )
+    makers = make_list(db, "Makers", waits, plain, both)
+    with db.begin() as session:
+        add_pin(session, waits.id)
+        add_pin(session, both.id)
+    for symbol in ("ZZZW", "ZZZB", "ZZZP"):
+        fake_provider.set_quote(symbol, D("102"), "USD")
+    # Past its target, fired, and waiting for the price to move back: not near firing.
+    alert(db, waits.id, "rises_to", "100", armed=False)
+    alert(db, both.id, "rises_to", "100", armed=False)
+    # One that can fire, further off: the nearest of its stock.
+    alert(db, both.id, "rises_to", "110")
+    alert(db, plain.id, "rises_to", "120")
+    with time_machine.travel(FRIDAY, tick=False):
+        page = (await client.get(f"/watchlists?list={makers}")).text
+        by_alert = rows_in((await client.get(f"/watchlists?list={makers}&sort=away")).text)
+        cards = (await client.get("/dashboard/pins", headers=HX)).text
+    row = text_of(row_of(page, waits.id))
+    assert "Target reached" not in row and "US$100.00" not in row and "Watch" not in row
+    row = text_of(row_of(page, both.id))
+    assert "Watch US$110.00 US$8.00 away (7.84%)" in row and "Target reached" not in row
+    # A stock whose only alert waits is sorted as one with none: last, as listed.
+    assert by_alert == [both.id, plain.id, waits.id]
+    card = text_of(cards.split(f'id="pin-{waits.id}"', 1)[1].split("</article>", 1)[0])
+    assert "No alert" in card and "Target reached" not in card
+    card = text_of(cards.split(f'id="pin-{both.id}"', 1)[1].split("</article>", 1)[0])
+    assert "Watch US$110.00 US$8.00 away (7.84%)" in card and "Target reached" not in card
+
+
+async def test_a_distance_from_an_old_price_stands_beside_when_that_price_is_from(
+    client: AsyncClient, db: sessionmaker[Session], add_stock: AddStock, fake_provider: FakeProvider
+) -> None:
+    """W-M6: on a row and on a card the price says when it is from, old or not, and the
+    distance stands beside it."""
+    stock = add_stock("ZZZO", "Made-up Old", currency="USD", mic="XNYS")
+    makers = make_list(db, "Makers", stock)
+    with db.begin() as session:
+        add_pin(session, stock.id)
+    alert(db, stock.id, "rises_to", "100")
+    with time_machine.travel(FRIDAY, tick=False):
+        # Sixty-one minutes old: an alert would not fire on it.
+        fake_provider.set_quote("ZZZO", D("99"), "USD", as_of=FRIDAY - timedelta(minutes=61))
+        row = text_of(row_of((await client.get(f"/watchlists?list={makers}")).text, stock.id))
+        card = text_of((await client.get("/dashboard/pins", headers=HX)).text)
+    for said in (row, card):
+        assert "at 10:29 New York time, from Fake" in said
+        assert "Watch US$100.00 US$1.00 away (1.01%)" in said
+
+
+async def test_a_distance_from_a_price_of_another_day_stands_beside_that_day(
+    client: AsyncClient, db: sessionmaker[Session], add_stock: AddStock, fake_provider: FakeProvider
+) -> None:
+    stock = add_stock("ZZZO", "Made-up Old", currency="USD", mic="XNYS")
+    makers = make_list(db, "Makers", stock)
+    with db.begin() as session:
+        add_pin(session, stock.id)
+    alert(db, stock.id, "rises_to", "100")
+    with time_machine.travel(SATURDAY, tick=False):
+        fake_provider.set_quote("ZZZO", D("99"), "USD", as_of=FRIDAY)
+        row = text_of(row_of((await client.get(f"/watchlists?list={makers}")).text, stock.id))
+        card = text_of((await client.get("/dashboard/pins", headers=HX)).text)
+    for said in (row, card):
+        assert "6 Mar 2026, 11:30 New York time, from Fake" in said
+        assert "US$1.00 away (1.01%)" in said

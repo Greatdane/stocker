@@ -176,9 +176,10 @@ async def _dashboard(request: Request, *, part: bool = False) -> HTMLResponse:
     near: list[ClosestAlert] = []
     alert_count = 0
     alerts_waiting = 0
+    alerts_resting = 0
     fired: list[FiredLine] = []
     if "alerts" not in hidden:
-        near, alert_count, alerts_waiting = await alerts_near(
+        near, alert_count, alerts_waiting, alerts_resting = await alerts_near(
             data, held=None if holdings is None else holdings.held, locale=locale
         )
         fired = await asyncio.to_thread(_fired, request)
@@ -205,6 +206,7 @@ async def _dashboard(request: Request, *, part: bool = False) -> HTMLResponse:
         "near": near,
         "alert_count": alert_count,
         "alerts_waiting": alerts_waiting,
+        "alerts_resting": alerts_resting,
         "alert_credits": credits_of(row.credit for row in near),
         "fired": fired,
         "movers": moved,

@@ -1,5 +1,5 @@
 {#
-  The alerts that are switched on, of every kind, closest to firing first, with how
+  The alerts that can fire (switched on and armed), of every kind, closest to firing first, with how
   near each is: a price target by its distance as an amount and as a part of the
   price now, a day's move by how much of it is made. Then the alerts that fired last.
   Every figure comes written (web/dashboard_view.py and web/alert_view.py).
@@ -50,6 +50,9 @@
   </div>
   {% elif alerts_waiting %}
   <div class="list">{{ m.empty(_("No price could be had for your alerts just now.")) }}</div>
+  {% elif alerts_resting %}
+  {# Switched on, and none can fire yet: each has fired, and waits before it can again. #}
+  <div class="list">{{ m.empty(_("Every alert that is switched on has fired, and waits before it can fire again.")) }}</div>
   {% elif alert_count %}
   <div class="list">{{ m.empty(_("No alert is waiting for a price.")) }}</div>
   {% else %}

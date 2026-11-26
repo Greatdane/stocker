@@ -54,6 +54,7 @@ def alert(
     *,
     follow: str | None = None,
     known: bool = True,
+    armed: bool = True,
 ) -> Alert:
     return Alert(
         id=alert_id,
@@ -67,6 +68,8 @@ def alert(
         created_at=NOW,
         follow_pct=None if follow is None else D(follow),
         target_known=known,
+        armed=armed,
+        after_fire="spend" if armed else "keep",
     )
 
 
@@ -131,8 +134,7 @@ def test_the_nearest_alert_is_the_closest_active_one() -> None:
     ]
     price = quote("69.36")
     assert nearest(alerts, price) == NearestAlert(
-        label="Buy",
-        target="€65.00",
+        text="Buy €65.00",
         progress=Progress(
             reached=False,
             text="€4.36 away (6.29%)",
@@ -142,15 +144,11 @@ def test_the_nearest_alert_is_the_closest_active_one() -> None:
         ),
     )
     held = nearest(alerts, price, True)
-    assert held is not None and held.label == "Warn me"
+    assert held is not None and held.text == "Warn me €65.00"
     # G1.
     above = nearest(alerts[:1], price, True)
     assert above is not None
-    assert (above.label, above.target, above.progress.text) == (
-        "Sell",
-        "€76.00",
-        "€6.64 away (9.57%)",
-    )
+    assert (above.text, above.progress.text) == ("Sell €76.00", "€6.64 away (9.57%)")
     assert above.progress.to_go == divide(D("6.64"), D("69.36"))
 
 
@@ -164,20 +162,20 @@ def test_there_is_no_nearest_alert_without_an_active_one_or_without_a_price() ->
 def test_two_alerts_as_near_as_each_other_give_the_one_made_first() -> None:
     alerts = [alert(2, "falls_to", "68"), alert(1, "rises_to", "72")]
     near = nearest(alerts, quote("70"))
-    assert near is not None and (near.label, near.target) == ("Watch", "€72.00")
+    assert near is not None and near.text == "Watch €72.00"
 
 
 def test_a_pence_share_has_its_target_and_its_distance_in_pence() -> None:
     # G20.
     near = nearest([alert(1, "rises_to", "0.80")], quote("0.742", "GBP"), True, 100)
     assert near is not None
-    assert (near.label, near.target, near.progress.text) == ("Sell", "80p", "5.8p away (7.82%)")
+    assert (near.text, near.progress.text) == ("Sell 80p", "5.8p away (7.82%)")
 
 
 def test_a_distance_smaller_than_a_cent_is_not_rounded_away() -> None:
     near = nearest([alert(1, "rises_to", "69.3604")], quote("69.36"))
     assert near is not None
-    assert (near.target, near.progress.text) == ("€69.3604", "€0.0004 away (0%)")
+    assert (near.text, near.progress.text) == ("Watch €69.3604", "€0.0004 away (0%)")
 
 
 def test_a_target_the_price_has_passed_is_nearer_than_any_still_to_reach() -> None:
@@ -185,7 +183,7 @@ def test_a_target_the_price_has_passed_is_nearer_than_any_still_to_reach() -> No
     alerts = [alert(1, "falls_to", "69.30"), alert(2, "rises_to", "69")]
     near = nearest(alerts, quote("69.36"))
     assert near is not None
-    assert (near.label, near.target, near.progress.text) == ("Watch", "€69.00", "Target reached")
+    assert (near.text, near.progress.text) == ("Watch €69.00", "Target reached")
     assert near.progress.reached and near.progress.to_go == 0
 
 
@@ -194,11 +192,11 @@ def test_the_nearest_alert_is_of_any_kind_by_the_one_measure() -> None:
     move = alert(1, "moves", "5")
     target = alert(2, "rises_to", "76")
     near = nearest([move, target], quote("69.36", prev_close="72.63"))
-    assert near is not None and (near.label, near.target) == ("Watch", "€76.00")
+    assert near is not None and near.text == "Watch €76.00"
     # G3 on its own figures: the move is the nearer.
     near = nearest([target, move], quote("47.75", prev_close="50"))
     assert near is not None
-    assert (near.label, near.target) == ("Moves", "5% in a day")
+    assert near.text == "Moves 5% in a day"
     assert (near.progress.text, near.progress.to_go) == ("moved 4.5% of 5% today", D("0.1"))
     assert not near.progress.reached
     # G14: at its threshold exactly it is reached, as the alert fires.
@@ -222,16 +220,36 @@ def test_a_followed_cost_is_named_by_its_price_and_one_with_no_cost_says_so() ->
     follows = alert(1, "rises_to", "72", follow="20")
     near = nearest([follows], quote("69.36"), True)
     assert near is not None
-    assert (near.label, near.target, near.progress.text) == ("Sell", "€72.00", "€2.64 away (3.81%)")
+    assert (near.text, near.progress.text) == ("Sell €72.00", "€2.64 away (3.81%)")
     # Nothing held any more: the price stored is from before, and is not shown.
     waits = alert(1, "rises_to", "72", follow="20", known=False)
     near = nearest([waits], quote("75"))
     assert near is not None and not near.progress.reached and near.progress.to_go is None
-    assert (near.label, near.target) == ("Watch", "20% above your cost")
-    assert "72" not in near.target and near.progress.text.startswith("No cost to follow just now")
+    assert near.text == "Watch when it rises 20% above your cost"
+    assert near.progress.text.startswith("No cost to follow just now")
+    # Each direction, held or not, is a whole message of its own.
+    falls = alert(1, "falls_to", "54", follow="10", known=False)
+    assert [
+        found.text
+        for found in (nearest([waits], quote("75"), True), nearest([falls], quote("75"), True))
+        if found is not None
+    ] == ["Sell when it rises 20% above your cost", "Warn me when it falls 10% below your cost"]
+    found = nearest([falls], quote("75"))
+    assert found is not None and found.text == "Buy when it falls 10% below your cost"
     # One that can be measured is nearer than one that cannot, whichever was made first.
     near = nearest([waits, alert(2, "rises_to", "90")], quote("75"))
-    assert near is not None and near.target == "€90.00"
+    assert near is not None and near.text == "Watch €90.00"
+
+
+def test_an_alert_that_has_fired_and_waits_is_not_the_nearest() -> None:
+    # Past its target, and it cannot fire until the price has moved back: not near firing.
+    waits = alert(1, "rises_to", "60", armed=False)
+    moved = alert(2, "moves", "1", armed=False)
+    price = quote("69.36", prev_close="60")
+    assert nearest([waits, moved], price) is None
+    # Beside one that can fire, however much further off: that one.
+    near = nearest([waits, moved, alert(3, "rises_to", "90")], price)
+    assert near is not None and (near.text, near.progress.reached) == ("Watch €90.00", False)
 
 
 def test_the_names_that_were_easy_to_confuse_are_gone() -> None:
@@ -287,6 +305,7 @@ def stored_alert(
     *,
     follow: str | None = None,
     known: bool = True,
+    armed: bool = True,
 ) -> int:
     with db.begin() as session:
         row = Alert(
@@ -300,6 +319,8 @@ def stored_alert(
             created_at=NOW,
             follow_pct=None if follow is None else D(follow),
             target_known=known,
+            armed=armed,
+            after_fire="spend" if armed else "keep",
         )
         session.add(row)
         session.flush()
@@ -432,7 +453,7 @@ async def test_alerts_are_sorted_by_how_close_they_are(
     tesla, toyo, vw = mockup_alerts(db, fake_provider)
     # Paused: not waiting for anything, and counted among all the alerts all the same.
     stored_alert(db, tesla, "rises_to", "391", "paused")
-    near, count, _waiting = await alerts_near(data, locale="en_GB")
+    near, count, _waiting, _resting = await alerts_near(data, locale="en_GB")
     assert count == 4
     assert [(a.name, a.direction, a.held, a.target, a.progress.text) for a in near] == [
         ("Made-up Electric", "rises_to", False, "US$400.00", "US$9.16 away (2.34%)"),
@@ -447,7 +468,7 @@ async def test_alerts_are_sorted_by_how_close_they_are(
     assert {(a.kind, a.follow, a.price_when) for a in near} == {("price", None, None)}
     assert [a.url for a in near] == [f"/stocks/{tesla}", f"/stocks/{toyo}", f"/stocks/{vw}"]
     assert [a.ticker for a in near] == ["ZZZT", "ZZZY", "ZZZV"]
-    two, _count, _waiting = await alerts_near(data, limit=2, locale="en_GB")
+    two, _count, _waiting, _resting = await alerts_near(data, limit=2, locale="en_GB")
     assert [a.name for a in two] == ["Made-up Electric", "Made-up Cars"]
 
 
@@ -460,7 +481,7 @@ async def test_an_alert_on_a_stock_held_is_to_sell_and_one_with_no_price_comes_l
     gone = stock(db, fake_provider, "ZZZN", "USD", "10")
     stored_alert(db, gone, "rises_to", "11")
     fake_provider.fail("ZZZN", ProviderUnavailable("down"))
-    near, count, _waiting = await alerts_near(data, locale="en_GB")
+    near, count, _waiting, _resting = await alerts_near(data, locale="en_GB")
     assert count == 2
     assert [(a.name, a.held, a.target, a.progress.text) for a in near] == [
         ("Made-up Dollar Co", True, "US$125.00", "US$5.00 away (4.17%)"),
@@ -480,7 +501,7 @@ async def test_with_no_price_at_all_no_alert_is_listed(
     stored_alert(db, gone, "rises_to", "11")
     fake_provider.fail("ZZZN", ProviderUnavailable("down"))
     # The page says it once, not on a row for each alert.
-    assert await alerts_near(data, locale="en_GB") == ([], 1, 1)
+    assert await alerts_near(data, locale="en_GB") == ([], 1, 1, 0)
 
 
 @pytest.mark.usefixtures("frozen")
@@ -493,7 +514,7 @@ async def test_a_pence_share_is_near_its_alert_in_pence(
         pence = stored.id
     fake_provider.set_quote("ZZZP", D("74.2"), "GBp")
     stored_alert(db, pence, "rises_to", "0.80")
-    near, _count, _waiting = await alerts_near(data, locale="en_GB")
+    near, _count, _waiting, _resting = await alerts_near(data, locale="en_GB")
     assert [(a.target, a.progress.text) for a in near] == [("80p", "5.8p away (7.82%)")]
     assert (near[0].progress.amount, near[0].progress.percent) == ("5.8p", "7.82%")
 
@@ -512,7 +533,7 @@ async def test_a_fired_alert_is_listed_under_fired_recently_and_not_among_the_ne
     logged(db, None, "Made-up Cars split", NOW, cause=SPLIT_CAUSE, instrument_id=toyo)
     # An older firing, with no price kept: never shown as a nought.
     logged(db, fired, "Made-up Cars fell to ¥2,900", datetime(2025, 12, 30, 9, 5, tzinfo=UTC))
-    near, count, _waiting = await alerts_near(data, locale="en_GB")
+    near, count, _waiting, _resting = await alerts_near(data, locale="en_GB")
     assert count == 4 and fired not in [a.alert_id for a in near]
     with db() as session:
         lines = fired_recently(session, locale="en_GB")
@@ -607,7 +628,7 @@ async def test_closest_to_firing_mixes_the_kinds_in_one_order(
     stored_alert(db, g1, "rises_to", "76")
     stored_alert(db, risen, "rises_to", "100")
     fake_provider.fail("ZZZN", ProviderUnavailable("down"))
-    near, count, waiting = await alerts_near(data, locale="en_GB")
+    near, count, waiting, _resting = await alerts_near(data, locale="en_GB")
     assert (count, waiting) == (5, 5)
     assert [(a.name, a.kind, a.target, a.progress.text) for a in near] == [
         ("Reached", "price", "US$100.00", "Target reached"),
@@ -625,8 +646,25 @@ async def test_closest_to_firing_mixes_the_kinds_in_one_order(
     ]
     # A sixth, nearer than all but the reached one, pushes the last off the five.
     stored_alert(db, g1, "falls_to", "69.30")
-    near, count, _waiting = await alerts_near(data, locale="en_GB")
+    near, count, _waiting, _resting = await alerts_near(data, locale="en_GB")
     assert count == 6 and [a.name for a in near] == ["Reached", "G1", "G1", "G3", "G2"]
+
+
+@pytest.mark.usefixtures("frozen")
+async def test_an_alert_that_has_fired_and_waits_is_not_closest_to_firing(
+    data: DataLayer, db: sessionmaker[Session], fake_provider: FakeProvider
+) -> None:
+    risen = stock(db, fake_provider, "ZZZR", "USD", "102", "90", name="Made-up Risen")
+    # Each past its target, fired, and waiting before it can fire again.
+    stored_alert(db, risen, "rises_to", "100", armed=False)
+    stored_alert(db, risen, "moves", "5", armed=False)
+    found = await alerts_near(data, locale="en_GB")
+    assert found == ([], 2, 0, 2)
+    # One that can fire is listed, and alone.
+    armed = stored_alert(db, risen, "rises_to", "110")
+    found = await alerts_near(data, locale="en_GB")
+    assert [a.alert_id for a in found.near] == [armed]
+    assert (found.total, found.waiting, found.resting) == (3, 1, 2)
 
 
 @pytest.mark.usefixtures("frozen")
@@ -636,7 +674,7 @@ async def test_a_followed_cost_is_closest_by_its_price_and_waits_last_with_no_co
     vw = stock(db, fake_provider, "ZZZV", "EUR", "69.36")
     stored_alert(db, vw, "rises_to", "999", follow="20", known=False)
     stored_alert(db, vw, "rises_to", "72", follow="20")
-    near, _count, _waiting = await alerts_near(data, locale="en_GB")
+    near, _count, _waiting, _resting = await alerts_near(data, locale="en_GB")
     assert [(a.kind, a.target, a.follow, a.progress.text) for a in near] == [
         ("pct_cost", "€72.00", "20%", "€2.64 away (3.81%)"),
         (
@@ -661,7 +699,7 @@ async def test_a_distance_from_an_old_price_says_when_the_price_is_from_in_the_v
     fake_provider.set_quote("ZZZE", D("99"), "USD", as_of=NOW - timedelta(minutes=60))
     for instrument_id in (old, new, edge):
         stored_alert(db, instrument_id, "rises_to", "100")
-    near, _count, _waiting = await alerts_near(data, locale="en_GB")
+    near, _count, _waiting, _resting = await alerts_near(data, locale="en_GB")
     assert {a.instrument_id: a.price_when for a in near} == {
         old: "2 Jan 2026, 13:59 UTC",
         new: None,
@@ -742,7 +780,7 @@ async def test_a_card_for_a_held_stock_and_one_only_watched(
     assert held.alert is None
     assert only_watched.position == "Watching"
     assert only_watched.alert is not None
-    assert (only_watched.alert.label, only_watched.alert.target) == ("Watch", "US$11.00")
+    assert only_watched.alert.text == "Watch US$11.00"
     # Nothing is stored of its closes: no chart, and nothing was asked for to draw one.
     assert only_watched.spark is None and only_watched.direction == "flat"
     assert only_watched.market is None and only_watched.open is None
