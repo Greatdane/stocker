@@ -672,4 +672,4 @@ async def test_with_nothing_followed_the_page_sends_to_the_search(client: AsyncC
     page = unescape((await client.get("/alerts")).text)
     assert "No alerts yet." in page and "<select" not in page
     assert '<a class="act" href="/search">Find a stock to add an alert on</a>' in page
-    assert "Notification log" in page
+    assert '<a class="act" href="/notifications/log">Notification log</a>' in page
