@@ -1,41 +1,46 @@
-<li class="row alert-row">
-  <span class="who">{{ alert.name }} <span class="tick">{{ alert.ticker }}</span></span>
-  <span class="target">
-    {% if alert.kind != "price" %}
-    {# A day's move and a followed cost: what it is for, and what it waits for, each whole. #}
-    <b>{{ alert.label }}</b> {{ alert.target }}
-    {% elif alert.direction == "rises_to" %}
-    {% trans price=alert.target %}<b>Watch</b> when it rises to {{ price }}{% endtrans %}
-    {% else %}
-    {% trans price=alert.target %}<b>Buy</b> when it falls to {{ price }}{% endtrans %}
-    {% endif %}
-  </span>
-  <span class="status status-{{ alert.status }}">
-    {% if alert.status == "active" %}
-    {{ _("Active") }}
-    {% elif alert.status == "paused" %}
-    {{ _("Paused") }}
-    {% elif alert.last_fired_at %}
-    {% trans time=alert.last_fired_at|when %}Fired {{ time }}{% endtrans %}
-    {% else %}
-    {{ _("Fired") }}
-    {% endif %}
-  </span>
-  <span class="note">{{ alert.note }}</span>
-  <span class="acts">
-    {% if alert.status == "active" %}
-    <form method="post" action="/alerts/{{ alert.id }}/pause" hx-post="/alerts/{{ alert.id }}/pause" hx-target="closest li" hx-swap="outerHTML">
+{#
+  The figures of one alert on the Alerts page: its row of the table, which is also
+  what a pause or a resume is answered with, and what the list is sent when it asks
+  for its rows again (``oob``: to its own place, by its id). Everything comes worked
+  out and written (web/routes_alerts.py, web/alert_view.py): nothing is measured,
+  compared or rounded here.
+
+  The box that ticks the alert for deleting belongs to the form under the table. It
+  is kept as it is when its row is sent again, so that what was ticked stays ticked.
+#}
+{%- set one = "/alerts/%d"|format(alert.id) -%}
+{%- set editing = "/alerts/form?alert_id=%d&where=alerts"|format(alert.id) -%}
+<tr id="alert-row-{{ alert.id }}"{% if oob %} hx-swap-oob="true"{% endif %}>
+  <th scope="row"><input type="checkbox" id="alert-pick-{{ alert.id }}" hx-preserve="true" name="alert" value="{{ alert.id }}" form="alerts-bulk" aria-label="{% trans name=alert.name %}Select the alert on {{ name }}{% endtrans %}"> <a href="{{ alert.url }}">{{ alert.name }}</a> <span class="tick">{{ alert.ticker }}</span></th>
+  <td data-label="{{ _('Alert') }}"><div>{% trans label=alert.label, target=alert.target %}<b>{{ label }}</b> {{ target }}{% endtrans %}{% if alert.state %}<small>{{ alert.state }}</small>{% endif %}</div></td>
+  <td data-label="{{ _('Price now') }}">{% if alert.price %}<div><span class="num">{{ alert.price }}</span><small>{% trans when=alert.price_when %}Price from {{ when }}{% endtrans %}{% if alert.credit %} <a class="credit" href="{{ alert.credit.url }}" rel="noopener noreferrer">{{ alert.credit.text }}</a>{% endif %}</small></div>{% endif %}</td>
+  <td data-label="{{ _('Gap') }}"><div>
+    {%- if alert.progress.amount and alert.progress.percent -%}
+    <span class="num">{{ alert.progress.amount }}</span><small>{{ alert.progress.percent }}</small>
+    {%- elif alert.progress.reached and not alert.state -%}
+    <span class="reached">{{ alert.progress.text }}</span>
+    {%- else -%}
+    <span class="said-gap">{{ alert.progress.text }}</span>
+    {%- endif -%}
+  </div></td>
+  <td data-label="{{ _('Created') }}"><div>{{ alert.created }}</div></td>
+  <td data-label="{{ _('Last fired') }}">{% if alert.last_fired %}<div>{{ alert.last_fired }}</div>{% endif %}</td>
+  <td data-label="{{ _('Note') }}">{% if alert.note %}<div><span class="note">{{ alert.note }}</span></div>{% endif %}</td>
+  <td data-label="{{ _('Change the alert') }}"><div class="acts">
+    {% if "pause" in alert.can %}
+    <form method="post" action="{{ one }}/pause" hx-post="{{ one }}/pause" hx-target="closest tr" hx-swap="outerHTML">
       <button class="act">{{ _("Pause") }}</button>
     </form>
-    {% elif alert.status == "paused" %}
-    <form method="post" action="/alerts/{{ alert.id }}/resume" hx-post="/alerts/{{ alert.id }}/resume" hx-target="closest li" hx-swap="outerHTML">
+    {% elif "resume" in alert.can %}
+    <form method="post" action="{{ one }}/resume" hx-post="{{ one }}/resume" hx-target="closest tr" hx-swap="outerHTML">
       <button class="act">{{ _("Resume") }}</button>
     </form>
-    {% else %}
-    <form method="post" action="/alerts/{{ alert.id }}/rearm" hx-post="/alerts/{{ alert.id }}/rearm" hx-target="closest li" hx-swap="outerHTML">
+    {% elif "switch_on" in alert.can %}
+    <form method="post" action="{{ one }}/switch_on" hx-post="{{ one }}/switch_on" hx-target="closest tr" hx-swap="outerHTML">
       <button class="act">{{ _("Switch back on") }}</button>
     </form>
     {% endif %}
-    <button type="button" class="act" hx-delete="/alerts/{{ alert.id }}" hx-target="closest li" hx-swap="outerHTML" hx-confirm="{{ _('Delete this alert?') }}">{{ _("Delete") }}</button>
-  </span>
-</li>
+    {% if "edit" in alert.can %}<a class="act" href="{{ editing }}" hx-get="{{ editing }}" hx-target="#alert-{{ alert.id }} .alert-form" hx-swap="outerHTML">{{ _("Edit") }}</a>{% endif %}
+    {% if "delete" in alert.can %}<button type="button" class="act" hx-delete="{{ one }}" hx-target="closest tbody" hx-swap="outerHTML" hx-confirm="{{ _('Delete this alert?') }}">{{ _("Delete") }}</button>{% endif %}
+  </div></td>
+</tr>

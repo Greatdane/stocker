@@ -9,9 +9,8 @@ import asyncio
 import logging
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime, tzinfo
+from datetime import datetime, tzinfo
 from fractions import Fraction
-from zoneinfo import ZoneInfo
 
 import httpx
 from sqlalchemy import select
@@ -38,7 +37,7 @@ from stocker.services.alert_dispatch import (
 from stocker.services.alert_eval import MAX_QUOTE_AGE, AlertView, Fire, Rearm, evaluate
 from stocker.services.alert_targets import FollowTargets
 from stocker.services.calendars import CalendarService, Trading
-from stocker.services.corporate_actions import applying_splits, exchange_day
+from stocker.services.corporate_actions import day_zone
 from stocker.services.dividends import DividendService
 from stocker.services.history import HistoryService, NotStorable
 from stocker.services.instruments import followed_instrument_ids, instrument_refs
@@ -50,6 +49,7 @@ from stocker.services.splits import (
     SplitGuard,
     SplitsService,
     cannot_know,
+    split_today,
 )
 
 logger = logging.getLogger(__name__)
@@ -123,7 +123,7 @@ class _Loaded:
     alerts: list[_ActiveAlert]
     # Of every instrument an alert is on.
     refs: Mapping[int, InstrumentRef]
-    # For each instrument a split takes effect on today: see ``_split_today``.
+    # For each instrument a split takes effect on today: see ``splits.split_today``.
     splits_today: Mapping[int, Fraction]
 
 
@@ -155,7 +155,7 @@ def _load(
         splits_today = {
             instrument_id: factor
             for instrument_id, ref in refs.items()
-            if (factor := _split_today(session, ref, now, exchanges)) is not None
+            if (factor := split_today(session, ref, now, exchanges)) is not None
         }
     return _Loaded(alerts=alerts, refs=refs, splits_today=splits_today)
 
@@ -191,37 +191,6 @@ def _view(alert: Alert) -> AlertView:
     )
 
 
-def _split_today(
-    session: Session, ref: InstrumentRef, now: datetime, exchanges: ExchangeTable | None
-) -> Fraction | None:
-    """What a price of ``ref`` from before today's splits is multiplied by: a third for a 3-for-1.
-
-    The stored splits that apply and take effect today, where the instrument trades,
-    as one number. None when there is none, and for what cannot split. Reads the
-    database on the calling thread.
-    """
-    if ref.kind not in SPLITTABLE:
-        return None
-    today = exchange_day(now, ref.mic, exchanges)
-    factor: Fraction | None = None
-    for split in applying_splits(session, ref.instrument_id, today):
-        if split.ex_date == today and split.ratio_from > 0 and split.ratio_to > 0:
-            factor = (factor or Fraction(1)) * Fraction(split.ratio_from, split.ratio_to)
-    return factor
-
-
-def _zone(ref: InstrumentRef, exchanges: ExchangeTable | None) -> tzinfo:
-    """Where the day of ``ref`` is counted: at its exchange.
-
-    UTC for a coin, whatever exchange it comes with, for no exchange, and for one that
-    is not known.
-    """
-    if ref.kind == "crypto" or ref.mic is None or exchanges is None:
-        return UTC
-    exchange = exchanges.get(ref.mic)
-    return UTC if exchange is None else ZoneInfo(exchange.timezone)
-
-
 def _read_again(
     session_factory: sessionmaker[Session],
     alert_id: int,
@@ -236,7 +205,7 @@ def _read_again(
     with session_factory() as session:
         alert = session.get(Alert, alert_id)
         view = None if alert is None else _view(alert)
-        return view, _split_today(session, ref, now, exchanges)
+        return view, split_today(session, ref, now, exchanges)
 
 
 def _arm_again(session_factory: sessionmaker[Session], waited: Rearm) -> bool:
@@ -633,7 +602,7 @@ async def check_alerts_once(
         sittings[instrument_id] = _Sitting(
             quote=quote,
             trading=trading,
-            zone=_zone(ref, exchanges),
+            zone=day_zone(ref.kind, ref.mic, exchanges),
             split_today=loaded.splits_today.get(instrument_id),
         )
 

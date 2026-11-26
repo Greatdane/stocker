@@ -337,7 +337,8 @@ async def test_a_price_per_share_is_written_the_same_wherever_it_is(
     assert figures_of(page)["Previous close"] == "JP¥2,845.5"
     assert "Watch when it rises to JP¥2,845.5 JP¥55 away" in words(page)
     listed = words((await client.get("/alerts")).text)
-    assert "Watch when it rises to JP¥2,845.5" in listed
+    # The Alerts page says what it is for and its target, and how far the price is.
+    assert "Watch JP¥2,845.5" in listed and "JP¥2,790.5" in listed and "JP¥55" in listed
 
 
 async def test_how_far_a_price_in_pence_is_from_a_target_is_cut_for_reading(
@@ -371,7 +372,7 @@ async def test_a_target_is_the_same_on_the_chart_and_in_the_list_of_alerts(
         chart = (await client.get(f"/stocks/{stock.id}/chart.json?range=1M")).json()
     (line,) = [line for line in chart["lines"] if line["kind"] == "alert"]
     assert line["label"] == "Watch US$13.3333"
-    assert "Watch when it rises to US$13.3333" in words((await client.get("/alerts")).text)
+    assert "Watch US$13.3333" in words((await client.get("/alerts")).text)
     assert "Watch when it rises to US$13.3333" in words(
         (await client.get(f"/stocks/{stock.id}")).text
     )

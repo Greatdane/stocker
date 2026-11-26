@@ -22,7 +22,7 @@ import asyncio
 import logging
 from collections.abc import Awaitable, Iterable, Sequence
 from dataclasses import dataclass
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, tzinfo
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import select, text
@@ -32,7 +32,7 @@ from stocker.clock import Clock
 from stocker.db.models import CorporateAction, Instrument
 from stocker.domain.errors import ProviderError
 from stocker.domain.exchanges import ExchangeTable
-from stocker.domain.types import Dividend, Split
+from stocker.domain.types import Dividend, InstrumentKind, Split
 from stocker.providers.router import InstrumentRef, ProviderRouter
 from stocker.services.history import HistoryService
 
@@ -351,6 +351,19 @@ def exchange_day(now: datetime, mic: str | None, exchanges: ExchangeTable | None
         exchange = exchanges.get(mic)
     zone = UTC if exchange is None else ZoneInfo(exchange.timezone)
     return now.astimezone(zone).date()
+
+
+def day_zone(kind: InstrumentKind, mic: str | None, exchanges: ExchangeTable | None) -> tzinfo:
+    """Where the day of an instrument is counted: at its exchange.
+
+    UTC for a coin, whatever exchange it comes with, for no exchange, and for one that
+    is not known. The alert check and the pages that say how near an alert is read a
+    price's day here, so that they agree on which day a price is from.
+    """
+    if kind == "crypto" or mic is None or exchanges is None:
+        return UTC
+    exchange = exchanges.get(mic)
+    return UTC if exchange is None else ZoneInfo(exchange.timezone)
 
 
 def exchange_day_of(

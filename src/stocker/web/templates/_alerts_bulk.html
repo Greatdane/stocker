@@ -1,0 +1,9 @@
+{#
+  The form that deletes every alert that is ticked. The boxes are in the rows of the
+  table and say that they belong to it (``form``). Refused, it is answered with
+  itself and the sentence saying why: the rows, and what is ticked, stay as they are.
+#}
+<form id="alerts-bulk" class="bulk" method="post" action="/alerts/delete" hx-post="/alerts/delete" hx-target="this" hx-swap="outerHTML" hx-confirm="{{ _('Delete the selected alerts?') }}">
+  {% if problem %}<p class="error" role="alert">{{ problem }}</p>{% endif %}
+  <button class="act">{{ _("Delete the selected alerts") }}</button>
+</form>

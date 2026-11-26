@@ -1,0 +1,12 @@
+{#
+  What the list of the Alerts page is answered with when it asks for its rows again:
+  each alert's row of figures, sent to its own place by its id. A row is a part of a
+  table, so it is sent in a template, which HTMX takes it out of. Nothing else is
+  sent: the row under each, where its form opens, the form that adds an alert and the
+  list's own place stay as they are. A row the page does not have finds no place and
+  is dropped; the page has it, and the order as it is now, when it is next read.
+#}
+{% set oob = true %}
+{% for alert in alerts %}
+<template>{% include "_alert_row.html" %}</template>
+{% endfor %}

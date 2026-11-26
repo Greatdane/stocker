@@ -1,0 +1,67 @@
+{#
+  The list of the Alerts page: what adds an alert, then a row for each alert, built
+  around how far it is from firing, then what deletes those that are ticked. The
+  rows come in order (web/routes_alerts.py): those switched on, the nearest first;
+  the paused; those that fired, the last fired first.
+
+  An alert is added on a stock that is followed already: the form opens in place,
+  under the choice. Another stock is found with the search first, and the alert is
+  added from its own page. An alert is edited in the row under its own.
+
+  While a price can move this part asks for its rows again, and each row of figures
+  is sent to its own place (_alerts_refreshed.html): nothing that is open is touched.
+  A change that was stored is answered with this whole part, read again.
+
+  On a phone a row is a block, and each figure carries the name of its column.
+#}
+<div id="alerts-panel" class="holdings alerting"{% if refresh %} hx-get="/alerts/rows" hx-trigger="every {{ refresh }}s" hx-swap="none"{% endif %}>
+  {% if said %}<p class="said" role="status">{{ said }}</p>{% endif %}
+  <div class="adder">
+    {% if followed %}
+    <form class="pick" method="get" action="/alerts/form" hx-get="/alerts/form" hx-target="next .alert-form" hx-swap="outerHTML">
+      <input type="hidden" name="where" value="alerts">
+      <label for="alert-add-stock">{{ _("Stock") }}</label>
+      <select class="input" id="alert-add-stock" name="instrument_id">
+        {% for stock in followed %}
+        <option value="{{ stock.id }}">{% trans name=stock.name, ticker=stock.ticker %}{{ name }} ({{ ticker }}){% endtrans %}</option>
+        {% endfor %}
+      </select>
+      <button class="btn">{{ _("Add an alert") }}</button>
+      <a class="act" href="/search">{{ _("Find another stock first") }}</a>
+    </form>
+    <div class="alert-form"></div>
+    {% else %}
+    <p><a class="act" href="/search">{{ _("Find a stock to add an alert on") }}</a></p>
+    {% endif %}
+  </div>
+  {% if alerts %}
+  <div class="wide">
+    <table class="held">
+      <thead>
+        <tr>
+          <th scope="col">{{ _("Stock") }}</th>
+          <th scope="col">{{ _("Alert") }}</th>
+          <th scope="col">{{ _("Price now") }}</th>
+          <th scope="col">{{ _("Gap") }}</th>
+          <th scope="col">{{ _("Created") }}</th>
+          <th scope="col">{{ _("Last fired") }}</th>
+          <th scope="col">{{ _("Note") }}</th>
+          <th scope="col"><span class="sr-only">{{ _("Change the alert") }}</span></th>
+        </tr>
+      </thead>
+      {% for alert in alerts %}
+      <tbody id="alert-{{ alert.id }}">
+        {% include "_alert_row.html" %}
+        <tr class="under">
+          <td colspan="8"><div class="alert-form"></div></td>
+        </tr>
+      </tbody>
+      {% endfor %}
+    </table>
+  </div>
+  {% include "_alerts_bulk.html" %}
+  {% else %}
+  <p class="empty">{{ _("No alerts yet.") }}</p>
+  {% endif %}
+  <p class="more"><a class="act" href="/notifications">{{ _("Notification log") }}</a></p>
+</div>

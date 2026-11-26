@@ -38,6 +38,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta, tzinfo
 from decimal import Decimal
+from fractions import Fraction
 from typing import Any, Concatenate, Final, Literal
 from zoneinfo import ZoneInfo
 
@@ -66,6 +67,7 @@ from stocker.services.corporate_actions import (
     CorporateActionsService,
     SyncResult,
     applying_splits,
+    exchange_day,
     same_split,
     unannounced_splits,
 )
@@ -100,6 +102,27 @@ SplitCheck = Literal["checked", "try_later", "cannot_know", "gave_up"]
 # by the user. ``changed``: a source's that the user corrected or restored, which the table
 # does not tell apart. ``ignored``: left out by the user, whoever it came from.
 SplitShown = Literal["applied", "entered", "changed", "ignored"]
+
+
+def split_today(
+    session: Session, ref: InstrumentRef, now: datetime, exchanges: ExchangeTable | None
+) -> Fraction | None:
+    """What a price of ``ref`` from before today's splits is multiplied by: a third for a 3-for-1.
+
+    The stored splits that apply and take effect today, where the instrument trades,
+    as one number. None when there is none, and for what cannot split. The alert check
+    judges a day's move with it and the pages measure one with it, so that no page
+    says a move is reached that the alert would not fire on. Reads the database on the
+    calling thread.
+    """
+    if ref.kind not in SPLITTABLE:
+        return None
+    today = exchange_day(now, ref.mic, exchanges)
+    factor: Fraction | None = None
+    for split in applying_splits(session, ref.instrument_id, today):
+        if split.ex_date == today and split.ratio_from > 0 and split.ratio_to > 0:
+            factor = (factor or Fraction(1)) * Fraction(split.ratio_from, split.ratio_to)
+    return factor
 
 
 @dataclass(frozen=True)

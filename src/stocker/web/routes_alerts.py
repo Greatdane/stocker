@@ -1,5 +1,21 @@
 """Alerts, kept from the pages: the list, the form that adds one or edits one, and
-pause, resume, switch back on and delete.
+pause, resume, switch back on and delete, of one alert or of several.
+
+The Alerts page is built around how far each alert is from firing. A row says the
+stock, what the alert is for and its target, the price now and when that price is
+from, the gap in money and as a part of the price, when the alert was made and last
+fired, and its note. The alerts that are switched on come first, the nearest first
+(``alert_view.order``); then the paused; then those that fired, the last fired first.
+How near is said by the one view every page uses (web/alert_view.py), with the splits
+of the day and the day the price is from, so that no row says "reached" of an alert
+that would not fire. An alert is added on a stock that is followed already, or on one
+found with the search.
+
+While the price of a stock with an alert that is switched on can still move, the
+list asks for its rows again every ``Settings.page_refresh_seconds``. Each row of
+figures is answered by its id, for its own place: the form open under a row, the one
+that adds an alert and what is ticked are never touched. The order of the rows is
+that of the page as it was read. With nothing left that can move, 286 says to stop.
 
 The form opens in place, on a stock's own page or on the Alerts page, and without
 scripts on a page of its own. It is sent and answered: nothing is stored before the
@@ -21,20 +37,24 @@ a cost are worked out again.
 
 import asyncio
 import re
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import UTC, datetime
 from decimal import Decimal
-from typing import Annotated, Literal
+from fractions import Fraction
+from typing import Annotated, Any
+from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse, Response
 from sqlalchemy import select
-from sqlalchemy.orm import Session, sessionmaker
 
 from stocker.after_trade import alerts_follow
-from stocker.db.models import Alert, AlertDirection, AlertKind, AlertStatus, Instrument
-from stocker.i18n import _
+from stocker.datalayer import DataLayer
+from stocker.db.models import Alert, AlertStatus, Instrument
+from stocker.domain.types import Quote
+from stocker.i18n import _, format_date, format_when, ngettext
+from stocker.providers.registry import Credit
 from stocker.services import user_settings
 from stocker.services.alert_eval import target_met
 from stocker.services.alerts import (
@@ -46,8 +66,15 @@ from stocker.services.alerts import (
     edit_alert,
     set_status,
 )
-from stocker.services.instruments import display_symbol
+from stocker.services.corporate_actions import day_zone
+from stocker.services.instruments import (
+    display_symbol,
+    followed_instrument_ids,
+    instrument_refs,
+)
 from stocker.services.portfolios import list_portfolios
+from stocker.services.splits import split_today
+from stocker.services.trades import held_instrument_ids
 from stocker.services.user_settings import AlertDefaults
 from stocker.web import alert_view, figures, routes_stock
 from stocker.web.alert_form import (
@@ -69,18 +96,41 @@ from stocker.web.alert_form import (
     stock_gone,
     stored_typed,
 )
-from stocker.web.pages import data_of, is_htmx, locale_of, render, see_other, writing
-from stocker.web.prices import quote_and_rate
+from stocker.web.alert_view import Progress
+from stocker.web.pages import (
+    data_of,
+    is_htmx,
+    locale_of,
+    render,
+    see_other,
+    stock_url,
+    writing,
+)
+from stocker.web.prices import NoPrice, PriceView, quote_and_rate, quotes_and_views
 from stocker.web.questions import Question
 
 router = APIRouter()
 
-# The ``id`` of the list's part of the Alerts page.
+# The ``id`` of the list's part of the Alerts page, which asks for its rows again.
 PANEL_ID = "alerts-panel"
+# The ``id`` of the form that deletes the alerts that are ticked.
+BULK_ID = "alerts-bulk"
 # A field of a form, as it was typed. One that was not sent is empty.
 _Typed = Annotated[str, Form()]
 # An id, as it is sent: no longer than any that is one.
 _NUMBER = re.compile(r"[0-9]{1,9}")
+# What HTMX takes as "put this in its place, and do not ask again".
+_STOP_ASKING = 286
+# The states of an exchange in which a price can still change today.
+_MAY_CHANGE = frozenset({"open", "break", "unknown"})
+# Before any alert fired: an alert that fired and says no time comes last of them.
+_NEVER = datetime.min.replace(tzinfo=UTC)
+# What an alert of each status can be told to do, as its address says it.
+_NEXT: dict[AlertStatus, StatusAction] = {
+    "active": "pause",
+    "paused": "resume",
+    "fired": "switch_on",
+}
 
 
 @dataclass(frozen=True)
@@ -90,54 +140,298 @@ class AlertRow:
     id: int
     name: str
     ticker: str
-    currency: str
-    kind: AlertKind
-    direction: AlertDirection
-    # What it is for, and what it waits for: of a price target, the price as every
-    # page writes a price per share.
+    # The stock's own page.
+    url: str
+    # What it is for: "Sell", "Watch", "Buy", "Warn me", "Moves".
     label: str
+    # What it waits for: "€76.00", "80p", "5% in a day", "€72.00, 20% above your cost".
     target: str
+    # The price now, as every page writes a price per share. None when none could be
+    # had, and when it came in another currency than the stock's.
+    price: str | None
+    # When that price is from, in the user's time zone, which is named. None with no price.
+    price_when: str | None
+    # What the price's source asks to have shown beside it, if anything.
+    credit: Credit | None
+    # How near it is: the gap in money and as a part of the price, or the one
+    # sentence that stands for them.
+    progress: Progress
+    # The day it was made, and when it last fired: in the user's time zone.
+    created: str
+    last_fired: str | None
     status: AlertStatus
+    # What it is doing when that is not simply waiting for its target: "Paused",
+    # "Fired …", "Fired …; waits for the price to go back past €58.80". None otherwise.
+    state: str | None
     note: str
-    last_fired_at: datetime | None
+    # What can be done to it, as the addresses say it: "pause", "resume" or
+    # "switch_on", then "edit" and "delete".
+    can: tuple[str, ...]
 
 
-def _row(alert: Alert, instrument: Instrument, locale: str) -> AlertRow:
+@dataclass(frozen=True)
+class Followed:
+    """A stock an alert can be added on from the Alerts page."""
+
+    id: int
+    name: str
+    ticker: str
+
+
+@dataclass(frozen=True)
+class _Known:
+    """What is read of the alerts before any price is asked for."""
+
+    # In the order they were made.
+    alerts: Sequence[Alert]
+    instruments: Mapping[int, Instrument]
+    # For each instrument a split takes effect on today: see ``splits.split_today``.
+    splits_today: Mapping[int, Fraction]
+    # Those of the instruments any portfolio has a trade in.
+    traded: frozenset[int]
+    # The user's time zone and display currency.
+    zone: str
+    display: str
+    # Whether the price of a stock with an alert that is switched on can still change today.
+    moving: bool
+    followed: Sequence[Followed]
+
+
+@dataclass(frozen=True)
+class _Listed:
+    """The Alerts page's list, read and worked out."""
+
+    rows: Sequence[AlertRow]
+    followed: Sequence[Followed]
+    # How many seconds until the rows are asked for again. None: nothing can move.
+    refresh: int | None
+
+
+def _read(data: DataLayer, now: datetime, only: int | None) -> _Known:
+    """For a worker thread: it reads the database, and the first reading of a calendar
+    takes seconds. Every alert, or the one alert ``only``. No source is asked for anything."""
+    with data.session_factory() as session:
+        wanted = select(Alert).order_by(Alert.id)
+        if only is not None:
+            wanted = wanted.where(Alert.id == only)
+        alerts = list(session.scalars(wanted))
+        ids = {alert.instrument_id for alert in alerts}
+        instruments = {
+            instrument.id: instrument
+            for instrument in session.scalars(select(Instrument).where(Instrument.id.in_(ids)))
+        }
+        # Only a day's move is read differently on the day of a split.
+        refs = instrument_refs(
+            session, {alert.instrument_id for alert in alerts if alert.kind == "pct_day"}
+        )
+        splits_today = {
+            instrument_id: factor
+            for instrument_id, ref in refs.items()
+            if (factor := split_today(session, ref, now, data.exchanges)) is not None
+        }
+        followed: list[Followed] = []
+        if only is None:
+            followed_ids = followed_instrument_ids(session)
+            followed = sorted(
+                (
+                    Followed(instrument.id, instrument.name, display_symbol(instrument))
+                    for instrument in session.scalars(
+                        select(Instrument).where(Instrument.id.in_(followed_ids))
+                    )
+                ),
+                key=lambda stock: (stock.name.casefold(), stock.id),
+            )
+        known = _Known(
+            alerts=alerts,
+            instruments=instruments,
+            splits_today=splits_today,
+            traded=frozenset(held_instrument_ids(session) & ids),
+            zone=user_settings.time_zone(session),
+            display=user_settings.display_currency(session),
+            moving=False,
+            followed=followed,
+        )
+    waited_on = {alert.instrument_id for alert in alerts if alert.status == "active"}
+    return replace(
+        known, moving=_may_change(data, [instruments[one] for one in sorted(waited_on)], now)
+    )
+
+
+def _may_change(data: DataLayer, instruments: Sequence[Instrument], now: datetime) -> bool:
+    """Whether a price of any of ``instruments`` can still change today: its exchange is
+    open, or its hours are not known, or it is a coin, which trades at every hour."""
+    asked: set[str] = set()
+    for instrument in instruments:
+        if instrument.kind == "crypto" or instrument.mic is None:
+            return True
+        if instrument.mic in asked:
+            continue
+        asked.add(instrument.mic)
+        if data.calendars.status(instrument.mic, now).state in _MAY_CHANGE:
+            return True
+    return False
+
+
+async def _held(data: DataLayer, traded: Collection[int], display: str) -> set[int]:
+    """Those of ``traded`` that are held now, which says what an alert is for. Nothing
+    is asked for when none of them has a trade, and no price is asked for either way."""
+    if not traded:
+        return set()
+    summary = await data.holdings.summary(display, priced=False)
+    return {
+        holding.instrument_id
+        for holding in summary.holdings
+        if holding.instrument_id in traded and holding.quantity > 0
+    }
+
+
+def _row(
+    alert: Alert,
+    instrument: Instrument,
+    quote: Quote | None,
+    view: PriceView | NoPrice | None,
+    *,
+    held: bool,
+    split: Fraction | None,
+    zone: str,
+    data: DataLayer,
+    now: datetime,
+    locale: str,
+) -> AlertRow:
+    """``alert`` as the list shows it, measured from ``quote``.
+
+    ``view`` is that quote as a page writes a price. ``split`` is what a price from
+    before today's splits is multiplied by, None with none today. ``zone`` is the
+    user's time zone: every time in the row is in it, and names it.
+    """
     currency = instrument.quote_currency
     scale = instrument.quote_unit_scale
-    if alert.kind == "price":
-        target = figures.price(alert.threshold, currency, unit_scale=scale, locale=locale)
-    else:
-        target = alert_view.target_text(alert, currency, scale, locale=locale)
+    quote_day = None
+    if quote is not None:
+        its_zone = day_zone(instrument.kind, instrument.mic, data.exchanges)
+        quote_day = alert_view.quote_day(quote.as_of, its_zone, now)
+    progress = alert_view.progress(
+        alert, quote, currency, scale, locale=locale, split_today=split, quote_day=quote_day
+    )
+    # A price that is not shown is said by the gap: "No price just now".
+    shown = view if isinstance(view, PriceView) and quote is not None else None
+    waits = alert.status != "active" or not alert.armed
     return AlertRow(
         id=alert.id,
         name=instrument.name,
         ticker=display_symbol(instrument),
-        currency=currency,
-        kind=alert.kind,
-        direction=alert.direction,
-        label=alert_view.label(alert.kind, alert.direction, held=False),
-        target=target,
+        url=stock_url(instrument.id),
+        label=alert_view.label(alert.kind, alert.direction, held),
+        target=alert_view.target_text(alert, currency, scale, locale=locale),
+        price=None if shown is None else shown.own,
+        price_when=None
+        if shown is None or quote is None
+        else format_when(quote.as_of, locale, zone),
+        credit=None if shown is None else shown.credit,
+        progress=progress,
+        created=format_date(alert.created_at.astimezone(ZoneInfo(zone)).date(), locale),
+        last_fired=None
+        if alert.last_fired_at is None
+        else format_when(alert.last_fired_at, locale, zone),
         status=alert.status,
+        state=alert_view.status_text(alert, zone, currency, scale, locale=locale)
+        if waits
+        else None,
         note=alert.note,
-        last_fired_at=alert.last_fired_at,
+        can=(_NEXT[alert.status], "edit", "delete"),
     )
 
 
-def _load_rows(session_factory: sessionmaker[Session], locale: str) -> list[AlertRow]:
-    with session_factory() as session:
-        found = session.execute(
-            select(Alert, Instrument)
-            .join(Instrument, Instrument.id == Alert.instrument_id)
-            .order_by(Alert.id)
-        ).all()
-        return [_row(alert, instrument, locale) for alert, instrument in found]
+def _in_order(rows: Sequence[tuple[Alert, AlertRow]]) -> list[AlertRow]:
+    """The rows as the page lists them: those switched on, the nearest first; then the
+    paused, likewise; then those that fired, the last fired first."""
+
+    def near(pair: tuple[Alert, AlertRow]) -> tuple[int, Decimal, int]:
+        return alert_view.order(pair[1].progress, pair[0].id)
+
+    def fired_when(pair: tuple[Alert, AlertRow]) -> datetime:
+        return pair[0].last_fired_at or _NEVER
+
+    def of(status: AlertStatus) -> list[tuple[Alert, AlertRow]]:
+        return [pair for pair in rows if pair[0].status == status]
+
+    # ``rows`` come in the order made, which a sort keeps among equals.
+    ordered = [
+        *sorted(of("active"), key=near),
+        *sorted(of("paused"), key=near),
+        *sorted(of("fired"), key=fired_when, reverse=True),
+    ]
+    return [row for _alert, row in ordered]
+
+
+async def _listed(request: Request, only: int | None = None) -> _Listed:
+    """The list of the Alerts page, or of it the one alert ``only``.
+
+    The alerts, the day's splits and the exchanges' states are read on a worker
+    thread; then the prices are asked for in one call. Never raises for a price that
+    cannot be had: the row says so.
+    """
+    data = data_of(request)
+    locale = locale_of(request)
+    now = data.clock.now()
+    known = await asyncio.to_thread(_read, data, now, only)
+    held = await _held(data, known.traded, known.display)
+    quotes, views = await quotes_and_views(
+        data,
+        [known.instruments[one] for one in sorted(known.instruments)],
+        known.display,
+        locale=locale,
+    )
+    rows = [
+        (
+            alert,
+            _row(
+                alert,
+                known.instruments[alert.instrument_id],
+                quotes.get(alert.instrument_id),
+                views.get(alert.instrument_id),
+                held=alert.instrument_id in held,
+                split=known.splits_today.get(alert.instrument_id),
+                zone=known.zone,
+                data=data,
+                now=now,
+                locale=locale,
+            ),
+        )
+        for alert in known.alerts
+    ]
+    refresh: int | None = None
+    if known.moving:
+        refresh = request.app.state.settings.page_refresh_seconds
+    return _Listed(rows=_in_order(rows), followed=known.followed, refresh=refresh)
+
+
+def _shown(
+    listed: _Listed, *, said: str | None = None, problem: str | None = None
+) -> dict[str, Any]:
+    """What the templates of the list are given. ``said`` is what was just done, and
+    ``problem`` why deleting the ticked alerts was refused."""
+    return {
+        "alerts": listed.rows,
+        "followed": listed.followed,
+        "refresh": listed.refresh,
+        "said": said,
+        "problem": problem,
+    }
 
 
 @router.get(ALERTS_PATH)
-def alerts_page(request: Request) -> HTMLResponse:
-    rows = _load_rows(request.app.state.session_factory, locale_of(request))
-    return render(request, "alerts.html", alerts=rows)
+async def alerts_page(request: Request) -> HTMLResponse:
+    return render(request, "alerts.html", **_shown(await _listed(request)))
+
+
+@router.get(ALERTS_PATH + "/rows")
+async def rows_again(request: Request) -> HTMLResponse:
+    """What the list is answered with when it asks for itself again: each row of
+    figures, for its own place. With nothing left that can move, 286 with them."""
+    listed = await _listed(request)
+    status_code = 200 if listed.refresh else _STOP_ASKING
+    return render(request, "_alerts_refreshed.html", status_code, alerts=listed.rows)
 
 
 # --- the form ------------------------------------------------------------------------------
@@ -300,10 +594,13 @@ def _store(request: Request, alert_id: int | None, new: NewAlert) -> None:
             edit_alert(session, alert_id, new, now)
 
 
-def _panel(request: Request) -> HTMLResponse:
-    """For a worker thread: it reads the database. The list of the Alerts page."""
-    rows = _load_rows(request.app.state.session_factory, locale_of(request))
-    return render(request, "_alerts_panel.html", alerts=rows)
+async def _panel(request: Request, said: str | None = None) -> HTMLResponse:
+    """The list of the Alerts page, read again, for the place of the old one: whatever
+    asked for it asked for a smaller place, for what is refused."""
+    page = render(request, "_alerts_table.html", **_shown(await _listed(request), said=said))
+    page.headers["HX-Retarget"] = f"#{PANEL_ID}"
+    page.headers["HX-Reswap"] = "outerHTML"
+    return page
 
 
 async def _saved(request: Request, instrument_id: int, where: Where) -> Response:
@@ -313,11 +610,7 @@ async def _saved(request: Request, instrument_id: int, where: Where) -> Response
         return see_other(back(instrument_id, where))
     if where == "stock":
         return await routes_stock.alerts_changed(request, instrument_id)
-    page = await asyncio.to_thread(_panel, request)
-    # The form asked for its own place, for what is refused. This is the whole list.
-    page.headers["HX-Retarget"] = f"#{PANEL_ID}"
-    page.headers["HX-Reswap"] = "outerHTML"
-    return page
+    return await _panel(request)
 
 
 async def _save(
@@ -491,6 +784,42 @@ async def add(
     return await _save(request, stored, typed, _where(where), said)
 
 
+def _delete(request: Request, alert_ids: Collection[int]) -> int:
+    """For a worker thread: the one write that deletes alerts. How many there were."""
+    with writing(request) as session:
+        return delete_alerts(session, alert_ids)
+
+
+# Before the addresses of one alert: "delete" is no alert's id.
+@router.post(ALERTS_PATH + "/delete")
+async def delete_selected(
+    request: Request, alert: Annotated[list[str] | None, Form()] = None
+) -> Response:
+    """Delete the alerts that are ticked. What they sent stays in the log.
+
+    With none ticked nothing is deleted: 422, and the sentence saying so beside the
+    button. To HTMX that is the button's form alone, so that no row and no open form
+    is lost. An id of no alert, and of one deleted meanwhile, is passed over.
+    """
+    ticked = {found for typed in alert or () if (found := _id(typed)) is not None}
+    if not ticked:
+        problem = _("Select at least one alert.")
+        if is_htmx(request):
+            return render(request, "_alerts_bulk.html", 422, problem=problem)
+        shown = _shown(await _listed(request), problem=problem)
+        return render(request, "alerts.html", 422, **shown)
+    count = await asyncio.to_thread(_delete, request, ticked)
+    if not is_htmx(request):
+        return see_other(ALERTS_PATH)
+    if count:
+        said = ngettext("{count} alert was deleted.", "{count} alerts were deleted.", count).format(
+            count=count
+        )
+    else:
+        said = _("Those alerts were deleted already.")
+    return await _panel(request, said)
+
+
 @router.post(ALERTS_PATH + "/{alert_id}")
 async def edit(
     request: Request,
@@ -543,42 +872,42 @@ async def edit(
 
 # --- pause, resume, switch back on, delete -------------------------------------------------
 
-# What each address asks of the one writer of alerts.
-_ACTIONS: dict[str, StatusAction] = {
-    "pause": "pause",
-    "resume": "resume",
-    "rearm": "switch_on",
-}
+
+def _set(request: Request, alert_id: int, action: StatusAction) -> bool:
+    """For a worker thread: the one write that changes an alert's status. False for
+    an alert that is not there."""
+    with writing(request) as session:
+        try:
+            set_status(session, alert_id, action)
+        except LookupError:
+            return False
+    return True
 
 
 @router.post(ALERTS_PATH + "/{alert_id}/{action}")
-def change_status(
-    request: Request, alert_id: str, action: Literal["pause", "resume", "rearm"]
-) -> Response:
+async def change_status(request: Request, alert_id: str, action: StatusAction) -> Response:
     """Pause an alert, resume it, or switch it back on after it fired. Each applies
-    only from the status it starts from. A 404 for an alert that is not there."""
+    only from the status it starts from. A 404 for an alert that is not there.
+
+    To HTMX the answer is the alert's row, read again, for the place of the old one.
+    """
     changed = _id(alert_id)
-    if changed is None:
+    if changed is None or not await asyncio.to_thread(_set, request, changed, action):
         raise HTTPException(status_code=404)
-    with writing(request) as session:
-        try:
-            alert = set_status(session, changed, _ACTIONS[action])
-        except LookupError:
-            raise HTTPException(status_code=404) from None
-        row = _row(alert, session.get_one(Instrument, alert.instrument_id), locale_of(request))
-    if is_htmx(request):
-        return render(request, "_alert_row.html", alert=row)
-    return see_other(ALERTS_PATH)
+    if not is_htmx(request):
+        return see_other(ALERTS_PATH)
+    listed = await _listed(request, only=changed)
+    if not listed.rows:
+        # Deleted since it was changed: nothing takes the row's place.
+        return Response(status_code=200)
+    return render(request, "_alert_row.html", alert=listed.rows[0])
 
 
 @router.delete(ALERTS_PATH + "/{alert_id}")
-def delete_alert(request: Request, alert_id: str) -> Response:
+async def delete_alert(request: Request, alert_id: str) -> Response:
     """Delete an alert. A 404 for one that is not there, so that a delete sent twice
-    brings nothing back."""
+    brings nothing back. What it sent stays in the log."""
     deleted = _id(alert_id)
-    if deleted is None:
+    if deleted is None or not await asyncio.to_thread(_delete, request, [deleted]):
         raise HTTPException(status_code=404)
-    with writing(request) as session:
-        if not delete_alerts(session, [deleted]):
-            raise HTTPException(status_code=404)
     return Response(status_code=200)
