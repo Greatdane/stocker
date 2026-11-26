@@ -16,13 +16,14 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
 from stocker.datalayer import DataLayer
-from stocker.db.models import Alert, Instrument, Portfolio, Watchlist
+from stocker.db.models import Alert, CorporateAction, Instrument, Portfolio, Watchlist
 from stocker.domain.errors import ProviderUnavailable
 from stocker.domain.types import Bar, BarSeries, SearchHit
 from stocker.providers.fake import FakeProvider
 from stocker.services import user_settings, watchlists
 from stocker.services.history import DAILY_START
 from stocker.services.instruments import instrument_refs
+from stocker.services.pins import add_pin
 
 # A Friday afternoon: New York is open, Frankfurt has closed.
 FRIDAY = datetime(2026, 3, 6, 16, 30, tzinfo=UTC)
@@ -101,16 +102,31 @@ async def store_closes(
     await data.history.get(ref, "1d", DAILY_START, now)
 
 
-def alert(db: sessionmaker[Session], instrument_id: int, direction: str, threshold: str) -> None:
+def alert(
+    db: sessionmaker[Session],
+    instrument_id: int,
+    direction: str,
+    threshold: str,
+    *,
+    follow: str | None = None,
+    known: bool = True,
+) -> None:
     with db.begin() as session:
         session.add(
             Alert(
                 user_id=1,
                 instrument_id=instrument_id,
+                kind="pct_day"
+                if direction == "moves"
+                else "price"
+                if follow is None
+                else "pct_cost",
                 direction=direction,
                 threshold=D(threshold),
                 original_threshold=D(threshold),
                 created_at=FRIDAY,
+                follow_pct=None if follow is None else D(follow),
+                target_known=known,
             )
         )
 
@@ -594,3 +610,81 @@ async def test_the_table_refreshes_only_while_something_can_move(
         # A coin trades at every hour.
         assert 'hx-trigger="every 120s"' in (await client.get(f"/watchlists?list={coins}")).text
         assert 'hx-trigger="every' not in (await client.get("/watchlists?list=4")).text
+
+
+# --- the nearest alert, of any kind --------------------------------------------------------
+
+
+async def test_a_watchlist_row_and_a_pin_card_name_the_nearest_alert_of_any_kind(
+    client: AsyncClient, db: sessionmaker[Session], add_stock: AddStock, fake_provider: FakeProvider
+) -> None:
+    moves, follows, waits, splits, plain = (
+        add_stock(f"ZZZ{letter}", f"Made-up {letter}", currency="USD", mic="XNYS")
+        for letter in "MFWSP"
+    )
+    makers = make_list(db, "Makers", waits, plain, moves, splits, follows)
+    with db.begin() as session:
+        for stock in (moves, follows, waits, splits):
+            add_pin(session, stock.id)
+        # G11: a 3-for-1 that begins today, and a previous close from before it.
+        session.add(
+            CorporateAction(
+                instrument_id=splits.id,
+                type="split",
+                ex_date=FRIDAY.date(),
+                ratio_from=1,
+                ratio_to=3,
+                source="fake",
+                status="applied",
+                detected_at=FRIDAY,
+            )
+        )
+    with time_machine.travel(FRIDAY, tick=False):
+        # G3: 4.5% of the 5% made. A price target further off is not the nearest.
+        fake_provider.set_quote("ZZZM", D("47.75"), "USD", prev_close=D("50.00"))
+        alert(db, moves.id, "rises_to", "76")
+        alert(db, moves.id, "moves", "5")
+        # G16: 20% above a cost of 60, against 69.36.
+        fake_provider.set_quote("ZZZF", D("69.36"), "USD")
+        alert(db, follows.id, "rises_to", "72", follow="20")
+        # Nothing held any more: the target stored is from before.
+        fake_provider.set_quote("ZZZW", D("75"), "USD")
+        alert(db, waits.id, "rises_to", "72", follow="20", known=False)
+        fake_provider.set_quote("ZZZS", D("104"), "USD", prev_close=D("300"))
+        alert(db, splits.id, "moves", "5")
+        fake_provider.set_quote("ZZZP", D("10"), "USD")
+        page = (await client.get(f"/watchlists?list={makers}")).text
+        by_alert = rows_in((await client.get(f"/watchlists?list={makers}&sort=away")).text)
+        cards = text_of((await client.get("/dashboard/pins", headers=HX)).text)
+
+    row = text_of(row_of(page, moves.id))
+    assert "Moves 5% in a day moved 4.5% of 5% today" in row and "away" not in row
+    row = text_of(row_of(page, follows.id))
+    assert "Watch US$72.00 US$2.64 away (3.81%)" in row
+    row = text_of(row_of(page, waits.id))
+    assert "Watch 20% above your cost No cost to follow just now" in row
+    assert "US$72.00" not in row and "Target reached" not in row
+    # Read as the alert reads it: 4% of 5%, and not reached on the split alone.
+    row = text_of(row_of(page, splits.id))
+    assert "Moves 5% in a day moved 4% of 5% today" in row and "moved 65" not in row
+    # One order for every kind: 3.81% of the price, a tenth of the move, a fifth of the
+    # move; then the one that cannot be measured and the one with no alert, as listed.
+    assert by_alert == [follows.id, moves.id, splits.id, waits.id, plain.id]
+
+    assert "Moves 5% in a day moved 4.5% of 5% today" in cards
+    assert "Watch US$72.00 US$2.64 away (3.81%)" in cards
+    assert "Watch 20% above your cost No cost to follow just now" in cards
+    assert "Moves 5% in a day moved 4% of 5% today" in cards
+
+
+async def test_a_days_move_from_another_days_price_names_that_day_on_a_row(
+    client: AsyncClient, db: sessionmaker[Session], add_stock: AddStock, fake_provider: FakeProvider
+) -> None:
+    stock = add_stock("ZZZV.DE", "Made-up Wagen", mic="XETR")
+    makers = make_list(db, "Makers", stock)
+    alert(db, stock.id, "moves", "5")
+    with time_machine.travel(SATURDAY, tick=False):
+        fake_provider.set_quote("ZZZV.DE", D("101.80"), "EUR", as_of=FRIDAY, prev_close=D("100.00"))
+        page = (await client.get(f"/watchlists?list={makers}")).text
+    row = text_of(row_of(page, stock.id))
+    assert "moved 1.8% of 5% on 6 Mar 2026" in row and "today" not in row

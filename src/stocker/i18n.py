@@ -522,9 +522,6 @@ def make_jinja_env(settings: Settings) -> Environment:
 
     locale = settings.locale
 
-    def money(amount: Decimal, currency: str) -> str:
-        return format_money(amount, currency, locale)
-
     def number(value: Decimal, max_places: int = 8) -> str:
         return format_number(value, locale, max_places)
 
@@ -534,7 +531,7 @@ def make_jinja_env(settings: Settings) -> Environment:
     def when(moment: datetime, tz: str = "UTC") -> str:
         return format_when(moment, locale, tz)
 
-    env.filters.update(money=money, number=number, percent=percent, when=when)
+    env.filters.update(number=number, percent=percent, when=when)
     # For <html lang dir>: the language tag and the direction the locale is written in.
     parsed = Locale.parse(locale)
     env.globals.update(lang=locale.replace("_", "-"), dir=parsed.text_direction)

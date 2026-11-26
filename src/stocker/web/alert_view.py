@@ -114,25 +114,8 @@ def distance(
     )
 
 
-def away(
-    direction: AlertDirection,
-    target: Decimal,
-    price: Decimal,
-    currency: str,
-    scale: int,
-    locale: str,
-) -> str:
-    """How far the price is from a target, and what part of the price that is.
-
-    Never rounded to the currency's decimals, and in pence for a share quoted in pence.
-    "Target reached" once the price is at the target or past it, the way the alert
-    looks. The watchlists and the pinned stocks say it with this too, so that a
-    distance reads the same everywhere.
-    """
-    return _away(distance(direction, target, price, currency, scale, locale))
-
-
 def _away(far: Distance) -> str:
+    """``far`` in words, the same on every page: "€6.64 away (9.57%)", "Target reached"."""
     if far.reached:
         return _("Target reached")
     if far.percent is None:

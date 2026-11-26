@@ -174,10 +174,11 @@ def _sorted(rows: list[WatchRow], sort: Sort) -> list[WatchRow]:
         rest = [row for row in rows if row.day_move is None]
         return sorted(moved, key=lambda row: row.day_move or Decimal(0), reverse=True) + rest
     if sort == "away":
-        # The nearest to its alert first.
+        # The nearest to its alert first, as every list of alerts has it
+        # (``alert_view``): one that cannot be measured is as far as none at all.
 
         def distance(row: WatchRow) -> Decimal | None:
-            return None if row.alert is None else row.alert.fraction
+            return None if row.alert is None else row.alert.progress.to_go
 
         near = [row for row in rows if distance(row) is not None]
         rest = [row for row in rows if distance(row) is None]

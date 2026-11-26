@@ -31,7 +31,7 @@
   </div>
   <div class="foot">
     <span>{{ m.marked(card.position, card.marks) }}</span>
-    <span>{% if card.alert %}<b>{% trans label=card.alert.label, target=card.alert.target %}{{ label }} {{ target }}{% endtrans %}</b> {{ card.alert.away }}{% else %}{{ _("No alert") }}{% endif %}</span>
+    <span>{% if card.alert %}<b>{% trans label=card.alert.label, target=card.alert.target %}{{ label }} {{ target }}{% endtrans %}</b> {{ card.alert.progress.text }}{% else %}{{ _("No alert") }}{% endif %}</span>
   </div>
   {% set one = "/dashboard/pins/%d"|format(card.instrument_id) %}
   <div class="acts pin-edit">

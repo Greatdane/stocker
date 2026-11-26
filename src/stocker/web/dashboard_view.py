@@ -15,32 +15,35 @@ a series are on one share basis, so the shape they draw is right whatever that b
 import asyncio
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal
+from fractions import Fraction
 from typing import NamedTuple
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from stocker.datalayer import DataLayer
-from stocker.db.models import Alert, AlertDirection, Instrument, NotificationLog
+from stocker.db.models import Alert, AlertDirection, AlertKind, Instrument, NotificationLog
 from stocker.domain.exact import divide, maths
 from stocker.domain.gains import Gain
 from stocker.domain.lots import CostMethod
 from stocker.domain.types import Quote
-from stocker.i18n import _, format_number, format_when, ngettext
+from stocker.i18n import _, format_number, format_percent, format_when, ngettext
 from stocker.providers.registry import Credit
 from stocker.providers.router import InstrumentRef
 from stocker.services import pins, user_settings, watchlists
 from stocker.services.alert_dispatch import IN_APP_CHANNEL
-from stocker.services.alert_eval import target_met
+from stocker.services.alert_eval import MAX_QUOTE_AGE
 from stocker.services.calendars import ExchangeStatus
+from stocker.services.corporate_actions import day_zone
 from stocker.services.holdings import Holding, Summary
 from stocker.services.instruments import display_symbol, instrument_refs
 from stocker.services.portfolios import PortfolioError, list_portfolios, method_name
+from stocker.services.splits import SPLIT_CAUSE, split_today
 from stocker.services.trades import held_instrument_ids
-from stocker.web import figures, holdings_view
-from stocker.web.alert_view import away, distance, label
+from stocker.web import alert_view, figures, holdings_view
+from stocker.web.alert_view import Progress
 from stocker.web.chrome import state_words
 from stocker.web.figures import Change, Direction, Marks, Money, SoldView
 from stocker.web.holdings_view import Names, Totals
@@ -89,58 +92,76 @@ def sparkline(
 
 
 @dataclass(frozen=True)
-class NearAlert:
-    # What the alert is for: "Sell", "Watch", "Buy", "Warn me".
+class NearestAlert:
+    """The alert of one stock that is nearest to firing."""
+
+    # What the alert is for: "Sell", "Watch", "Buy", "Warn me", "Moves".
     label: str
-    # Its target, as the stock's page writes it: "€76.00", "80p".
+    # What it waits for, as the stock's page writes a price: "€76.00", "80p". Of a
+    # day's move "5% in a day", and of a target that follows a cost there is none of
+    # "20% above your cost".
     target: str
-    # "€6.64 away (9.57%)", "5.8p away (7.82%)".
-    away: str
-    # The distance as a part of the price, never signed, and 0 once the target is
-    # reached: what "nearest" is sorted by. None when the price is nothing.
-    fraction: Decimal | None
+    # How near it is: "€6.64 away (9.57%)", "Target reached", "moved 1.8% of 5% today".
+    progress: Progress
 
 
 def nearest_alert(
-    alerts: Sequence[Alert], quote: Quote | None, held: bool, unit_scale: int, *, locale: str
-) -> NearAlert | None:
-    """The active price alert whose target the price is nearest to, and how far that is.
+    alerts: Sequence[Alert],
+    quote: Quote | None,
+    held: bool,
+    unit_scale: int,
+    *,
+    locale: str,
+    split_today: Fraction | None,
+    quote_day: date | None,
+) -> NearestAlert | None:
+    """The active alert of one stock that is nearest to firing, and how near that is.
 
-    ``alerts`` are those of one instrument, and ``quote`` its price, in the currency
-    the targets are in. ``held`` is whether any of the stock is held, which says what
-    an alert is for, and ``unit_scale`` the instrument's ``quote_unit_scale``: a share
-    quoted in pence has its target and its distance in pence. Of two as near as each
-    other, the one made first. A target the price is at or past is nearer than any
-    still to be reached, and says so: "Target reached".
+    ``alerts`` are those of one instrument, of any kind, and ``quote`` its price, in
+    the currency the targets are in. ``held`` is whether any of the stock is held,
+    which says what an alert is for, and ``unit_scale`` the instrument's
+    ``quote_unit_scale``: a share quoted in pence has its target and its distance in
+    pence. ``split_today`` and ``quote_day`` are ``alert_view.progress``'s, for a
+    day's move.
+
+    Nearest is ``alert_view.order``: a target the price is at or past is nearer than
+    any still to be reached, and says so, "Target reached"; of two as near as each
+    other, the one made first; one that cannot be measured comes last.
 
     None with no active alert, and with no price: there is nothing to be near to.
     """
     if quote is None:
         return None
-    waiting = [alert for alert in alerts if alert.status == "active" and alert.kind == "price"]
-    if not waiting:
+    measured = [
+        (
+            alert,
+            alert_view.progress(
+                alert,
+                quote,
+                quote.currency,
+                unit_scale,
+                locale=locale,
+                split_today=split_today,
+                quote_day=quote_day,
+            ),
+        )
+        for alert in alerts
+        if alert.status == "active"
+    ]
+    if not measured:
         return None
-
-    def how_near(alert: Alert) -> tuple[Decimal, int]:
-        if target_met(alert.direction, alert.threshold, quote.price):
-            return Decimal(0), alert.id
-        with maths():
-            return abs(alert.threshold - quote.price), alert.id
-
-    nearest = min(waiting, key=how_near)
-    far = distance(
-        nearest.direction, nearest.threshold, quote.price, quote.currency, unit_scale, locale
-    )
-    return NearAlert(
-        label=label("price", nearest.direction, held),
-        # Never rounded to the currency's decimals: a target a split made has more.
-        target=figures.price(
+    nearest, near = min(measured, key=lambda pair: alert_view.order(pair[1], pair[0].id))
+    if nearest.kind == "pct_cost" and nearest.target_known:
+        # The price alone: the row is short, and the stock's page says what it follows.
+        target = figures.price(
             nearest.threshold, quote.currency, unit_scale=unit_scale, locale=locale
-        ),
-        away=away(
-            nearest.direction, nearest.threshold, quote.price, quote.currency, unit_scale, locale
-        ),
-        fraction=far.fraction,
+        )
+    else:
+        target = alert_view.target_text(nearest, quote.currency, unit_scale, locale=locale)
+    return NearestAlert(
+        label=alert_view.label(nearest.kind, nearest.direction, held),
+        target=target,
+        progress=near,
     )
 
 
@@ -166,7 +187,7 @@ class WatchRow:
     direction: Direction
     # What the small chart shows, for whoever cannot see it. None with no chart.
     spark_says: str | None
-    alert: NearAlert | None
+    alert: NearestAlert | None
     note: str
     # Whether its price can still change today: its exchange is open, on its break or
     # of unknown hours, or it trades on none.
@@ -185,8 +206,10 @@ class _Known:
     statuses: Mapping[int, ExchangeStatus | None]
     # The last daily closes stored for each instrument, oldest first.
     closes: Mapping[int, Sequence[Decimal]]
-    # The active price alerts of each instrument, in the order they were made.
+    # The active alerts of each instrument, of every kind, in the order they were made.
     alerts: Mapping[int, Sequence[Alert]]
+    # For each instrument a split takes effect on today: see ``splits.split_today``.
+    splits_today: Mapping[int, Fraction]
     # Those of the instruments that any portfolio has a trade in.
     traded: frozenset[int]
 
@@ -199,11 +222,12 @@ def _read(data: DataLayer, instruments: Sequence[Instrument], now: datetime) -> 
     with data.session_factory() as session:
         waiting = session.scalars(
             select(Alert)
-            .where(Alert.instrument_id.in_(ids), Alert.kind == "price", Alert.status == "active")
+            .where(Alert.instrument_id.in_(ids), Alert.status == "active")
             .order_by(Alert.id)
         )
         for alert in waiting:
             alerts.setdefault(alert.instrument_id, []).append(alert)
+        splits_today = _splits_today(session, data, alerts, now)
         traded = frozenset(held_instrument_ids(session) & set(ids))
     by_mic: dict[str, ExchangeStatus] = {}
     statuses: dict[int, ExchangeStatus | None] = {}
@@ -218,7 +242,31 @@ def _read(data: DataLayer, instruments: Sequence[Instrument], now: datetime) -> 
         # One instrument after another: each is one short read of what is stored.
         bars = data.history.stored_bars(instrument.id, "1d", now - _SPARK_LOOK_BACK, now)
         closes[instrument.id] = [bar.close for bar in bars][-SPARK_CLOSES:]
-    return _Known(statuses, closes, alerts, traded)
+    return _Known(statuses, closes, alerts, splits_today, traded)
+
+
+def _splits_today(
+    session: Session, data: DataLayer, alerts: Mapping[int, Sequence[Alert]], now: datetime
+) -> dict[int, Fraction]:
+    """What a price from before today's splits is multiplied by, for each instrument of
+    ``alerts`` that splits today. Only a day's move is read differently on such a day,
+    so only the instruments with one are looked up."""
+    moving = {
+        instrument_id
+        for instrument_id, its in alerts.items()
+        if any(alert.kind == "pct_day" for alert in its)
+    }
+    return {
+        instrument_id: factor
+        for instrument_id, ref in instrument_refs(session, moving).items()
+        if (factor := split_today(session, ref, now, data.exchanges)) is not None
+    }
+
+
+def _quote_day(data: DataLayer, instrument: Instrument, quote: Quote, now: datetime) -> date | None:
+    """The day ``quote`` is from, when that is not today where ``instrument`` trades."""
+    zone = day_zone(instrument.kind, instrument.mic, data.exchanges)
+    return alert_view.quote_day(quote.as_of, zone, now)
 
 
 async def _held(
@@ -269,7 +317,8 @@ async def _watch_rows(
     held. None when none of them has a trade, and none was worked out."""
     if not instruments:
         return [], None
-    known = await asyncio.to_thread(_read, data, instruments, data.clock.now())
+    now = data.clock.now()
+    known = await asyncio.to_thread(_read, data, instruments, now)
     held, summary = await _held(data, known.traded, display)
     quotes, views = await quotes_and_views(data, instruments, display, locale=locale)
     rows = []
@@ -301,6 +350,8 @@ async def _watch_rows(
                     instrument.id in held,
                     instrument.quote_unit_scale,
                     locale=locale,
+                    split_today=known.splits_today.get(instrument.id),
+                    quote_day=None if quote is None else _quote_day(data, instrument, quote, now),
                 ),
                 note=notes.get(instrument.id, ""),
                 moving=status is None or status.state in _MAY_CHANGE,
@@ -369,7 +420,7 @@ class PinCard:
     # What the gain in ``position`` is marked with: "(estimated)". Empty without a gain.
     marks: Marks
     # None prints "No alert".
-    alert: NearAlert | None
+    alert: NearestAlert | None
     # Whether its price can still change today.
     moving: bool
 
@@ -600,24 +651,31 @@ def _portfolio_row(
 
 
 @dataclass(frozen=True)
-class AlertNear:
+class ClosestAlert:
+    """One of the alerts closest to firing, as the dashboard shows it."""
+
     alert_id: int
     instrument_id: int
     name: str
     ticker: str
     url: str
-    # What it is for, told from its direction and whether the stock is held: "Sell".
-    label: str
+    # The page says what the alert is for and what it waits for in one sentence of its
+    # own, keyed by these three: "Sell at $400.00", "Moves 5% in a day".
+    kind: AlertKind
     direction: AlertDirection
     held: bool
-    # Its target, as every page writes a price: "$400.00". The page says it in one
-    # sentence keyed by the direction and whether the stock is held: "Sell at $400.00".
-    target: str
-    # How far the price is from the target, and what part of the price that is:
-    # "$9.16 away", "2.34%". In pence for a share quoted in pence. A price already at
-    # or past the target, the way the alert looks, is "Target reached", with no part.
-    away: str
-    percent: str | None
+    # A target that is a price, as every page writes one: "$400.00", "80p". Of a day's
+    # move: "5% in a day". None for a target that follows a cost there is none of: the
+    # price stored is from before.
+    target: str | None
+    # "20%": how far from the cost a target that follows it is. None for any other.
+    follow: str | None
+    # How near it is: the distance and what part of the price that is, or the one
+    # sentence that stands for them.
+    progress: Progress
+    # When the price it is measured from was made, in the user's time zone, which is
+    # named. Only for a price older than an alert would fire on; None otherwise.
+    price_when: str | None
     # The credit the source of the price asks to have shown, when it asks for one.
     credit: Credit | None
 
@@ -625,11 +683,11 @@ class AlertNear:
 class NearAlerts(NamedTuple):
     """What the section of alerts shows."""
 
-    # The nearest to firing, nearest first.
-    near: list[AlertNear]
+    # The closest to firing, closest first.
+    near: list[ClosestAlert]
     # How many alerts there are, whatever their state.
     total: int
-    # How many are waiting for a price: active price alerts, with a price now or not.
+    # How many are waiting: the active ones, of every kind.
     waiting: int
 
 
@@ -637,27 +695,27 @@ class NearAlerts(NamedTuple):
 class _Waiting:
     """What the database says of the alerts before any price is asked for."""
 
-    # Every active price alert, in the order they were made.
+    # Every active alert, of every kind, in the order they were made.
     alerts: tuple[Alert, ...]
     instruments: Mapping[int, Instrument]
     refs: Mapping[int, InstrumentRef]
+    # For each instrument a split takes effect on today: see ``splits.split_today``.
+    splits_today: Mapping[int, Fraction]
     # How many alerts there are, whatever their state.
     count: int
     # Those of the instruments that any portfolio has a trade in.
     traded: frozenset[int]
     display: str
+    # The user's time zone.
+    zone: str
 
 
-def _read_waiting(data: DataLayer) -> _Waiting:
+def _read_waiting(data: DataLayer, now: datetime) -> _Waiting:
     """For a worker thread: it reads the database."""
     with data.session_factory() as session:
         count = session.scalar(select(func.count()).select_from(Alert)) or 0
         waiting = tuple(
-            session.scalars(
-                select(Alert)
-                .where(Alert.kind == "price", Alert.status == "active")
-                .order_by(Alert.id)
-            )
+            session.scalars(select(Alert).where(Alert.status == "active").order_by(Alert.id))
         )
         ids = {alert.instrument_id for alert in waiting}
         instruments: dict[int, Instrument] = {}
@@ -666,13 +724,18 @@ def _read_waiting(data: DataLayer) -> _Waiting:
                 row.id: row
                 for row in session.scalars(select(Instrument).where(Instrument.id.in_(ids)))
             }
+        by_instrument: dict[int, list[Alert]] = {}
+        for alert in waiting:
+            by_instrument.setdefault(alert.instrument_id, []).append(alert)
         return _Waiting(
             alerts=waiting,
             instruments=instruments,
             refs=instrument_refs(session, ids),
+            splits_today=_splits_today(session, data, by_instrument, now),
             count=count,
             traded=frozenset(held_instrument_ids(session) & ids),
             display=user_settings.display_currency(session),
+            zone=user_settings.time_zone(session),
         )
 
 
@@ -683,70 +746,96 @@ async def alerts_near(
     held: Collection[int] | None = None,
     locale: str,
 ) -> NearAlerts:
-    """The active price alerts nearest to firing, how many alerts there are in all, and
-    how many are waiting for a price.
+    """The active alerts closest to firing, of every kind, how many alerts there are in
+    all, and how many are waiting.
 
-    Nearest is by the distance as a part of the price now, the nearest first; of two
-    as near, the one made first. A price already at or past its target, the way the
-    alert looks, has reached it and comes first. An alert whose stock has no price
-    now, or a price of nothing, is not near anything and is left out.
+    Closest is ``alert_view.order``: a price target by its distance as a part of the
+    price now, a day's move by the part of its threshold not yet reached, the closest
+    first; of two as close, the one made first. One that has reached its target comes
+    first, and one that cannot be measured (no price now, no previous close, no cost to
+    follow) comes last and says why. When no price at all could be had, none is listed:
+    the page says that once.
+
+    A distance measured from a price older than an alert would fire on
+    (``MAX_QUOTE_AGE``) says when that price is from.
 
     ``held`` is the instruments something is held of, which says what an alert is for
     ("Sell" or "Watch"). When it is not given, it is worked out for the stocks with a
     trade only, one at a time, so that no other price is asked for.
     """
-    waiting = await asyncio.to_thread(_read_waiting, data)
+    now = data.clock.now()
+    waiting = await asyncio.to_thread(_read_waiting, data, now)
     if not waiting.alerts:
         return NearAlerts([], waiting.count, 0)
     quotes = (await data.quotes.get(list(waiting.refs.values()))).quotes
+    if not quotes:
+        # Not one price: the page says so once, not on a row for each alert.
+        return NearAlerts([], waiting.count, len(waiting.alerts))
     if held is None:
         held = await _held_of(data, waiting.traded, waiting.display)
-    found: list[tuple[Decimal, int, AlertNear]] = []
+    found: list[tuple[tuple[int, Decimal, int], ClosestAlert]] = []
     for alert in waiting.alerts:
         instrument = waiting.instruments.get(alert.instrument_id)
-        quote = quotes.get(alert.instrument_id)
-        if (
-            instrument is None
-            or quote is None
-            # A price in another currency is not measured from.
-            or quote.currency != instrument.quote_currency
-            or quote.price.is_zero()
-        ):
+        if instrument is None:
             continue
+        quote = quotes.get(alert.instrument_id)
+        currency = instrument.quote_currency
+        if quote is not None and quote.currency != currency:
+            # A price in another currency is not measured from.
+            quote = None
         scale = instrument.quote_unit_scale
-        far = distance(alert.direction, alert.threshold, quote.price, quote.currency, scale, locale)
-        is_held = alert.instrument_id in held
+        near = alert_view.progress(
+            alert,
+            quote,
+            currency,
+            scale,
+            locale=locale,
+            split_today=waiting.splits_today.get(instrument.id),
+            quote_day=None if quote is None else _quote_day(data, instrument, quote, now),
+        )
+        target, follow = _target_and_follow(alert, currency, scale, locale)
+        old = quote is not None and now - quote.as_of > MAX_QUOTE_AGE
         found.append(
             (
-                # Never None: a price of nothing is passed over above.
-                far.fraction or Decimal(0),
-                alert.id,
-                AlertNear(
+                alert_view.order(near, alert.id),
+                ClosestAlert(
                     alert_id=alert.id,
                     instrument_id=instrument.id,
                     name=instrument.name,
                     ticker=display_symbol(instrument),
                     url=stock_url(instrument.id),
-                    label=label("price", alert.direction, is_held),
+                    kind=alert.kind,
                     direction=alert.direction,
-                    held=is_held,
-                    target=figures.price(
-                        alert.threshold, quote.currency, unit_scale=scale, locale=locale
+                    held=alert.instrument_id in held,
+                    target=target,
+                    follow=follow,
+                    progress=near,
+                    price_when=(
+                        format_when(quote.as_of, locale, waiting.zone)
+                        if quote is not None and old
+                        else None
                     ),
-                    away=(
-                        _("Target reached")
-                        if far.reached
-                        else _("{amount} away").format(amount=far.amount)
-                    ),
-                    percent=far.percent,
-                    credit=data.quotes.price_credit(quote.source),
+                    credit=None if quote is None else data.quotes.price_credit(quote.source),
                 ),
             )
         )
-    found.sort(key=lambda near: (near[0], near[1]))
+    found.sort(key=lambda pair: pair[0])
     return NearAlerts(
-        [near for _fraction, _id, near in found[:limit]], waiting.count, len(waiting.alerts)
+        [closest for _order, closest in found[:limit]], waiting.count, len(waiting.alerts)
     )
+
+
+def _target_and_follow(
+    alert: Alert, currency: str, scale: int, locale: str
+) -> tuple[str | None, str | None]:
+    """``ClosestAlert.target`` and ``ClosestAlert.follow`` of ``alert``."""
+    if alert.kind == "pct_day":
+        return alert_view.target_text(alert, currency, scale, locale=locale), None
+    # Never rounded to the currency's decimals: a target a split made has more.
+    price = figures.price(alert.threshold, currency, unit_scale=scale, locale=locale)
+    if alert.kind != "pct_cost" or alert.follow_pct is None:
+        return price, None
+    return (price if alert.target_known else None), format_percent(alert.follow_pct, locale)
 
 
 async def _held_of(data: DataLayer, traded: frozenset[int], display: str) -> frozenset[int]:
@@ -773,14 +862,15 @@ def fired_recently(session: Session, *, limit: int = 5, locale: str) -> list[Fir
     """The alerts that fired last, the newest first: one line for each firing.
 
     A firing is logged once for each place it was sent to; the line is the one the app
-    itself showed. A notice that is not an alert's, such as a split's, is not here.
+    itself showed. A notice that is not an alert's, such as a split's, is not here,
+    though it names a stock too. A firing stays after its alert is deleted: the log
+    says which stock it was about. Only when that stock is gone has the line no link.
     Reads the database on the calling thread.
     """
     zone = user_settings.time_zone(session)
-    rows = session.execute(
-        select(NotificationLog, Alert.instrument_id)
-        .join(Alert, NotificationLog.alert_id == Alert.id)
-        .where(NotificationLog.channel == IN_APP_CHANNEL)
+    rows = session.scalars(
+        select(NotificationLog)
+        .where(NotificationLog.channel == IN_APP_CHANNEL, NotificationLog.cause != SPLIT_CAUSE)
         .order_by(NotificationLog.sent_at.desc(), NotificationLog.id.desc())
         .limit(limit)
     )
@@ -788,9 +878,9 @@ def fired_recently(session: Session, *, limit: int = 5, locale: str) -> list[Fir
         FiredLine(
             title=log.title,
             when=format_when(log.sent_at, locale, zone),
-            url=stock_url(instrument_id),
+            url=None if log.instrument_id is None else stock_url(log.instrument_id),
         )
-        for log, instrument_id in rows
+        for log in rows
     ]
 
 

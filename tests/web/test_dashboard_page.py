@@ -8,7 +8,7 @@ symbol, name, price and rate is made up. Times are in UTC.
 import re
 from collections.abc import Iterator
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal as D
 from html import unescape
 
@@ -21,11 +21,12 @@ from httpx import AsyncClient
 from sqlalchemy.orm import Session, sessionmaker
 
 from stocker.datalayer import DataLayer
-from stocker.db.models import Alert, Instrument, NotificationLog, Portfolio
+from stocker.db.models import Alert, CorporateAction, Instrument, NotificationLog, Portfolio
 from stocker.domain.errors import ProviderUnavailable
 from stocker.providers.fake import FakeProvider
 from stocker.providers.registry import Credit
 from stocker.services import user_settings
+from stocker.services.splits import SPLIT_CAUSE
 from stocker.services.watchlists import add_item, create_watchlist
 
 # A Friday afternoon: New York is open, Frankfurt and Tokyo have closed.
@@ -85,17 +86,27 @@ def stock(
 
 
 def alert_on(
-    db: sessionmaker[Session], instrument_id: int, threshold: str, status: str = "active"
+    db: sessionmaker[Session],
+    instrument_id: int,
+    threshold: str,
+    status: str = "active",
+    *,
+    direction: str = "rises_to",
+    follow: str | None = None,
+    known: bool = True,
 ) -> int:
     with db.begin() as session:
         row = Alert(
             user_id=1,
             instrument_id=instrument_id,
-            direction="rises_to",
+            kind="pct_day" if direction == "moves" else "price" if follow is None else "pct_cost",
+            direction=direction,
             threshold=D(threshold),
             original_threshold=D(threshold),
             status=status,
             created_at=NOW,
+            follow_pct=None if follow is None else D(follow),
+            target_known=known,
         )
         session.add(row)
         session.flush()
@@ -439,3 +450,185 @@ async def test_alerts_with_no_price_to_measure_from_say_so(
     said = text_of(section((await client.get("/")).text, "alerts"))
     assert "No price could be had for your alerts just now." in said
     assert "No alert is waiting for a price." not in said and "No alerts yet." not in said
+    # Said once, and not on a row of its own as well.
+    assert "No price just now" not in said and "Made-up ZZZG" not in said
+
+
+async def test_an_alert_with_no_price_comes_after_those_that_have_one_and_says_so(
+    client: AsyncClient, db: sessionmaker[Session], fake_provider: FakeProvider
+) -> None:
+    gone = stock(db, fake_provider, "ZZZG", "10")
+    there = stock(db, fake_provider, "ZZZT", "10")
+    alert_on(db, gone, "10.01")
+    alert_on(db, there, "11")
+    fake_provider.fail("ZZZG", ProviderUnavailable("down"))
+    said = text_of(section((await client.get("/")).text, "alerts"))
+    assert "Watch at US$11.00 US$1.00 away 10%" in said
+    assert "Watch at US$10.01 No price just now" in said
+    assert said.index("Made-up ZZZT") < said.index("Made-up ZZZG")
+    assert "No price could be had for your alerts just now." not in said
+
+
+async def test_a_days_move_reads_as_a_share_of_its_threshold_on_the_dashboard(
+    client: AsyncClient, db: sessionmaker[Session], fake_provider: FakeProvider
+) -> None:
+    # G2 and G3, beside G1: one order for every kind.
+    g2 = stock(db, fake_provider, "ZZZA", "101.80", "100.00")
+    g3 = stock(db, fake_provider, "ZZZB", "47.75", "50.00")
+    g1 = stock(db, fake_provider, "ZZZV", "69.36", currency="EUR")
+    alert_on(db, g2, "5", direction="moves")
+    alert_on(db, g3, "5", direction="moves")
+    alert_on(db, g1, "76")
+    alerts = section((await client.get("/")).text, "alerts")
+    said = text_of(alerts)
+    assert "Made-up ZZZA ZZZA Moves 5% in a day moved 1.8% of 5% today" in said
+    assert "Made-up ZZZB ZZZB Moves 5% in a day moved 4.5% of 5% today" in said
+    assert "<b>Moves</b> 5% in a day" in unescape(alerts)
+    assert said.index("Made-up ZZZV") < said.index("Made-up ZZZB") < said.index("Made-up ZZZA")
+    # A move is not a distance: nothing is "away", and no part of a price stands beside it.
+    assert said.count("away") == 1 and "All alerts (3)" in said
+
+
+async def test_a_followed_cost_is_one_sentence_of_its_own_on_the_dashboard(
+    client: AsyncClient, db: sessionmaker[Session], fake_provider: FakeProvider
+) -> None:
+    ids = golden(db, fake_provider)
+    watched = stock(db, fake_provider, "ZZZW", "10")
+    alert_on(db, ids.zzze, "72", follow="20")
+    alert_on(db, ids.zzze, "54", direction="falls_to", follow="10")
+    alert_on(db, watched, "12", follow="20")
+    alert_on(db, watched, "9", direction="falls_to", follow="10")
+    alerts = unescape(section((await client.get("/")).text, "alerts"))
+    for sentence in (
+        "<b>Sell</b> when it rises to €72.00, 20% above your cost",
+        "<b>Warn me</b> when it falls to €54.00, 10% below your cost",
+        "<b>Watch</b> when it rises to US$12.00, 20% above your cost",
+        "<b>Buy</b> when it falls to US$9.00, 10% below your cost",
+    ):
+        assert sentence in alerts
+    assert "€12.00 away" in text_of(alerts)
+
+
+async def test_a_followed_cost_with_no_cost_names_no_price_and_says_why(
+    client: AsyncClient, db: sessionmaker[Session], fake_provider: FakeProvider
+) -> None:
+    ids = golden(db, fake_provider)
+    watched = stock(db, fake_provider, "ZZZW", "10")
+    # The targets stored are from before: neither is shown, near or reached.
+    alert_on(db, watched, "9", follow="20", known=False)
+    alert_on(db, watched, "11", direction="falls_to", follow="10", known=False)
+    alert_on(db, ids.zzze, "1", follow="20", known=False)
+    alert_on(db, ids.zzze, "999", direction="falls_to", follow="10", known=False)
+    alerts = unescape(section((await client.get("/")).text, "alerts"))
+    for sentence in (
+        "<b>Watch</b> when it rises 20% above your cost",
+        "<b>Buy</b> when it falls 10% below your cost",
+        "<b>Sell</b> when it rises 20% above your cost",
+        "<b>Warn me</b> when it falls 10% below your cost",
+    ):
+        assert sentence in alerts
+    said = text_of(alerts)
+    assert said.count("No cost to follow just now") == 4
+    assert "Target reached" not in said and "US$9.00" not in said and "€999" not in said
+
+
+async def test_a_distance_from_an_old_price_says_when_the_price_is_from(
+    client: AsyncClient, db: sessionmaker[Session], fake_provider: FakeProvider
+) -> None:
+    old = stock(db, fake_provider, "ZZZO", "99")
+    past = stock(db, fake_provider, "ZZZP", "101")
+    alert_on(db, old, "100")
+    alert_on(db, past, "100")
+    # An alert would not fire on either: the distance says what it is measured from.
+    fake_provider.set_quote("ZZZO", D("99"), "USD", as_of=NOW - timedelta(minutes=61))
+    fake_provider.set_quote("ZZZP", D("101"), "USD", as_of=NOW - timedelta(minutes=90))
+    alerts = section((await client.get("/")).text, "alerts")
+    said = text_of(alerts)
+    assert "US$1.00 away 1.01% price from 2 Jan 2026, 13:59 UTC" in said
+    assert "<small>price from 2 Jan 2026, 13:59 UTC</small>" in alerts
+    # Reached, by an old price: said of that price too.
+    assert "Target reached price from 2 Jan 2026, 13:30 UTC" in said
+
+
+async def test_a_distance_from_a_price_an_alert_would_fire_on_names_no_time(
+    client: AsyncClient, db: sessionmaker[Session], fake_provider: FakeProvider
+) -> None:
+    new = stock(db, fake_provider, "ZZZQ", "99")
+    alert_on(db, new, "100")
+    fake_provider.set_quote("ZZZQ", D("99"), "USD", as_of=NOW - timedelta(minutes=59))
+    said = text_of(section((await client.get("/")).text, "alerts"))
+    assert "US$1.00 away 1.01%" in said and "price from" not in said
+
+
+async def test_a_firing_keeps_its_line_and_its_link_once_its_alert_is_deleted(
+    client: AsyncClient, db: sessionmaker[Session], fake_provider: FakeProvider
+) -> None:
+    kept = stock(db, fake_provider, "ZZZK", "10")
+    fired = alert_on(db, kept, "9", "fired")
+    with db.begin() as session:
+        for title, cause, channel in (
+            ("Made-up ZZZK rose to US$10.00", "target_reached", "in_app"),
+            # Sent to the phone as well: one firing, one line.
+            ("Made-up ZZZK rose to US$10.00", "target_reached", "ntfy"),
+            # A split's notice names its stock too, and is no firing.
+            ("Made-up ZZZK split 3-for-1", SPLIT_CAUSE, "in_app"),
+        ):
+            session.add(
+                NotificationLog(
+                    alert_id=None if cause == SPLIT_CAUSE else fired,
+                    instrument_id=kept,
+                    sent_at=NOW - timedelta(hours=1),
+                    cause=cause,
+                    channel=channel,
+                    title=title,
+                    body="",
+                    delivered=True,
+                )
+            )
+    with db.begin() as session:
+        session.delete(session.get_one(Alert, fired))
+    alerts = section((await client.get("/")).text, "alerts")
+    assert f'<a href="/stocks/{kept}">Made-up ZZZK rose to US$10.00</a>' in unescape(alerts)
+    said = text_of(alerts)
+    assert said.count("Made-up ZZZK rose to US$10.00") == 1 and "split 3-for-1" not in said
+    assert "All alerts (0)" in said
+
+
+async def test_a_days_move_on_a_splits_day_is_not_reached_on_the_split_alone(
+    client: AsyncClient, db: sessionmaker[Session], fake_provider: FakeProvider
+) -> None:
+    """G11: the source's previous close is from before a 3-for-1 that begins today."""
+    split = stock(db, fake_provider, "ZZZS", "104", "300", mic="XNYS")
+    with db.begin() as session:
+        session.add(
+            CorporateAction(
+                instrument_id=split,
+                type="split",
+                ex_date=date(2026, 1, 2),
+                ratio_from=1,
+                ratio_to=3,
+                source="fake",
+                status="applied",
+                detected_at=NOW,
+            )
+        )
+    alert_on(db, split, "5", direction="moves")
+    said = text_of(section((await client.get("/")).text, "alerts"))
+    assert "Moves 5% in a day moved 4% of 5% today" in said and "65" not in said
+
+
+async def test_a_days_move_from_another_days_price_names_that_day(
+    client: AsyncClient, db: sessionmaker[Session], fake_provider: FakeProvider
+) -> None:
+    old = stock(db, fake_provider, "ZZZC", "101.80", "100.00", mic="XNYS")
+    fake_provider.set_quote(
+        "ZZZC",
+        D("101.80"),
+        "USD",
+        as_of=datetime(2025, 12, 31, 20, 59, tzinfo=UTC),
+        prev_close=D("100.00"),
+    )
+    alert_on(db, old, "5", direction="moves")
+    said = text_of(section((await client.get("/")).text, "alerts"))
+    assert "moved 1.8% of 5% on 31 Dec 2025 price from 31 Dec 2025, 20:59 UTC" in said
+    assert "today" not in said

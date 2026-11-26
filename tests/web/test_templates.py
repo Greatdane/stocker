@@ -423,3 +423,18 @@ def test_a_movers_price_at_a_days_rate_says_which_day_as_a_pin_card_does(
         )
     )
     assert "€69.36 no exchange rate to GBP just now" in alone
+
+
+def test_no_template_uses_a_money_filter_and_the_environment_has_none(env: Environment) -> None:
+    """Money is written by the view (``web.figures``) and printed as it comes. A filter
+    that rounds to the currency's decimals would write a price per share wrongly. The
+    ``money`` macro of ``_macros.html`` is another thing: it prints what was written."""
+    assert "money" not in env.filters
+    templates = sorted(TEMPLATES.rglob("*.html"))
+    assert len(templates) > 8
+    used = [
+        path.name
+        for path in templates
+        if re.search(r"\|\s*money\b", path.read_text(encoding="utf-8"))
+    ]
+    assert used == []

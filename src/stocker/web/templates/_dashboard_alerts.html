@@ -1,8 +1,14 @@
 {#
-  The alerts waiting for a price, nearest to firing first, with how far each is as an
-  amount and as a part of the price now; then the alerts that fired last. Every
-  figure comes written (web/dashboard_view.py). The rows are short, so the credit
-  the sources of their prices ask for is said once, under them.
+  The alerts that are switched on, of every kind, closest to firing first, with how
+  near each is: a price target by its distance as an amount and as a part of the
+  price now, a day's move by how much of it is made. Then the alerts that fired last.
+  Every figure comes written (web/dashboard_view.py and web/alert_view.py).
+
+  What an alert is for and what it waits for is one whole sentence for each kind,
+  direction and whether the stock is held: none is put together from parts. A
+  distance measured from a price older than an alert would fire on says when that
+  price is from. The rows are short, so the credit the sources of their prices ask
+  for is said once, under them.
 #}
 {% import "_macros.html" as m %}
 <section id="alerts" class="sheet">
@@ -15,12 +21,31 @@
     {% for alert in near %}
     <div><span><a href="{{ alert.url }}">{{ alert.name }}</a><span class="tick">{{ alert.ticker }}</span></span>
       <span>
-        {%- if alert.direction == "rises_to" and alert.held %}{% trans target=alert.target %}<b>Sell</b> at {{ target }}{% endtrans %}
-        {%- elif alert.direction == "rises_to" %}{% trans target=alert.target %}<b>Watch</b> at {{ target }}{% endtrans %}
+        {%- set rises = alert.direction == "rises_to" %}
+        {%- if alert.kind == "pct_day" %}{% trans target=alert.target %}<b>Moves</b> {{ target }}{% endtrans %}
+        {%- elif alert.follow and alert.target %}
+          {%- if rises and alert.held %}{% trans price=alert.target, percent=alert.follow %}<b>Sell</b> when it rises to {{ price }}, {{ percent }} above your cost{% endtrans %}
+          {%- elif rises %}{% trans price=alert.target, percent=alert.follow %}<b>Watch</b> when it rises to {{ price }}, {{ percent }} above your cost{% endtrans %}
+          {%- elif alert.held %}{% trans price=alert.target, percent=alert.follow %}<b>Warn me</b> when it falls to {{ price }}, {{ percent }} below your cost{% endtrans %}
+          {%- else %}{% trans price=alert.target, percent=alert.follow %}<b>Buy</b> when it falls to {{ price }}, {{ percent }} below your cost{% endtrans %}{% endif %}
+        {%- elif alert.follow %}
+          {%- if rises and alert.held %}{% trans percent=alert.follow %}<b>Sell</b> when it rises {{ percent }} above your cost{% endtrans %}
+          {%- elif rises %}{% trans percent=alert.follow %}<b>Watch</b> when it rises {{ percent }} above your cost{% endtrans %}
+          {%- elif alert.held %}{% trans percent=alert.follow %}<b>Warn me</b> when it falls {{ percent }} below your cost{% endtrans %}
+          {%- else %}{% trans percent=alert.follow %}<b>Buy</b> when it falls {{ percent }} below your cost{% endtrans %}{% endif %}
+        {%- elif rises and alert.held %}{% trans target=alert.target %}<b>Sell</b> at {{ target }}{% endtrans %}
+        {%- elif rises %}{% trans target=alert.target %}<b>Watch</b> at {{ target }}{% endtrans %}
         {%- elif alert.held %}{% trans target=alert.target %}<b>Warn me</b> at {{ target }}{% endtrans %}
         {%- else %}{% trans target=alert.target %}<b>Buy</b> at {{ target }}{% endtrans %}{% endif -%}
       </span>
-      <span class="end">{{ alert.away }}{% if alert.percent %} <small>{{ alert.percent }}</small>{% endif %}</span></div>
+      {% if alert.progress.amount -%}
+      <span class="end">{% trans amount=alert.progress.amount %}{{ amount }} away{% endtrans %}{% if alert.progress.percent %} <small>{{ alert.progress.percent }}</small>{% endif %}{% if alert.price_when %} <small>{% trans when=alert.price_when %}price from {{ when }}{% endtrans %}</small>{% endif %}</span>
+      {%- elif alert.progress.to_go is none -%}
+      {# Why it cannot be measured: a sentence, which may take more than one line. #}
+      <span><small>{{ alert.progress.text }}</small></span>
+      {%- else -%}
+      <span class="end">{{ alert.progress.text }}{% if alert.price_when %} <small>{% trans when=alert.price_when %}price from {{ when }}{% endtrans %}</small>{% endif %}</span>
+      {%- endif %}</div>
     {% endfor %}
   </div>
   {% elif alerts_waiting %}

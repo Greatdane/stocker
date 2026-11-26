@@ -327,10 +327,8 @@ def test_templates_escape_by_default() -> None:
 def test_template_filters_use_the_configured_locale() -> None:
     env = make_jinja_env(Settings(locale="de_DE"))
     moment = datetime(2026, 11, 13, 14, 5, tzinfo=UTC)
-    assert (
-        env.from_string("{{ amount | money('EUR') }}").render(amount=Decimal("69.36"))
-        == f"69,36{NBSP}€"
-    )
+    # No filter writes money: a view writes it (``web.figures``), a price per share in full.
+    assert "money" not in env.filters
     assert env.from_string("{{ value | number }}").render(value=Decimal("1234.5")) == "1.234,5"
     assert env.from_string("{{ value | percent }}").render(value=Decimal("9.6")) == f"9,6{NBSP}%"
     assert (

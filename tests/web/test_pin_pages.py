@@ -136,6 +136,30 @@ async def test_a_card_says_a_target_the_price_has_passed_is_reached(
     assert "Watch US$100.00 Target reached" in said and "away" not in said
 
 
+async def test_a_card_names_a_days_move_by_how_much_of_it_is_made(
+    client: AsyncClient, db: sessionmaker[Session], fake_provider: FakeProvider
+) -> None:
+    # G2: 1.8% of the 5% made.
+    moved = stock(db, fake_provider, "ZZZM")
+    fake_provider.set_quote("ZZZM", D("101.80"), "USD", prev_close=D("100.00"))
+    with db.begin() as session:
+        session.add(
+            Alert(
+                user_id=1,
+                instrument_id=moved,
+                kind="pct_day",
+                direction="moves",
+                threshold=D("5"),
+                original_threshold=D("5"),
+                status="active",
+                created_at=NOW,
+            )
+        )
+    pin(db, moved)
+    card = (await client.get("/dashboard/pins", headers=HX)).text
+    assert "<b>Moves 5% in a day</b> moved 1.8% of 5% today" in unescape(card)
+
+
 async def test_a_card_with_no_price_still_shows_and_says_so(
     client: AsyncClient, db: sessionmaker[Session], fake_provider: FakeProvider
 ) -> None:

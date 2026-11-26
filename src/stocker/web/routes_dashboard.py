@@ -47,7 +47,7 @@ from stocker.services.watchlists import items_of, list_watchlists
 from stocker.web.dashboard_view import (
     SPARK_HEIGHT,
     SPARK_WIDTH,
-    AlertNear,
+    ClosestAlert,
     DashboardHoldings,
     FiredLine,
     MoverRow,
@@ -173,7 +173,7 @@ async def _dashboard(request: Request, *, part: bool = False) -> HTMLResponse:
             with_rows="portfolios" not in hidden,
             locale=locale,
         )
-    near: list[AlertNear] = []
+    near: list[ClosestAlert] = []
     alert_count = 0
     alerts_waiting = 0
     fired: list[FiredLine] = []
