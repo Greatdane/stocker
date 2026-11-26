@@ -62,6 +62,7 @@ from stocker.services.portfolios import PortfolioError
 from stocker.services.ratebook import RateBook
 from stocker.services.trades import as_trade, trades_of
 from stocker.web import figures
+from stocker.web.alert_view import label_with_price
 from stocker.web.figures import Direction
 from stocker.web.pages import stock_url
 from stocker.web.prices import converted_price
@@ -323,13 +324,6 @@ def thin(bars: Sequence[Bar], by: Literal["week", "month"]) -> list[Bar]:
             )
         )
     return thinned
-
-
-def alert_label(direction: AlertDirection, held: bool) -> str:
-    """What an alert is for, told from its direction and whether the stock is held."""
-    if direction == "rises_to":
-        return _("Sell") if held else _("Watch")
-    return _("Warn me") if held else _("Buy")
 
 
 def cost_per_share(holdings: Sequence[Holding]) -> Decimal | None:
@@ -794,7 +788,7 @@ def _lines(
         lines.append(Line("cost", _plain(each, unit), _("Cost {price}").format(price=cut)))
     held = any(holding.quantity > 0 for holding in mine)
     for direction, target in alerts:
-        said = _alert_line(direction, held).format(
+        said = label_with_price(direction, held).format(
             price=figures.price(target, currency, unit_scale=scale, locale=locale)
         )
         lines.append(Line("alert", _plain(target, unit), said))
@@ -804,13 +798,6 @@ def _lines(
         )
         lines.append(Line("previous_close", _plain(previous_close, unit), said))
     return tuple(lines)
-
-
-def _alert_line(direction: AlertDirection, held: bool) -> str:
-    """``alert_label`` with the price after it, each one whole for a translator."""
-    if direction == "rises_to":
-        return _("Sell {price}") if held else _("Watch {price}")
-    return _("Warn me {price}") if held else _("Buy {price}")
 
 
 # --- comparing -----------------------------------------------------------------------------

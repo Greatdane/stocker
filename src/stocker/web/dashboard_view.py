@@ -40,13 +40,13 @@ from stocker.services.instruments import display_symbol, instrument_refs
 from stocker.services.portfolios import PortfolioError, list_portfolios, method_name
 from stocker.services.trades import held_instrument_ids
 from stocker.web import figures, holdings_view
-from stocker.web.chart_data import alert_label
+from stocker.web.alert_view import away, distance, label
 from stocker.web.chrome import state_words
 from stocker.web.figures import Change, Direction, Marks, Money, SoldView
 from stocker.web.holdings_view import Names, Totals
 from stocker.web.pages import stock_url
 from stocker.web.prices import NoPrice, PriceView, quotes_and_views
-from stocker.web.stock_view import away, counted_dividends, distance
+from stocker.web.stock_view import counted_dividends
 
 # The room a small chart is drawn in, and how far its line stays from the top and bottom.
 SPARK_WIDTH = 110
@@ -132,7 +132,7 @@ def nearest_alert(
         nearest.direction, nearest.threshold, quote.price, quote.currency, unit_scale, locale
     )
     return NearAlert(
-        label=alert_label(nearest.direction, held),
+        label=label("price", nearest.direction, held),
         # Never rounded to the currency's decimals: a target a split made has more.
         target=figures.price(
             nearest.threshold, quote.currency, unit_scale=unit_scale, locale=locale
@@ -727,7 +727,7 @@ async def alerts_near(
                     name=instrument.name,
                     ticker=display_symbol(instrument),
                     url=stock_url(instrument.id),
-                    label=alert_label(alert.direction, is_held),
+                    label=label("price", alert.direction, is_held),
                     direction=alert.direction,
                     held=is_held,
                     target=figures.price(

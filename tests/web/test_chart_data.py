@@ -22,10 +22,10 @@ from stocker.domain.types import Bar, BarSeries, Interval
 from stocker.providers.fake import FakeProvider
 from stocker.services import portfolios, user_settings
 from stocker.services.holdings import Holding
+from stocker.web.alert_view import label
 from stocker.web.chart_data import (
     RANGES,
     Line,
-    alert_label,
     chart_data,
     chart_title,
     cost_per_share,
@@ -718,7 +718,7 @@ async def test_alert_lines_carry_the_derived_label(
     data: DataLayer, db: sessionmaker[Session], add_stock: AddStock, fake_provider: FakeProvider
 ) -> None:
     assert [
-        alert_label(d_, h)
+        label("price", d_, h)
         for d_, h in (
             ("rises_to", True),
             ("falls_to", False),

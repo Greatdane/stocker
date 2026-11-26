@@ -49,12 +49,10 @@ from stocker.i18n import (
     format_typed,
     format_weekday,
     format_weekday_and_day,
-    format_when,
     ngettext,
 )
 from stocker.providers.registry import Credit
 from stocker.services import user_settings
-from stocker.services.alert_eval import target_met
 from stocker.services.calendars import ExchangeStatus
 from stocker.services.corporate_actions import applying_splits
 from stocker.services.dividends import LeftOut, entries, is_suspect
@@ -67,7 +65,7 @@ from stocker.services.splits import MANUAL, StoredSplit, plural_of, stored_split
 from stocker.services.trades import as_trade, trades_of
 from stocker.services.user_settings import DEFAULT_TIME_ZONE
 from stocker.web import figures
-from stocker.web.chart_data import alert_label
+from stocker.web.alert_view import away, label, status_text
 from stocker.web.figures import Change, GainView, Marks, Money, SoldView
 
 # Where a stock's page is: kept in ``pages``, and still to be had from here.
@@ -927,14 +925,14 @@ def alert_lines(
         target = figures.per_share(row.threshold, currency, unit_scale=scale, locale=locale)[0]
         lines.append(
             AlertLine(
-                label=alert_label(row.direction, held),
+                label=label(row.kind, row.direction, held),
                 sentence=_target(row.direction).format(price=target),
                 away=(
                     None
                     if price is None
                     else away(row.direction, row.threshold, price, currency, scale, locale)
                 ),
-                status=_status(row, zone, locale),
+                status=status_text(row, zone, currency, scale, locale=locale),
             )
         )
     return lines
@@ -944,80 +942,6 @@ def _target(direction: AlertDirection) -> str:
     if direction == "rises_to":
         return _("when it rises to {price}")
     return _("when it falls to {price}")
-
-
-@dataclass(frozen=True)
-class Distance:
-    """How far a price is from an alert's target, the way the alert looks."""
-
-    # The price is at the target or past it: the alert has nothing left to wait for.
-    reached: bool
-    # How far, written as a price is: "€6.64", "5.8p". None once reached.
-    amount: str | None
-    # What part of the price that is: "9.57%". None once reached, and with no price.
-    percent: str | None
-    # The same as a fraction of the price, never signed, and 0 once reached: what
-    # "nearest" is sorted by. None when the price is nothing and the target not reached.
-    fraction: Decimal | None
-
-
-def distance(
-    direction: AlertDirection,
-    target: Decimal,
-    price: Decimal,
-    currency: str,
-    scale: int,
-    locale: str,
-) -> Distance:
-    """How far ``price`` is from ``target``, for an alert that waits for it in ``direction``.
-
-    The one rule for "Target reached", on every page that says how far an alert is:
-    reached when the alert would fire on the price, as ``target_met`` has it.
-    """
-    if target_met(direction, target, price):
-        return Distance(reached=True, amount=None, percent=None, fraction=Decimal(0))
-    with maths():
-        moved = target - price
-    change = figures.price_change(moved, currency, scale, of=price, locale=locale)
-    return Distance(
-        reached=False,
-        amount=change.money.text,
-        percent=change.percent,
-        fraction=None if price.is_zero() else divide(abs(moved), price),
-    )
-
-
-def away(
-    direction: AlertDirection,
-    target: Decimal,
-    price: Decimal,
-    currency: str,
-    scale: int,
-    locale: str,
-) -> str:
-    """How far the price is from a target, and what part of the price that is.
-
-    Never rounded to the currency's decimals, and in pence for a share quoted in pence.
-    "Target reached" once the price is at the target or past it, the way the alert
-    looks. The watchlists and the pinned stocks say it with this too, so that a
-    distance reads the same everywhere.
-    """
-    far = distance(direction, target, price, currency, scale, locale)
-    if far.reached:
-        return _("Target reached")
-    if far.percent is None:
-        return _("{amount} away").format(amount=far.amount)
-    return _("{amount} away ({percent})").format(amount=far.amount, percent=far.percent)
-
-
-def _status(alert: Alert, zone: str, locale: str) -> str:
-    if alert.status == "active":
-        return _("Active")
-    if alert.status == "paused":
-        return _("Paused")
-    if alert.last_fired_at is None:
-        return _("Fired")
-    return _("Fired {time}").format(time=format_when(alert.last_fired_at, locale, zone))
 
 
 # --- the split history ---------------------------------------------------------------------

@@ -89,19 +89,28 @@ def target_met(direction: str, threshold: Decimal, price: Decimal) -> bool:
     raise ValueError(f"unknown alert direction: {direction!r}")
 
 
-def back_across(direction: str, threshold: Decimal, margin_pct: Decimal, price: Decimal) -> bool:
-    """Whether ``price`` is back on the near side of ``threshold`` by ``margin_pct`` percent.
+def rearm_level(direction: str, threshold: Decimal, margin_pct: Decimal) -> Decimal:
+    """The price a waiting alert is armed again at: ``threshold`` moved back by the margin.
 
-    Rises to: at or below the threshold less the margin. Falls to: at or above the
-    threshold plus it.
+    Rises to: the threshold less ``margin_pct`` percent of it. Falls to: the threshold
+    plus it.
     """
     margin = divide(margin_pct, _HUNDRED)
     with maths():
         if direction == "rises_to":
-            return price <= threshold * (1 - margin)
+            return threshold * (1 - margin)
         if direction == "falls_to":
-            return price >= threshold * (1 + margin)
+            return threshold * (1 + margin)
     raise ValueError(f"unknown alert direction: {direction!r}")
+
+
+def back_across(direction: str, threshold: Decimal, margin_pct: Decimal, price: Decimal) -> bool:
+    """Whether ``price`` is back on the near side of ``threshold`` by ``margin_pct`` percent.
+
+    Rises to: at or below ``rearm_level``. Falls to: at or above it.
+    """
+    level = rearm_level(direction, threshold, margin_pct)
+    return price <= level if direction == "rises_to" else price >= level
 
 
 def day_move(price: Decimal, prev_close: Decimal | None) -> Decimal | None:
