@@ -87,7 +87,7 @@ All of these are environment variables. None needs a change to the code.
 | `STOCKER_HISTORY_RECHECK_MINUTES` | `30` | No stored price history is asked for more often than this. | Longer: fewer requests, and charts that lag by up to that much. | History requests are refused: raise it. |
 | `STOCKER_DAILY_SYNC_HOURS` | `24` | How often the splits and dividends of everything you hold, watch, pin or have an alert on are fetched, and its stored daily prices brought up to date. A restart does not start the wait again: stocker remembers when it last did this, by itself or because you ran `stocker sync`, and after a start it waits until that long has passed since then, or two minutes if that is later or it has never done it. A run that was cut short is tried again no sooner than 30 minutes after it began. At least 1. | Longer: fewer requests, and a split, a dividend or a day's closing price arrives later. An alert is still held back for a split on the day it takes effect: that check is made on its own. | Requests for splits, dividends or history are refused soon after stocker starts or once a day: raise it. |
 | `STOCKER_SPLIT_GUARD_MINUTES` | `30` | Before an alert fires on a price more than 40% from the previous close, or with no previous close, the stock's splits are fetched again if they were last fetched longer ago than this. They are always fetched before the first alert of a stock's day fires. At least 1. | Longer: fewer requests for splits while a price stays far from its previous close, and a split reported late in the day is noticed later. | Requests for splits are refused while a stock you watch swings widely: raise it. |
-| `STOCKER_SPLIT_GUARD_HOLD_MINUTES` | `60` | How long an alert is held back while its stock's splits cannot be fetched for that check, counted from the first time it was held. After that the alert fires on the price alone and its message says the splits could not be checked. At least 1. | Longer: an alert waits longer for a source that is not answering, and is less likely to fire on a price a split explains. Shorter: it fires sooner without that check. | Seldom, for the sake of a source: it changes how long an alert waits, not how often a source is asked. Raise it if a source you rely on for splits is often away for more than an hour; lower it if an alert that waits that long is worse to you than one that fires without the check. |
+| `STOCKER_SPLIT_GUARD_HOLD_MINUTES` | `60` | How long an alert is held back while its stock's splits cannot be fetched for that check, counted from the first time it was held. A check at which the alert was not due, or its stock had no price, starts the count again: the wait is one of being held at every check. After that the alert fires on the price alone and its message says the splits could not be checked. The count is kept in memory, so a restart starts it again too. At least 1. | Longer: an alert waits longer for a source that is not answering, and is less likely to fire on a price a split explains. Shorter: it fires sooner without that check. | Seldom, for the sake of a source: it changes how long an alert waits, not how often a source is asked. Raise it if a source you rely on for splits is often away for more than an hour; lower it if an alert that waits that long is worse to you than one that fires without the check. |
 | `STOCKER_PAGE_REFRESH_SECONDS` | `120` | How often a page left open asks for its prices again. At least 30. | Shorter: the prices on an open page are newer, up to what the quote cache allows, and stocker itself does more work. | Seldom, for the sake of a source: it is the quote cache that decides how often one is asked. Lower it together with `STOCKER_QUOTE_CACHE_SECONDS` if you want newer prices on screen. |
 | `STOCKER_FUNDAMENTALS_REFRESH_HOURS` | `24` | How long a stock's market value and price to earnings are kept before their source is asked again. They are asked for only when the stock's page is opened. At least 1. | Longer: fewer requests, and figures up to that much older on the stock's page. | Seldom: it is one request a day for each stock you open. Raise it if the log shows these requests being refused. |
 
@@ -109,6 +109,35 @@ that fails is not
 made again for `STOCKER_HISTORY_RECHECK_MINUTES`, however often the page is
 opened, and the figures stored before go on being shown with their date.
 
+An alert check asks its sources for prices, in the one batched request, and
+as a rule for nothing else. What else it does, and what that can cost:
+
+- **Alerts that follow your cost.** At the start of every check stocker works
+  out again the target of each alert that follows what your shares cost, from
+  the trades and splits it has stored. That reads the database and asks no
+  source for a price. It can ask for an exchange rate only when a trade or a
+  dividend of that stock was in another currency than the stock's and the
+  rate of its day is not stored for good yet, which is so for the last
+  `STOCKER_FX_FINAL_AFTER_DAYS` days. Such a rate is asked for no more often
+  than every `STOCKER_FX_LIVE_CACHE_SECONDS`. With no alert of this kind,
+  nothing is worked out. If the targets cannot be worked out, the alerts that
+  follow a cost are not checked at that check, and the log says so once, in a
+  line starting `Followed costs`.
+- **Splits before an alert fires.** One request for a stock's splits and one
+  for its dividends, at the times `STOCKER_SPLIT_GUARD_MINUTES` describes, and
+  again at each check for as long as an alert is held back. A split counts as
+  taking effect "today" by the day it is at the stock's exchange at the moment
+  of the check: not by the day in UTC, and not by the day its price was made.
+- **Sending.** Notifications are sent at the end of each check, and also
+  every 60 seconds by a timer of their own, which no setting changes: so a
+  notice that no check wrote, such as a split's, does not wait for one, and
+  one that failed is tried again on time. Sending asks no source of prices
+  anything. A notification that could not be sent is tried again 1, 5, 30,
+  120 and 360 minutes after the try before, and then given up; one try takes
+  no longer than `STOCKER_NOTIFY_TIMEOUT_SECONDS` (`30`, from 1 to 50). The
+  timer runs with the scheduler: where the scheduler is switched off, nothing
+  is sent.
+
 Each source also has its own limit, which stocker keeps to by itself. It is
 two numbers: how many requests a minute it may send over time, and how many it
 may send at once (a "burst"). A request that would have to wait more than ten
@@ -129,7 +158,9 @@ with `stocker providers limits yfinance --per-minute 15 --burst 5`. The
 change is saved in the database, not in an environment variable.
 
 Two things are fixed and cannot be changed here. A price more than an hour
-old never fires an alert, so an alert on a closed market waits for the open.
+old never fires an alert, and neither does a price made while its exchange
+was closed, the ten minutes after the close apart: so an alert on a closed
+market waits for the open.
 A CoinGecko price that stocker has fetched is not fetched again for five
 minutes, whatever `STOCKER_QUOTE_CACHE_SECONDS` says.
 
@@ -189,7 +220,8 @@ Read the report from the top. Find the first row below that matches.
    | switched off, needs a key | It is not in use. |
 
    Then read the log (`docker compose logs stocker`). Each check leaves one
-   line with how many alerts were checked and how many could not be. A line
+   line with how many alerts were checked, fired, were armed again, could not
+   be checked, had their exchange closed, and had no cost to follow. A line
    starting `Prices from` with `none to be had` marks the start of an outage,
    with its cause in brackets, and `working again` marks its end.
 

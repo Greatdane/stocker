@@ -9,7 +9,8 @@ works out cost or the deletion of a portfolio, and at the start of every check.
 
 The cost is the one the pages show: the total cost of what is held over the shares
 held, as shares are counted today, in the instrument's own currency. So a split
-needs no working into the target, and no exchange rate of today is asked for.
+needs no working into the target, and no exchange rate of today is asked for. Nor
+is a price: working a target out asks no source for one.
 
 With nothing held where the alert looks, or with a cost that cannot be worked out,
 there is no target: the alert is marked as not knowing its target, and waits.
@@ -157,9 +158,10 @@ class FollowTargets:
         if currency is None:
             return None
         try:
-            # In the instrument's own currency: the cost needs no rate of today.
+            # In the instrument's own currency: the cost needs no rate of today. And
+            # without a price: the cost needs none, and this runs at every alert check.
             summary = await self._holdings.summary(
-                currency, portfolio_id, instrument_id=instrument_id
+                currency, portfolio_id, instrument_id=instrument_id, priced=False
             )
         except PortfolioError:
             return None

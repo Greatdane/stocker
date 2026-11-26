@@ -18,8 +18,9 @@ from stocker.config import Settings
 from stocker.data_dir import create_private_file, ensure_data_dir
 from stocker.datalayer import DataLayer
 from stocker.domain.types import SymbolInfo
-from stocker.scheduler.jobs import DailyRuns, FailureLog, check_alerts_once, run_daily_once
+from stocker.scheduler.jobs import DailyRuns, FailureLog, check_and_deliver, run_daily_once
 from stocker.services.instruments import repair_identities
+from stocker.services.outbox import deliver_due_once
 
 logger = logging.getLogger(__name__)
 
@@ -27,6 +28,11 @@ LOCK_FILE = "scheduler.lock"
 ALERT_JOB_ID = "check_alerts"
 # How long after start the first check runs.
 FIRST_RUN_DELAY = timedelta(seconds=5)
+DELIVERY_JOB_ID = "deliver_notifications"
+# How often what is waiting to be sent is sent, whether or not an alert check ran. A
+# minute: the first new try at a notification that failed is due a minute after it,
+# and one try takes no longer than ``Settings.notify_timeout_seconds``, which is less.
+DELIVERY_INTERVAL = timedelta(seconds=60)
 REPAIR_JOB_ID = "repair_identities"
 # How long after start the instruments stored without an identity are given one.
 REPAIR_DELAY = timedelta(seconds=30)
@@ -107,6 +113,11 @@ def start_scheduler(
 ) -> AsyncIOScheduler:
     """Take the scheduler lock and start checking alerts on a timer.
 
+    Each check also sends what is waiting to be sent. So does a job of its own, every
+    ``DELIVERY_INTERVAL``: a notification that failed is tried again on time however
+    long the check takes or however seldom it runs, and a notice no check wrote, a
+    split's after the daily job, does not wait for one.
+
     Also gives the instruments stored without an identity theirs, once, shortly
     after the start: in the background, so a provider that cannot be reached
     delays nothing, and the next start tries again. And, every hour, deletes the
@@ -128,17 +139,7 @@ def start_scheduler(
     failure_log = FailureLog()
 
     async def check_alerts() -> None:
-        result = await check_alerts_once(
-            app_state.session_factory,
-            data.quotes,
-            settings,
-            clock,
-            failure_log=failure_log,
-            guard=data.split_guard,
-            calendars=data.calendars,
-            exchanges=data.exchanges,
-            resolve=data.notifier_for,
-        )
+        result = await check_and_deliver(data, settings, clock, failure_log=failure_log)
         logger.info(
             "Alert check: %d checked, %d fired, %d armed again, %d could not be checked, "
             "%d with their exchange closed, %d with no cost to follow",
@@ -149,6 +150,19 @@ def start_scheduler(
             result.closed,
             result.waiting,
         )
+
+    async def deliver() -> None:
+        # Never raises: what cannot be read or sent is logged there, and waits.
+        sent = await deliver_due_once(
+            data.session_factory, settings, clock, resolve=data.notifier_for
+        )
+        if sent.delivered or sent.failed or sent.given_up:
+            logger.info(
+                "Notifications: %d sent, %d to be tried again, %d given up",
+                sent.delivered,
+                sent.failed,
+                sent.given_up,
+            )
 
     async def describe(provider_id: str, symbol: str) -> SymbolInfo:
         # Only the provider the symbol is stored under is asked: the symbol is its own.
@@ -216,6 +230,14 @@ def start_scheduler(
             max_instances=1,
             coalesce=True,
             next_run_time=clock.now() + FIRST_RUN_DELAY,
+        )
+        scheduler.add_job(
+            deliver,
+            IntervalTrigger(seconds=DELIVERY_INTERVAL.total_seconds(), timezone=UTC),
+            id=DELIVERY_JOB_ID,
+            # One at a time: a run that is still sending is not joined by another.
+            max_instances=1,
+            coalesce=True,
         )
         scheduler.add_job(
             repair,

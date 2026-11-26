@@ -2,7 +2,7 @@ import asyncio
 import dataclasses
 import logging
 import threading
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from typing import Any, Literal, get_args
@@ -67,12 +67,14 @@ from stocker.secrets import seal
 from stocker.services import outbox
 from stocker.services.alert_dispatch import AlreadyFired, record_fire
 from stocker.services.alert_eval import Fire
+from stocker.services.alert_targets import FollowTargets
 from stocker.services.alerts import set_status
 from stocker.services.calendars import CalendarService, Trading
 from stocker.services.corporate_actions import CorporateActionsService
 from stocker.services.dividends import DividendService, RefreshResult, entries
 from stocker.services.fx import FxService
 from stocker.services.history import DAILY_START, HistoryService
+from stocker.services.holdings import HoldingsService
 from stocker.services.outbox import Due
 from stocker.services.portfolios import create_portfolio
 from stocker.services.provider_config import Chains
@@ -2139,6 +2141,9 @@ class MeddlingGuard(SplitGuard):
         self._meanwhile()
         return await self._guard.check(ref)
 
+    def run_over(self, asked: Collection[int]) -> None:
+        self._guard.run_over(asked)
+
 
 @pytest.mark.parametrize("meanwhile", ["paused", "deleted"])
 async def test_an_alert_paused_or_deleted_while_the_splits_were_fetched_is_not_fired(
@@ -2290,6 +2295,8 @@ class Market:
     exchanges: ExchangeTable
     phone: FakeNotifier
     guard: SplitGuard
+    # Works out the targets that follow a cost, from what the tests have bought.
+    follow: FollowTargets
 
     def stock(
         self,
@@ -2336,16 +2343,24 @@ class Market:
             prev_close=None if prev is None else Decimal(prev),
         )
 
-    async def check(self, *, guarded: bool = False) -> CheckResult:
+    async def check(
+        self,
+        *,
+        guarded: bool = False,
+        follow: FollowTargets | None = None,
+        failure_log: FailureLog | None = None,
+    ) -> CheckResult:
         return await check_alerts_once(
             self.session_factory,
             self.quotes,
             self.settings,
             self.clock,
             [self.phone],
+            failure_log=failure_log,
             guard=self.guard if guarded else None,
             calendars=self.calendars,
             exchanges=self.exchanges,
+            follow=follow,
         )
 
     async def check_at(
@@ -2355,11 +2370,13 @@ class Market:
         price: str,
         prev: str | None = None,
         currency: str = "USD",
+        **how: Any,
     ) -> CheckResult:
-        """Move the clock, let the source stamp ``price`` then, and check."""
+        """Move the clock, let the source stamp ``price`` then, and check, ``how`` as
+        ``check`` takes it."""
         self.clock.moment = at(clock_time)
         self.price(symbol, price, prev, currency=currency)
-        return await self.check()
+        return await self.check(**how)
 
     def alert_row(self, alert_id: int) -> Alert:
         with self.session_factory() as session:
@@ -2381,16 +2398,27 @@ def market(
 ) -> Market:
     provider = SplittingProvider(clock)
     exchanges = load_exchange_table(settings.data_dir)
+    quotes = service_over(session_factory, settings, clock, provider)
+    router, _registry = router_over(settings, clock, provider)
+    holdings = HoldingsService(
+        session_factory,
+        quotes,
+        FxService(router, session_factory, settings, clock),
+        daily_over(session_factory, settings, clock, provider).dividends,
+        clock,
+        exchanges=exchanges,
+    )
     return Market(
         session_factory=session_factory,
         settings=settings,
         clock=clock,
         provider=provider,
-        quotes=service_over(session_factory, settings, clock, provider),
+        quotes=quotes,
         calendars=AskedCalendars(exchanges, settings, clock),
         exchanges=exchanges,
         phone=phone,
         guard=guard_over(session_factory, settings, clock, provider),
+        follow=FollowTargets(session_factory, holdings),
     )
 
 
@@ -2933,6 +2961,324 @@ async def test_nothing_held_is_waiting_not_failing(
     assert market.alert_row(alert_id).status == "active"
     assert market.phone.sent == [] and log_rows(market.session_factory) == []
     assert job_messages(caplog, logging.WARNING) == []
+
+
+def bought(
+    market: Market, instrument_id: int, quantity: str, price: str, portfolio_id: int | None = None
+) -> int:
+    """A buy on 2 February, in the portfolio given or in a new one. The portfolio's id.
+
+    Stored and nothing more: no target is worked out again for it, as if that had failed.
+    """
+    with market.session_factory.begin() as session:
+        if portfolio_id is None:
+            portfolio_id = create_portfolio(session, "Broker A", now=DAY_BEFORE).id
+        add_trade(
+            session,
+            NewTrade(
+                portfolio_id=portfolio_id,
+                instrument_id=instrument_id,
+                side="buy",
+                trade_date=date(2026, 2, 2),
+                quantity=Decimal(quantity),
+                price=Decimal(price),
+            ),
+            now=DAY_BEFORE,
+            locale=LOCALE,
+        )
+        return portfolio_id
+
+
+async def test_a_followed_cost_is_worked_out_before_it_is_judged(market: Market) -> None:
+    # G15: 20 bought at 50, and 20% above that is 60. G16: 20 more at 70 make it 72, and
+    # nothing has worked the target out again since.
+    instrument_id = market.stock("ZZZE", mic="XETR", currency="EUR")
+    broker = bought(market, instrument_id, "20", "50")
+    alert_id = follows_cost(market, instrument_id, "60")
+    bought(market, instrument_id, "20", "70", broker)
+
+    # 61 would meet the old 60.
+    first = await market.check_at(
+        "15:00", "ZZZE", "61", prev="58", currency="EUR", follow=market.follow
+    )
+
+    assert first == CheckResult(checked=1, fired=0, failures=0)
+    assert market.alert_row(alert_id).threshold == Decimal("72")
+    assert market.phone.sent == []
+
+    second = await market.check_at(
+        "15:02", "ZZZE", "72.50", prev="58", currency="EUR", follow=market.follow
+    )
+
+    assert second == CheckResult(checked=1, fired=1, failures=0)
+    assert market.bodies()[0].startswith(
+        "ZZZE rose to €72.50, at or above €72.00, which is 20% above your cost."
+    )
+    # Working a cost out asks no source for a price: one request for each check.
+    assert len(market.provider.batches) == 2
+
+
+async def test_a_cost_that_is_no_longer_there_stops_its_alert_before_it_is_judged(
+    market: Market,
+) -> None:
+    # The target of 60 is stored as known, and nothing is held: the check finds that out.
+    alert_id = follows_cost(market, market.stock("ZZZE", mic="XETR", currency="EUR"), "60")
+
+    result = await market.check_at(
+        "15:00", "ZZZE", "61", prev="58", currency="EUR", follow=market.follow
+    )
+
+    assert result == CheckResult(checked=0, fired=0, failures=0, waiting=1)
+    assert market.alert_row(alert_id).target_known is False
+    assert market.phone.sent == []
+
+
+async def test_a_followed_cost_is_worked_out_again_after_the_guard_stores_a_split(
+    market: Market,
+) -> None:
+    # Ruling 87. 40 bought at 60: 10% below the cost is 54. A 3-for-1 split takes effect
+    # today and is not stored yet, and the price is a third of what it was.
+    instrument_id = market.stock("ZZZE", mic="XETR", currency="EUR")
+    bought(market, instrument_id, "40", "60")
+    alert_id = market.alert(
+        instrument_id, "54", direction="falls_to", kind="pct_cost", follow_pct=Decimal(10)
+    )
+    market.provider.set_splits("ZZZE", [SPLIT_ON_THE_DAY])
+    market.clock.moment = at("15:00")
+    market.price("ZZZE", "20", prev="60", currency="EUR")
+
+    result = await market.check(guarded=True, follow=market.follow)
+
+    # 20 is at or below 54. The guard stored the split, the 120 shares cost 20 each, and
+    # 20 is not at or below 18.
+    assert market.provider.asked_for_splits() == 1
+    assert result == CheckResult(checked=1, fired=0, failures=0)
+    alert = market.alert_row(alert_id)
+    assert (alert.threshold, alert.status) == (Decimal("18"), "active")
+    assert "target_reached" not in market.causes()
+
+
+class BreakableFollow(FollowTargets):
+    """The real working out of costs, which fails when told to and remembers what it was asked."""
+
+    def __init__(self, market: Market) -> None:
+        self._real = market.follow
+        self.broken_for: set[int | None] = set()
+        self.asked: list[int | None] = []
+
+    async def refresh(self, instrument_id: int | None = None) -> int:
+        self.asked.append(instrument_id)
+        if instrument_id in self.broken_for:
+            raise RuntimeError("a secret the log must not repeat")
+        return await self._real.refresh(instrument_id)
+
+
+async def test_costs_that_cannot_be_worked_out_stop_the_alerts_that_follow_one(
+    market: Market, caplog: pytest.LogCaptureFixture
+) -> None:
+    # Ruling 105: the stored 60 is not trusted, though 61 would meet it.
+    followed = market.stock("ZZZE", mic="XETR", currency="EUR")
+    bought(market, followed, "20", "50")
+    following = follows_cost(market, followed, "60")
+    typed = market.alert(market.stock("ZZZF", mic="XETR", currency="EUR"), "100")
+    follow = BreakableFollow(market)
+    follow.broken_for = {None}
+    failure_log = FailureLog()
+
+    async def check() -> CheckResult:
+        market.price("ZZZE", "61", prev="58", currency="EUR")
+        return await market.check(follow=follow, failure_log=failure_log)
+
+    market.clock.moment = at("15:00")
+    market.price("ZZZF", "101", prev="99", currency="EUR")
+    with caplog.at_level(logging.INFO, logger="stocker.scheduler.jobs"):
+        # The alert on a typed price is none the worse for it.
+        assert await check() == CheckResult(checked=1, fired=1, failures=1)
+        assert market.alert_row(following).status == "active"
+        assert await check() == CheckResult(checked=0, fired=0, failures=1)
+
+        follow.broken_for = set()
+        assert await check() == CheckResult(checked=1, fired=1, failures=0)
+
+    assert market.alert_row(typed).status == "fired"
+    assert market.alert_row(following).status == "fired"
+    assert job_messages(caplog, logging.WARNING) == [
+        "Followed costs: could not be worked out, the alerts that follow one were not "
+        "checked (RuntimeError)"
+    ]
+    assert job_messages(caplog, logging.INFO) == ["Followed costs: working again"]
+
+
+async def test_a_cost_that_cannot_be_worked_out_after_a_split_stops_its_alert(
+    market: Market,
+) -> None:
+    # As ruling 87's case, but the cost cannot be worked out again once the split is
+    # stored: 54 is on the old share basis, and nothing fires on it.
+    instrument_id = market.stock("ZZZE", mic="XETR", currency="EUR")
+    bought(market, instrument_id, "40", "60")
+    following = market.alert(
+        instrument_id, "54", direction="falls_to", kind="pct_cost", follow_pct=Decimal(10)
+    )
+    # Typed on the day itself, so that the split leaves it alone: it is met.
+    typed = market.alert(instrument_id, "25", direction="falls_to", target_typed_at=at("09:00"))
+    market.provider.set_splits("ZZZE", [SPLIT_ON_THE_DAY])
+    follow = BreakableFollow(market)
+    follow.broken_for = {instrument_id}
+    market.clock.moment = at("15:00")
+    market.price("ZZZE", "20", prev="60", currency="EUR")
+
+    result = await market.check(guarded=True, follow=follow)
+
+    assert follow.asked[0] is None and instrument_id in follow.asked
+    assert result == CheckResult(checked=1, fired=1, failures=1)
+    assert market.alert_row(following).status == "active"
+    assert market.alert_row(typed).status == "fired"
+
+
+async def test_the_guard_gives_up_after_an_hour(
+    market: Market, caplog: pytest.LogCaptureFixture
+) -> None:
+    # G28: first held at 14:40. At 15:38, 58 minutes on, still held; at 15:40 it fires.
+    alert_id = market.alert(market.stock("ZZZN"), "400")
+    market.provider.splits_error = ProviderUnavailable("no answer")
+    failure_log = FailureLog()
+    moment = at("14:40")
+
+    with caplog.at_level(logging.WARNING, logger="stocker.scheduler.jobs"):
+        while moment <= at("15:38"):
+            market.clock.moment = moment
+            market.price("ZZZN", "412", prev="395")
+            held = await market.check(guarded=True, failure_log=failure_log)
+            assert held == CheckResult(checked=0, fired=0, failures=1), moment
+            moment += timedelta(minutes=2)
+        assert market.phone.sent == [] and market.alert_row(alert_id).status == "active"
+
+        market.clock.moment = at("15:40")
+        market.price("ZZZN", "412", prev="395")
+        result = await market.check(guarded=True, failure_log=failure_log)
+
+    assert result == CheckResult(checked=1, fired=1, failures=0)
+    assert market.alert_row(alert_id).status == "fired"
+    assert market.bodies() == [
+        "ZZZN rose to US$412.00, at or above your target of US$400.00. "
+        "Price from Fake at 4 Mar 2026, 15:40 UTC. "
+        "Its splits could not be checked first, so a split may be behind this."
+    ]
+    # Asked at every run, the last one too.
+    assert market.provider.asked_for_splits() == 31
+    assert job_messages(caplog, logging.WARNING) == [
+        f"Alert {alert_id}: held back, the splits of ZZZN could not be checked",
+        "Splits of ZZZN: could not be fetched for as long as an alert waits for them; "
+        "alerts fire without that check",
+    ]
+
+
+async def test_the_guard_starts_counting_again_after_an_answer(market: Market) -> None:
+    # Two alerts on one stock that is far from its previous close all day.
+    stock = market.stock("ZZZN")
+    first = market.alert(stock, "400")
+    second = market.alert(stock, "420")
+    market.provider.splits_error = ProviderUnavailable("no answer")
+
+    async def check(clock_time: str, price: str) -> CheckResult:
+        return await market.check_at(clock_time, "ZZZN", price, prev="200", guarded=True)
+
+    # The first is held, the second is not due.
+    assert await check("14:40", "412") == CheckResult(checked=1, fired=0, failures=1)
+    # The source answers: no split. The first fires, with nothing more to say.
+    market.provider.splits_error = None
+    market.provider.set_splits("ZZZN", [])
+    assert await check("14:42", "412") == CheckResult(checked=2, fired=1, failures=0)
+    assert market.alert_row(first).status == "fired"
+    assert "could not be checked" not in market.bodies()[0]
+
+    # Past the half hour the splits are good for, the source is away again, and the
+    # second is due: held from now, not from 14:40.
+    market.provider.splits_error = ProviderUnavailable("no answer")
+    assert await check("15:20", "425") == CheckResult(checked=0, fired=0, failures=1)
+    assert await check("15:42", "425") == CheckResult(checked=0, fired=0, failures=1)
+    assert await check("16:18", "425") == CheckResult(checked=0, fired=0, failures=1)
+    assert await check("16:20", "425") == CheckResult(checked=1, fired=1, failures=0)
+    assert market.alert_row(second).status == "fired"
+    assert market.bodies()[1].endswith(
+        "Its splits could not be checked first, so a split may be behind this."
+    )
+
+
+async def test_a_run_in_which_the_alert_was_not_due_starts_the_count_again(
+    market: Market,
+) -> None:
+    # Ruling 106: the hour is one of being held at every run.
+    alert_id = market.alert(market.stock("ZZZN"), "400")
+    market.provider.splits_error = ProviderUnavailable("no answer")
+
+    async def check(clock_time: str, price: str) -> CheckResult:
+        return await market.check_at(clock_time, "ZZZN", price, prev="395", guarded=True)
+
+    held = CheckResult(checked=0, fired=0, failures=1)
+    assert await check("14:40", "412") == held
+    # Below the target: nothing is due, and nothing is asked about the splits.
+    assert await check("14:42", "399") == CheckResult(checked=1, fired=0, failures=0)
+    assert await check("14:44", "412") == held
+    # An hour after the first time, and not yet one after the second.
+    assert await check("15:40", "412") == held
+    assert await check("15:42", "412") == held
+    assert market.alert_row(alert_id).status == "active"
+    assert await check("15:44", "412") == CheckResult(checked=1, fired=1, failures=0)
+
+
+async def test_a_days_move_fires_unchecked_once_the_guard_has_given_up(market: Market) -> None:
+    # Ruling 86: the same for every kind.
+    moves_in_a_day(market, market.stock("ZZZD"))
+    market.provider.splits_error = ProviderUnavailable("no answer")
+
+    async def check(clock_time: str) -> CheckResult:
+        return await market.check_at(clock_time, "ZZZD", "94.90", prev="100", guarded=True)
+
+    assert await check("15:00") == CheckResult(checked=0, fired=0, failures=1)
+    assert await check("16:00") == CheckResult(checked=1, fired=1, failures=0)
+    assert market.bodies() == [
+        "ZZZD is down 5.1% today, at US$94.90. Your alert is for a move of 5% in a day. "
+        "Price from Fake at 4 Mar 2026, 16:00 UTC. "
+        "Its splits could not be checked first, so a split may be behind this."
+    ]
+
+
+async def test_a_fire_is_sent_in_the_same_run_and_a_failed_send_is_left_for_the_next(
+    market: Market,
+) -> None:
+    market.alert(market.stock("ZZZN"), "400")
+    refusing = FakeNotifier(channel="desk", fail_with=DeliveryError("refused"))
+    desk = FakeNotifier(channel="desk")
+
+    async def check(clock_time: str, to_the_desk: FakeNotifier) -> CheckResult:
+        market.clock.moment = at(clock_time)
+        market.price("ZZZN", "412", prev="395")
+        return await check_alerts_once(
+            market.session_factory,
+            market.quotes,
+            market.settings,
+            market.clock,
+            [market.phone, to_the_desk],
+            calendars=market.calendars,
+            exchanges=market.exchanges,
+        )
+
+    assert await check("14:45", refusing) == CheckResult(checked=1, fired=1, failures=0)
+    # The phone has it before the run is over; the desk refused it.
+    assert [title for title, _body, _url in market.phone.sent] == ["ZZZN plc reached US$412.00"]
+    rows = log_rows(market.session_factory)
+    assert [(row.channel, row.delivered) for row in rows] == [
+        ("in_app", True),
+        ("phone", True),
+        ("desk", False),
+    ]
+
+    # The next run fires nothing, and sends what is still waiting: once, to the desk alone.
+    assert await check("14:47", desk) == CheckResult(checked=0, fired=0, failures=0)
+    assert [title for title, _body, _url in desk.sent] == ["ZZZN plc reached US$412.00"]
+    assert len(market.phone.sent) == 1
+    assert all(row.delivered for row in log_rows(market.session_factory))
 
 
 # --- the daily job: splits and dividends, then price history -------------------------------

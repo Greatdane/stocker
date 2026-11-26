@@ -24,10 +24,19 @@ from stocker.domain.errors import ProviderUnavailable
 from stocker.domain.types import Bar, BarSeries, InstrumentKind, Split, SymbolInfo
 from stocker.main import create_app
 from stocker.providers.fake import FakeNotifier, FakeProvider
-from stocker.scheduler.jobs import DAILY_COMPLETED_KEY, DAILY_STARTED_KEY, DailyRuns, daily_runs
+from stocker.scheduler import jobs
+from stocker.scheduler.jobs import (
+    DAILY_COMPLETED_KEY,
+    DAILY_STARTED_KEY,
+    DailyRuns,
+    FailureLog,
+    check_and_deliver,
+    daily_runs,
+)
 from stocker.scheduler.runner import (
     ALERT_JOB_ID,
     DAILY_JOB_ID,
+    DELIVERY_JOB_ID,
     PURGE_JOB_ID,
     REPAIR_JOB_ID,
     AlreadyRunning,
@@ -36,9 +45,12 @@ from stocker.scheduler.runner import (
     start_scheduler,
     stop_scheduler,
 )
+from stocker.services.alert_dispatch import IN_APP_CHANNEL, Channel, enqueue
 from stocker.services.calendars import OVERRIDE_FILE
 from stocker.services.outbox import Due
+from stocker.services.portfolios import create_portfolio
 from stocker.services.splits import SPLIT_CAUSE
+from stocker.services.trades import NewTrade, add_trade
 
 
 def lock_is_free(data_dir: Path) -> bool:
@@ -110,7 +122,7 @@ async def test_start_scheduler_schedules_the_alert_check(app: FastAPI, enabled: 
         assert scheduler.running
         assert app.state.scheduler is scheduler
         assert not lock_is_free(enabled.data_dir)
-        job, repair, _daily, purge = scheduler.get_jobs()
+        job, repair, _delivery, _daily, purge = scheduler.get_jobs()
         assert job.id == ALERT_JOB_ID
         assert repair.id == REPAIR_JOB_ID
         assert purge.id == PURGE_JOB_ID
@@ -289,6 +301,139 @@ async def test_scheduled_job_fetches_a_stocks_splits_before_it_fires_an_alert_on
         assert [row.cause for row in session.scalars(select(NotificationLog))] == [SPLIT_CAUSE]
 
 
+async def test_scheduled_job_works_out_a_followed_cost_before_it_judges_the_alert(
+    app: FastAPI, enabled: Settings, fake_provider: FakeProvider
+) -> None:
+    # G16: 20 bought at 50 and 20 at 70 cost 60 a share, and 20% above that is 72. The
+    # target stored is the 60 of before the second buy, which 61 would meet.
+    now = datetime.now(UTC)
+    with app.state.session_factory.begin() as session:
+        instrument = Instrument(
+            kind="share",
+            ticker="ZZZE",
+            name="Made-up plc",
+            quote_currency="EUR",
+            quote_unit_scale=1,
+            created_at=now,
+        )
+        session.add(instrument)
+        session.flush()
+        session.add(InstrumentSymbol(instrument_id=instrument.id, provider="fake", symbol="ZZZE"))
+        portfolio = create_portfolio(session, "Broker A", now=now)
+        for price in ("50", "70"):
+            add_trade(
+                session,
+                NewTrade(
+                    portfolio_id=portfolio.id,
+                    instrument_id=instrument.id,
+                    side="buy",
+                    trade_date=(now - timedelta(days=30)).date(),
+                    quantity=Decimal(20),
+                    price=Decimal(price),
+                ),
+                now=now,
+                locale="en_GB",
+            )
+        session.add(
+            Alert(
+                user_id=1,
+                instrument_id=instrument.id,
+                kind="pct_cost",
+                follow_pct=Decimal(20),
+                direction="rises_to",
+                threshold=Decimal("60"),
+                original_threshold=Decimal("60"),
+                created_at=now,
+            )
+        )
+    fake_provider.set_quote("ZZZE", Decimal("61"), "EUR")
+    scheduler = start_scheduler(app.state, enabled, app.state.data, SystemClock())
+    try:
+        await scheduler.get_job(ALERT_JOB_ID).func()
+    finally:
+        await stop_scheduler(app.state)
+
+    with app.state.session_factory() as session:
+        alert = session.scalars(select(Alert)).one()
+        assert (alert.threshold, alert.status) == (Decimal("72"), "active")
+        assert session.scalars(select(NotificationLog)).all() == []
+
+
+async def test_the_scheduler_also_sends_on_its_own_timer(
+    app: FastAPI,
+    enabled: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # A notice that waits, as a split's does after `stocker sync`: no alert check wrote it,
+    # and none has to run for it to be sent.
+    now = datetime.now(UTC)
+    with app.state.session_factory.begin() as session:
+        entry = NotificationLog(
+            sent_at=now,
+            cause=SPLIT_CAUSE,
+            channel=IN_APP_CHANNEL,
+            title="Made-up plc split 3 for 1",
+            body="Your shares and targets were changed to match.",
+            delivered=True,
+        )
+        session.add(entry)
+        enqueue(session, entry, [Channel(None, "phone", "apprise")], {})
+    phone = FakeNotifier(channel="phone")
+    monkeypatch.setattr(DataLayer, "notifier_for", lambda self, due: phone)
+    scheduler = start_scheduler(app.state, enabled, app.state.data, SystemClock())
+    try:
+        delivery = scheduler.get_job(DELIVERY_JOB_ID)
+        assert delivery.trigger.interval == timedelta(seconds=60)
+        assert (delivery.max_instances, delivery.coalesce) == (1, True)
+        with caplog.at_level(logging.INFO, logger="stocker.scheduler.runner"):
+            await delivery.func()
+            # Nothing is waiting any more: nothing is sent, and nothing is said.
+            await delivery.func()
+    finally:
+        await stop_scheduler(app.state)
+
+    assert [title for title, _body, _url in phone.sent] == ["Made-up plc split 3 for 1"]
+    with app.state.session_factory() as session:
+        rows = session.scalars(select(NotificationLog).order_by(NotificationLog.id)).all()
+        assert [(row.channel, row.delivered) for row in rows] == [
+            ("in_app", True),
+            ("phone", True),
+        ]
+    assert [r.getMessage() for r in caplog.records if r.name == "stocker.scheduler.runner"] == [
+        "Notifications: 1 sent, 0 to be tried again, 0 given up"
+    ]
+
+
+async def test_a_check_that_fails_still_sends_what_is_waiting(
+    app: FastAPI, enabled: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = datetime.now(UTC)
+    with app.state.session_factory.begin() as session:
+        entry = NotificationLog(
+            sent_at=now,
+            cause=SPLIT_CAUSE,
+            channel=IN_APP_CHANNEL,
+            title="Made-up plc split 3 for 1",
+            body="Your shares and targets were changed to match.",
+            delivered=True,
+        )
+        session.add(entry)
+        enqueue(session, entry, [Channel(None, "phone", "apprise")], {})
+    phone = FakeNotifier(channel="phone")
+    monkeypatch.setattr(DataLayer, "notifier_for", lambda self, due: phone)
+
+    def unreadable(*args: object) -> None:
+        raise RuntimeError("the alerts could not be read")
+
+    monkeypatch.setattr(jobs, "_load", unreadable)
+
+    with pytest.raises(RuntimeError, match="could not be read"):
+        await check_and_deliver(app.state.data, enabled, SystemClock(), failure_log=FailureLog())
+
+    assert [title for title, _body, _url in phone.sent] == ["Made-up plc split 3 for 1"]
+
+
 async def test_scheduled_job_fires_nothing_on_a_price_from_a_closed_exchange(
     settings: Settings, enabled: Settings, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -357,6 +502,7 @@ async def test_app_runs_the_scheduler_while_it_is_up_and_releases_the_lock_after
         assert [job.id for job in scheduler.get_jobs()] == [
             ALERT_JOB_ID,
             REPAIR_JOB_ID,
+            DELIVERY_JOB_ID,
             DAILY_JOB_ID,
             PURGE_JOB_ID,
         ]

@@ -8,7 +8,7 @@ then bring the stored daily prices of each up to date.
 import asyncio
 import logging
 from collections.abc import Collection, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, tzinfo
 from fractions import Fraction
 from zoneinfo import ZoneInfo
@@ -19,6 +19,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from stocker.clock import Clock
 from stocker.config import Settings
+from stocker.datalayer import DataLayer
 from stocker.db.models import Alert, Instrument, Setting
 from stocker.db.session import LOCAL_USER_ID, ensure_local_user
 from stocker.domain.errors import ProviderError, RateLimited, SymbolNotSupported
@@ -35,6 +36,7 @@ from stocker.services.alert_dispatch import (
     record_fire,
 )
 from stocker.services.alert_eval import MAX_QUOTE_AGE, AlertView, Fire, Rearm, evaluate
+from stocker.services.alert_targets import FollowTargets
 from stocker.services.calendars import CalendarService, Trading
 from stocker.services.corporate_actions import applying_splits, exchange_day
 from stocker.services.dividends import DividendService
@@ -102,6 +104,8 @@ class FailureLog:
 
 # What the log calls the fetching of prices as a whole, when it goes wrong as a whole.
 _FETCH_SUBJECT = "Fetching prices"
+# What the log calls the costs that alerts follow, when they cannot be worked out.
+_COSTS_SUBJECT = "Followed costs"
 
 
 @dataclass(frozen=True)
@@ -281,9 +285,59 @@ class _SplitChecks:
                 _splits_subject(symbol),
                 "cannot be checked by any provider in use; alerts fire on price alone",
             )
+        elif answer == "gave_up":
+            self._failure_log.failing(
+                _splits_subject(symbol),
+                "could not be fetched for as long as an alert waits for them; "
+                "alerts fire without that check",
+            )
         elif answer == "checked":
             self._failure_log.working(_splits_subject(symbol))
         return answer
+
+    def over(self) -> None:
+        """Tell the guard that this run is over, and what it was asked in it.
+
+        What it was not asked about in a whole run, it is not holding any more.
+        """
+        if self._guard is not None:
+            self._guard.run_over(self._answers.keys())
+
+
+class _FollowedCosts:
+    """The costs that alerts follow, as one run can trust them.
+
+    A target that follows a cost is stored, and is never trusted for long: it is
+    worked out again when the run starts, and again for a stock whose splits the guard
+    has just fetched. Once that has failed, no alert that follows a cost is judged
+    for the rest of the run: its target may be for what was held before.
+    """
+
+    def __init__(self, follow: FollowTargets | None, failure_log: FailureLog) -> None:
+        self._follow = follow
+        self._failure_log = failure_log
+        self.trusted = True
+
+    async def work_out(self, instrument_id: int | None = None) -> None:
+        """Work the targets out again: all of them, or those on one instrument.
+
+        Never raises. Without anything to work them out with, they are taken as stored.
+        """
+        if self._follow is None:
+            return
+        try:
+            await self._follow.refresh(instrument_id)
+        except Exception as exc:
+            self.trusted = False
+            # Only the class: a database error's text repeats the row it could not write.
+            self._failure_log.failing(
+                _COSTS_SUBJECT,
+                "could not be worked out, the alerts that follow one were not checked "
+                f"({type(exc).__name__})",
+            )
+            return
+        if instrument_id is None:
+            self._failure_log.working(_COSTS_SUBJECT)
 
 
 def _by_name(notifiers: Sequence[Notifier]) -> Resolve:
@@ -405,6 +459,7 @@ async def check_alerts_once(
     guard: SplitGuard | None = None,
     calendars: CalendarService | None = None,
     exchanges: ExchangeTable | None = None,
+    follow: FollowTargets | None = None,
     resolve: Resolve | None = None,
 ) -> CheckResult:
     """Check every active alert once, then send every notification that is due.
@@ -416,6 +471,13 @@ async def check_alerts_once(
     A coin, a fund, and anything with no exchange or with hours nobody knows are judged
     on any fresh price. Without ``calendars`` nothing is asked, and everything is.
     ``exchanges`` says where each instrument's day is counted; without them it is UTC.
+
+    With ``follow``, the target of every alert that follows a cost is worked out again
+    from what is held before anything is read, and again for a stock once the split
+    guard has fetched its splits: a split leaves such a target on the old share basis
+    until then. If that cannot be done, no alert that follows a cost is judged in the
+    rest of the run: each is counted as not checked, and it is logged once. Without
+    ``follow`` the targets are judged as they are stored.
 
     An alert that follows a cost while there is none to follow is counted as
     ``waiting``, and is not judged on the target it had before.
@@ -439,9 +501,11 @@ async def check_alerts_once(
     splits are read again and the alert is judged again on the same price, with what
     was known of the session, and fires, or is armed, only if that is still due. If
     the splits cannot be fetched this time, the alert is held back, counted as not
-    checked, and the next run tries again. If no provider in use has the stock's
-    splits at all, the alert is judged on the price alone, and that is logged once for
-    the stock. Without a guard, nothing asks about splits.
+    checked, and the next run tries again; once it has been held at every run for
+    ``Settings.split_guard_hold_minutes``, it is judged on the price alone, and if it
+    fires its message says that its splits could not be checked. If no provider in use
+    has the stock's splits at all, the alert is judged on the price alone, and that is
+    logged once for the stock. Without a guard, nothing asks about splits.
 
     Whatever cannot be checked is logged through ``failure_log``. Pass the same
     one to every run and a lasting failure is logged once; without one, each
@@ -455,8 +519,14 @@ async def check_alerts_once(
     """
     if failure_log is None:
         failure_log = FailureLog()
+    split_checks = _SplitChecks(guard, failure_log)
+    # First, so that every target read below is for what is held now.
+    costs = _FollowedCosts(follow, failure_log)
+    await costs.work_out()
     loaded = await asyncio.to_thread(_load, session_factory, clock.now(), exchanges)
     alerts, refs = loaded.alerts, loaded.refs
+    # The instruments with an alert that follows a cost.
+    following = {alert.instrument_id for alert in alerts if alert.view.kind == "pct_cost"}
 
     # One request per instrument, however many alerts watch it, in the order of the alerts.
     asked: dict[int, InstrumentRef] = {}
@@ -483,6 +553,8 @@ async def check_alerts_once(
             failure_log.failing(
                 _FETCH_SUBJECT, f"failed, alerts were not checked ({type(exc).__name__})"
             )
+            # No alert was due, so nothing was asked about any stock's splits.
+            split_checks.over()
             # What waits from an earlier run is still due.
             await _send_what_is_due(session_factory, settings, clock, notifiers, resolve)
             return CheckResult(checked=0, fired=0, failures=len(alerts))
@@ -490,7 +562,7 @@ async def check_alerts_once(
 
     prices_subject = "Prices from " + _names([quotes.source_name(source) for source in sources])
     # Everything this run looked at; a failure of anything else is out of date.
-    current = {_FETCH_SUBJECT}
+    current = {_FETCH_SUBJECT, _COSTS_SUBJECT}
     # Nobody answered for anything, and not because the symbols are unknown: that is one
     # thing to say about the providers, not one thing to say about each symbol.
     outage = (
@@ -561,7 +633,6 @@ async def check_alerts_once(
         )
 
     channels = _given_channels(notifiers)
-    split_checks = _SplitChecks(guard, failure_log)
     checked = fired = failures = armed = closed = waiting = 0
     for alert in alerts:
         subject = f"Alert {alert.view.id}"
@@ -591,6 +662,10 @@ async def check_alerts_once(
                 f"{quote.currency} and the alert is in {alert.currency}",
             )
             continue
+        if alert.view.kind == "pct_cost" and not costs.trusted:
+            # Its target may be for what was held before. Logged once, for all of them.
+            failures += 1
+            continue
         if not alert.view.target_known:
             # There is no cost to follow: the target stored is the one it had before.
             waiting += 1
@@ -616,12 +691,22 @@ async def check_alerts_once(
                     )
                     continue
                 if splits is not None:
+                    if alert.instrument_id in following:
+                        # A split stored just now is in no target that follows a cost
+                        # yet: what is held is counted in today's shares from here on.
+                        await costs.work_out(alert.instrument_id)
+                        if alert.view.kind == "pct_cost" and not costs.trusted:
+                            failures += 1
+                            continue
                     again = await _judged_again(
                         session_factory, alert.view.id, ref, sitting, clock, exchanges
                     )
                     # Only what it was due for: one that was to fire is not armed
                     # instead, and one that was to be armed does not fire instead.
                     result = again if type(again) is type(result) else None
+                    if splits == "gave_up" and isinstance(result, Fire):
+                        # It waited as long as it is made to: it fires, and says so.
+                        result = replace(result, unchecked_splits=True)
             if isinstance(result, Rearm):
                 if await asyncio.to_thread(_arm_again, session_factory, result):
                     armed += 1
@@ -648,6 +733,7 @@ async def check_alerts_once(
         failure_log.working(subject)
 
     failure_log.forget_all_but(current)
+    split_checks.over()
     await _send_what_is_due(session_factory, settings, clock, notifiers, resolve)
     return CheckResult(
         checked=checked,
@@ -657,6 +743,36 @@ async def check_alerts_once(
         closed=closed,
         waiting=waiting,
     )
+
+
+async def check_and_deliver(
+    data: DataLayer, settings: Settings, clock: Clock, *, failure_log: FailureLog
+) -> CheckResult:
+    """The alert check as the scheduler runs it: ``check_alerts_once`` over all of ``data``.
+
+    With its split guard, its calendars and exchanges, its working out of followed
+    costs, and its saved notifiers. The check sends what is due when it has checked
+    every alert, so a firing is on its way in the run that fired it. If the check
+    fails before that, what is waiting is sent all the same, and the failure is then
+    raised. Sending does not depend on this: the scheduler also sends on a timer of
+    its own (``runner.DELIVERY_JOB_ID``), which is what sends a notice no check wrote.
+    """
+    try:
+        return await check_alerts_once(
+            data.session_factory,
+            data.quotes,
+            settings,
+            clock,
+            failure_log=failure_log,
+            guard=data.split_guard,
+            calendars=data.calendars,
+            exchanges=data.exchanges,
+            follow=data.follow_targets,
+            resolve=data.notifier_for,
+        )
+    except Exception:
+        await deliver_due_once(data.session_factory, settings, clock, resolve=data.notifier_for)
+        raise
 
 
 def _judge(view: AlertView, sitting: _Sitting, now: datetime) -> Fire | Rearm | None:

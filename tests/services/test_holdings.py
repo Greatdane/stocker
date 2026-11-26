@@ -41,6 +41,7 @@ from stocker.services.holdings import (
     HoldingsService,
     MissingRate,
     Summary,
+    cost_and_shares,
     day_change_of,
     figures_missing,
 )
@@ -971,6 +972,23 @@ async def test_one_instrument_can_be_asked_for_alone(
     fake.calls.clear()
     nothing = await holdings.summary("GBP", instrument_id=ids.zzze + 1000)
     assert (nothing.holdings, nothing.day_change, fake.calls) == ((), None, [])
+
+
+async def test_a_summary_without_prices_has_the_same_cost_and_asks_for_none(
+    holdings: HoldingsService, session_factory: sessionmaker[Session], fake: NoRates
+) -> None:
+    ids = golden(session_factory, fake)
+    priced = await holdings.summary("EUR", instrument_id=ids.zzze)
+    fake.calls.clear()
+
+    unpriced = await holdings.summary("EUR", instrument_id=ids.zzze, priced=False)
+
+    assert not any(name == "get_quotes" for name, _ in fake.calls)
+    assert [h.quote for h in unpriced.holdings] == [None] * len(unpriced.holdings)
+    assert [(h.quantity, h.cost_in_quote, h.cost_price) for h in unpriced.holdings] == [
+        (h.quantity, h.cost_in_quote, h.cost_price) for h in priced.holdings
+    ]
+    assert cost_and_shares(unpriced.holdings) == cost_and_shares(priced.holdings) is not None
 
 
 async def test_the_golden_dashboard_in_dollars_is_estimated(

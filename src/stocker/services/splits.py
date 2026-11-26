@@ -31,7 +31,7 @@ the user typed or changed is not: the page that did it says what changed.
 
 import asyncio
 import logging
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Collection, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta, tzinfo
@@ -90,8 +90,9 @@ SPLITTABLE: frozenset[InstrumentKind] = frozenset({"share", "etf", "fund"})
 SPLIT_GUARD_MOVE = Decimal("0.40")
 # What asking for an instrument's splits before an alert fires came to. ``checked``: they
 # are up to date. ``try_later``: they could not be fetched this time. ``cannot_know``: no
-# provider in use has them, now or later.
-SplitCheck = Literal["checked", "try_later", "cannot_know"]
+# provider in use has them, now or later. ``gave_up``: they could not be fetched this time
+# either, and that has gone on for as long as an alert is made to wait for them.
+SplitCheck = Literal["checked", "try_later", "cannot_know", "gave_up"]
 # What a stored split is shown as. ``applied``: a source's, as reported. ``entered``: typed
 # by the user. ``changed``: a source's that the user corrected or restored, which the table
 # does not tell apart. ``ignored``: left out by the user, whoever it came from.
@@ -925,6 +926,9 @@ class SplitGuard:
         self._exchanges = exchanges
         self._settings = settings
         self._clock = clock
+        # For each instrument whose splits could not be fetched when last asked for:
+        # when that began. In memory only: after a restart the wait starts again.
+        self._held_since: dict[int, datetime] = {}
 
     def wanted(self, ref: InstrumentRef, quote: Quote) -> bool:
         """Whether the splits of ``ref`` are to be fetched before an alert fires on ``quote``.
@@ -967,16 +971,51 @@ class SplitGuard:
         knows the symbol, none can be asked for splits, or none is in use for them.
         Waiting changes nothing about that, so an alert must not wait for it.
 
+        ``gave_up`` in place of ``try_later`` once that has been the answer for
+        ``Settings.split_guard_hold_minutes``, counted from the first of them: an alert
+        that never fires is worse than one that fires without this check. Either of
+        the other answers starts the count again, and so does a run of the alert check
+        in which nothing was asked about the instrument (``run_over``): the wait is
+        one of being held without a break, so an old failure does not let a later
+        alert through at once.
+
         The answer goes by the first error the providers gave, as the router reports
-        it. Anything that is not a provider's error is raised.
+        it. Anything that is not a provider's error is raised, and leaves the count
+        as it was.
         """
         try:
             synced = await self._splits.sync(ref)
         except ProviderError as error:
             # Neither the splits nor the dividends: the error is that of the splits.
-            return _unanswered(error)
+            return self._counted(ref.instrument_id, _unanswered(error))
         failed = synced.result.splits_error
-        return "checked" if failed is None else _unanswered(failed)
+        return self._counted(
+            ref.instrument_id, "checked" if failed is None else _unanswered(failed)
+        )
+
+    def run_over(self, asked: Collection[int]) -> None:
+        """Note that a run of the alert check is over, in which ``check`` was called
+        for the instruments ``asked`` and for no other.
+
+        Whatever else was being held is not held any more: its count starts again
+        the next time its splits cannot be fetched.
+        """
+        self._held_since = {
+            instrument_id: since
+            for instrument_id, since in self._held_since.items()
+            if instrument_id in asked
+        }
+
+    def _counted(self, instrument_id: int, answer: SplitCheck) -> SplitCheck:
+        """``answer``, or ``gave_up`` for a ``try_later`` that has lasted too long."""
+        if answer != "try_later":
+            self._held_since.pop(instrument_id, None)
+            return answer
+        now = self._clock.now()
+        since = self._held_since.setdefault(instrument_id, now)
+        if now - since >= timedelta(minutes=self._settings.split_guard_hold_minutes):
+            return "gave_up"
+        return answer
 
 
 def cannot_know(error: ProviderError) -> bool:

@@ -2522,6 +2522,106 @@ async def test_with_no_provider_in_use_for_splits_they_cannot_be_known(
     assert await SplitGuard(service, exchanges, settings, clock).check(ref) == "cannot_know"
 
 
+def minutes_later(clock: ManualClock, minutes: int) -> None:
+    clock.moment = NOON + timedelta(minutes=minutes)
+
+
+async def test_the_guard_gives_up_once_it_has_held_for_an_hour(
+    guard: SplitGuard, fake: Breakable, clock: ManualClock, ref: InstrumentRef
+) -> None:
+    # G28, from noon: 58 minutes is held, 60 is not.
+    fake.broken["get_splits"] = ProviderUnavailable("down")
+
+    assert await guard.check(ref) == "try_later"
+    minutes_later(clock, 58)
+    assert await guard.check(ref) == "try_later"
+    minutes_later(clock, 60)
+    assert await guard.check(ref) == "gave_up"
+    # And goes on giving up, for as long as it is asked and gets no answer.
+    minutes_later(clock, 62)
+    assert await guard.check(ref) == "gave_up"
+    # It has not been answered: the splits are still wanted.
+    assert guard.wanted(ref, quote(ref, "101"))
+
+
+async def test_the_hour_is_the_settings_to_change(
+    splits: SplitsService,
+    fake: Breakable,
+    clock: ManualClock,
+    ref: InstrumentRef,
+    settings: Settings,
+) -> None:
+    impatient = SplitGuard(
+        splits,
+        load_exchange_table(settings.data_dir),
+        settings.model_copy(update={"split_guard_hold_minutes": 10}),
+        clock,
+    )
+    fake.broken["get_splits"] = ProviderUnavailable("down")
+
+    assert await impatient.check(ref) == "try_later"
+    minutes_later(clock, 9)
+    assert await impatient.check(ref) == "try_later"
+    minutes_later(clock, 10)
+    assert await impatient.check(ref) == "gave_up"
+
+
+@pytest.mark.parametrize(
+    "answer,error", [("checked", None), ("cannot_know", SymbolNotSupported(SYMBOL))]
+)
+async def test_an_answer_starts_the_hour_again(
+    guard: SplitGuard,
+    fake: Breakable,
+    clock: ManualClock,
+    ref: InstrumentRef,
+    answer: str,
+    error: ProviderError | None,
+) -> None:
+    down = ProviderUnavailable("down")
+    fake.broken["get_splits"] = down
+    assert await guard.check(ref) == "try_later"
+
+    minutes_later(clock, 30)
+    if error is None:
+        del fake.broken["get_splits"]
+    else:
+        fake.broken["get_splits"] = error
+    assert await guard.check(ref) == answer
+
+    # Down again: an hour from now, not from noon.
+    fake.broken["get_splits"] = down
+    minutes_later(clock, 61)
+    assert await guard.check(ref) == "try_later"
+    minutes_later(clock, 120)
+    assert await guard.check(ref) == "try_later"
+    minutes_later(clock, 121)
+    assert await guard.check(ref) == "gave_up"
+
+
+async def test_a_run_that_did_not_ask_starts_the_hour_again(
+    guard: SplitGuard, fake: Breakable, clock: ManualClock, ref: InstrumentRef
+) -> None:
+    # Ruling 106: the hour is one of holding without a break.
+    fake.broken["get_splits"] = ProviderUnavailable("down")
+    assert await guard.check(ref) == "try_later"
+    # A run that asked about it leaves the count alone.
+    guard.run_over([ref.instrument_id])
+    minutes_later(clock, 30)
+    assert await guard.check(ref) == "try_later"
+    guard.run_over([ref.instrument_id])
+
+    # A run in which no alert on it was due: nothing was asked.
+    minutes_later(clock, 32)
+    guard.run_over([])
+
+    minutes_later(clock, 300)
+    assert await guard.check(ref) == "try_later"
+    minutes_later(clock, 359)
+    assert await guard.check(ref) == "try_later"
+    minutes_later(clock, 360)
+    assert await guard.check(ref) == "gave_up"
+
+
 async def test_a_fault_that_is_no_providers_answer_gets_out_of_the_check(
     guard: SplitGuard, ref: InstrumentRef
 ) -> None:

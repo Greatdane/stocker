@@ -107,7 +107,9 @@ restart stocker.
 
 stocker writes what it is doing to its log: `docker compose logs stocker`, or
 `docker logs stocker`. Each check leaves one line saying how many alerts were
-checked, how many fired and how many could not be checked. A stock whose price
+checked, how many fired, how many were armed again, how many could not be
+checked, how many had their exchange closed and how many had no cost to
+follow. A stock whose price
 cannot be had (a symbol Yahoo no longer knows, or Yahoo refusing to answer) is
 named in a warning when the trouble starts, and again when it is over.
 
@@ -197,10 +199,10 @@ stocker is set up with environment variables. All of them are optional.
 | `STOCKER_HISTORY_RECHECK_MINUTES` | `30` | Stored 30-minute and 5-minute prices whose newest bar is older than this many minutes are brought up to date before they are used. No stored price history, daily prices included, is asked for more often than this. `0` asks every time. |
 | `STOCKER_DAILY_SYNC_HOURS` | `24` | How often, in hours, stocker fetches the splits and dividends of every instrument you hold, watch, pin or have an alert on, and then brings its stored daily prices up to date. It remembers when it last did, so a restart does not make it do so again before that many hours have passed; when it never has, it does so two minutes after it starts. A coin, an index or a currency pair has no splits or dividends: only its prices are fetched. The least it can be is `1`. |
 | `STOCKER_SPLIT_GUARD_MINUTES` | `30` | Before an alert fires on a price more than 40% away from the previous close, or on one whose previous close is not known, the stock's splits are fetched again if they were last fetched more than this many minutes ago. Whatever this is, they are fetched before the first alert of each day at the stock's exchange fires. The least it can be is `1`. |
-| `STOCKER_SPLIT_GUARD_HOLD_MINUTES` | `60` | An alert is held back while its stock's splits cannot be fetched for the check above. It is held for no longer than this many minutes, counted from the first time it was held: after that the alert fires on the price alone, and its message says the splits could not be checked. The least it can be is `1`. |
+| `STOCKER_SPLIT_GUARD_HOLD_MINUTES` | `60` | An alert is held back while its stock's splits cannot be fetched for the check above. It is held for no longer than this many minutes, counted from the first time it was held: after that the alert fires on the price alone, and its message says the splits could not be checked. A check at which the alert was not due starts the count again, and so does a restart. The least it can be is `1`. |
 | `STOCKER_PAGE_REFRESH_SECONDS` | `120` | How often, in seconds, a page left open asks for its prices again. Asking again does not by itself send a request to a price source: a price younger than `STOCKER_QUOTE_CACHE_SECONDS` is used as it is. The least it can be is `30`. |
 | `STOCKER_FUNDAMENTALS_REFRESH_HOURS` | `24` | How long, in hours, a stock's market value and price to earnings are kept before their source is asked for them again. They are asked for only when the stock's page is opened: at most one request in that many hours for each stock whose page you open, and none for a stock you never open. The least it can be is `1`. |
-| `STOCKER_NOTIFY_TIMEOUT_SECONDS` | `30` | How long, in seconds, one try at sending a notification may take before it counts as failed and is tried again later. From `1` to `50`: the first new try comes a minute after a failed one, and a try must be over by then. |
+| `STOCKER_NOTIFY_TIMEOUT_SECONDS` | `30` | How long, in seconds, one try at sending a notification may take before it counts as failed and is tried again later. From `1` to `50`: the first new try comes a minute after a failed one, and a try must be over by then. What is waiting is sent every minute, and at the end of each check of the alerts. |
 | `STOCKER_PUBLIC_URL` | none | The address your browser reaches stocker at, for example `https://stocks.example.net` or `http://192.168.1.20:8080`: `http://` or `https://`, the host, a port if it needs one, and nothing after it. A link in a notification starts with it. Without it a webhook is sent a link that is only a path, and a push carries no link. |
 
 With Docker Compose, put `STOCKER_ALLOWED_HOSTS` and `STOCKER_SECRET_KEY` in a
@@ -380,7 +382,9 @@ share or a fund fires, stocker fetches its splits if it has not done so yet
 that day at the stock's exchange, or if the price is more than 40% away from the
 previous close. The target is scaled first, and the alert fires only if the
 price still meets it. If the splits cannot be fetched just then, the alert is
-held back and tried again at the next check. If no source in use has the
+held back and tried again at the next check, for an hour at most
+(`STOCKER_SPLIT_GUARD_HOLD_MINUTES`): after that it fires on the price alone,
+and its message says that its splits could not be checked. If no source in use has the
 stock's splits at all, the alert fires on the price alone, and the log says so.
 
 A split is announced too. When stocker first hears of a split that took effect

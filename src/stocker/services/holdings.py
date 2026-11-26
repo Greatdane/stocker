@@ -215,6 +215,7 @@ class HoldingsService:
         *,
         count_dividends: bool | None = None,
         instrument_id: int | None = None,
+        priced: bool = True,
     ) -> Summary:
         """The holdings of the portfolio, or of all of them, with gains in ``display``.
 
@@ -224,6 +225,10 @@ class HoldingsService:
         A price of any age is used, and each holding carries the quote it was valued
         at. Each price is asked for once and each rate once, and nothing is written
         here.
+
+        With ``priced`` False no price is asked for at all: every holding is as one
+        whose price could not be had. What is held and what it cost are the same
+        either way, and that is all such a summary is for.
 
         ``count_dividends`` says whether the dividends received are part of the gains:
         None leaves it to the user's setting. Either way ``gain`` and ``realised`` are
@@ -252,7 +257,7 @@ class HoldingsService:
             if position is not None and position.open and one.instrument_id in refs
         }
         prices: dict[int, Quote] = {}
-        if held:
+        if held and priced:
             prices = dict((await self._quotes.get(list(held.values()))).quotes)
 
         book = RateBook(self._fx)
