@@ -6,6 +6,7 @@ Every symbol and price is made up.
 
 from datetime import UTC, datetime
 from decimal import Decimal as D
+from fractions import Fraction
 
 import pytest
 
@@ -193,6 +194,32 @@ def test_a_days_move_at_or_past_its_threshold_is_reached() -> None:
     assert (p.text, p.to_go, p.reached) == ("moved 5% of 5% today", D(0), True)
     assert near(moves("5"), quote("94.99", prev="100")).reached
     assert not near(moves("5"), quote("95.01", prev="100")).reached
+
+
+def test_on_a_splits_day_the_move_is_the_smaller_of_its_two_readings() -> None:
+    third = Fraction(1, 3)
+
+    def on_the_day(price: str, prev: str) -> Progress:
+        return progress(
+            moves("5"), quote(price, prev=prev), "EUR", 1, locale="en_GB", split_today=third
+        )
+
+    # G11: as given (104 - 300) / 300 = -65.33%; scaled 300 / 3 = 100: 4%. 1 - 4/5 = 0.2.
+    p = on_the_day("104", "300")
+    assert (p.text, p.reached, p.to_go) == ("moved 4% of 5% today", False, D("0.2"))
+    # G12: as given -64.67%; scaled 6%.
+    p = on_the_day("106", "300")
+    assert (p.text, p.reached, p.to_go) == ("moved 6% of 5% today", True, D(0))
+    # G13: the source's previous close is already 100: 6% as given, 218% scaled.
+    p = on_the_day("106", "100")
+    assert (p.text, p.reached, p.to_go) == ("moved 6% of 5% today", True, D(0))
+    assert on_the_day("104", "0").text == "No previous close to measure from"
+    # Not told of the split, the move is the one as given, as on any day.
+    assert near(moves("5"), quote("104", prev="300")).text == "moved 65.33% of 5% today"
+    # A price target is not touched by it.
+    assert progress(
+        rises("76"), quote("69.36"), "EUR", 1, locale="en_GB", split_today=third
+    ) == near(rises("76"), quote("69.36"))
 
 
 def test_a_pence_share() -> None:

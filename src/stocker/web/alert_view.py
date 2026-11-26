@@ -12,13 +12,14 @@ the alert fires by: ``alert_eval.target_met``.
 from collections.abc import Sequence
 from dataclasses import dataclass
 from decimal import Decimal
+from fractions import Fraction
 from typing import Literal
 
 from stocker.db.models import Alert, AlertDirection, AlertKind
 from stocker.domain.exact import divide, maths
 from stocker.domain.types import Quote
 from stocker.i18n import _, format_percent, format_when
-from stocker.services.alert_eval import day_move, rearm_level, target_met
+from stocker.services.alert_eval import day_move_on, rearm_level, target_met
 from stocker.web import figures
 
 _TENTH = Decimal("0.1")
@@ -157,7 +158,13 @@ class Progress:
 
 
 def progress(
-    alert: Alert, quote: Quote | None, currency: str, unit_scale: int, *, locale: str
+    alert: Alert,
+    quote: Quote | None,
+    currency: str,
+    unit_scale: int,
+    *,
+    locale: str,
+    split_today: Fraction | None = None,
 ) -> Progress:
     """How near ``alert`` is, measured from ``quote``.
 
@@ -165,6 +172,10 @@ def progress(
     quote in another is not measured from. A target that follows the cost while there
     is no cost to follow says so whatever the price is: the target stored is from
     before, and is neither near nor reached.
+
+    ``split_today`` is what a price from before today's splits is multiplied by (a
+    third for a 3-for-1), None with no split today. A day's move is then read as the
+    alert reads it, ``alert_eval.day_move_on``: never reached on the split alone.
     """
     if alert.kind == "pct_cost" and not alert.target_known:
         return _nothing(
@@ -173,7 +184,7 @@ def progress(
     if quote is None or quote.currency != currency:
         return _nothing(_("No price just now"))
     if alert.kind == "pct_day":
-        return _day_progress(alert.threshold, quote, locale)
+        return _day_progress(alert.threshold, quote, split_today, locale)
     far = distance(alert.direction, alert.threshold, quote.price, currency, unit_scale, locale)
     return Progress(
         reached=far.reached,
@@ -188,9 +199,11 @@ def _nothing(text: str) -> Progress:
     return Progress(reached=False, text=text, to_go=None)
 
 
-def _day_progress(threshold: Decimal, quote: Quote, locale: str) -> Progress:
+def _day_progress(
+    threshold: Decimal, quote: Quote, split_today: Fraction | None, locale: str
+) -> Progress:
     """The day's move as a share of ``threshold``, a rise and a fall alike."""
-    moved = day_move(quote.price, quote.prev_close)
+    moved = day_move_on(quote.price, quote.prev_close, split_today)
     if moved is None:
         return _nothing(_("No previous close to measure from"))
     size = abs(moved)

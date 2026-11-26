@@ -179,23 +179,38 @@ def _rearm(alert: AlertView, quote: Quote, zone: tzinfo) -> Rearm | None:
     return Rearm(alert_id=alert.id, direction=alert.direction, threshold=alert.threshold)
 
 
-def _moved(threshold: Decimal, quote: Quote, split_today: Fraction | None) -> Decimal | None:
-    """The day's move, in percent, if it is at least ``threshold`` either way. Else None.
+def day_move_on(
+    price: Decimal, prev_close: Decimal | None, split_today: Fraction | None
+) -> Decimal | None:
+    """The day's move, in percent, signed, as a "moves in a day" alert reads it.
 
     On the day of a split nothing says whether the source has scaled the previous
-    close yet, so the move has to reach the threshold on both readings of it, and
-    the smaller one is the move: a split alone never fires.
+    close yet, so the move is read both ways (the previous close as given, and
+    scaled by ``split_today``), and the smaller in size is the move: a split alone is
+    never a move. None when there is nothing to measure from.
     """
-    moved = day_move(quote.price, quote.prev_close)
-    if moved is None or quote.prev_close is None:
+    moved = day_move(price, prev_close)
+    if moved is None or prev_close is None:
         return None
     if split_today is not None:
-        scaled = from_fraction(Fraction(quote.prev_close) * split_today)
-        other = day_move(quote.price, scaled)
+        scaled = from_fraction(Fraction(prev_close) * split_today)
+        other = day_move(price, scaled)
         if other is None:
             return None
         if abs(other) < abs(moved):
             moved = other
+    return moved
+
+
+def _moved(threshold: Decimal, quote: Quote, split_today: Fraction | None) -> Decimal | None:
+    """The day's move, in percent, if it is at least ``threshold`` either way. Else None.
+
+    The move is ``day_move_on``'s: on the day of a split it has to reach the
+    threshold on both readings of the previous close.
+    """
+    moved = day_move_on(quote.price, quote.prev_close, split_today)
+    if moved is None:
+        return None
     return moved if abs(moved) >= threshold else None
 
 
