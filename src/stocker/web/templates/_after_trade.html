@@ -4,7 +4,8 @@
   other part of the page that counts the same shares, each sent to its own place: your
   position, the alerts (which word a target by whether any is held), the split history
   (a split may have been fetched before the trade was checked) and the dividends,
-  whose estimates follow the trades. The chart is not among them: the answer says so.
+  whose estimates follow the trades. The chart is not among them: the answer tells the
+  page that what it draws has changed ("alerts-changed"), and it asks for itself again.
   All of it was read after the change was written.
 #}
 {% include "_trades_table.html" %}

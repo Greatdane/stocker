@@ -256,8 +256,8 @@ class PositionView:
     problems: tuple[str, ...]
     # "You hold none of this." when none is held.
     empty: str | None
-    # Said before the open on the day of a split, of a position that is valued: the
-    # price it is valued at is from before the split (``price_before_split``).
+    # Said on the day of a split, of a position that is valued, while the price it
+    # is valued at is from before the split (``price_before_split``).
     notice: str | None = None
 
 
@@ -924,7 +924,7 @@ class AlertsView:
     track: Track | None
     # In the order they were made.
     rows: tuple[StockAlert, ...]
-    # Said before the open on the day of a split: the price is from before it.
+    # Said on the day of a split while the price is still of an earlier day.
     notice: str | None
 
 
@@ -1125,8 +1125,10 @@ def price_before_split(
     """The sentence saying that ``quote`` is from before a split of today. None otherwise.
 
     A split begins at midnight where the stock trades, and counts the shares from
-    then; until the exchange opens, the latest price is still the one of the day
-    before, as shares were counted then. Reads the database on the calling thread.
+    then; until a price of that day arrives, at the open or some minutes after it, the
+    latest price is still the one of the day before, as shares were counted then. The
+    sentence goes by the day the price is from, and so is true for as long as it is
+    shown. Reads the database on the calling thread.
     """
     if quote is None:
         return None
@@ -1148,7 +1150,8 @@ def _price_before_split(
     if made is None or made > now.astimezone(zone).date():
         return None
     return _(
-        "{name} split today. Until its exchange opens, the price shown is from before the split."
+        "{name} split today. Until a price from today arrives, the price shown is from before "
+        "the split."
     ).format(name=instrument.name)
 
 

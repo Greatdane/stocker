@@ -315,6 +315,9 @@ class Mark:
     at: str
     # "Sell €76.00", "Cost €50.00", "Price €69.36".
     label: str
+    # Which end of a label written at the mark stands at it, so that one near an end
+    # of the track stays within it.
+    anchor: Literal["start", "middle", "end"] = "middle"
 
 
 @dataclass(frozen=True)
@@ -378,8 +381,21 @@ def track(
         return None
     # Stable: marks at one place stay in the order they were put down in.
     placed.sort(key=lambda mark: mark[0])
-    marks = tuple(Mark(kind, _along(value, low, high), said) for value, kind, said in placed)
+    marks = tuple(
+        Mark(kind, _along(value, low, high), said, _anchor(value, low, high))
+        for value, kind, said in placed
+    )
     return Track(marks, _to_go_sentence(targets, quote, held, currency, unit_scale, locale))
+
+
+def _anchor(value: Decimal, low: Decimal, high: Decimal) -> Literal["start", "middle", "end"]:
+    """A label in the first fifth of the track begins at its mark, one in the last
+    fifth ends at it, and any other is centred on it."""
+    with maths():
+        fifth = divide(high - low, Decimal(5))
+        if value - low < fifth:
+            return "start"
+        return "end" if high - value < fifth else "middle"
 
 
 def _along(value: Decimal, low: Decimal, high: Decimal) -> str:

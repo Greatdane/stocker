@@ -233,8 +233,8 @@ exchange opens, the shares and the alert targets are on the new basis while
 the price is still yesterday's. No alert fires on that price, since
 yesterday's close is more than an hour old by then, but the pages show the
 mixed basis until the open. The stock's own page says so, in its position and
-in its alerts: "split today. Until its exchange opens, the price shown is from
-before the split."
+in its alerts, until a price of that day has come: "split today. Until a price
+from today arrives, the price shown is from before the split."
 
 `stocker split restore` and `stocker split correct` keep to the same rule. Each
 refuses to make a split apply within 7 days of another of the same ratio that

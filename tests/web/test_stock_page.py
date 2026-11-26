@@ -1508,7 +1508,8 @@ SPLIT_DAY = date(2026, 3, 4)
 BEFORE_THE_OPEN = datetime(2026, 3, 4, 13, 0, tzinfo=UTC)
 AFTER_THE_OPEN = datetime(2026, 3, 4, 14, 40, tzinfo=UTC)
 OLD_PRICE = (
-    "Made-up Inc split today. Until its exchange opens, the price shown is from before the split."
+    "Made-up Inc split today. Until a price from today arrives, the price shown is from before "
+    "the split."
 )
 
 
@@ -1579,6 +1580,12 @@ async def test_the_track_and_its_sentence_are_on_the_page(
         ("price", "74.5", "Price €69.36"),
         ("target", "100", "Sell €76.00"),
     ]
+    # The price and the cost are named on the line itself, for a screen with no pointer.
+    assert '<text class="lab now" x="74.5%" y="10" text-anchor="middle">Price €69.36</text>' in (
+        section
+    )
+    assert '<text class="lab" x="0%" y="45" text-anchor="start">Cost €50.00</text>' in section
+    assert section.count("<text") == 2
     # No inline style: the drawing is the server's, in the page's own colours.
     assert "<svg" in section and "style=" not in section
     text = words(section)
@@ -1865,6 +1872,24 @@ async def test_before_the_open_on_a_splits_day_the_page_says_the_price_is_old(
 def _alerts_of(db: sessionmaker[Session]) -> list[Alert]:
     with db() as session:
         return list(session.query(Alert).order_by(Alert.id))
+
+
+async def test_after_the_open_it_is_said_until_a_price_of_today_arrives(
+    client: AsyncClient,
+    db: sessionmaker[Session],
+    add_stock: AddStock,
+    fake_provider: FakeProvider,
+) -> None:
+    set_up(db, display="USD")
+    with time_machine.travel(AFTER_THE_OPEN, tick=False):
+        # The exchange is open, and the latest price is still the close of the day before.
+        fake_provider.set_quote("ZZZU", D("330"), "USD", datetime(2026, 3, 3, 21, 0, tzinfo=UTC))
+        stock = add_stock("ZZZU", "Made-up Inc", currency="USD", mic="XNYS")
+        bought(db, stock.id, "3", "100", "USD")
+        alert_on(db, stock.id, direction="falls_to", threshold=D("100"))
+        split_today(db, stock.id)
+        page = words(unescape((await client.get(f"/stocks/{stock.id}")).text))
+        assert page.count(OLD_PRICE) == 2 and "Until its exchange opens" not in page
 
 
 async def test_after_the_open_it_says_nothing(

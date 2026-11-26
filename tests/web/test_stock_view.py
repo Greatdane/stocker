@@ -724,6 +724,8 @@ async def test_the_track_is_of_every_portfolio_and_marks_what_a_share_cost(
         ("price", "74.5", "Price €69.36"),
         ("target", "100", "Sell €76.00"),
     ]
+    # A label at either end of the line stays within it.
+    assert [mark.anchor for mark in found.track.marks] == ["start", "middle", "middle", "end"]
     assert found.track.sentence == "€6.64 to go before your sell reminder (9.57%)"
     assert [row.said for row in found.rows] == [
         "Warn me when it falls to €60.00",
@@ -755,8 +757,8 @@ def test_a_price_from_before_todays_split_is_said_to_be(
         update={"as_of": datetime(2026, 3, 4, 14, 31, tzinfo=UTC)}
     )
     sentence = (
-        "Made-up Inc split today. Until its exchange opens, the price shown is from before "
-        "the split."
+        "Made-up Inc split today. Until a price from today arrives, the price shown is from "
+        "before the split."
     )
 
     def said(stock: Instrument, price: Quote | None, at: datetime = now) -> str | None:
@@ -767,7 +769,10 @@ def test_a_price_from_before_todays_split_is_said_to_be(
     split(db, share.id, date(2026, 3, 4), 3)
     split(db, coin.id, date(2026, 3, 4), 3)
     assert said(share, yesterday) == sentence
-    assert said(share, today, datetime(2026, 3, 4, 14, 40, tzinfo=UTC)) is None
+    after_the_open = datetime(2026, 3, 4, 14, 40, tzinfo=UTC)
+    # After the open it is still so, until a price of today has come.
+    assert said(share, yesterday, after_the_open) == sentence
+    assert said(share, today, after_the_open) is None
     assert said(share, None) is None
     # 03:30 UTC on the 4th is still the 3rd in New York: the split has not begun.
     assert said(share, yesterday, datetime(2026, 3, 4, 3, 30, tzinfo=UTC)) is None

@@ -2,7 +2,8 @@
   What a change to the splits is answered with when scripts are on: the split history,
   which HTMX puts in the place of the old one, and with it every other part of the
   page that counts shares or holds a target a split moves, each sent to its own place.
-  The chart is not among them: the answer says so. All of it was read after the
+  The chart is not among them: the answer tells the page that what it draws has
+  changed ("alerts-changed"), and it asks for itself again. All of it was read after the
   change was written.
 #}
 {% include "_splits.html" %}

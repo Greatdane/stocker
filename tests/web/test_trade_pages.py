@@ -303,7 +303,9 @@ async def test_adding_a_buy_paid_in_pounds_gives_the_golden_figures(
     assert "20 shares, €1,200.00 ≈ £1,080.00" in said
     assert "▲ up £220.00 (25.58%)" in said
     assert "10 Jan 2024 Broker A Bought 20 €50.00 £860.00 your real rate: 1 EUR = 0.86 GBP" in said
-    assert "The chart shows this once the page is loaded again." in said
+    # The chart is not sent again: it is told that what it draws has changed, and asks.
+    assert r.headers["HX-Trigger"] == "alerts-changed"
+    assert "once the page is loaded again" not in said
 
     again = words((await client.get(f"/stocks/{euro.id}")).text)
     assert "20 shares, €1,200.00 ≈ £1,080.00" in again and "£220.00" in again

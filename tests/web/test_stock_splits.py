@@ -473,8 +473,9 @@ async def test_a_split_action_sends_the_alerts_with_their_new_targets(
     # The target as it now is, measured from the price the page showed, for what is held.
     assert "Sell when it rises to €100.00 €50.00 away (100%) Active" in words(alerts)
     assert "€50.00 Active" not in words(alerts).replace("€50.00 away", "")
-    # The one part that is not sent again is named.
-    assert "The chart shows this once the page is loaded again." in words(part(r.text, "splits"))
+    # The chart is not sent again: it is told that its lines have moved, and asks.
+    assert r.headers["HX-Trigger"] == "alerts-changed"
+    assert "once the page is loaded again" not in words(r.text)
     # On the page itself the alerts are in their place, and not sent anywhere.
     assert "hx-swap-oob" not in page
 

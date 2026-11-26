@@ -85,7 +85,8 @@ router = APIRouter()
 CHART_ID = "chart"
 # The ``id`` of your trades' part of the page.
 TRADES_ID = "trades"
-# What an answer that changed the alerts of a stock tells the page it happened.
+# What an answer that changed the alerts of a stock, or what the chart draws with
+# them (a trade, a split), tells the page: the chart asks for itself again (_chart.html).
 ALERTS_CHANGED = "alerts-changed"
 
 _RangeAsked = Annotated[Range, Query(alias="range")]
@@ -644,15 +645,10 @@ async def _change_splits(
     counted = await _counted_again(request, asked, shown)
     if counted.splits is None:
         raise HTTPException(status_code=404)
-    said = (
-        *split_said(moved, counted.holdings, locale=locale),
-        # The chart is the one part that is not sent again with this answer.
-        _chart_later(),
-    )
-    return render(
+    page = render(
         request,
         "_after_split.html",
-        splits=replace(counted.splits, said=said),
+        splits=replace(counted.splits, said=split_said(moved, counted.holdings, locale=locale)),
         position=counted.position,
         trades=counted.trades,
         trades_at=TradesAt("stock", TRADES_ID, shown, shown),
@@ -660,10 +656,10 @@ async def _change_splits(
         instrument_id=instrument.id,
         dividends=await _dividends(request, asked, shown),
     )
-
-
-def _chart_later() -> str:
-    return _("The chart shows this once the page is loaded again.")
+    # A split moves the targets the chart draws, and what a share cost: the chart is
+    # not sent with this answer, and asks for itself again when it hears this.
+    page.headers["HX-Trigger"] = ALERTS_CHANGED
+    return page
 
 
 @dataclass(frozen=True)
@@ -733,8 +729,7 @@ async def trades_changed(
         "_after_trade.html",
         trades=counted.trades,
         trades_at=TradesAt("stock", TRADES_ID, portfolio_id, portfolio_id),
-        # The chart marks each trade, and is the one part not sent again.
-        trades_said=(*said, _chart_later()),
+        trades_said=said,
         position=counted.position,
         alerts=counted.alerts,
         splits=counted.splits,
@@ -744,6 +739,9 @@ async def trades_changed(
     # The form asked for its own place, for what is refused. This is all the trades.
     page.headers["HX-Retarget"] = f"#{TRADES_ID}"
     page.headers["HX-Reswap"] = "outerHTML"
+    # The chart marks each trade, draws what a share cost and the targets that follow
+    # it: it is not sent with this answer, and asks for itself again when it hears this.
+    page.headers["HX-Trigger"] = ALERTS_CHANGED
     return page
 
 

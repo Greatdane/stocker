@@ -835,6 +835,15 @@
     stroke: var(--color-sheet);
     stroke-width: 2;
   }
+  /* The price is named over the line, and what a share cost under it. */
+  .track .lab {
+    fill: var(--color-soft);
+    font-size: 12px;
+  }
+  .track .lab.now {
+    fill: var(--color-ink);
+    font-weight: 500;
+  }
   .track .to-go {
     margin-block-start: 0.25rem;
     font-size: var(--text-row);
