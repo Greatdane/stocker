@@ -21,12 +21,12 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from stocker.config import Settings
 from stocker.datalayer import DataLayer
-from stocker.db.models import CorporateAction, DividendEntry, Instrument, Transaction
+from stocker.db.models import Alert, CorporateAction, DividendEntry, Instrument, Transaction
 from stocker.domain.errors import ProviderUnavailable
 from stocker.domain.types import Bar, BarSeries, Dividend, Split
 from stocker.main import create_app
 from stocker.providers.fake import FakeProvider
-from stocker.services import portfolios, user_settings
+from stocker.services import alerts, portfolios, user_settings
 from stocker.services.history import DAILY_START
 from stocker.services.instruments import instrument_refs
 from stocker.web.routes_trades import close_on
@@ -991,3 +991,55 @@ async def test_a_trade_deleted_from_a_holdings_row_is_answered_with_the_holdings
     assert r.headers["HX-Retarget"] == "#holdings-page"
     # Ten shares again, at 60 euros and 0.90 pounds to the euro.
     assert "£540.00" in words(r.text)
+
+
+# --- an alert that follows the cost --------------------------------------------------------
+
+
+def following(db: sessionmaker[Session], instrument_id: int, target: str) -> int:
+    """An alert for 20% above the cost of what is held, stored with ``target``."""
+    with db.begin() as session:
+        return alerts.create_alert(
+            session,
+            alerts.NewAlert(
+                instrument_id=instrument_id,
+                kind="pct_cost",
+                direction="rises_to",
+                threshold=D(target),
+                follow_pct=D("20"),
+            ),
+            NOW,
+        ).id
+
+
+def followed(db: sessionmaker[Session], alert_id: int) -> tuple[D, bool]:
+    with db() as session:
+        alert = session.get_one(Alert, alert_id)
+        return alert.threshold, alert.target_known
+
+
+async def test_a_trade_typed_on_a_page_moves_the_target_at_once(
+    client: AsyncClient, db: sessionmaker[Session], euro: Instrument
+) -> None:
+    a = account(db)
+    first = stored(db, a, euro.id, quantity=D("20"), price=D("50"))
+    # G15: 1000 / 20 = 50; x 1.20
+    alert = following(db, euro.id, "60")
+    more = typed(a, euro.id, quantity="20", price="70")
+    assert (await client.post("/trades", data=more, headers=HX)).status_code == 200
+    # G16: 2400 / 40 = 60; x 1.20
+    assert followed(db, alert) == (D("72"), True)
+
+    # Edited to 20 at 90: 2800 / 40 = 70; x 1.20
+    second = trades(db)[1].id
+    r = await client.post(f"/trades/{second}", data=more | {"price": "90"}, headers=HX)
+    assert r.status_code == 200
+    assert followed(db, alert) == (D("84"), True)
+
+    # Deleted, one after the other: back to G15, and then nothing is held.
+    r = await client.delete(f"/trades/{second}?origin=stock&slot=trades", headers=HX)
+    assert r.status_code == 200
+    assert followed(db, alert) == (D("60"), True)
+    r = await client.delete(f"/trades/{first}?origin=stock&slot=trades", headers=HX)
+    assert r.status_code == 200
+    assert followed(db, alert) == (D("60"), False)

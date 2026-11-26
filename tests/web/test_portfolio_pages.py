@@ -16,9 +16,9 @@ from httpx import AsyncClient
 from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
-from stocker.db.models import DividendEntry, Instrument, Portfolio, Transaction
+from stocker.db.models import Alert, DividendEntry, Instrument, Portfolio, Transaction
 from stocker.providers.fake import FakeProvider
-from stocker.services import user_settings
+from stocker.services import alerts, user_settings
 from stocker.services.dividends import add_manual
 
 HX = {"HX-Request": "true"}
@@ -397,3 +397,77 @@ async def test_what_a_portfolio_is_called_is_escaped(
     assert "&lt;b&gt;Mine&lt;/b&gt;" in r.text
     r = await client.post("/portfolios/1/method", data={"cost_method": "average"}, headers=HX)
     assert "<b>Mine</b>" not in r.text and "sold in &lt;b&gt;Mine&lt;/b&gt;" in r.text
+
+
+# --- the alerts that follow the cost -------------------------------------------------------
+
+
+def following(db: sessionmaker[Session], instrument_id: int, portfolio_id: int | None) -> int:
+    """An alert for 20% above the cost of what is held, its target not yet worked out."""
+    with db.begin() as session:
+        return alerts.create_alert(
+            session,
+            alerts.NewAlert(
+                instrument_id=instrument_id,
+                kind="pct_cost",
+                direction="rises_to",
+                threshold=D("1"),
+                follow_pct=D("20"),
+                portfolio_id=portfolio_id,
+            ),
+            datetime(2026, 3, 1, 12, 0, tzinfo=UTC),
+        ).id
+
+
+def target(db: sessionmaker[Session], alert_id: int) -> D | None:
+    with db() as session:
+        alert = session.get(Alert, alert_id)
+        return None if alert is None else alert.threshold
+
+
+def buys_and_a_sell(db: sessionmaker[Session], add_stock: AddStock) -> tuple[int, int, int]:
+    """Two portfolios and a share. In the first, 10 at 10 and 10 at 20, then 10 sold;
+    in the second, 10 at 40."""
+    share = add_stock("ZZZF")
+    a, b = account(db), account(db, "Broker B")
+    with db.begin() as session:
+        stock = session.get_one(Instrument, share.id)
+        first, second = session.get_one(Portfolio, a), session.get_one(Portfolio, b)
+        money_data.trade(session, first, stock, "buy", date(2026, 1, 12), 10, 10)
+        money_data.trade(session, first, stock, "buy", date(2026, 2, 12), 10, 20)
+        money_data.trade(session, first, stock, "sell", date(2026, 3, 2), 10, 30)
+        money_data.trade(session, second, stock, "buy", date(2026, 3, 2), 10, 40)
+    return share.id, a, b
+
+
+async def test_changing_the_method_moves_the_target_of_an_alert_that_follows_the_cost(
+    client: AsyncClient, db: sessionmaker[Session], add_stock: AddStock
+) -> None:
+    share, a, _b = buys_and_a_sell(db, add_stock)
+    alert = following(db, share, a)
+    change = {"cost_method": "average", "confirmed": "1"}
+    # Asked first: nothing is changed, and the target stays as it was stored.
+    r = await client.post(f"/portfolios/{a}/method", data={"cost_method": "average"}, headers=HX)
+    assert r.status_code == 200 and target(db, alert) == D("1")
+    r = await client.post(f"/portfolios/{a}/method", data=change, headers=HX)
+    assert r.status_code == 200
+    # Average: (100 + 200) / 20 = 15 each; x 1.20
+    assert target(db, alert) == D("18")
+    r = await client.post(f"/portfolios/{a}/method", data=change | {"cost_method": "fifo"})
+    assert r.status_code == 303
+    # First in, first out: the ten left cost 20 each; x 1.20
+    assert target(db, alert) == D("24")
+
+
+async def test_deleting_a_portfolio_deletes_its_alert_and_moves_the_one_for_all(
+    client: AsyncClient, db: sessionmaker[Session], add_stock: AddStock
+) -> None:
+    share, _a, b = buys_and_a_sell(db, add_stock)
+    of_b, of_all = following(db, share, b), following(db, share, None)
+    r = await client.delete(f"/portfolios/{b}?with_trades=1", headers=HX)
+    assert r.status_code == 200
+    # Owner decision Q5: the alert on the portfolio went with it.
+    assert target(db, of_b) is None
+    # What is left is the ten in the first, at 20 each; x 1.20. With the second it
+    # would be (200 + 400) / 20 = 30; x 1.20 = 36.
+    assert target(db, of_all) == D("24")

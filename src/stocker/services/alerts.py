@@ -2,13 +2,16 @@
 
 Two other things write an alert, and each writes its own columns only: firing
 (``alert_dispatch.record_fire``) and a split, which works a typed price target out
-again (``splits.rescale_alerts``).
+again (``splits.rescale_alerts``). The target of an alert that follows a cost is
+written here too (``follow_cost``), for ``alert_targets``, which works it out.
 
 An alert's target is one of three things, by its ``kind``. A "price" is a price that
 was typed, in the major unit of the instrument's currency. A "pct_day" is the percent
 the price has to move within a day, either way. A "pct_cost" is a price that follows
 the cost of what is held, ``follow_pct`` percent above or below it: its caller works
-the price out and passes it as the threshold.
+the price out and passes it as the threshold, and it is worked out again whenever
+what is held may have changed (``follow_cost``). That is no typing of a target: the
+day it was typed stays.
 
 What was typed and the day it was typed go together: ``original_threshold`` and
 ``target_typed_at`` are written at the same moment or not at all, since a split is
@@ -197,6 +200,69 @@ def set_status(session: Session, alert_id: int, action: StatusAction) -> Alert:
         alert.armed = True
     session.flush()
     return alert
+
+
+@dataclass(frozen=True)
+class Followed:
+    """What the target of an alert that follows a cost was worked out for."""
+
+    alert_id: int
+    direction: AlertDirection
+    follow_pct: Decimal
+    # None: the cost over every portfolio.
+    portfolio_id: int | None
+
+
+def follow_cost(session: Session, worked: Followed, target: Decimal | None) -> bool:
+    """Write the target worked out from what is held now, and say whether a row changed.
+
+    ``target`` is the price ``worked.follow_pct`` percent from the cost. It is the
+    target in use and the one a split has no part in, the alert's target is known,
+    and the alert is armed when the target is another one than before or was not
+    known: a cost that has moved is a new thing to wait for. The same target as
+    before, known already, changes nothing. None is for no cost to follow: the
+    target is then not known, and the last one stays where it is, to be shown.
+
+    The day the target was typed is never written, nor the alert's status: a fired
+    alert and a paused one follow the cost as an active one does.
+
+    Nothing is written, and the answer is False, when the alert is gone or is no
+    longer what the target was worked out for: of another kind, another direction,
+    another percent or another portfolio. Somebody changed it meanwhile, and what
+    they typed stands.
+
+    Raises ``ValueError`` for a target that is not a price above nothing with 18
+    decimal places at most.
+    """
+    if target is not None and (
+        not target.is_finite() or target <= 0 or places(target) > MAX_PLACES
+    ):
+        raise ValueError(f"{target} is not a target an alert can have")
+    alert = session.get(Alert, worked.alert_id)
+    if (
+        alert is None
+        or alert.kind != "pct_cost"
+        or alert.direction != worked.direction
+        or alert.follow_pct != worked.follow_pct
+        or alert.portfolio_id != worked.portfolio_id
+    ):
+        return False
+    if target is None:
+        if not alert.target_known:
+            return False
+        alert.target_known = False
+        session.flush()
+        return True
+    moved = alert.threshold != target
+    if not moved and alert.original_threshold == target and alert.target_known:
+        return False
+    if moved or not alert.target_known:
+        alert.armed = True
+    alert.threshold = target
+    alert.original_threshold = target
+    alert.target_known = True
+    session.flush()
+    return True
 
 
 def delete_alerts(session: Session, alert_ids: Collection[int]) -> int:

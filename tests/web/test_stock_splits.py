@@ -20,7 +20,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from stocker.datalayer import DataLayer
 from stocker.db.models import Alert, CorporateAction, Instrument, Transaction
 from stocker.providers.fake import FakeProvider
-from stocker.services import portfolios, user_settings
+from stocker.services import alerts, portfolios, user_settings
 
 NOW = datetime(2026, 6, 15, 15, 0, tzinfo=UTC)
 HX = {"HX-Request": "true"}
@@ -547,3 +547,30 @@ async def test_the_portfolio_switch_brings_the_split_forms_the_portfolio_along(
     assert "2 Jun 2025 2 for 1 Applied, from Fake" in words(splits)
     back = (await client.get(f"/stocks/{share}/position", headers=HX)).text
     assert part(back, "splits").count('name="portfolio" value=""') == 3
+
+
+async def test_a_split_typed_on_the_page_moves_a_target_that_follows_the_cost(
+    client: AsyncClient, db: sessionmaker[Session], share: int
+) -> None:
+    bought(db, share)
+    with db.begin() as session:
+        alert = alerts.create_alert(
+            session,
+            alerts.NewAlert(
+                instrument_id=share,
+                kind="pct_cost",
+                direction="rises_to",
+                threshold=D("120"),
+                follow_pct=D("20"),
+            ),
+            datetime(2025, 5, 1, 12, 0, tzinfo=UTC),
+        ).id
+    add = {"ex_date": "2025-06-02", "new": "2", "old": "1"}
+    r = await client.post(f"/stocks/{share}/splits", data=add, headers=HX)
+    assert r.status_code == 200
+    with db() as session:
+        now = session.get_one(Alert, alert)
+        # 10 at 100 are 20 shares: 1000 / 20 = 50; x 1.20. Not 120 / 2 by the split's
+        # own rule, which is for a typed target and happens to agree here.
+        assert (now.threshold, now.original_threshold) == (D("60"), D("60"))
+        assert now.split_adjusted_through is None

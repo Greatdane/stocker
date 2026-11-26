@@ -2085,3 +2085,91 @@ def test_the_command_line_still_follows_trades_with_the_moved_functions(
     assert out.splitlines()[1] == (
         "Dividend estimates with an amount to check: 2. `stocker dividend list` shows which."
     )
+
+
+# --- the alerts that follow the cost -------------------------------------------------------
+
+
+def follow(tmp_path: Path, portfolio: str | None = None) -> int:
+    """An alert for 20% above the cost of DEMO.A, in one portfolio or in all."""
+    from stocker.services import alerts
+    from stocker.services.portfolios import find_portfolio
+
+    with database(tmp_path) as session:
+        scope = None if portfolio is None else find_portfolio(session, portfolio)
+        return alerts.create_alert(
+            session,
+            alerts.NewAlert(
+                instrument_id=session.scalars(select(Instrument.id)).one(),
+                kind="pct_cost",
+                direction="rises_to",
+                threshold=Decimal("1"),
+                follow_pct=Decimal("20"),
+                portfolio_id=None if scope is None else scope.id,
+            ),
+            datetime(2026, 3, 1, 12, 0, tzinfo=UTC),
+        ).id
+
+
+def followed(tmp_path: Path, alert_id: int) -> tuple[Decimal, bool] | None:
+    with database(tmp_path) as session:
+        alert = session.get(Alert, alert_id)
+        return None if alert is None else (alert.threshold, alert.target_known)
+
+
+def test_a_trade_from_the_command_line_moves_the_target_that_follows_the_cost(
+    broker: CliRunner, tmp_path: Path
+) -> None:
+    trade = ["trade", "add", "Broker A", "FAKE:DEMO.A"]
+    assert broker([*trade, "buy", "2025-07-01", "20", "50"])[0] == 0
+    alert = follow(tmp_path)
+    # G16: 2400 / 40 = 60; x 1.20
+    code, out, err = broker([*trade, "buy", "2025-08-01", "20", "70"])
+    assert code == 0 and err == "" and len(out.splitlines()) == 1
+    assert followed(tmp_path, alert) == (Decimal("72"), True)
+    # The second buy deleted: G15 again.
+    with database(tmp_path) as session:
+        last = max(session.scalars(select(Transaction.id)))
+    assert broker(["trade", "delete", str(last)])[0] == 0
+    assert followed(tmp_path, alert) == (Decimal("60"), True)
+    # A split of 2-for-1: 1000 / 40 = 25; x 1.20
+    assert broker(["split", "add", "FAKE:DEMO.A", "2025-09-01", "2-for-1"])[0] == 0
+    assert followed(tmp_path, alert) == (Decimal("30"), True)
+    assert broker(["split", "ignore", "FAKE:DEMO.A", "2025-09-01"])[0] == 0
+    assert followed(tmp_path, alert) == (Decimal("60"), True)
+    assert broker([*trade, "sell", "2025-10-01", "20", "80"])[0] == 0
+    assert followed(tmp_path, alert) == (Decimal("60"), False)
+
+
+def test_changing_the_method_or_deleting_a_portfolio_moves_the_targets(
+    broker: CliRunner, tmp_path: Path
+) -> None:
+    assert broker(["portfolio", "add", "Broker B"])[0] == 0
+    trade = ["trade", "add", "Broker A", "FAKE:DEMO.A"]
+    assert broker([*trade, "buy", "2025-07-01", "10", "10"])[0] == 0
+    assert broker([*trade, "buy", "2025-08-01", "10", "20"])[0] == 0
+    assert broker([*trade, "sell", "2025-09-01", "10", "30"])[0] == 0
+    other = ["trade", "add", "Broker B", "FAKE:DEMO.A", "buy", "2025-09-01", "10", "40"]
+    assert broker(other)[0] == 0
+    of_a, of_b, of_all = (
+        follow(tmp_path, "Broker A"),
+        follow(tmp_path, "Broker B"),
+        follow(tmp_path),
+    )
+
+    # Average: (100 + 200) / 20 = 15 each; x 1.20. With Broker B: (150 + 400) / 20; x 1.20
+    code, out, err = broker(["portfolio", "method", "Broker A", "average"])
+    assert code == 0 and err == "" and len(out.splitlines()) == 2
+    assert followed(tmp_path, of_a) == (Decimal("18"), True)
+    assert followed(tmp_path, of_b) == (Decimal("48"), True)
+    assert followed(tmp_path, of_all) == (Decimal("33"), True)
+
+    # Owner decision Q5: the alert on a deleted portfolio goes with it.
+    code, out, err = broker(["portfolio", "delete", "Broker B", "--with-trades"])
+    assert code == 0 and err == "" and len(out.splitlines()) == 1
+    assert followed(tmp_path, of_b) is None
+    assert followed(tmp_path, of_a) == (Decimal("18"), True)
+    assert followed(tmp_path, of_all) == (Decimal("18"), True)
+    # A refusal changes nothing, and nothing is worked out for it.
+    assert broker(["portfolio", "delete", "Broker A"])[0] == 1
+    assert followed(tmp_path, of_a) == (Decimal("18"), True)

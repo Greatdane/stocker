@@ -54,7 +54,7 @@ from typing import TextIO
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from stocker.after_trade import dividends_follow, splits_synced
+from stocker.after_trade import alerts_follow, dividends_follow, splits_synced
 from stocker.cli_data import (
     FAILED,
     OK,
@@ -266,6 +266,10 @@ async def run_portfolio(data: DataLayer, args: argparse.Namespace, out: TextIO) 
     except PortfolioError as error:
         fail(error.message)
         return FAILED
+    if args.action in ("method", "delete"):
+        # Of every instrument: the cost of all that the portfolio holds has changed,
+        # or is no longer part of what is held.
+        await data.follow_targets.refresh()
     for line in lines:
         print(line, file=out)
     return OK
@@ -385,8 +389,12 @@ async def _dividends_follow(
 ) -> list[str]:
     """Bring the dividend estimates for the instrument into line (``dividends_follow``),
     and what is said of it: nothing, unless an estimate has an amount to check.
+
+    And the targets of the alerts that follow its cost (``alerts_follow``), of which
+    nothing is said.
     """
     flagged = await dividends_follow(data, portfolio_id, instrument_id)
+    await alerts_follow(data, instrument_id)
     if not flagged:
         return []
     return [

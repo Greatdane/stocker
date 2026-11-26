@@ -553,3 +553,16 @@ async def test_building_a_layer_writes_nothing(
         data = build_data_layer(settings, clock, session_factory)
         await data.aclose()
         assert session.execute(text("PRAGMA data_version")).scalar_one() == before
+
+
+async def test_the_layer_has_the_one_that_works_out_followed_targets(
+    settings: Settings, session_factory: sessionmaker[Session], clock: FixedClock
+) -> None:
+    from stocker.services.alert_targets import FollowTargets
+
+    data = build_data_layer(settings, clock, session_factory)
+    assert isinstance(data.follow_targets, FollowTargets)
+    # It reads what the layer's own holdings say: with no alert stored, nothing changes.
+    assert await data.follow_targets.refresh() == 0
+    assert await data.follow_targets.target_for(1, None, "rises_to", Decimal("20")) is None
+    await data.aclose()

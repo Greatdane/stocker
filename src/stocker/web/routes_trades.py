@@ -35,7 +35,7 @@ from fastapi import APIRouter, Form, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, Response
 from sqlalchemy import select
 
-from stocker.after_trade import dividends_follow, splits_synced
+from stocker.after_trade import alerts_follow, dividends_follow, splits_synced
 from stocker.datalayer import DataLayer
 from stocker.db.models import CorporateAction, Instrument, Portfolio, PriceSeries, Transaction
 from stocker.domain.dividend_maths import close_as_traded
@@ -830,6 +830,8 @@ async def _save(
     # Of every portfolio after a new trade: the sync above may have stored a dividend
     # or a split that another portfolio's estimates must follow too.
     await dividends_follow(data, new.portfolio_id if editing else None, instrument.id)
+    # The cost of what is held has changed, and with it what an alert on it follows.
+    await alerts_follow(data, instrument.id)
     return await _saved(request, instrument.id, where, said)
 
 
@@ -985,6 +987,7 @@ async def delete(
             )
         return await routes_stock.trades_unchanged(request, instrument_id, where.shown, refusal)
     await dividends_follow(data_of(request), portfolio_id, instrument_id)
+    await alerts_follow(data_of(request), instrument_id)
     if where.origin == "holdings":
         return await routes_holdings.trades_changed(request, where.shown, where.by)
     return await routes_stock.trades_changed(request, instrument_id, where.shown)

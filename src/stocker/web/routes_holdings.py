@@ -664,6 +664,8 @@ async def change_method(
         _change_method, request, portfolio_id, cost_method, confirmed == "1"
     )
     if refused is None:
+        # Of every instrument: the cost of all that the portfolio holds may have changed.
+        await data_of(request).follow_targets.refresh()
         return await _changed(request, shown, spread)
     return await _refused(request, refused, shown, spread)
 
@@ -699,5 +701,7 @@ async def delete(
     shown, spread = _shown(portfolio, by)
     refused = await asyncio.to_thread(_delete, request, portfolio_id, with_trades == "1")
     if refused is None:
+        # Its own alerts went with it. Those for all portfolios follow what is left.
+        await data_of(request).follow_targets.refresh()
         return await _changed(request, shown, spread)
     return await _refused(request, refused, shown, spread)

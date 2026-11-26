@@ -56,7 +56,7 @@ from stocker.i18n import (
 from stocker.providers.router import InstrumentRef
 from stocker.services.corporate_actions import applying_splits, exchange_day
 from stocker.services.history import DAILY_START, NotStorable, as_counted_today
-from stocker.services.holdings import Holding
+from stocker.services.holdings import Holding, cost_and_shares
 from stocker.services.instruments import instrument_refs
 from stocker.services.portfolios import PortfolioError
 from stocker.services.ratebook import RateBook
@@ -770,20 +770,6 @@ def _traded(side: Side) -> str:
     if side == "sell":
         return _("Sold {count}")
     return _("Received {count}")
-
-
-def cost_and_shares(holdings: Sequence[Holding]) -> tuple[Decimal, Decimal] | None:
-    """The cost of what is held and how many shares that is. None as ``cost_per_share`` says."""
-    held = [holding for holding in holdings if holding.quantity > 0]
-    if not held or any(holding.cost_in_quote is None for holding in held):
-        return None
-    with maths():
-        cost = sum(
-            (holding.cost_in_quote.value for holding in held if holding.cost_in_quote is not None),
-            Decimal(0),
-        )
-        shares = sum((holding.quantity for holding in held), Decimal(0))
-    return cost, shares
 
 
 def _lines(

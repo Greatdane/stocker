@@ -6,9 +6,10 @@ limiter, the health board, the router and the services that keep what was fetche
 (quotes, price history, splits and dividends, exchange rates) around them, the one
 that applies splits to alerts and stored history, the guard that has a stock's splits
 fetched before an alert on it fires, the one that keeps each portfolio's dividend
-entries, the one that works holdings and gains out from those, the one that says
-whether an exchange is open, and the one that keeps each stock's market value and
-price to earnings.
+entries, the one that works holdings and gains out from those, the one that works
+out the target of each alert that follows what the shares held cost, the one that
+says whether an exchange is open, and the one that keeps each stock's market value
+and price to earnings.
 """
 
 import asyncio
@@ -38,6 +39,7 @@ from stocker.providers.registry import (
     load_registry,
 )
 from stocker.providers.router import ProviderRouter
+from stocker.services.alert_targets import FollowTargets
 from stocker.services.calendars import CalendarService
 from stocker.services.corporate_actions import CorporateActionsService
 from stocker.services.dividends import DividendService
@@ -154,6 +156,8 @@ class DataLayer:
     # Keeps each portfolio's dividend entries, and adds up what was received.
     dividends: DividendService
     holdings: HoldingsService
+    # The targets of the alerts that follow what the shares held cost.
+    follow_targets: FollowTargets
     # Whether an exchange is open. Its first answer for a calendar takes a second: ask it
     # from a worker thread.
     calendars: CalendarService
@@ -266,6 +270,7 @@ def build_data_layer(
     actions = CorporateActionsService(router, session_factory, history, clock, exchanges=exchanges)
     splits = SplitsService(session_factory, actions, history, exchanges, settings, clock)
     dividends = DividendService(session_factory, actions, history, fx, clock, exchanges=exchanges)
+    holdings = HoldingsService(session_factory, quotes, fx, dividends, clock, exchanges=exchanges)
     return DataLayer(
         registry=registry,
         exchanges=exchanges,
@@ -279,9 +284,8 @@ def build_data_layer(
         split_guard=SplitGuard(splits, exchanges, settings, clock),
         fx=fx,
         dividends=dividends,
-        holdings=HoldingsService(
-            session_factory, quotes, fx, dividends, clock, exchanges=exchanges
-        ),
+        holdings=holdings,
+        follow_targets=FollowTargets(session_factory, holdings),
         calendars=CalendarService(exchanges, settings.data_dir, clock),
         fundamentals=FundamentalsService(router, session_factory, registry, settings, clock),
         fake=fake,

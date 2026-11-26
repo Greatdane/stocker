@@ -20,10 +20,12 @@ from stocker.services.alert_dispatch import IN_APP_CHANNEL
 from stocker.services.alerts import (
     MAX_NOTE_LENGTH,
     AlertError,
+    Followed,
     NewAlert,
     create_alert,
     delete_alerts,
     edit_alert,
+    follow_cost,
     set_status,
 )
 from stocker.services.splits import rescale_alerts
@@ -534,3 +536,80 @@ def test_what_is_at_the_edge_is_taken(session: Session, share: Instrument) -> No
     for new in edges:
         create_alert(session, new, TYPED)
     assert session.query(Alert).count() == len(edges)
+
+
+# --- the target of an alert that follows a cost --------------------------------------------
+
+
+def follows(session: Session, share: Instrument, target: str = "60") -> tuple[Alert, Followed]:
+    alert = create_alert(
+        session,
+        NewAlert(
+            instrument_id=share.id,
+            kind="pct_cost",
+            direction="rises_to",
+            threshold=D(target),
+            follow_pct=D(20),
+        ),
+        TYPED,
+    )
+    return alert, Followed(alert.id, "rises_to", D("20.0"), None)
+
+
+def test_a_followed_target_that_moved_is_written_and_arms_the_alert(
+    session: Session, share: Instrument
+) -> None:
+    alert, worked = follows(session, share)
+    alert.armed = False
+    alert.status = "fired"
+    # The same target is no change: nothing is armed, whatever the zeros at its end.
+    assert follow_cost(session, worked, D("60.00")) is False
+    assert alert.armed is False
+    assert follow_cost(session, worked, D("72")) is True
+    assert (alert.threshold, alert.original_threshold) == (D("72"), D("72"))
+    assert (alert.armed, alert.target_known, alert.status) == (True, True, "fired")
+    # The day it was typed is the day the alert was asked for, still.
+    assert (alert.target_typed_at, alert.created_at) == (TYPED, TYPED)
+    assert alert.split_adjusted_through is None and alert.last_fired_at is None
+
+
+def test_no_cost_to_follow_leaves_the_last_target_and_says_it_is_not_known(
+    session: Session, share: Instrument
+) -> None:
+    alert, worked = follows(session, share)
+    alert.armed = False
+    assert follow_cost(session, worked, None) is True
+    assert (alert.threshold, alert.original_threshold) == (D("60"), D("60"))
+    assert (alert.target_known, alert.armed) == (False, False)
+    assert follow_cost(session, worked, None) is False
+    # Known again, at the same price: that arms it.
+    assert follow_cost(session, worked, D("60")) is True
+    assert (alert.target_known, alert.armed) == (True, True)
+
+
+def test_a_followed_target_is_written_only_to_the_alert_it_was_worked_out_for(
+    session: Session, share: Instrument
+) -> None:
+    alert, worked = follows(session, share)
+    portfolio = money_data.portfolio(session)
+    for other in (
+        replace(worked, direction="falls_to"),
+        replace(worked, follow_pct=D("25")),
+        replace(worked, portfolio_id=portfolio.id),
+        replace(worked, alert_id=alert.id + 1),
+    ):
+        assert follow_cost(session, other, D("72")) is False
+        assert follow_cost(session, other, None) is False
+    assert (alert.threshold, alert.target_known) == (D("60"), True)
+    # Made a typed price meanwhile: it is not the refresh's any more.
+    edit_alert(session, alert.id, rises_to(share, "99"), EDITED)
+    assert follow_cost(session, worked, D("72")) is False
+    assert (alert.kind, alert.threshold, alert.target_typed_at) == ("price", D("99"), EDITED)
+
+
+def test_a_followed_target_that_is_no_price_is_refused(session: Session, share: Instrument) -> None:
+    alert, worked = follows(session, share)
+    for wrong in (D("0"), D("-1"), D("NaN"), D("Infinity"), D(1).scaleb(-MAX_PLACES - 1)):
+        with pytest.raises(ValueError):
+            follow_cost(session, worked, wrong)
+    assert alert.threshold == D("60")

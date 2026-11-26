@@ -36,7 +36,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, Response
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from stocker.after_trade import dividends_follow
+from stocker.after_trade import alerts_follow, dividends_follow
 from stocker.db.models import DividendEntry, Instrument, Portfolio
 from stocker.domain.dividend_maths import shares_on
 from stocker.domain.exact import MAX_PLACES, maths
@@ -592,6 +592,8 @@ async def _change_splits(
             request, asked, shown, error.message, opened=opened, typed=typed
         )
     await dividends_follow(data, None, instrument.id)
+    # The shares held are counted anew, and so is what one of them cost.
+    await alerts_follow(data, instrument.id)
     if not is_htmx(request):
         return see_other(_back(instrument.id, shown, "splits"))
     counted = await _counted_again(request, asked, shown)
@@ -1053,6 +1055,7 @@ async def restore_dividend(request: Request, entry_id: int, portfolio: _Typed = 
     said: tuple[str, ...] = ()
     if estimate and asked.ref is not None:
         await dividends_follow(data_of(request), portfolio_id, asked.instrument.id)
+        await alerts_follow(data_of(request), asked.instrument.id)
         if await asyncio.to_thread(_instrument_of, request, entry_id) is None:
             said = (
                 _(

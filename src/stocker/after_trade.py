@@ -3,9 +3,10 @@
 Before a trade is checked, the splits of its instrument are fetched, since a sell of
 shares that a split made is only covered once the split is stored. After a trade, a
 split or a dividend entry has changed, the dividend estimates are brought into line
-with the trades and splits stored now.
+with the trades and splits stored now, and so is the target of each alert that
+follows what the shares held cost.
 
-Each awaits a service, and reads the database on a worker thread. Neither words what
+Each awaits a service, and reads the database on a worker thread. None words what
 it did: the caller says it its own way.
 """
 
@@ -45,6 +46,17 @@ async def dividends_follow(data: DataLayer, portfolio_id: int | None, instrument
         return 0
     refreshed = await data.dividends.refresh(ref, portfolio_id)
     return refreshed.flagged
+
+
+async def alerts_follow(data: DataLayer, instrument_id: int) -> int:
+    """Work out again the target of each alert that follows the cost of the instrument.
+
+    Of every portfolio's and of all together: a trade in one moves the cost of all.
+    Answers how many alerts changed. After a change that is of no one instrument, of
+    how a portfolio works out cost or the deletion of one, ask
+    ``data.follow_targets.refresh()`` for every instrument instead.
+    """
+    return await data.follow_targets.refresh(instrument_id)
 
 
 def _ref(data: DataLayer, instrument_id: int) -> InstrumentRef | None:

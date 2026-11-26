@@ -523,6 +523,26 @@ def _holding(
     )
 
 
+def cost_and_shares(holdings: Sequence[Holding]) -> tuple[Decimal, Decimal] | None:
+    """The cost of what is held, in the quote currency, and how many shares that is.
+
+    Over every holding together, as shares are counted today. None when nothing is
+    held, and when the cost of any holding cannot be worked out: a part of the cost
+    over all of the shares would be a wrong figure. The holdings are those of one
+    instrument: the costs of two would not be in one currency.
+    """
+    held = [holding for holding in holdings if holding.quantity > 0]
+    if not held or any(holding.cost_in_quote is None for holding in held):
+        return None
+    with maths():
+        cost = sum(
+            (holding.cost_in_quote.value for holding in held if holding.cost_in_quote is not None),
+            Decimal(0),
+        )
+        shares = sum((holding.quantity for holding in held), Decimal(0))
+    return cost, shares
+
+
 def figures_missing(holding: Holding) -> tuple[bool, bool]:
     """Whether the gain on what is held, and the gain on what was sold, are left out.
 

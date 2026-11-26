@@ -58,7 +58,7 @@ from stocker.services.alert_eval import target_met
 from stocker.services.calendars import ExchangeStatus
 from stocker.services.corporate_actions import applying_splits
 from stocker.services.dividends import LeftOut, entries, is_suspect
-from stocker.services.holdings import Holding, day_change_of
+from stocker.services.holdings import Holding, cost_and_shares, day_change_of
 from stocker.services.instruments import display_symbol
 from stocker.services.key_figures import KeyFigures
 from stocker.services.portfolios import PortfolioError, list_portfolios, method_name
@@ -67,7 +67,7 @@ from stocker.services.splits import MANUAL, StoredSplit, plural_of, stored_split
 from stocker.services.trades import as_trade, trades_of
 from stocker.services.user_settings import DEFAULT_TIME_ZONE
 from stocker.web import figures
-from stocker.web.chart_data import alert_label, cost_and_shares
+from stocker.web.chart_data import alert_label
 from stocker.web.figures import Change, GainView, Marks, Money, SoldView
 
 # Where a stock's page is: kept in ``pages``, and still to be had from here.
