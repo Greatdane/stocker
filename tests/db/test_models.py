@@ -15,12 +15,14 @@ from stocker.config import Settings
 from stocker.db.base import Base
 from stocker.db.models import (
     Alert,
+    CorporateAction,
     DashboardPin,
     FundamentalsRow,
     Instrument,
     InstrumentSymbol,
     NotificationLog,
     Notifier,
+    Portfolio,
     ProviderSetting,
     Setting,
     User,
@@ -127,7 +129,7 @@ def test_running_migrations_twice_is_harmless(engine: Engine) -> None:
     run_migrations(engine)
     with engine.connect() as connection:
         assert connection.execute(text("SELECT version_num FROM alembic_version")).all() == [
-            ("0006",)
+            ("0007",)
         ]
 
 
@@ -258,6 +260,93 @@ def test_alert_defaults(session: Session) -> None:
     assert alert.note == ""
     assert alert.last_fired_at is None
     assert alert.threshold == Decimal("76.00") and isinstance(alert.threshold, Decimal)
+    assert alert.armed is True and alert.target_known is True
+    assert alert.follow_pct is None and alert.portfolio_id is None
+
+
+def test_an_alert_stored_without_its_typed_day_takes_its_creation_day(session: Session) -> None:
+    earlier = datetime(2026, 2, 27, 16, 5, tzinfo=UTC)
+    instrument = _instrument(session)
+    alert = _alert(session, instrument)
+    other = _alert(session, instrument, created_at=earlier)
+    # One whose target was typed again later says so, and is believed.
+    edited = _alert(session, instrument, created_at=earlier, target_typed_at=NOW)
+    session.commit()
+
+    assert alert.target_typed_at == alert.created_at == NOW
+    assert other.target_typed_at == other.created_at == earlier
+    assert (edited.created_at, edited.target_typed_at) == (earlier, NOW)
+    assert alert.target_typed_at.tzinfo is UTC
+
+
+def test_an_alert_stored_with_neither_day_is_refused_as_before(session: Session) -> None:
+    instrument = _instrument(session)
+    with pytest.raises(IntegrityError):
+        _alert(session, instrument, created_at=None)
+
+
+def test_several_alerts_stored_at_once_each_take_their_own_creation_day(session: Session) -> None:
+    instrument = _instrument(session)
+    user = ensure_local_user(session)
+    days = [datetime(2026, 2, day, 9, 30, tzinfo=UTC) for day in (3, 4, 5)]
+    session.execute(
+        insert(Alert),
+        [
+            {
+                "user_id": user.id,
+                "instrument_id": instrument.id,
+                "direction": "rises_to",
+                "threshold": Decimal(76),
+                "original_threshold": Decimal(76),
+                "created_at": day,
+            }
+            for day in days
+        ],
+    )
+
+    found = session.scalars(select(Alert).order_by(Alert.id)).all()
+    assert [alert.target_typed_at for alert in found] == days
+
+
+def test_an_alert_of_each_new_kind_round_trips(session: Session) -> None:
+    instrument = _instrument(session)
+    user = ensure_local_user(session)
+    portfolio = Portfolio(user_id=user.id, name="Made-up broker", created_at=NOW)
+    session.add(portfolio)
+    session.flush()
+    move = _alert(
+        session,
+        instrument,
+        kind="pct_day",
+        direction="moves",
+        threshold=Decimal(5),
+        original_threshold=Decimal(5),
+    )
+    follow = _alert(
+        session,
+        instrument,
+        kind="pct_cost",
+        direction="falls_to",
+        follow_pct=Decimal("12.5"),
+        portfolio_id=portfolio.id,
+        target_known=False,
+        armed=False,
+    )
+    session.commit()
+    session.expire_all()
+
+    assert (move.kind, move.direction, move.follow_pct, move.portfolio_id) == (
+        "pct_day",
+        "moves",
+        None,
+        None,
+    )
+    assert follow.follow_pct == Decimal("12.5") and isinstance(follow.follow_pct, Decimal)
+    assert (follow.portfolio_id, follow.target_known, follow.armed) == (portfolio.id, False, False)
+
+    session.delete(portfolio)
+    session.commit()
+    assert [alert.id for alert in session.scalars(select(Alert))] == [move.id]
 
 
 def test_alert_defaults_also_apply_to_rows_inserted_without_the_orm(session: Session) -> None:
@@ -266,8 +355,9 @@ def test_alert_defaults_also_apply_to_rows_inserted_without_the_orm(session: Ses
     session.execute(
         text(
             "INSERT INTO alerts (user_id, instrument_id, direction, threshold,"
-            " original_threshold, created_at)"
-            " VALUES (:user, :instrument, 'falls_to', '70', '70', '2026-03-02 09:30:00.000000')"
+            " original_threshold, created_at, target_typed_at)"
+            " VALUES (:user, :instrument, 'falls_to', '70', '70', '2026-03-02 09:30:00.000000',"
+            " '2026-03-02 09:30:00.000000')"
         ),
         {"user": user.id, "instrument": instrument.id},
     )
@@ -279,6 +369,7 @@ def test_alert_defaults_also_apply_to_rows_inserted_without_the_orm(session: Ses
     assert alert.cooldown_minutes == 60
     assert alert.note == ""
     assert alert.created_at == NOW
+    assert alert.armed is True and alert.target_known is True
 
 
 def test_deleting_alert_keeps_its_log(session: Session) -> None:
@@ -540,6 +631,65 @@ def test_a_notification_needs_no_price(session: Session) -> None:
     session.refresh(log)
 
     assert log.price is None and log.alert_id is None
+    # Nothing to send, and nothing more known about it.
+    assert (log.attempts, log.next_attempt_at) == (0, None)
+    assert (log.instrument_id, log.target, log.notifier_id, log.payload) == (None, None, None, None)
+
+
+def test_a_notification_waiting_to_be_sent_round_trips(session: Session) -> None:
+    instrument = _instrument(session)
+    alert = _alert(session, instrument)
+    notifier = Notifier(
+        user_id=ensure_local_user(session).id, kind="webhook", name="Hook", address_sealed="x"
+    )
+    session.add(notifier)
+    session.flush()
+    later = NOW + timedelta(minutes=5)
+    log = _log(
+        session,
+        alert,
+        delivered=False,
+        channel="Hook",
+        instrument_id=instrument.id,
+        target=Decimal("76.000000000000000001"),
+        notifier_id=notifier.id,
+        attempts=2,
+        next_attempt_at=later,
+        payload={"link": "/stock/1", "price": "76.02"},
+    )
+    session.commit()
+    session.expire_all()
+
+    assert log.target == Decimal("76.000000000000000001") and isinstance(log.target, Decimal)
+    assert (log.attempts, log.next_attempt_at) == (2, later)
+    assert log.payload == {"link": "/stock/1", "price": "76.02"}
+
+    # It outlives its channel and its alert, and still says which stock it was about.
+    session.delete(notifier)
+    session.delete(alert)
+    session.commit()
+    assert (log.notifier_id, log.alert_id, log.instrument_id) == (None, None, instrument.id)
+
+
+def test_a_split_is_not_announced_until_it_is_said_to_be(session: Session) -> None:
+    instrument = _instrument(session)
+    split = CorporateAction(
+        instrument_id=instrument.id,
+        type="split",
+        ex_date=NOW.date(),
+        ratio_from=1,
+        ratio_to=3,
+        source="fake",
+        detected_at=NOW,
+    )
+    session.add(split)
+    session.commit()
+    assert split.announced_at is None
+
+    split.announced_at = NOW + timedelta(minutes=1)
+    session.commit()
+    session.expire_all()
+    assert split.announced_at == NOW + timedelta(minutes=1)
 
 
 def test_a_pin_is_one_per_user_and_instrument_and_goes_with_its_instrument(

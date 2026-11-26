@@ -39,6 +39,7 @@ POLLING_SETTINGS = (
     "history_intraday_days",
     "history_recheck_minutes",
     "split_guard_minutes",
+    "split_guard_hold_minutes",
     "daily_sync_hours",
     "page_refresh_seconds",
     "fundamentals_refresh_hours",
@@ -52,6 +53,8 @@ NOT_POLLING = {
     "scheduler_enabled",
     "host",
     "port",
+    "notify_timeout_seconds",
+    "public_url",
 }
 
 # The defaults the polling document's advice starts from.
@@ -91,6 +94,17 @@ def test_the_page_refresh_is_described_where_settings_are() -> None:
     # An open page asking again is not a request to a source: the quote cache decides that.
     assert "An open page asks for its prices again" in flowing
     assert "`STOCKER_QUOTE_CACHE_SECONDS` still decides whether a source is asked" in flowing
+
+
+def test_the_settings_for_alerts_and_notifications_are_described_where_settings_are() -> None:
+    readme = README.read_text()
+    for field in ("split_guard_hold_minutes", "notify_timeout_seconds"):
+        default = Settings.model_fields[field].default
+        assert f"| `STOCKER_{field.upper()}` | `{default}` |" in readme, field
+    assert "| `STOCKER_PUBLIC_URL` | none |" in readme
+    flowing = " ".join(POLLING.read_text().split())
+    # Holding an alert back asks for splits again; giving up is what bounds it.
+    assert "the alert fires on the price alone" in flowing
 
 
 def test_how_often_market_value_is_asked_for_is_described_where_settings_are() -> None:

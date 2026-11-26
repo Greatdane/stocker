@@ -547,6 +547,45 @@ async def test_paused_and_fired_alerts_are_not_checked(
     assert phone.sent == []
 
 
+async def test_an_alert_that_is_not_on_a_typed_price_is_not_judged_as_one(
+    session_factory: sessionmaker[Session],
+    fake_provider: RecordingProvider,
+    quotes: QuoteService,
+    settings: Settings,
+    clock: FixedClock,
+    phone: FakeNotifier,
+) -> None:
+    # A move of 5% in a day, and 20% above the cost: neither number is a price, and a
+    # price of 10 is not "at or above" either.
+    instrument_id = add_instrument(session_factory, "GOOD")
+    with session_factory.begin() as session:
+        for kind, direction, follow in (
+            ("pct_day", "moves", None),
+            ("pct_cost", "rises_to", Decimal(20)),
+        ):
+            session.add(
+                Alert(
+                    user_id=1,
+                    instrument_id=instrument_id,
+                    kind=kind,
+                    direction=direction,
+                    threshold=Decimal(5),
+                    original_threshold=Decimal(5),
+                    follow_pct=follow,
+                    created_at=NOW,
+                )
+            )
+    fake_provider.set_quote("GOOD", Decimal("10"), "EUR")
+
+    result = await check_alerts_once(session_factory, quotes, settings, clock, [phone])
+
+    assert result == CheckResult(checked=0, fired=0, failures=0)
+    assert fake_provider.batches == []
+    with session_factory() as session:
+        assert [alert.status for alert in session.scalars(select(Alert))] == ["active", "active"]
+    assert phone.sent == [] and log_rows(session_factory) == []
+
+
 async def test_quote_too_old_to_act_on_does_not_fire(
     session_factory: sessionmaker[Session],
     fake_provider: RecordingProvider,

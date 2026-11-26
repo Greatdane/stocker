@@ -7,8 +7,6 @@ value is made up.
 from typing import Any
 
 import pytest
-from alembic.autogenerate import compare_metadata
-from alembic.migration import MigrationContext
 from sqlalchemy import Engine, inspect, text
 from sqlalchemy.exc import IntegrityError
 from test_migration_0002 import (
@@ -87,15 +85,8 @@ def test_revision_0006_adds_one_table_and_changes_nothing_else(at_0005: Engine) 
     ] == COLUMNS
 
 
-def test_models_and_migrations_agree(engine: Engine) -> None:
-    run_migrations(engine)
-
-    assert version(engine) == REVISION
-    with engine.connect() as connection:
-        context = MigrationContext.configure(
-            connection, opts={"compare_type": True, "compare_server_default": True}
-        )
-        assert compare_metadata(context, Base.metadata) == []
+def test_the_models_have_this_revisions_tables() -> None:
+    # That the models and the newest revision agree is tested beside the newest revision.
     assert set(NEW_TABLES) <= set(Base.metadata.tables)
 
 

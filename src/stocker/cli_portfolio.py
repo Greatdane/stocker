@@ -88,6 +88,7 @@ from stocker.i18n import (
     format_number,
     format_percent,
     format_when,
+    ngettext,
 )
 from stocker.providers.router import InstrumentRef
 from stocker.scheduler.jobs import run_daily_once
@@ -1385,6 +1386,7 @@ async def run_settings(data: DataLayer, args: argparse.Namespace, out: TextIO) -
         "time-zone": _set_time_zone,
         "sold-line": _set_sold_line,
         "exchanges": _set_exchange_hidden,
+        "alert-defaults": _set_alert_defaults,
     }[args.action]
     try:
         lines = await asyncio.to_thread(action, data, args)
@@ -1409,6 +1411,7 @@ def _show_settings(data: DataLayer, args: argparse.Namespace) -> list[str]:
         zone = user_settings.time_zone(session)
         sold_hidden = user_settings.hide_sold_line(session)
         hidden = sorted(user_settings.hidden_exchanges(session))
+        new_alerts = user_settings.alert_defaults(session)
     return [
         _("Holdings and gains are shown in {currency}.").format(currency=currency),
         _("Dividends are counted in gains.")
@@ -1429,6 +1432,42 @@ def _show_settings(data: DataLayer, args: argparse.Namespace) -> list[str]:
         _("Hidden exchanges: {exchanges}.").format(exchanges=", ".join(hidden))
         if hidden
         else _("No exchange is hidden."),
+        _("A new alert keeps alerting.")
+        if new_alerts.after_fire == "keep"
+        else _("A new alert fires once."),
+        _armed_again(new_alerts, data.settings.locale),
+    ]
+
+
+def _armed_again(defaults: user_settings.AlertDefaults, locale: str) -> str:
+    """When an alert that keeps alerting fires again, as a new alert starts with it."""
+    return ngettext(
+        "An alert that keeps alerting is armed again once the price has moved back by "
+        "{margin}, and fires no sooner than {minutes} minute after it last fired.",
+        "An alert that keeps alerting is armed again once the price has moved back by "
+        "{margin}, and fires no sooner than {minutes} minutes after it last fired.",
+        defaults.cooldown_minutes,
+    ).format(
+        margin=format_percent(defaults.rearm_margin_pct, locale),
+        minutes=format_number(Decimal(defaults.cooldown_minutes), locale, 0),
+    )
+
+
+def _set_alert_defaults(data: DataLayer, args: argparse.Namespace) -> list[str]:
+    with _writing(data) as session:
+        stored = user_settings.alert_defaults(session)
+        chosen = user_settings.AlertDefaults(
+            after_fire=args.after_fire,
+            # What is not named stays as it was.
+            rearm_margin_pct=stored.rearm_margin_pct if args.margin is None else args.margin,
+            cooldown_minutes=stored.cooldown_minutes if args.cooldown is None else args.cooldown,
+        )
+        user_settings.set_alert_defaults(session, chosen)
+    return [
+        _("A new alert now keeps alerting.")
+        if chosen.after_fire == "keep"
+        else _("A new alert now fires once."),
+        _armed_again(chosen, data.settings.locale),
     ]
 
 

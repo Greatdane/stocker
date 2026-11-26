@@ -622,6 +622,64 @@ def _holdings_commands(commands: "argparse._SubParsersAction[_Parser]") -> None:
         metavar="MIC",
         help=_("The exchange, by its code: XLON. `stocker exchanges` lists them."),
     )
+    alerts = actions.add_parser(
+        "alert-defaults",
+        help=_("Choose what a new alert starts with. No alert you already have is changed."),
+    )
+    alerts.add_argument(
+        "after_fire",
+        choices=("spend", "keep"),
+        help=_("spend: a new alert fires once. keep: it keeps alerting."),
+    )
+    alerts.add_argument(
+        "--margin",
+        type=_margin,
+        metavar="N",
+        help=_(
+            "For an alert that keeps alerting: how far back across its target the price "
+            "has to move, in percent of the target, before the alert is armed again. "
+            "From 0 to 50. As it is unless told."
+        ),
+    )
+    alerts.add_argument(
+        "--cooldown",
+        type=_cooldown,
+        metavar="MINUTES",
+        help=_(
+            "For an alert that keeps alerting: the least number of minutes between two "
+            "firings. From 0 to 10080, which is a week. As it is unless told."
+        ),
+    )
+
+
+def _margin(text: str) -> Decimal:
+    """How far the price has to move back, in percent, as it is typed after ``--margin``."""
+    written = _NUMBER.fullmatch(text)
+    if (
+        written is None
+        or len(written[1] or "") > 3
+        or Decimal(text) > user_settings.MAX_REARM_MARGIN_PCT
+    ):
+        raise argparse.ArgumentTypeError(
+            _(
+                "{text} is not a margin: write a number from 0 to 50 with at most two "
+                "decimals, like 2 or 2.5."
+            ).format(text=text)
+        )
+    return Decimal(text)
+
+
+def _cooldown(text: str) -> int:
+    """A number of minutes from none to a week, as it is typed after ``--cooldown``."""
+    # Digits only, and few enough of them to be read as a number at all.
+    written = text.isascii() and text.isdigit() and len(text) <= 5
+    if not written or int(text) > user_settings.MAX_COOLDOWN_MINUTES:
+        raise argparse.ArgumentTypeError(
+            _("{text} is not a number of minutes from 0 to 10080, which is a week.").format(
+                text=text
+            )
+        )
+    return int(text)
 
 
 def _time_zone(text: str) -> str:

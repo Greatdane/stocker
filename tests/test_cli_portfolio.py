@@ -391,6 +391,7 @@ def test_nothing_on_the_command_line_calls_a_method_a_tax_method(run: CliRunner)
                 "time-zone",
                 "sold-line",
                 "exchanges",
+                "alert-defaults",
             )
         ),
         ["split"],
@@ -729,6 +730,65 @@ def test_counting_dividends_is_switched_on_and_off(run: CliRunner) -> None:
     assert run(["settings", "count-dividends", "maybe"])[0] == 2
 
 
+def test_what_a_new_alert_starts_with_is_shown_and_set(run: CliRunner) -> None:
+    again = (
+        "An alert that keeps alerting is armed again once the price has moved back by {margin}, "
+        "and fires no sooner than {minutes} after it last fired."
+    )
+    assert run(["settings"])[1].splitlines()[-2:] == [
+        "A new alert fires once.",
+        again.format(margin="2%", minutes="60 minutes"),
+    ]
+
+    code, out, err = run(
+        ["settings", "alert-defaults", "keep", "--margin", "3.5", "--cooldown", "1"]
+    )
+    assert (code, err) == (0, "")
+    assert out.splitlines() == [
+        "A new alert now keeps alerting.",
+        again.format(margin="3.5%", minutes="1 minute"),
+    ]
+    assert run(["settings"])[1].splitlines()[-2:] == [
+        "A new alert keeps alerting.",
+        again.format(margin="3.5%", minutes="1 minute"),
+    ]
+
+    # What is not named stays as it was.
+    code, out, err = run(["settings", "alert-defaults", "spend"])
+    assert (code, err) == (0, "")
+    assert out.splitlines() == [
+        "A new alert now fires once.",
+        again.format(margin="3.5%", minutes="1 minute"),
+    ]
+    code, out, err = run(["settings", "alert-defaults", "keep", "--cooldown", "10080"])
+    assert out.splitlines() == [
+        "A new alert now keeps alerting.",
+        again.format(margin="3.5%", minutes="10,080 minutes"),
+    ]
+    code, out, err = run(["settings", "alert-defaults", "keep", "--margin", "0", "--cooldown", "0"])
+    assert out.splitlines()[1] == again.format(margin="0%", minutes="0 minutes")
+    assert run(["settings", "alert-defaults", "keep", "--margin", "50"])[0] == 0
+    kept = run(["settings"])[1]
+    assert again.format(margin="50%", minutes="0 minutes") in kept
+
+    # What is out of range is refused as any wrong argument is, and nothing changes.
+    for wrong, said in (
+        (["--margin", "51"], "51 is not a margin"),
+        (["--margin", "50.01"], "50.01 is not a margin"),
+        (["--margin", "-1"], ""),
+        (["--margin", "2.125"], "2.125 is not a margin"),
+        (["--margin", "two"], "two is not a margin"),
+        (["--cooldown", "10081"], "10081 is not a number of minutes"),
+        (["--cooldown", "-1"], ""),
+        (["--cooldown", "1.5"], "1.5 is not a number of minutes"),
+    ):
+        code, out, err = run(["settings", "alert-defaults", "keep", *wrong])
+        assert code == 2 and out == "" and said in err, wrong
+    assert run(["settings", "alert-defaults", "snooze"])[0] == 2
+    assert run(["settings", "alert-defaults"])[0] == 2
+    assert run(["settings"])[1] == kept
+
+
 def test_settings_commands_for_theme_colours_and_time_zone(run: CliRunner) -> None:
     code, out, err = run(["settings"])
     assert code == 0 and err == ""
@@ -740,6 +800,9 @@ def test_settings_commands_for_theme_colours_and_time_zone(run: CliRunner) -> No
         "Times are shown in the time zone UTC.",
         "The line for shares you sold is shown.",
         "No exchange is hidden.",
+        "A new alert fires once.",
+        "An alert that keeps alerting is armed again once the price has moved back by 2%, "
+        "and fires no sooner than 60 minutes after it last fired.",
     ]
 
     code, out, err = run(["settings", "theme", "dark"])

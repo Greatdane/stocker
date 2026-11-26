@@ -62,6 +62,9 @@ def test_settings_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
     assert s.daily_sync_hours == 24
     assert s.fundamentals_refresh_hours == 24
     assert s.page_refresh_seconds == 120
+    assert s.split_guard_hold_minutes == 60
+    assert s.notify_timeout_seconds == 30
+    assert s.public_url is None
 
 
 @pytest.mark.parametrize("raw", ["", "   ", " , "])
@@ -149,6 +152,11 @@ def test_settings_bounds(monkeypatch: pytest.MonkeyPatch) -> None:
         ("daily_sync_hours", 0),
         ("fundamentals_refresh_hours", 0),
         ("page_refresh_seconds", 29),
+        ("split_guard_hold_minutes", 0),
+        ("notify_timeout_seconds", 0),
+        # The first retry of a notification is a minute after the try: a send still
+        # running by then would be made a second time.
+        ("notify_timeout_seconds", 51),
     ],
 )
 def test_data_layer_setting_outside_its_bounds_is_refused(field: str, value: int) -> None:
@@ -174,6 +182,9 @@ def test_data_layer_setting_outside_its_bounds_is_refused(field: str, value: int
         ("daily_sync_hours", 1),
         ("fundamentals_refresh_hours", 1),
         ("page_refresh_seconds", 30),
+        ("split_guard_hold_minutes", 1),
+        ("notify_timeout_seconds", 1),
+        ("notify_timeout_seconds", 50),
     ],
 )
 def test_data_layer_setting_at_its_bound_is_accepted(field: str, value: int) -> None:
@@ -212,3 +223,44 @@ def test_exchange_rate_day_settings_from_the_environment(monkeypatch: pytest.Mon
 def test_backoff_ceiling_from_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("STOCKER_BACKOFF_CEILING_HOURS", "6")
     assert Settings().backoff_ceiling_hours == 6
+
+
+@pytest.mark.parametrize(
+    ("written", "read"),
+    [
+        ("https://stocks.example.net", "https://stocks.example.net"),
+        ("http://192.168.1.20:8080", "http://192.168.1.20:8080"),
+        ("http://[fd00::20]:8080", "http://[fd00::20]:8080"),
+        # A slash at the end is dropped: a link is this and then a path.
+        ("https://stocks.example.net/", "https://stocks.example.net"),
+        (" https://stocks.example.net ", "https://stocks.example.net"),
+        ("", None),
+        ("  ", None),
+    ],
+)
+def test_the_public_address_is_a_scheme_and_a_host(
+    monkeypatch: pytest.MonkeyPatch, written: str, read: str | None
+) -> None:
+    monkeypatch.setenv("STOCKER_PUBLIC_URL", written)
+    assert Settings().public_url == read
+
+
+@pytest.mark.parametrize(
+    "written",
+    [
+        "stocks.example.net",
+        "ftp://stocks.example.net",
+        "https://",
+        "https://stocks.example.net/stocker",
+        "https://stocks.example.net?a=1",
+        "https://stocks.example.net/#top",
+        "https://stocks.example.net?",
+        "https://stocks.example.net//",
+        "https://someone:made-up-password@stocks.example.net",
+        "https://stocks.example.net:port",
+        "https://stocks example.net",
+    ],
+)
+def test_a_public_address_that_is_anything_else_is_refused(written: str) -> None:
+    with pytest.raises(ValidationError):
+        Settings(public_url=written)

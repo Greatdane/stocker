@@ -101,23 +101,31 @@ def _load_active_alerts(session: Session) -> list[_ActiveAlert]:
     rows = session.execute(
         select(Alert, Instrument.quote_currency)
         .join(Instrument, Instrument.id == Alert.instrument_id)
-        .where(Alert.status == "active")
+        # Only an alert on a typed price is judged: the number of any other kind is a
+        # percentage, and judged as a price it would fire on almost any quote.
+        .where(Alert.status == "active", Alert.kind == "price")
         .order_by(Alert.id)
     ).all()
+    views = ((_view(alert), alert.instrument_id, currency) for alert, currency in rows)
     return [
-        _ActiveAlert(view=_view(alert), instrument_id=alert.instrument_id, currency=currency)
-        for alert, currency in rows
+        _ActiveAlert(view=view, instrument_id=instrument_id, currency=currency)
+        for view, instrument_id, currency in views
+        if view is not None
     ]
 
 
-def _view(alert: Alert) -> AlertView:
+def _view(alert: Alert) -> AlertView | None:
+    """What evaluation needs of an alert on a typed price. None for one of any other kind."""
+    if alert.kind != "price" or alert.direction == "moves":
+        return None
     return AlertView(
         id=alert.id, direction=alert.direction, threshold=alert.threshold, status=alert.status
     )
 
 
 def _stored_view(session_factory: sessionmaker[Session], alert_id: int) -> AlertView | None:
-    """The alert as it is stored now. None if it is no longer there. Reads the database."""
+    """The alert as it is stored now. None if it is no longer there, or is no longer on
+    a typed price. Reads the database."""
     with session_factory() as session:
         alert = session.get(Alert, alert_id)
         return None if alert is None else _view(alert)

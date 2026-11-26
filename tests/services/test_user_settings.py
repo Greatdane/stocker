@@ -2,6 +2,7 @@
 what the screens read."""
 
 from collections.abc import Callable
+from decimal import Decimal
 from typing import Any
 
 import pytest
@@ -12,14 +13,18 @@ from stocker.db.models import Setting, User
 from stocker.db.session import LOCAL_USER_ID, ensure_local_user
 from stocker.services import user_settings
 from stocker.services.user_settings import (
+    ALERT_DEFAULTS_KEY,
     COUNT_DIVIDENDS_KEY,
     DEFAULT_DISPLAY_CURRENCY,
     DISPLAY_CURRENCY_KEY,
+    AlertDefaults,
+    alert_defaults,
     count_dividends_in_gains,
     display_currency,
     hidden_exchanges,
     hidden_sections,
     hide_sold_line,
+    set_alert_defaults,
     set_count_dividends_in_gains,
     set_display_currency,
     set_hidden_exchanges,
@@ -243,6 +248,7 @@ def test_the_keys_are_named_once(session: Session) -> None:
         user_settings.SHOW_PAID_GAIN_KEY,
         DISPLAY_CURRENCY_KEY,
         COUNT_DIVIDENDS_KEY,
+        ALERT_DEFAULTS_KEY,
     ]
     assert len(set(keys)) == len(keys)
 
@@ -251,3 +257,108 @@ def test_a_hidden_exchange_is_stored_in_capitals_however_it_was_written(session:
     set_hidden_exchanges(session, ["xlon", "Xetr", "XLON"])
     assert hidden_exchanges(session) == frozenset({"XLON", "XETR"})
     assert stored(session)["hidden_exchanges"] == ["XETR", "XLON"]
+
+
+# --- what a new alert starts with ------------------------------------------------------------
+
+
+def test_new_alerts_are_spent_once_unless_told_otherwise(session: Session) -> None:
+    assert alert_defaults(session) == AlertDefaults("spend", Decimal(2), 60)
+    assert AlertDefaults() == AlertDefaults("spend", Decimal(2), 60)
+    # Reading stores nothing.
+    assert stored(session) == {}
+
+
+def test_the_defaults_for_new_alerts_are_stored_as_they_were_set(session: Session) -> None:
+    set_alert_defaults(session, AlertDefaults("keep", Decimal("3"), 30))
+
+    assert alert_defaults(session) == AlertDefaults("keep", Decimal("3"), 30)
+    # The margin as a decimal string, never a float: no digit of it is lost.
+    assert stored(session) == {
+        "alert_defaults": {"after_fire": "keep", "rearm_margin_pct": "3", "cooldown_minutes": 30}
+    }
+
+    set_alert_defaults(session, AlertDefaults("spend", Decimal("0.125"), 0))
+    assert alert_defaults(session) == AlertDefaults("spend", Decimal("0.125"), 0)
+    assert stored(session)["alert_defaults"]["rearm_margin_pct"] == "0.125"
+    assert isinstance(alert_defaults(session).rearm_margin_pct, Decimal)
+
+
+@pytest.mark.parametrize(
+    "defaults",
+    [
+        AlertDefaults(rearm_margin_pct=Decimal(0)),
+        AlertDefaults(rearm_margin_pct=Decimal(50)),
+        AlertDefaults(cooldown_minutes=0),
+        AlertDefaults(cooldown_minutes=10080),
+    ],
+)
+def test_a_margin_or_cooldown_at_its_bound_is_stored(
+    session: Session, defaults: AlertDefaults
+) -> None:
+    set_alert_defaults(session, defaults)
+    assert alert_defaults(session) == defaults
+
+
+@pytest.mark.parametrize(
+    "defaults",
+    [
+        AlertDefaults(rearm_margin_pct=Decimal(51)),
+        AlertDefaults(rearm_margin_pct=Decimal("50.01")),
+        AlertDefaults(rearm_margin_pct=Decimal(-1)),
+        AlertDefaults(rearm_margin_pct=Decimal("NaN")),
+        AlertDefaults(rearm_margin_pct=Decimal("Infinity")),
+        AlertDefaults(rearm_margin_pct=2),  # type: ignore[arg-type]
+        AlertDefaults(cooldown_minutes=10081),
+        AlertDefaults(cooldown_minutes=-1),
+        AlertDefaults(cooldown_minutes=True),
+        AlertDefaults(cooldown_minutes=Decimal(30)),  # type: ignore[arg-type]
+        AlertDefaults(after_fire="snooze"),  # type: ignore[arg-type]
+    ],
+)
+def test_a_margin_or_cooldown_out_of_range_is_refused(
+    session: Session, defaults: AlertDefaults
+) -> None:
+    set_alert_defaults(session, AlertDefaults("keep", Decimal("3"), 30))
+
+    with pytest.raises(ValueError):
+        set_alert_defaults(session, defaults)
+
+    assert alert_defaults(session) == AlertDefaults("keep", Decimal("3"), 30)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "keep",
+        True,
+        ["keep", "3", 30],
+        {},
+        {"after_fire": "keep"},
+        {"after_fire": "keep", "rearm_margin_pct": "3"},
+        {"after_fire": "snooze", "rearm_margin_pct": "3", "cooldown_minutes": 30},
+        {"after_fire": "keep", "rearm_margin_pct": 3, "cooldown_minutes": 30},
+        {"after_fire": "keep", "rearm_margin_pct": 3.5, "cooldown_minutes": 30},
+        {"after_fire": "keep", "rearm_margin_pct": "three", "cooldown_minutes": 30},
+        {"after_fire": "keep", "rearm_margin_pct": "NaN", "cooldown_minutes": 30},
+        {"after_fire": "keep", "rearm_margin_pct": "51", "cooldown_minutes": 30},
+        {"after_fire": "keep", "rearm_margin_pct": "-1", "cooldown_minutes": 30},
+        {"after_fire": "keep", "rearm_margin_pct": "3", "cooldown_minutes": "30"},
+        {"after_fire": "keep", "rearm_margin_pct": "3", "cooldown_minutes": 30.5},
+        {"after_fire": "keep", "rearm_margin_pct": "3", "cooldown_minutes": True},
+        {"after_fire": "keep", "rearm_margin_pct": "3", "cooldown_minutes": 10081},
+        {"after_fire": "keep", "rearm_margin_pct": "3", "cooldown_minutes": -1},
+    ],
+)
+def test_stored_alert_defaults_of_the_wrong_shape_read_as_the_defaults(
+    session: Session, value: Any
+) -> None:
+    ensure_local_user(session)
+    session.add(Setting(user_id=LOCAL_USER_ID, key=ALERT_DEFAULTS_KEY, value=value))
+    session.flush()
+
+    # None of it is used: not the part that was right either.
+    assert alert_defaults(session) == AlertDefaults()
+
+    set_alert_defaults(session, AlertDefaults("keep", Decimal("4"), 15))
+    assert alert_defaults(session) == AlertDefaults("keep", Decimal("4"), 15)

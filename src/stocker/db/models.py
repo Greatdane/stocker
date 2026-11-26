@@ -21,6 +21,7 @@ from sqlalchemy import (
     text,
     true,
 )
+from sqlalchemy.engine.default import DefaultExecutionContext
 from sqlalchemy.orm import Mapped, mapped_column
 
 from stocker.db.base import Base, DecimalText, UtcDateTime
@@ -28,8 +29,11 @@ from stocker.domain.dividend_maths import UnitCheck
 from stocker.domain.lots import CostMethod, Side
 from stocker.domain.types import ExtendedSession, InstrumentKind, Interval, MarketState
 
-AlertKind = Literal["price"]
-AlertDirection = Literal["rises_to", "falls_to"]
+# price: a price that is typed. pct_day: a move within a day, from the previous close.
+# pct_cost: a price that follows the cost of what is held.
+AlertKind = Literal["price", "pct_day", "pct_cost"]
+# moves: either way, and the direction of a "pct_day" alert and of no other.
+AlertDirection = Literal["rises_to", "falls_to", "moves"]
 AfterFire = Literal["spend", "keep"]
 AlertStatus = Literal["active", "paused", "fired"]
 NotifierKind = Literal["apprise", "webhook"]
@@ -50,6 +54,16 @@ def _one_of(column: str, vocabulary: Any) -> CheckConstraint:
     """A CHECK that keeps ``column`` within the values of a ``Literal`` type."""
     values = ", ".join(f"'{value}'" for value in get_args(vocabulary))
     return CheckConstraint(f"{column} IN ({values})", name=column)
+
+
+def _typed_when_created(context: DefaultExecutionContext) -> datetime | None:
+    """The moment an alert's target was typed, for one stored without it: when it was made.
+
+    Nothing for an alert stored without that either, which the table then refuses.
+    """
+    values: dict[str, Any] = context.get_current_parameters()  # type: ignore[no-untyped-call]
+    created_at: datetime | None = values.get("created_at")
+    return created_at
 
 
 class User(Base):
@@ -108,6 +122,15 @@ class Alert(Base):
         _one_of("after_fire", AfterFire),
         _one_of("status", AlertStatus),
         CheckConstraint("cooldown_minutes >= 0", name="cooldown_minutes"),
+        # What each kind has and has not. A percentage is a decimal string, which SQLite
+        # would compare letter by letter ("0.0" comes after "0"): CAST compares the number.
+        CheckConstraint(
+            "(kind = 'pct_day') = (direction = 'moves')"
+            " AND (kind = 'pct_cost') = (follow_pct IS NOT NULL)"
+            " AND (portfolio_id IS NULL OR kind = 'pct_cost')"
+            " AND (follow_pct IS NULL OR CAST(follow_pct AS REAL) > 0)",
+            name="shape",
+        ),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
@@ -129,8 +152,24 @@ class Alert(Base):
     created_at: Mapped[datetime] = mapped_column(UtcDateTime)
     last_fired_at: Mapped[datetime | None] = mapped_column(UtcDateTime)
     # The ex-date of the latest split worked into ``threshold``. NULL = none yet.
-    # Declared last, where revision 0004 added the column.
+    # Declared here, where revision 0004 added the column.
     split_adjusted_through: Mapped[date | None] = mapped_column(Date)
+    # The five that follow are declared last, where revision 0007 added them.
+    # The moment ``original_threshold`` was typed: a split before it is not worked into
+    # the target. An alert stored without it takes the moment it was made.
+    target_typed_at: Mapped[datetime] = mapped_column(UtcDateTime, default=_typed_when_created)
+    # False: it has fired, keeps alerting, and waits for the price to move back.
+    armed: Mapped[bool] = mapped_column(Boolean, default=True, server_default=true())
+    # How far from the cost, in percent: above it for "rises_to", below it for
+    # "falls_to". Set exactly when ``kind`` is "pct_cost", and above nothing.
+    follow_pct: Mapped[Decimal | None] = mapped_column(DecimalText)
+    # The portfolio whose cost is followed: only with "pct_cost". NULL = all of them.
+    # Deleting the portfolio deletes the alert.
+    portfolio_id: Mapped[int | None] = mapped_column(
+        ForeignKey("portfolios.id", ondelete="CASCADE")
+    )
+    # False: nothing is held where it looks, so there is no cost to follow.
+    target_known: Mapped[bool] = mapped_column(Boolean, default=True, server_default=true())
 
 
 class Notifier(Base):
@@ -147,7 +186,10 @@ class Notifier(Base):
 
 
 class NotificationLog(Base):
+    """One notification to one channel: what was said, and whether it is still to be sent."""
+
     __tablename__ = "notification_log"
+    __table_args__ = (Index("ix_notification_log_due", "next_attempt_at"),)
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     # The log outlives its alert: deleting the alert leaves the row with no alert.
@@ -162,6 +204,25 @@ class NotificationLog(Base):
     delivered: Mapped[bool] = mapped_column(Boolean)
     error: Mapped[str | None] = mapped_column(String)
     read_at: Mapped[datetime | None] = mapped_column(UtcDateTime)
+    # The six that follow are declared last, where revision 0007 added them.
+    # The stock it is about, which it still says once its alert is deleted. NULL = not
+    # known, or the instrument is deleted.
+    instrument_id: Mapped[int | None] = mapped_column(
+        ForeignKey("instruments.id", ondelete="SET NULL")
+    )
+    # The price target the firing was judged against. NULL for a move within a day and
+    # for a notice that is not a firing.
+    target: Mapped[Decimal | None] = mapped_column(DecimalText)
+    # The channel it goes through. NULL for one written into the app, and once the
+    # channel is deleted.
+    notifier_id: Mapped[int | None] = mapped_column(ForeignKey("notifiers.id", ondelete="SET NULL"))
+    # How many times it has been sent, whether or not it arrived.
+    attempts: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    # When it is to be sent, or sent again. NULL = nothing to send: it arrived, it was
+    # written into the app, or it was given up.
+    next_attempt_at: Mapped[datetime | None] = mapped_column(UtcDateTime)
+    # What a webhook is sent. NULL for every other channel.
+    payload: Mapped[dict[str, Any] | None] = mapped_column(JSON(none_as_null=True))
 
 
 class Setting(Base):
@@ -260,6 +321,10 @@ class CorporateAction(Base):
         String, default="applied", server_default="applied"
     )
     detected_at: Mapped[datetime] = mapped_column(UtcDateTime)
+    # Splits only: when its notice was written, or when it was found that none is
+    # needed. NULL = not announced or judged yet. Declared last, where revision 0007
+    # added the column.
+    announced_at: Mapped[datetime | None] = mapped_column(UtcDateTime)
 
 
 class FxRateRow(Base):

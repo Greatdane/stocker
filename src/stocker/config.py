@@ -2,6 +2,7 @@
 
 from pathlib import Path
 from typing import Annotated, Literal
+from urllib.parse import urlsplit
 
 from babel import Locale, UnknownLocaleError
 from pydantic import Field, field_validator
@@ -60,6 +61,10 @@ class Settings(BaseSettings):
     # they were last fetched more than this many minutes ago. Whatever this is, they are
     # fetched before the first alert of each day at the stock's exchange fires.
     split_guard_minutes: int = Field(default=30, ge=1)
+    # An alert held back because its stock's splits could not be fetched is held for no
+    # longer than this many minutes, counted from the first time it was held. After that
+    # it fires on the price alone, and says its splits could not be checked.
+    split_guard_hold_minutes: int = Field(default=60, ge=1)
     # How often the splits and dividends of every instrument that is held, watched,
     # pinned or has an alert are fetched, and the stored daily prices of each brought up to date.
     daily_sync_hours: int = Field(default=24, ge=1)
@@ -69,6 +74,15 @@ class Settings(BaseSettings):
     # A stock's market value and price to earnings are asked of their source when its
     # page is opened and what is stored is older than this many hours, and no sooner.
     fundamentals_refresh_hours: int = Field(default=24, ge=1)
+    # How long one try at sending a notification may take before it counts as failed.
+    # Never more than 50: a failed notification is first sent again a minute after the
+    # try, and a try still running by then would be made a second time.
+    notify_timeout_seconds: int = Field(default=30, ge=1, le=50)
+    # Where a browser reaches stocker from outside, as ``https://stocks.example.net`` or
+    # ``http://192.168.1.20:8080``: a scheme and a host, a port if it needs one, and no
+    # slash at the end. It is what a link in a notification starts with. Unset, a
+    # webhook's link is a path and a push has no link.
+    public_url: str | None = None
 
     @field_validator("allowed_hosts", mode="before")
     @classmethod
@@ -76,6 +90,38 @@ class Settings(BaseSettings):
         if isinstance(value, str):
             return [host.strip() for host in value.split(",") if host.strip()]
         return value
+
+    @field_validator("public_url", mode="before")
+    @classmethod
+    def _scheme_and_host(cls, value: object) -> object:
+        """Drop one slash at the end; read nothing as unset; refuse what is not an address."""
+        if not isinstance(value, str):
+            return value
+        address = value.strip().removesuffix("/")
+        if not address:
+            return None
+        try:
+            parts = urlsplit(address)
+            # Reading the port is what finds one that is not a number.
+            _ = parts.port
+        except ValueError:
+            parts = None
+        if (
+            parts is None
+            or parts.scheme not in ("http", "https")
+            or not parts.hostname
+            or parts.username is not None
+            or parts.password is not None
+            or parts.path
+            or any(mark in address for mark in "?#")
+            or any(letter.isspace() for letter in address)
+        ):
+            raise ValueError(
+                "The public address is a scheme and a host, with a port if it needs one "
+                "and nothing after it, like https://stocks.example.net or "
+                "http://192.168.1.20:8080."
+            )
+        return address
 
     @field_validator("locale")
     @classmethod

@@ -1,5 +1,5 @@
 """The user's own settings: the currency figures are shown in, whether dividends count in
-gains, and how the screens look and what they show.
+gains, how the screens look and what they show, and what a new alert starts with.
 
 Each is one row of ``settings`` for the one user there is. A setting that was never
 set reads as its default, and reading stores nothing. Reading never raises: a stored
@@ -10,12 +10,14 @@ commits.
 """
 
 from collections.abc import Iterable
+from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 from typing import Any, Literal, cast, get_args
 from zoneinfo import ZoneInfo
 
 from sqlalchemy.orm import Session
 
-from stocker.db.models import Setting
+from stocker.db.models import AfterFire, Setting
 from stocker.db.session import LOCAL_USER_ID, ensure_local_user
 from stocker.domain.minor_units import major_currency_or_none
 
@@ -30,6 +32,12 @@ HIDDEN_EXCHANGES_KEY = "hidden_exchanges"
 HIDE_SOLD_LINE_KEY = "hide_sold_line"
 HIDDEN_SECTIONS_KEY = "hidden_sections"
 SHOW_PAID_GAIN_KEY = "show_paid_gain"
+ALERT_DEFAULTS_KEY = "alert_defaults"
+
+# The most an alert that keeps alerting can ask the price to move back, in percent,
+# and the longest it can wait before it fires again: a week of minutes.
+MAX_REARM_MARGIN_PCT = Decimal(50)
+MAX_COOLDOWN_MINUTES = 7 * 24 * 60
 
 # system: light or dark as the device the page is read on has it.
 Theme = Literal["light", "dark", "system"]
@@ -190,13 +198,91 @@ def set_show_paid_gain(session: Session, on: bool) -> None:
     _store(session, SHOW_PAID_GAIN_KEY, bool(on))
 
 
+@dataclass(frozen=True)
+class AlertDefaults:
+    """What a new alert starts with, until the form that makes it says otherwise."""
+
+    # spend: it fires once. keep: it keeps alerting.
+    after_fire: AfterFire = "spend"
+    # For one that keeps alerting: how far back across its target the price has to
+    # move, in percent of the target, before it is armed again.
+    rearm_margin_pct: Decimal = Decimal(2)
+    # And the least time between two firings.
+    cooldown_minutes: int = 60
+
+
+def _alert_defaults_or_none(
+    after_fire: object, margin: object, cooldown: object
+) -> AlertDefaults | None:
+    """These three as the defaults for a new alert, or None if any is not one."""
+    if not isinstance(after_fire, str) or after_fire not in get_args(AfterFire):
+        return None
+    if not isinstance(margin, Decimal) or not margin.is_finite():
+        return None
+    if not 0 <= margin <= MAX_REARM_MARGIN_PCT:
+        return None
+    # A bool is an int to Python, and is not a number of minutes.
+    if isinstance(cooldown, bool) or not isinstance(cooldown, int):
+        return None
+    if not 0 <= cooldown <= MAX_COOLDOWN_MINUTES:
+        return None
+    return AlertDefaults(cast(AfterFire, after_fire), margin, cooldown)
+
+
+def alert_defaults(session: Session) -> AlertDefaults:
+    """What a new alert starts with. Spent once, 2% and 60 minutes until it is set.
+
+    A stored value any part of which is of the wrong shape reads whole as the default.
+    """
+    value = _stored(session, ALERT_DEFAULTS_KEY)
+    if not isinstance(value, dict):
+        return AlertDefaults()
+    margin = value.get("rearm_margin_pct")
+    # Stored as a string, so that no digit is lost: a number there was not stored by this.
+    if not isinstance(margin, str):
+        return AlertDefaults()
+    try:
+        margin_pct = Decimal(margin)
+    except InvalidOperation:
+        return AlertDefaults()
+    found = _alert_defaults_or_none(
+        value.get("after_fire"), margin_pct, value.get("cooldown_minutes")
+    )
+    return found or AlertDefaults()
+
+
+def set_alert_defaults(session: Session, defaults: AlertDefaults) -> None:
+    """Start every new alert with these from now on. No stored alert is changed.
+
+    Raises ``ValueError``, having stored nothing, unless the margin is from 0 to 50
+    percent and the cooldown from 0 to 10080 minutes, which is a week.
+    """
+    checked = _alert_defaults_or_none(
+        defaults.after_fire, defaults.rearm_margin_pct, defaults.cooldown_minutes
+    )
+    if checked is None:
+        raise ValueError(f"{defaults!r} is not what a new alert can start with")
+    _store(
+        session,
+        ALERT_DEFAULTS_KEY,
+        {
+            "after_fire": checked.after_fire,
+            # A decimal string, never a float: no digit of it is lost.
+            "rearm_margin_pct": format(checked.rearm_margin_pct, "f"),
+            "cooldown_minutes": checked.cooldown_minutes,
+        },
+    )
+
+
 def _stored(session: Session, key: str) -> Any:
     """What is stored under ``key``, whatever its shape, or None when nothing is."""
     row = session.get(Setting, (LOCAL_USER_ID, key))
     return None if row is None else row.value
 
 
-def _store(session: Session, key: str, value: str | bool | list[str]) -> None:
+def _store(
+    session: Session, key: str, value: str | bool | list[str] | dict[str, str | int]
+) -> None:
     ensure_local_user(session)
     row = session.get(Setting, (LOCAL_USER_ID, key))
     if row is None:
