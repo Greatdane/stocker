@@ -1,24 +1,91 @@
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from fractions import Fraction
 from typing import Literal
+from zoneinfo import ZoneInfo
 
 import pytest
 
+from stocker.db.models import AfterFire, AlertStatus
 from stocker.domain.types import Quote
-from stocker.services.alert_eval import MAX_QUOTE_AGE, AlertView, Fire, evaluate, target_met
+from stocker.services.alert_eval import (
+    MAX_QUOTE_AGE,
+    OPENING_WINDOW,
+    AlertView,
+    Fire,
+    Rearm,
+    back_across,
+    day_move,
+    evaluate,
+    target_met,
+)
+from stocker.services.calendars import Trading
 
 NOW = datetime(2026, 3, 4, 12, 0, tzinfo=UTC)
+D = Decimal
 
 
-def quote(price: str, as_of: datetime = NOW) -> Quote:
+def utc(text: str) -> datetime:
+    return datetime.fromisoformat(text).replace(tzinfo=UTC)
+
+
+# New York on Wednesday 4 March 2026: the session began at 14:30 UTC.
+OPENED = utc("2026-03-04 14:30")
+SESSION = Trading("session", OPENED)
+
+
+def quote(price: str | int, as_of: datetime = NOW, prev: str | int | None = None) -> Quote:
     return Quote(
         instrument_id=1,
         price=Decimal(price),
         currency="GBP",
-        prev_close=None,
+        prev_close=None if prev is None else Decimal(prev),
         as_of=as_of,
         market_state=None,
         source="fake",
+    )
+
+
+def rises(
+    threshold: str | int,
+    *,
+    typed: datetime | None = None,
+    after_fire: AfterFire = "spend",
+    status: AlertStatus = "active",
+    armed: bool = True,
+    last_fired_at: datetime | None = None,
+    target_known: bool = True,
+) -> AlertView:
+    return AlertView(
+        id=3,
+        direction="rises_to",
+        threshold=Decimal(threshold),
+        status=status,
+        after_fire=after_fire,
+        armed=armed,
+        last_fired_at=last_fired_at,
+        target_typed_at=typed,
+        target_known=target_known,
+    )
+
+
+def moves(
+    threshold: str | int,
+    *,
+    after_fire: AfterFire = "spend",
+    armed: bool = True,
+    last_fired_at: datetime | None = None,
+) -> AlertView:
+    return AlertView(
+        id=4,
+        direction="moves",
+        threshold=Decimal(threshold),
+        status="active",
+        kind="pct_day",
+        after_fire=after_fire,
+        armed=armed,
+        last_fired_at=last_fired_at,
     )
 
 
@@ -81,3 +148,275 @@ def test_fire_carries_the_quote_price() -> None:
         source="fake",
         as_of=as_of,
     )
+
+
+def test_a_price_made_outside_the_session_fires_nothing() -> None:
+    assert evaluate(rises(400), quote(412), NOW, trading=Trading("outside", None)) is None
+
+
+def test_unknown_hours_and_no_exchange_are_judged() -> None:
+    unknown = evaluate(rises(400), quote(412), NOW, trading=Trading("unknown", None))
+    none = evaluate(rises(400), quote(412), NOW, trading=None)
+    assert isinstance(unknown, Fire) and unknown.cause == "target_reached"
+    assert isinstance(none, Fire) and none.cause == "target_reached"
+
+
+def test_the_level_to_arm_again_at() -> None:
+    assert back_across("rises_to", D("400"), D("2"), D("392.00"))  # G5: 400 x 0.98
+    assert not back_across("rises_to", D("400"), D("2"), D("392.01"))
+    assert back_across("falls_to", D("300"), D("2"), D("306.00"))  # G6: 300 x 1.02
+    assert not back_across("falls_to", D("300"), D("2"), D("305.99"))
+    with pytest.raises(ValueError):
+        back_across("moves", D("5"), D("2"), D("1"))
+
+
+def test_keep_alerting_through_a_day() -> None:
+    # G7. Each result is applied to the view as record_fire and rearm will apply it.
+    view = rises(400, after_fire="keep", typed=utc("2026-03-03 20:00"))
+    steps = [
+        ("14:45", 401, "fire"),
+        ("14:47", 395, None),  # 395 is above 392: not back across
+        ("14:49", 405, None),  # met, but waiting to be armed
+        ("14:51", "391.99", "rearm"),
+        ("14:53", 402, None),  # armed, 8 minutes into the cooldown
+        ("15:45", 402, "fire"),  # 60 minutes after the firing
+    ]
+    fires = []
+    for clock, price, expected in steps:
+        at = utc(f"2026-03-04 {clock}")
+        result = evaluate(view, quote(price, as_of=at, prev=395), at, trading=SESSION)
+        if expected is None:
+            assert result is None, clock
+        elif expected == "fire":
+            assert isinstance(result, Fire), clock
+            fires.append(result)
+            view = replace(view, armed=False, last_fired_at=at)
+        else:
+            assert result == Rearm(alert_id=3, direction="rises_to", threshold=D("400")), clock
+            view = replace(view, armed=True)
+    assert [fire.cause for fire in fires] == ["target_reached", "target_reached"]
+    assert [fire.price for fire in fires] == [D("401"), D("402")]
+
+
+def test_the_cooldown_ends_at_its_minute() -> None:
+    fired = NOW - timedelta(minutes=60)
+    early = rises(400, after_fire="keep", last_fired_at=fired + timedelta(seconds=1))
+    due = rises(400, after_fire="keep", last_fired_at=fired)
+    assert evaluate(early, quote(412), NOW) is None  # 59 min 59 s
+    assert isinstance(evaluate(due, quote(412), NOW), Fire)  # 60 min
+    longer = replace(due, cooldown_minutes=61)
+    assert evaluate(longer, quote(412), NOW) is None
+
+
+def test_the_margin_to_arm_again_is_the_alerts_own() -> None:
+    waiting = rises(400, after_fire="keep", armed=False, last_fired_at=NOW)
+    assert evaluate(waiting, quote("392.01"), NOW) is None
+    assert evaluate(replace(waiting, rearm_margin_pct=D("1.5")), quote("394"), NOW) == Rearm(
+        alert_id=3, direction="rises_to", threshold=D("400")
+    )
+    falls = replace(waiting, direction="falls_to", threshold=D("300"))
+    assert evaluate(falls, quote("305.99"), NOW) is None
+    assert isinstance(evaluate(falls, quote("306.00"), NOW), Rearm)
+
+
+def test_a_percent_from_cost_is_judged_as_its_stored_target() -> None:
+    view = replace(rises(60), kind="pct_cost")
+    assert evaluate(view, quote("59.99"), NOW) is None
+    fire = evaluate(view, quote(60), NOW)
+    assert isinstance(fire, Fire)
+    assert (fire.kind, fire.cause, fire.moved) == ("pct_cost", "target_reached", None)
+    waiting = replace(view, armed=False, after_fire="keep")
+    assert isinstance(evaluate(waiting, quote("58.80"), NOW), Rearm)  # 60 x 0.98
+
+
+def test_a_spent_alert_and_a_paused_one_fire_nothing() -> None:
+    assert evaluate(rises(400, status="fired", armed=False), quote(412), NOW) is None
+    assert evaluate(rises(400, status="paused"), quote(412), NOW) is None
+    # Nor are they armed again.
+    assert evaluate(rises(400, status="fired", armed=False), quote(300), NOW) is None
+    assert evaluate(rises(400, status="paused", armed=False), quote(300), NOW) is None
+
+
+def test_an_alert_whose_cost_is_not_known_fires_nothing() -> None:
+    assert evaluate(rises(400, target_known=False), quote(412), NOW) is None
+    assert evaluate(rises(400, target_known=False, armed=False), quote(300), NOW) is None
+
+
+def test_opened_past_the_target() -> None:  # G24
+    fire = evaluate(
+        rises(400, typed=utc("2026-03-03 20:00")),
+        quote(412, prev=395, as_of=utc("2026-03-04 14:31")),
+        utc("2026-03-04 14:32"),
+        trading=Trading("session", utc("2026-03-04 14:30")),
+    )
+    assert isinstance(fire, Fire)
+    assert fire.cause == "opened_past" and fire.price == D("412")
+
+
+def test_the_opening_window_ends_at_its_minute() -> None:
+    assert timedelta(minutes=10) == OPENING_WINDOW
+    view = rises(400, typed=utc("2026-03-03 20:00"))
+    causes = []
+    for clock in ("14:30:00", "14:40:00", "14:40:01"):
+        at = utc(f"2026-03-04 {clock}")
+        fire = evaluate(view, quote(412, prev=395, as_of=at), at, trading=SESSION)
+        assert isinstance(fire, Fire)
+        causes.append(fire.cause)
+    assert causes == ["opened_past", "opened_past", "target_reached"]
+
+
+def test_a_fall_can_open_past_its_target_too() -> None:
+    view = replace(rises(300, typed=utc("2026-03-03 20:00")), direction="falls_to")
+    at = utc("2026-03-04 14:31")
+    fire = evaluate(view, quote(290, prev=305, as_of=at), at, trading=SESSION)
+    assert isinstance(fire, Fire) and fire.cause == "opened_past"
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "15 minutes in",
+        "previous close already past",
+        "typed after the open",
+        "typed at the open",
+        "no previous close",
+        "hours unknown",
+        "no exchange",
+        "a split today",
+    ],
+)
+def test_otherwise_it_is_the_target_reached(case: str) -> None:  # G25
+    typed = utc("2026-03-03 20:00")
+    as_of = utc("2026-03-04 14:31")
+    prev: int | None = 395
+    trading: Trading | None = SESSION
+    split: Fraction | None = None
+    if case == "15 minutes in":
+        as_of = utc("2026-03-04 14:45")
+    elif case == "previous close already past":
+        prev = 401
+    elif case == "typed after the open":
+        typed = utc("2026-03-04 14:30:30")
+    elif case == "typed at the open":
+        typed = OPENED
+    elif case == "no previous close":
+        prev = None
+    elif case == "hours unknown":
+        trading = Trading("unknown", None)
+    elif case == "no exchange":
+        trading = None
+    else:
+        split = Fraction(1, 3)
+    fire = evaluate(
+        rises(400, typed=typed),
+        quote(412, prev=prev, as_of=as_of),
+        as_of + timedelta(minutes=1),
+        trading=trading,
+        split_today=split,
+    )
+    assert isinstance(fire, Fire)
+    assert fire.cause == "target_reached" and fire.price == D("412")
+
+
+def test_a_target_never_typed_is_never_opened_past() -> None:
+    at = utc("2026-03-04 14:31")
+    fire = evaluate(rises(400), quote(412, prev=395, as_of=at), at, trading=SESSION)
+    assert isinstance(fire, Fire) and fire.cause == "target_reached"
+
+
+def test_a_days_move() -> None:
+    assert day_move(D("101.80"), D("100")) == D("1.8")  # G2: 1.80 / 100
+    assert day_move(D("47.75"), D("50")) == D("-4.5")  # G3: -2.25 / 50
+    assert day_move(D("10"), None) is None and day_move(D("10"), D("0")) is None
+    assert day_move(D("10"), D("-1")) is None
+
+
+def test_a_move_of_the_threshold_fires_up_or_down() -> None:  # G14
+    as_of = NOW - timedelta(minutes=2)
+    assert evaluate(moves(5), quote("94.90", prev=100, as_of=as_of), NOW) == Fire(
+        alert_id=4,
+        direction="moves",
+        threshold=D("5"),
+        price=D("94.90"),
+        cause="moved_in_a_day",
+        source="fake",
+        as_of=as_of,
+        kind="pct_day",
+        moved=D("-5.1"),
+    )
+    down = evaluate(moves(5), quote("95.00", prev=100), NOW)
+    assert isinstance(down, Fire) and down.moved == D("-5")
+    assert evaluate(moves(5), quote("95.01", prev=100), NOW) is None
+    assert evaluate(moves(5), quote("104.99", prev=100), NOW) is None
+    up = evaluate(moves(5), quote("105.00", prev=100), NOW)
+    assert isinstance(up, Fire) and up.moved == D("5")
+
+
+def test_a_days_move_with_nothing_to_measure_from_fires_nothing() -> None:
+    assert evaluate(moves(5), quote(106), NOW) is None
+    assert evaluate(moves(5), quote(106, prev=0), NOW) is None
+    assert evaluate(moves(5), quote(106), NOW, split_today=Fraction(1, 3)) is None
+
+
+def test_a_days_move_is_judged_on_session_prices_only() -> None:
+    assert evaluate(moves(5), quote(106, prev=100), NOW, trading=Trading("outside", None)) is None
+    fire = evaluate(moves(5), quote(106, prev=100), NOW, trading=Trading("unknown", None))
+    assert isinstance(fire, Fire)
+
+
+def test_a_split_alone_never_fires_a_days_move() -> None:  # G11, G12, G13
+    third = Fraction(1, 3)
+    assert evaluate(moves(5), quote(104, prev=300), NOW, split_today=third) is None
+    as_given = evaluate(moves(5), quote(106, prev=300), NOW, split_today=third)
+    scaled = evaluate(moves(5), quote(106, prev=100), NOW, split_today=third)
+    assert isinstance(as_given, Fire) and as_given.moved == D("6")
+    assert isinstance(scaled, Fire) and scaled.moved == D("6")
+    assert (as_given.cause, scaled.cause) == ("moved_in_a_day", "moved_in_a_day")
+    # Without the split the old basis alone would have fired: 104 against 300.
+    assert isinstance(evaluate(moves(5), quote(104, prev=300), NOW), Fire)
+
+
+def test_a_days_move_that_keeps_alerting_fires_once_a_day() -> None:
+    fired = utc("2026-03-04 15:00")
+    waiting = moves(5, after_fire="keep", armed=False, last_fired_at=fired)
+    same_day = utc("2026-03-04 20:00")
+    next_day = utc("2026-03-05 14:35")
+    again = Rearm(alert_id=4, direction="moves", threshold=D("5"))
+    assert evaluate(waiting, quote(110, prev=100, as_of=same_day), same_day) is None
+    # Margin does not apply: a price back at the previous close arms nothing.
+    assert evaluate(waiting, quote(100, prev=100, as_of=same_day), same_day) is None
+    assert evaluate(waiting, quote(100, prev=100, as_of=next_day), next_day) == again
+    # Armed and past the cooldown, the next day's move fires.
+    armed = replace(waiting, armed=True)
+    fire = evaluate(armed, quote(94, prev=100, as_of=next_day), next_day)
+    assert isinstance(fire, Fire) and fire.moved == D("-6")
+
+
+def test_the_day_is_the_exchanges_own() -> None:
+    tokyo = ZoneInfo("Asia/Tokyo")
+    fired = utc("2026-03-04 01:00")  # 10:00 on the 4th in Tokyo
+    waiting = moves(5, after_fire="keep", armed=False, last_fired_at=fired)
+    at = utc("2026-03-04 15:30")  # 00:30 on the 5th in Tokyo, still the 4th in UTC
+    assert evaluate(waiting, quote(100, prev=100, as_of=at), at) is None
+    assert isinstance(evaluate(waiting, quote(100, prev=100, as_of=at), at, zone=tokyo), Rearm)
+
+
+def test_a_days_move_never_fired_and_not_armed_is_armed_again() -> None:  # ruling 126(b)
+    waiting = moves(5, after_fire="keep", armed=False)
+    assert evaluate(waiting, quote(100, prev=100), NOW) == Rearm(
+        alert_id=4, direction="moves", threshold=D("5")
+    )
+
+
+def test_a_stale_price_arms_nothing_and_fires_nothing() -> None:
+    old = NOW - timedelta(minutes=61)
+    assert evaluate(rises(400), quote(412, as_of=old), NOW) is None
+    assert evaluate(rises(400, armed=False), quote(300, as_of=old), NOW) is None
+    assert evaluate(moves(5), quote(110, prev=100, as_of=old), NOW) is None
+    assert evaluate(moves(5, armed=False), quote(100, prev=100, as_of=old), NOW) is None
+
+
+def test_a_price_outside_the_session_arms_nothing() -> None:
+    outside = Trading("outside", None)
+    assert evaluate(rises(400, armed=False), quote(300), NOW, trading=outside) is None
+    assert evaluate(moves(5, armed=False), quote(100, prev=100), NOW, trading=outside) is None

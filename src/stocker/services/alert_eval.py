@@ -1,18 +1,30 @@
-"""Deciding whether a price alert fires on a quote.
+"""Deciding what a quote does to an alert: fire it, arm it again, or nothing.
 
 Pure functions: no database and no clock. The caller pairs each alert with
-the quote for its own instrument and passes the current time in.
+the quote for its own instrument, and passes in the current time, whether the
+exchange was trading at the quote's own time, the exchange's time zone and
+the splits that take effect today.
 """
 
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta, tzinfo
 from decimal import Decimal
+from fractions import Fraction
 from typing import Literal
 
+from stocker.db.models import AfterFire, AlertDirection, AlertKind, AlertStatus
+from stocker.domain.exact import divide, from_fraction, maths
 from stocker.domain.types import Quote
+from stocker.services.calendars import Trading
 
 # A quote older than this is too old to act on.
 MAX_QUOTE_AGE = timedelta(minutes=60)
+# A price no later than this after the day's first open can have "opened past" a target.
+OPENING_WINDOW = timedelta(minutes=10)
+
+Cause = Literal["target_reached", "opened_past", "moved_in_a_day"]
+
+_HUNDRED = Decimal(100)
 
 
 @dataclass(frozen=True)
@@ -20,10 +32,22 @@ class AlertView:
     """The part of a stored alert that evaluation needs."""
 
     id: int
-    direction: Literal["rises_to", "falls_to"]
-    # In the major unit of the instrument's currency, as quote prices are.
+    direction: AlertDirection
+    # A price in the major unit of the instrument's currency, as quote prices are. For
+    # the kind "pct_day" it is the percent the price has to move in a day.
     threshold: Decimal
-    status: Literal["active", "paused", "fired"]
+    status: AlertStatus
+    kind: AlertKind = "price"
+    after_fire: AfterFire = "spend"
+    # False after a firing, until a price is seen that arms the alert again.
+    armed: bool = True
+    rearm_margin_pct: Decimal = Decimal(2)
+    cooldown_minutes: int = 60
+    last_fired_at: datetime | None = None
+    # When the target was typed. None: the alert never "opened past" its target.
+    target_typed_at: datetime | None = None
+    # False while a target that follows the cost has no cost to follow.
+    target_known: bool = True
 
 
 @dataclass(frozen=True)
@@ -32,13 +56,28 @@ class Fire:
 
     alert_id: int
     # The direction and threshold the quote was judged against.
-    direction: Literal["rises_to", "falls_to"]
+    direction: AlertDirection
     threshold: Decimal
     price: Decimal
-    cause: Literal["target_reached"]
+    cause: Cause
     # The ``id`` of the provider the quote came from.
     source: str
     as_of: datetime
+    kind: AlertKind = "price"
+    # For the kind "pct_day": the day's move in percent, signed.
+    moved: Decimal | None = None
+    # Set by the job when the split guard gave up: the stock's splits were not checked.
+    unchecked_splits: bool = False
+
+
+@dataclass(frozen=True)
+class Rearm:
+    """An alert that fired before and may now fire again."""
+
+    alert_id: int
+    # The direction and threshold the quote was judged against.
+    direction: AlertDirection
+    threshold: Decimal
 
 
 def target_met(direction: str, threshold: Decimal, price: Decimal) -> bool:
@@ -50,20 +89,136 @@ def target_met(direction: str, threshold: Decimal, price: Decimal) -> bool:
     raise ValueError(f"unknown alert direction: {direction!r}")
 
 
-def evaluate(alert: AlertView, quote: Quote, now: datetime) -> Fire | None:
-    """Return the ``Fire`` for ``alert`` if ``quote`` triggers it, else None."""
-    if alert.status != "active":
+def back_across(direction: str, threshold: Decimal, margin_pct: Decimal, price: Decimal) -> bool:
+    """Whether ``price`` is back on the near side of ``threshold`` by ``margin_pct`` percent.
+
+    Rises to: at or below the threshold less the margin. Falls to: at or above the
+    threshold plus it.
+    """
+    margin = divide(margin_pct, _HUNDRED)
+    with maths():
+        if direction == "rises_to":
+            return price <= threshold * (1 - margin)
+        if direction == "falls_to":
+            return price >= threshold * (1 + margin)
+    raise ValueError(f"unknown alert direction: {direction!r}")
+
+
+def day_move(price: Decimal, prev_close: Decimal | None) -> Decimal | None:
+    """How far ``price`` is from ``prev_close``, in percent, signed.
+
+    None when there is no previous close, or it is not above zero.
+    """
+    if prev_close is None or prev_close <= 0:
+        return None
+    with maths():
+        return divide(price - prev_close, prev_close) * _HUNDRED
+
+
+def evaluate(
+    alert: AlertView,
+    quote: Quote,
+    now: datetime,
+    *,
+    trading: Trading | None = None,
+    zone: tzinfo = UTC,
+    split_today: Fraction | None = None,
+) -> Fire | Rearm | None:
+    """What ``quote`` does to ``alert``: a ``Fire``, a ``Rearm``, or None for nothing.
+
+    ``trading`` is whether the exchange was trading at the quote's own time; None, for
+    no exchange, and unknown hours are both judged. ``zone`` is where the alert's day
+    is counted. ``split_today`` is what a price from before today's splits is
+    multiplied by: a third for a 3-for-1.
+    """
+    if alert.status != "active" or not alert.target_known:
         return None
     if now - quote.as_of > MAX_QUOTE_AGE:
         return None
+    if trading is not None and trading.state == "outside":
+        return None
+    if not alert.armed:
+        return _rearm(alert, quote, now, zone)
+    if (
+        alert.after_fire == "keep"
+        and alert.last_fired_at is not None
+        and now - alert.last_fired_at < timedelta(minutes=alert.cooldown_minutes)
+    ):
+        return None
+    if alert.kind == "pct_day":
+        moved = _moved(alert.threshold, quote, split_today)
+        return None if moved is None else _fire(alert, quote, "moved_in_a_day", moved)
     if not target_met(alert.direction, alert.threshold, quote.price):
         return None
+    opened_past = _opened_past(alert, quote, trading, split_today)
+    return _fire(alert, quote, "opened_past" if opened_past else "target_reached", None)
+
+
+def _rearm(alert: AlertView, quote: Quote, now: datetime, zone: tzinfo) -> Rearm | None:
+    """The ``Rearm`` for an alert that is waiting, if ``quote`` or the day arms it again."""
+    if alert.kind == "pct_day":
+        # Once a day at the exchange: the previous close it measures from changes then.
+        fired = alert.last_fired_at
+        again = fired is None or now.astimezone(zone).date() > fired.astimezone(zone).date()
+    else:
+        again = back_across(alert.direction, alert.threshold, alert.rearm_margin_pct, quote.price)
+    if not again:
+        return None
+    return Rearm(alert_id=alert.id, direction=alert.direction, threshold=alert.threshold)
+
+
+def _moved(threshold: Decimal, quote: Quote, split_today: Fraction | None) -> Decimal | None:
+    """The day's move, in percent, if it is at least ``threshold`` either way. Else None.
+
+    On the day of a split nothing says whether the source has scaled the previous
+    close yet, so the move has to reach the threshold on both readings of it, and
+    the smaller one is the move: a split alone never fires.
+    """
+    moved = day_move(quote.price, quote.prev_close)
+    if moved is None or quote.prev_close is None:
+        return None
+    if split_today is not None:
+        scaled = from_fraction(Fraction(quote.prev_close) * split_today)
+        other = day_move(quote.price, scaled)
+        if other is None:
+            return None
+        if abs(other) < abs(moved):
+            moved = other
+    return moved if abs(moved) >= threshold else None
+
+
+def _opened_past(
+    alert: AlertView, quote: Quote, trading: Trading | None, split_today: Fraction | None
+) -> bool:
+    """Whether a target that ``quote`` meets was passed while the exchange was shut.
+
+    So: a price from the first minutes of a session, a target typed before that
+    session opened, and a previous close that had not met it. Never on the day of a
+    split, when the previous close may be on the old basis.
+    """
+    if trading is None or trading.state != "session" or trading.opened_at is None:
+        return False
+    if split_today is not None:
+        return False
+    opened = trading.opened_at
+    if not opened <= quote.as_of <= opened + OPENING_WINDOW:
+        return False
+    if alert.target_typed_at is None or alert.target_typed_at >= opened:
+        return False
+    if quote.prev_close is None:
+        return False
+    return not target_met(alert.direction, alert.threshold, quote.prev_close)
+
+
+def _fire(alert: AlertView, quote: Quote, cause: Cause, moved: Decimal | None) -> Fire:
     return Fire(
         alert_id=alert.id,
         direction=alert.direction,
         threshold=alert.threshold,
         price=quote.price,
-        cause="target_reached",
+        cause=cause,
         source=quote.source,
         as_of=quote.as_of,
+        kind=alert.kind,
+        moved=moved,
     )

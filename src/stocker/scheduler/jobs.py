@@ -30,7 +30,7 @@ from stocker.services.alert_dispatch import (
     load_notifiers,
     record_fire,
 )
-from stocker.services.alert_eval import AlertView, Fire, evaluate
+from stocker.services.alert_eval import AlertView, Fire, Rearm, evaluate
 from stocker.services.dividends import DividendService
 from stocker.services.history import HistoryService, NotStorable
 from stocker.services.instruments import followed_instrument_ids, instrument_refs
@@ -121,6 +121,12 @@ def _view(alert: Alert) -> AlertView | None:
     return AlertView(
         id=alert.id, direction=alert.direction, threshold=alert.threshold, status=alert.status
     )
+
+
+def _firing(result: Fire | Rearm | None) -> Fire | None:
+    """The firing in what evaluation decided. A view from ``_view`` is always armed, so
+    there is never an alert to arm again here."""
+    return result if isinstance(result, Fire) else None
 
 
 def _stored_view(session_factory: sessionmaker[Session], alert_id: int) -> AlertView | None:
@@ -357,7 +363,7 @@ async def check_alerts_once(
             )
             continue
         try:
-            fire = evaluate(alert.view, quote, now)
+            fire = _firing(evaluate(alert.view, quote, now))
             if fire is not None:
                 symbol = symbols[alert.instrument_id]
                 splits = await split_checks.before_firing(asked[alert.instrument_id], quote, symbol)
@@ -372,7 +378,7 @@ async def check_alerts_once(
                     # is judged as it is stored now, on the price it was due on, and by
                     # the time it is now, so a price that grew too old meanwhile fires nothing.
                     view = await asyncio.to_thread(_stored_view, session_factory, alert.view.id)
-                    fire = None if view is None else evaluate(view, quote, clock.now())
+                    fire = None if view is None else _firing(evaluate(view, quote, clock.now()))
             if fire is not None and await _fire(
                 session_factory,
                 fire,
