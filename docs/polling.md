@@ -161,7 +161,8 @@ change is saved in the database, not in an environment variable.
 Two things are fixed and cannot be changed here. A price more than an hour
 old never fires an alert, and neither does a price made while its exchange
 was closed, the ten minutes after the close apart: so an alert on a closed
-market waits for the open.
+market waits for the open. Where an exchange's opening hours are not known,
+and for a coin or a fund, only the first of the two applies.
 A CoinGecko price that stocker has fetched is not fetched again for five
 minutes, whatever `STOCKER_QUOTE_CACHE_SECONDS` says.
 

@@ -115,9 +115,22 @@ named in a warning when the trouble starts, and again when it is over.
 
 Every price carries the time Yahoo gives for it, which is when it was last
 traded, not when stocker fetched it. A price more than an hour old never fires
-an alert. So an alert on a market that is closed waits until that market opens
-again: it fires on the first fresh price that meets it, not on the last price
-of the day before.
+an alert, and neither does a price made while its exchange was closed, the ten
+minutes after the close apart. So an alert on a market that is closed waits
+until that market opens again: it fires on the first price of the new session
+that meets it, not on the last price of the day before and not on a price
+from before the open. Where the opening hours of an exchange are not known,
+and for a coin or a fund, an alert is judged on any price no more than an hour
+old.
+
+The Alerts page says what each alert is doing: paused, fired, or fired and
+waiting for the price to go back past a level before it can fire again. An
+alert that follows your cost while you hold nothing of the stock says there is
+no cost to follow. An alert that has fired and did not reach you is in the
+notification log (`/notifications/log`), which says for each place it was sent
+to whether it arrived, when it will be tried again, or that it was given up.
+[docs/money.md](docs/money.md) has every rule an alert is judged and sent by,
+with an example each, under "Alerts".
 
 Times in notifications and on the pages are in UTC, and say so.
 
@@ -155,9 +168,41 @@ about.
 holding them, each with its price, its change today, a small chart and how
 near its nearest alert is, in an order of your own or sorted.
 
-**Alerts** (`/alerts`) are the prices you want to be told about, and
-`/settings/notifications` is where you say how: the services a notification is
-sent to beside the app.
+**Alerts** (`/alerts`) lists every alert you have: what it waits for, the
+price now and when that price is from, how far the price is from the target,
+when the alert was made and when it last fired, and your note. Those switched
+on come first, the nearest to firing at the top, then the paused, then those
+that have fired. An alert can be paused and resumed, switched back on after it
+fired, changed and deleted, and several can be ticked and deleted at once.
+"Add an alert" offers the stocks you already hold, watch, pin or have an alert
+on, and a link to the search for any other. A stock's own page has the same
+form and the same buttons for its alerts.
+
+The form asks what to wait for: the price rising to a target, falling to one,
+or moving by a percentage within a day, up or down. For a rise or a fall it
+offers targets to fill in with one click (5%, 10% and 20% from the price now,
+20% from your cost, and the high or low of the last 52 weeks, each where it is
+known), and shows the target in your display currency. With "Follow my cost if
+I buy or sell more" the target is a percentage above or below what your shares
+cost, in one portfolio or in all, and moves when you buy or sell. Under "After
+it fires" an alert either stops after it fires once or keeps alerting: it then
+fires again once the price has gone back by a percentage of the target and a
+number of minutes have passed, 2% and 60 minutes unless you say otherwise
+there or with `stocker settings alert-defaults`. A target is typed in the
+stock's own currency: pounds for a share quoted in pence, which is asked about
+when it looks typed in pence. A target the price has met already is asked
+about too, since it would fire straight away.
+
+An alert that fires shows up under the bell at the top of every page, and is
+sent to the places you have saved. The **notification log**
+(`/notifications/log`, linked from the Alerts page) has every
+notification, each place it was sent to and what came of it. An entry can be
+deleted there, which never deletes an alert. A notification that could not be
+sent is tried again 1, 5, 30, 120 and 360 minutes after the try before, and
+then given up.
+
+`/settings/notifications` is where you say where a notification is sent
+beside the app.
 
 Under "Add a place to send alerts" there is a short form for each of ntfy,
 email, Telegram and a webhook, and one that takes any other address in the
@@ -446,11 +491,12 @@ and its message says that its splits could not be checked. If no source in use h
 stock's splits at all, the alert fires on the price alone, and the log says so.
 
 A split is announced too. When stocker first hears of a split that took effect
-in the last 30 days, and you held the stock or had an alert on it when it did,
+in the last 30 days, and you held the stock when it did or had an alert on it
+whose target is a price you typed before that day,
 it says so once: on the pages, and through every notification address you have
 saved, as an alert is sent. It says how many shares you had and have, and how
 many alert targets were moved. A message that could not be delivered is
-recorded with its reason, as an alert's is, and is not sent again. Nothing is announced for a stock you only watch, for an old split met on
+recorded with its reason and tried again later, as an alert's is. Nothing is announced for a stock you only watch, for an old split met on
 a stock's first fetch, or for a split you add, correct, ignore or restore
 yourself. Whatever makes stocker fetch a stock's splits can be what announces
 one: its daily fetch, the check before an alert fires, `stocker sync`,

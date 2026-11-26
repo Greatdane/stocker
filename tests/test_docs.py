@@ -13,7 +13,16 @@ from stocker.domain.exchanges import load_exchange_table
 from stocker.providers.market import finnhub_provider
 from stocker.providers.registry import ProviderSpec, load_registry
 from stocker.scheduler import runner
-from stocker.services import dividends, splits
+from stocker.services import (
+    alert_eval,
+    alerts,
+    calendars,
+    dividends,
+    outbox,
+    splits,
+    user_settings,
+)
+from stocker.web import alert_form
 
 ROOT = Path(__file__).parent.parent
 SOURCE = ROOT / "src" / "stocker"
@@ -499,6 +508,135 @@ def test_the_money_doc_says_what_the_pages_add() -> None:
     assert "is tried again, as an alert's is" in splits_part
     assert "logged, not retried" not in splits_part
     assert "--two-splits" in splits_part
+
+
+def _minutes(span: timedelta) -> int:
+    assert span % timedelta(minutes=1) == timedelta(0)
+    return span // timedelta(minutes=1)
+
+
+def _retry_minutes() -> str:
+    """The waits before each new try, as both documents list them: "1, 5, 30, 120 and 360"."""
+    waits = [str(_minutes(wait)) for wait in outbox.RETRY_AFTER]
+    return ", ".join(waits[:-1]) + " and " + waits[-1]
+
+
+def test_the_money_doc_states_how_an_alert_is_judged_as_the_code_has_it() -> None:
+    text = MONEY.read_text()
+    assert "\n## Alerts\n" in text
+    said = " ".join(text.split())
+    part = said.split(" ## Alerts ", 1)[1].split(" ## ", 1)[0]
+    fields = Settings.model_fields
+    # How often, how old a price may be, and the minutes either side of a session.
+    assert f"every {fields['alert_interval_seconds'].default} seconds" in part
+    age = _minutes(alert_eval.MAX_QUOTE_AGE)
+    assert f"a price more than {age} minutes old never fires an alert" in part
+    assert f"any price no more than {age} minutes old" in part
+    closing = _minutes(calendars.CLOSING_GRACE)
+    assert f"no more than {closing} minutes after it closed" in part
+    opening = _minutes(alert_eval.OPENING_WINDOW)
+    assert f"no more than {opening} minutes after the exchange first opened that day" in part
+    # The worked times are those two numbers on New York's day: 14:30 to 21:00 UTC.
+    assert (opening, closing) == (10, 10)
+    for moment in ("14:29:59", "14:30:00", "21:10:00", "21:10:01"):
+        assert moment in part, moment
+    # Keep alerting: what a new alert starts with.
+    defaults = user_settings.AlertDefaults()
+    assert defaults.after_fire == "spend"
+    assert (
+        f"Both are {defaults.rearm_margin_pct}% and {defaults.cooldown_minutes} minutes "
+        "unless you say otherwise"
+    ) in part
+    assert alert_eval.rearm_level("rises_to", 400, defaults.rearm_margin_pct) == 392
+    assert alert_eval.rearm_level("falls_to", 300, defaults.rearm_margin_pct) == 306
+    assert "392.00" in part and "306.00" in part
+    # A followed target is rounded as a split's is.
+    assert f"{splits.ALERT_PLACES:f}" == "0.000001" and "rounded to six decimal places" in part
+    # The split check's hour.
+    hold = fields["split_guard_hold_minutes"].default
+    assert f"held for {hold} minutes (`STOCKER_SPLIT_GUARD_HOLD_MINUTES`)" in part
+    assert _minutes(splits._LEAST_HOLD_GAP) == 10 and "more than ten minutes" in part
+    # The sentence a message gains is the one the code writes.
+    unchecked = "Its splits could not be checked first, so a split may be behind this."
+    assert unchecked in part
+    assert unchecked in (SOURCE / "services" / "alert_dispatch.py").read_text()
+    # Sending again: the waits, how many tries they make, and what they add up to.
+    assert f"longer than {fields['notify_timeout_seconds'].default} seconds" in part
+    assert f"tried again {_retry_minutes()} minutes after the try before it" in part
+    assert outbox.MAX_ATTEMPTS == len(outbox.RETRY_AFTER) + 1 == 6 and "six of them" in part
+    total = _minutes(sum(outbox.RETRY_AFTER, timedelta(0)))
+    assert f"= {total} minutes, or {total // 60} hours {total % 60} minutes" in part
+    assert "Sending is at least once" in part
+    # What is known to go wrong with an alert is said.
+    wrong = said.split("## What can go wrong", 1)[1]
+    for known in (
+        "not the official opening price",
+        "not judged on a price made outside its exchange's hours",
+        "the pages mix two bases",
+        "can arrive twice, or not at all",
+        f"{total // 60} hours {total % 60} minutes",
+    ):
+        assert known in wrong, known
+    # A split never scales a percentage, and an edited target is typed afresh.
+    splits_part = said.split("## Splits", 1)[1].split(" ## ", 1)[0]
+    assert "A percentage is never scaled" in splits_part
+    assert "Changing an alert's target is typing it afresh" in splits_part
+    assert "it can reach a notifier twice" in splits_part
+    # The sentence the stock's page says on the day of a split, as the page has it.
+    page = " ".join((SOURCE / "web" / "stock_view.py").read_text().split())
+    assert "split today. Until a price from today arrives, the price shown is from before" in page
+    on_the_day = "Until a price from today arrives, the price shown is from before the split."
+    assert said.count(f"split today. {on_the_day}") == 2
+
+
+def test_the_readme_describes_alerts_as_the_code_has_them() -> None:
+    readme = README.read_text()
+    pages = " ".join(readme.split("\n## The pages\n", 1)[1].split("\n## ", 1)[0].split())
+    for known in (
+        "(`/alerts`)",
+        "(`/notifications/log`",
+        "`/settings/notifications`",
+        "Follow my cost if I buy or sell more",
+        "After it fires",
+        "Telegram",
+        "a webhook",
+    ):
+        assert known in pages, known
+    # The numbers are the code's: the suggestions, the defaults, and the waits.
+    steps = [str(step) for step in alert_form._STEPS]
+    assert (
+        f"({', '.join(f'{step}%' for step in steps[:-1])} and {steps[-1]}% from the price now"
+        in (pages)
+    )
+    assert f"{alert_form._FROM_COST}% from your cost" in pages
+    defaults = user_settings.AlertDefaults()
+    assert (
+        f"{defaults.rearm_margin_pct}% and {defaults.cooldown_minutes} minutes unless you say "
+        "otherwise"
+    ) in pages
+    assert f"tried again {_retry_minutes()} minutes after the try before" in pages
+    assert "`stocker settings alert-defaults spend\\|keep [--margin N] [--cooldown MINUTES]`" in (
+        readme
+    )
+    assert f"0 to {alerts.MAX_REARM_MARGIN_PCT}" in readme
+    assert f"from 0 to {alerts.MAX_COOLDOWN_MINUTES}" in readme
+    # When an alert does not fire: the two rules about a price, and where to look.
+    flowing = " ".join(readme.split())
+    quiet = flowing.split("### When an alert does not fire", 1)[1].split(" ## ", 1)[0]
+    assert _minutes(alert_eval.MAX_QUOTE_AGE) == 60 and "more than an hour old" in quiet
+    assert _minutes(calendars.CLOSING_GRACE) == 10
+    assert "the ten minutes after the close apart" in quiet
+    assert "(`/notifications/log`)" in quiet and "(docs/money.md)" in quiet
+    # A split's notice is sent again as an alert is, and no longer said not to be.
+    assert "is not sent again" not in flowing
+    assert "tried again later, as an alert's is" in flowing
+    # The polling document says the same of sending and of the two fixed rules.
+    polling = " ".join(POLLING.read_text().split())
+    assert f"tried again about {_retry_minutes()} minutes after the try before" in polling
+    assert f"every {_minutes(runner.DELIVERY_INTERVAL) * 60} seconds by a timer of their own" in (
+        polling
+    )
+    assert "the ten minutes after the close apart" in polling
 
 
 def test_the_readme_describes_the_pages_and_the_new_settings() -> None:

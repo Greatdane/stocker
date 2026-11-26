@@ -4,7 +4,8 @@ This page says, in plain words and with a worked example each, how every money
 figure of `stocker holdings`, `stocker trade list` and `stocker dividend list`
 comes about, what the marks beside a figure mean, and where a figure can be
 wrong. The pages in the browser show the same figures; what they add is in
-"On the pages". The shares and the numbers in the examples are made up.
+"On the pages". "Alerts" says how an alert is judged and how its notification
+is sent. The shares and the numbers in the examples are made up.
 
 Nothing here is stored. Each time you ask, the figures are worked out afresh
 from four things: your trades as you typed them, the splits, the price now, and
@@ -230,11 +231,13 @@ that has not begun scales no holding and no alert target, so an alert is never
 measured against tomorrow's shares at today's price. There is one short gap the
 other way: from midnight at the exchange on the split's ex-date until the
 exchange opens, the shares and the alert targets are on the new basis while
-the price is still yesterday's. No alert fires on that price, since
-yesterday's close is more than an hour old by then, but the pages show the
-mixed basis until the open. The stock's own page says so, in its position and
-in its alerts, until a price of that day has come: "split today. Until a price
-from today arrives, the price shown is from before the split."
+the price is still yesterday's. No alert fires on that price: it was not
+made in that day's trading, and yesterday's close is more than an hour old by
+then ("Session prices, and the open" below has both rules). But the pages
+show the mixed basis until the open. The stock's own page says so, in its
+position and in its alerts, until a price of that day has come: "split today.
+Until a price from today arrives, the price shown is from before the split."
+See "What can go wrong".
 
 `stocker split restore` and `stocker split correct` keep to the same rule. Each
 refuses to make a split apply within 7 days of another of the same ratio that
@@ -255,6 +258,9 @@ shares you held when it took effect, or the target of an alert), is announced
 once: in the app, as a notice at the top of every page, and once to each
 notifier you have saved, as an alert is sent. A notice that fails to reach a
 notifier is tried again, as an alert's is: the app shows it all the while.
+And as an alert's can, it can reach a notifier twice, when stocker stops
+between sending it and writing down that it arrived ("Sending, and sending
+again" below). The notice in the app is written once.
 Each stored split is looked at once for this, by the sync that stored it or,
 if stocker stopped before it got that far, by the next one. So a trade from
 before a split that you type in afterwards announces nothing. A split more
@@ -273,22 +279,246 @@ by it. That is by the day at the share's exchange, whatever the hour: an alert
 typed that morning before the exchange opened, with the old price in mind, is
 not moved either. See "What can go wrong".
 
+Changing an alert's target is typing it afresh: the day it was typed becomes
+the day of the change, so a split from before the change no longer moves it.
+Changing only its note, or what it does after it fires, leaves the target and
+its day as they were.
+
+Only a target that was typed as a price is moved. A percentage is never
+scaled: not the percentage of an alert on a move within a day, and not the
+percentage of one that follows your cost. The price such an alert waits for
+follows the cost of one share, and that already counts the shares as they are
+after the split.
+
 An example. You typed an alert for when a share falls to 300.00. The next day
 it splits 3 for 1. The target in use becomes 100.00, and 300.00 is kept as what
 you typed. If you ignore that split, the target is 300.00 again. If you correct
-it to 4 for 1, the target is 75.00.
+it to 4 for 1, the target is 75.00. If, the day after the split, you change
+the target to 120.00, it is 120.00 and stays so: the split came before the day
+you typed it. Were that day not moved with the target, the split would divide
+it once more, to 40.00.
 
 A target that a split does not divide evenly is rounded to six decimal places,
 and one above nothing never becomes less than 0.000001.
 
 On the day a split takes effect the price falls to a fraction of what it was,
-which would set off an alert that waits for a fall. So before an alert on a
-share or a fund fires, stocker fetches its splits if it has not yet done so
+which would set off an alert that waits for a fall. So before an alert of any
+kind on a share or a fund fires, and before one that has fired and waits is
+armed again, stocker fetches its splits if it has not yet done so
 that day at the share's exchange. Later that day it fetches them again only
 when both of these are so: the price is more than 40% away from the previous
 close, or the previous close is not known; and the splits were last fetched
 more than 30 minutes ago (`STOCKER_SPLIT_GUARD_MINUTES`). The target is moved
-first, and the alert fires only if the price still meets it.
+first, and the alert fires only if the price still meets it. What happens
+when the splits cannot be fetched is under "The split check's hour" below.
+
+## Alerts
+
+An alert waits for one of four things: the price rising to a target, the
+price falling to a target, the price moving by a percentage within a day, or
+the price rising or falling to a target that is a percentage away from what
+your shares cost. A running stocker checks them every 120 seconds
+(`STOCKER_ALERT_INTERVAL_SECONDS`). A target is met by a price at it or past
+it: at or above for a rise, at or below for a fall. An alert that fires is
+written into the app, under the bell and in the notification log, and is then
+sent to each place you have saved.
+
+### How far, and which is nearest
+
+For a target that is a price, the distance is the target less the price, and
+the percentage beside it is that distance as a part of the price, not of the
+target. An alert for a rise to €76.00 while the price is €69.36: 76.00 − 69.36
+= 6.64, and 6.64 ÷ 69.36 = 9.57%. Every page writes it `€6.64 away (9.57%)`.
+
+For a move within a day, what is shown is how much of the move has happened.
+The move is the price against the previous close, and a fall counts as a rise
+does. An alert for 5%: with a previous close of 100.00 and a price of 101.80
+the move is 1.8%, shown as `moved 1.8% of 5% today`. With a previous close of
+50.00 and a price of 47.75 the move is −4.5%, shown as `moved 4.5% of 5%
+today`. When the price is from another day (a weekend, before the open), the
+sentence names that day instead of "today". With no previous close there is
+nothing to measure from, and the alert says so and does not fire.
+
+Lists of alerts are sorted by one number, the smallest first. For a price
+target it is the distance as a part of the price: 0.0957 above. For a move
+within a day it is the part of the threshold not yet reached: 1 − 1.8 ÷ 5 =
+0.64 for the first, 1 − 4.5 ÷ 5 = 0.10 for the second. An alert that has
+reached its target counts 0, and one with no price comes last. So the order
+of those four is: the one that has reached its target, the €76.00 one
+(0.0957), the second mover (0.10), the first mover (0.64), and last one with
+no price. The Alerts page lists the alerts that are switched on this way, and
+"Alerts closest to firing" on the dashboard likewise. An alert that has fired
+and waits before it can fire again is left out of "Alerts closest to firing",
+since it cannot fire as it is. There, a distance measured from a price more
+than an hour old says when that price is from. "Fired recently" keeps the
+firings of an alert you have since deleted.
+
+### Keep alerting
+
+An alert either stops after it fires once, and then reads "Fired" until you
+switch it back on, or keeps alerting. One that keeps alerting waits after each
+firing for two things, and fires again only when both have happened and its
+target is met:
+
+- the price has gone back across the target by a margin, a percentage of the
+  target. That arms it again, and can happen at any time after the firing;
+- a number of minutes, the cooldown, has passed since it last fired.
+
+Both are 2% and 60 minutes unless you say otherwise, in the form or for every
+new alert with `stocker settings alert-defaults`.
+
+For a rise to 400.00 with a margin of 2%, the alert is armed again by a price
+at or below 400 × (1 − 0.02) = 392.00. For a fall to 300.00 it is a price at or
+above 300 × (1 + 0.02) = 306.00.
+
+An example, for the rise to 400.00 with a cooldown of 60 minutes:
+
+| Time | Price | What happens |
+|---|---|---|
+| 14:45 | 401.00 | It fires. |
+| 14:47 | 395.00 | Nothing: 395.00 is not down to 392.00. |
+| 14:49 | 405.00 | Nothing: it is still waiting to be armed. |
+| 14:51 | 391.99 | It is armed again. |
+| 14:53 | 402.00 | Nothing: it fired 8 minutes ago, and the cooldown is 60. |
+| 15:45 | 402.00 | It fires again: 60 minutes have passed. |
+
+An alert that one check arms can fire at the next check at the earliest, never
+in the same one. Pausing an alert and resuming it does not arm it: one that
+was waiting for the price to go back still waits. Switching a fired alert back
+on does arm it.
+
+An alert on a move within a day that keeps alerting fires at most once a day,
+by the day at the share's exchange, or in UTC for a coin. The margin does not
+apply to it: what it measures from, the previous close, changes once a day,
+and the first price of a later day arms it again.
+
+### An alert that follows your cost
+
+With "Follow my cost if I buy or sell more" the target is a percentage above
+or below what one of your shares cost: the cost of the shares you hold,
+divided by how many they are, as shares are counted today and in the share's
+own currency. It is the cost per share the pages show, in one portfolio or in
+all of them together, as you choose.
+
+You buy 20 shares at €50.00 and ask to be told 20% above your cost. The cost
+is 1,000.00 ÷ 20 = 50.00 a share, and the target 50.00 × 1.20 = €60.00. You buy
+20 more at €70.00: the cost is (1,000.00 + 1,400.00) ÷ 40 = 60.00 a share, and
+the target moves to 60.00 × 1.20 = €72.00. An alert for 10% below that cost
+would wait for 60.00 × 0.90 = €54.00. Had the two buys been in two portfolios,
+an alert that follows the first alone would wait for 50.00 × 1.20 = €60.00,
+and one that follows the second alone for 70.00 × 1.20 = €84.00.
+
+The target is stored, and never trusted for long: it is worked out again
+after every trade, every change to a split and every change of how a
+portfolio works out cost, and at the start of every check, before any alert is
+judged. It is rounded to six decimal places. When nothing is held where the
+alert looks, or the cost cannot be worked out, there is no target: the alert
+says "No cost to follow just now", and does not fire on the target it had
+before. An alert that follows the cost in one portfolio is deleted with that
+portfolio.
+
+### A target for a share quoted in pence
+
+A target is typed in the currency itself, as a trade's price is: `0.80` for
+80p. It is shown in pence, as the share is quoted. A target that looks typed
+in pence is asked about before anything is stored, by the rule of the trade
+form: asked when twice the target is at least a hundred times the latest
+price. With the share at £0.742, a hundred times the price is 74.2. A target
+typed as `80` is asked about, since 80 × 2 = 160 is at least 74.2: "Did you
+mean £0.80?". `0.80` is not asked about (1.6 is less than 74.2), `37.1` is
+(74.2 is at least 74.2) and `37` is not (74 is less than 74.2).
+
+Stored as £0.80 beside a price of 74.2p: 0.80 − 0.742 = 0.058, and 0.058 ÷
+0.742 = 7.82%. The target reads `80p` and the distance `5.8p away (7.82%)`.
+
+### Session prices, and the open
+
+An alert is judged only on a price made in regular trading: one whose own time
+falls while the share's exchange was open, or no more than 10 minutes after it
+closed, which lets in the closing price. It is the time the source gives the
+price that counts, not the time stocker fetched it. And a price more than 60
+minutes old never fires an alert, whenever it was made.
+
+New York trades from 14:30 to 21:00 UTC on 4 March 2026. A price made at
+14:29:59 fires nothing. One made at 14:30:00 can. So can one made at 21:00:00
+or at 21:10:00, and one made at 21:10:01 cannot. An exchange that closes in
+the middle of the day is closed for that stretch too, the 10 minutes after its
+morning apart.
+
+Where the hours are not known (the exchange has no calendar, its calendar has
+ended, or it cannot be read), and for a coin, a fund and anything else with no
+exchange, there is no session to ask about: an alert is judged on any price no
+more than 60 minutes old.
+
+A price can pass a target while the exchange is shut. The message then says
+"opened at" in place of "rose to" or "fell to", when all of these are so: the
+price was made no more than 10 minutes after the exchange first opened that
+day; the previous close had not met the target; you typed the target before
+that open; and no split takes effect that day. You typed a rise to 400.00 the
+evening before, the previous close is 395.00, and the first price stocker sees
+is 412.00, made at 14:31: "ZZZU opened at US$412.00, past your US$400.00
+target." The same price made at 14:45, 15 minutes after the open, or with a
+previous close of 401.00, reads "ZZZU rose to US$412.00, at or above your
+target of US$400.00." Where the hours are not known, no message says "opened
+at".
+
+### A move within a day on the day of a split
+
+On the day a split takes effect, nothing says whether the source's previous
+close is still on the old share basis. So the move is read both ways, with the
+previous close as given and with it scaled by that day's splits, and the
+smaller of the two is the move. A split alone is never a move.
+
+An alert for 5%, on the day of a 3 for 1. The source gives a previous close of
+300.00, which is on the old basis, and a price of 104.00. As given, the move
+is (104 − 300) ÷ 300 = −65.33%. With the previous close scaled to 300 ÷ 3 =
+100.00 it is (104 − 100) ÷ 100 = 4%. The smaller is 4%, which is under 5%:
+nothing fires. At a price of 106.00 the two readings are −64.67% and 6%: the
+alert fires, and says the share is up 6%. Had the source already given 100.00
+as the previous close, the readings would be 6% and, against 100 ÷ 3 = 33.33,
+218%: it fires, and says 6% again.
+
+### The split check's hour
+
+When the splits cannot be fetched before an alert fires (the source is down,
+or refusing requests), the alert is held back and the next check asks again.
+It is not held for ever: an alert that never fires is the worse failure. Once
+it has been held for 60 minutes (`STOCKER_SPLIT_GUARD_HOLD_MINUTES`), counted
+from the first time it was held, it fires on the price alone and its message
+adds: "Its splits could not be checked first, so a split may be behind this."
+
+An alert first held at 14:40 is still held at 15:38, which is 58 minutes. At
+15:40 it is 60, and the alert fires, with that sentence.
+
+The count is of being held without a break. It starts again when a check has a
+price for the stock and the alert is not due on it, when the alert was last
+held more than ten minutes and more than three checks ago, as after a night,
+and when stocker is restarted, since the count is kept in memory only. When
+no source in use has the stock's splits at all, waiting changes nothing, and
+the alert fires on the price alone at once.
+
+### Sending, and sending again
+
+When an alert fires, one step marks it as fired, writes its notification
+into the app, and writes one entry for each place it is to be sent to. Sending comes
+after that and cannot undo or repeat the firing, and no check waits for a
+place that is slow to answer.
+
+A send that fails, or takes longer than 30 seconds
+(`STOCKER_NOTIFY_TIMEOUT_SECONDS`), is tried again 1, 5, 30, 120 and 360
+minutes after the try before it, each within a minute or so of its time, and
+is then given up. For a firing at 14:40 whose every try fails, the tries are
+at 14:40, 14:41, 14:46, 15:16, 17:16 and 23:16: six of them, the last 1 + 5 +
+30 + 120 + 360 = 516 minutes, or 8 hours 36 minutes, after the first. The
+notification log says of each place what came of it: delivered, failed and
+when it will be tried again, or not delivered after six tries. A place you
+have deleted or switched off meanwhile is given up at once.
+
+Sending is at least once. stocker counts a try before it makes it and writes
+down that it arrived afterwards, so if stocker stops between the two, the
+same notification is sent again when it is next due. Nothing is ever written
+into the app twice, and no alert fires twice for it. Notifications are sent
+only by a running stocker whose scheduler is on.
 
 ## Dividends
 
@@ -497,7 +727,8 @@ for it (at or above for one that waits for a rise, at or below for a fall),
 the dashboard, the stock's page, the watchlists and the pinned stocks all say
 `Target reached` instead, and an alert that has reached its target counts as
 the nearest to firing. It is the test an alert fires by; an active alert
-still fires only on a price fresh enough to fire on.
+still fires only on a price it can be judged on, which "Session prices, and
+the open" describes.
 
 ### Weights and the allocation
 
@@ -587,13 +818,44 @@ These are known, and stated so that you can allow for them.
   the source lists it a day late, or if an earlier check that same day ran
   before the split was listed, an alert that waits for a fall can still fire on
   the split. If you know a split is coming, enter it with `stocker split add`
-  once its day has begun, under the day it takes effect.
+  once its day has begun, under the day it takes effect. The same goes for an
+  alert that was held for an hour because its splits could not be fetched: it
+  fires on the price alone, and its message says so.
 - **An alert typed on the day of a split, before the open, is not moved.** An
   alert is moved only by a split that takes effect after the day it was typed.
   One typed on the day itself counts as typed against the new prices, even if
   the exchange had not opened and the price you had in mind was the old one. An
   alert that waits for a fall can then fire at the open. Type the target in the
   new shares, or look at the alert again once the split has happened.
+- **From midnight to the open on the day of a split, the pages mix two
+  bases.** A split counts from midnight at the exchange on the day it takes
+  effect, and the exchange opens hours later. Until a price of that day
+  arrives, your shares and your alert targets are in the new shares and the
+  price is still the old one, so the value shown for that holding is out by
+  the split's ratio, and its gain is wrong with it. The stock's own page says "split today.
+  Until a price from today arrives, the price shown is from before the
+  split."; the dashboard and the Holdings page do not. No alert fires in those
+  hours where the exchange's hours are known. Where they are not known, only
+  the rule that a price more than 60 minutes old fires nothing stands in the
+  way.
+- **"Opened at" names the first price stocker saw, not the official opening
+  price.** No source in use says what a share opened at. The price in the
+  message is the first one a check saw that was made in the first 10 minutes
+  of the day's trading, which can be minutes after the open and, with a
+  delayed source, is the delayed price. When the first price stocker sees was
+  made later than that, the message says "rose to" or "fell to" though the
+  target was passed while the exchange was shut.
+- **An alert is not judged on a price made outside its exchange's hours.** A
+  move before the open or after the close fires nothing, apart from the 10
+  minutes after the close. If the price has come back by the time the exchange
+  opens, you are not told that it was ever past your target. The hours are
+  those of the exchange's calendar: a closure the calendar does not know, or
+  hours it has wrong, are not allowed for.
+- **A notification can arrive twice, or not at all.** Twice when stocker
+  stops between a send and the note that it arrived. Not at all when the place
+  fails six times over 8 hours 36 minutes, or stocker is not running for that
+  long: it is then given up. The app has every notification whatever became of
+  its sending, and the notification log says what did.
 - **A split entered twice is refused or ignored only within 7 days.** A split
   you typed and the same split from a source, more than 7 days apart, both
   apply: the holding is multiplied twice and alert targets divided twice.
