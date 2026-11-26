@@ -65,7 +65,7 @@ from stocker.services.splits import MANUAL, StoredSplit, plural_of, stored_split
 from stocker.services.trades import as_trade, trades_of
 from stocker.services.user_settings import DEFAULT_TIME_ZONE
 from stocker.web import figures
-from stocker.web.alert_view import away, label, status_text
+from stocker.web.alert_view import away, label, status_text, target_text
 from stocker.web.figures import Change, GainView, Marks, Money, SoldView
 
 # Where a stock's page is: kept in ``pages``, and still to be had from here.
@@ -893,7 +893,7 @@ class AlertLine:
 
     # "Sell", "Watch", "Buy", "Warn me".
     label: str
-    # "when it rises to €76.00".
+    # "when it rises to €76.00", "5% in a day", "€72.00, 20% above your cost".
     sentence: str
     # "€6.64 away (9.57%)". None without a price.
     away: str | None
@@ -904,34 +904,40 @@ class AlertLine:
 def alert_lines(
     session: Session, instrument: Instrument, quote: Quote | None, held: bool, *, locale: str
 ) -> list[AlertLine]:
-    """Every price alert on ``instrument``, in the order they were made.
+    """Every alert on ``instrument``, in the order they were made.
 
-    ``quote`` is the price the page shows, which each target's distance is measured
-    from. ``held`` is whether any of the stock is held, which says what an alert is
-    for. Reads the database on the calling thread.
+    ``quote`` is the price the page shows, which each price target's distance is
+    measured from. ``held`` is whether any of the stock is held, which says what an
+    alert is for. A day's move and a target that follows the cost are named for what
+    they wait for, with no distance. Reads the database on the calling thread.
     """
     zone = user_settings.time_zone(session)
     currency = instrument.quote_currency
     scale = instrument.quote_unit_scale
     price = None if quote is None or quote.currency != currency else quote.price
     rows = session.scalars(
-        select(Alert)
-        .where(Alert.instrument_id == instrument.id, Alert.kind == "price")
-        .order_by(Alert.id)
+        select(Alert).where(Alert.instrument_id == instrument.id).order_by(Alert.id)
     )
     lines = []
     for row in rows:
-        # Never rounded to the currency's decimals: a target a split made has more.
-        target = figures.per_share(row.threshold, currency, unit_scale=scale, locale=locale)[0]
+        if row.kind == "price":
+            # Never rounded to the currency's decimals: a target a split made has more.
+            target = figures.per_share(row.threshold, currency, unit_scale=scale, locale=locale)[0]
+            sentence = _target(row.direction).format(price=target)
+            far = (
+                None
+                if price is None
+                else away(row.direction, row.threshold, price, currency, scale, locale)
+            )
+        else:
+            # A percent is no price to be away from, and a followed cost may have none.
+            sentence = target_text(row, currency, scale, locale=locale)
+            far = None
         lines.append(
             AlertLine(
                 label=label(row.kind, row.direction, held),
-                sentence=_target(row.direction).format(price=target),
-                away=(
-                    None
-                    if price is None
-                    else away(row.direction, row.threshold, price, currency, scale, locale)
-                ),
+                sentence=sentence,
+                away=far,
                 status=status_text(row, zone, currency, scale, locale=locale),
             )
         )

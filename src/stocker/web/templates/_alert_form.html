@@ -68,6 +68,8 @@
                hx-get="{{ again }}" hx-trigger="change" hx-include="closest form" hx-target="#{{ id }}-beside" hx-select="#{{ id }}-beside" hx-swap="outerHTML"
                {%- if form.unit_hint or e.price %} aria-describedby="{% if form.unit_hint %}{{ id }}-price-hint{% endif %}{% if form.unit_hint and e.price %} {% endif %}{% if e.price %}{{ id }}-price-error{% endif %}"{% endif %}{% if e.price %} aria-invalid="true"{% endif %}>
         {% if e.price %}<p class="error" id="{{ id }}-price-error">{{ e.price }}</p>{% endif %}
+        {# What cannot be held has no checkbox to say it beside. #}
+        {% if e.follow and not form.can_follow %}<p class="error" id="{{ id }}-follow-error">{{ e.follow }}</p>{% endif %}
         {% endif %}
         {# Asked for again when the price is left: that it was cleared is said until one is typed. #}
         <div class="beside" id="{{ id }}-beside">
@@ -97,6 +99,7 @@
                hx-get="{{ again }}" hx-trigger="change" hx-include="closest form" hx-target="#{{ id }}-target" hx-select="#{{ id }}-target" hx-swap="outerHTML"
                {%- if wrong %} aria-invalid="true" aria-describedby="{{ id }}-follow-error"{% endif %}> <span>{{ _("Follow my cost if I buy or sell more") }}</span></label>
         {% if wrong %}<p class="error" id="{{ id }}-follow-error">{{ wrong }}</p>{% endif %}
+        {% if form.no_cost %}<p class="hint">{{ form.no_cost }}</p>{% endif %}
       </div>
       {% if form.following %}
       <div class="field">
@@ -117,7 +120,7 @@
     </div>
 
     {# What an alert that keeps alerting waits for is asked only of one that does. #}
-    <fieldset class="field" x-data="{ after: '{{ t.after_fire }}' }">
+    <fieldset class="field" x-data='{ after: {{ t.after_fire|tojson }} }'>
       <legend>{{ _("After it fires") }}</legend>
       <div class="seg">
         <label><input type="radio" name="after_fire" value="spend" x-model="after"{% if t.after_fire == "spend" %} checked{% endif %}{% if e.after_fire %} aria-invalid="true" aria-describedby="{{ id }}-after_fire-error"{% endif %}><span>{{ _("Stop after it fires once") }}</span></label>

@@ -494,7 +494,7 @@ async def add(
 @router.post(ALERTS_PATH + "/{alert_id}")
 async def edit(
     request: Request,
-    alert_id: int,
+    alert_id: str,
     where: _Typed = "",
     direction: _Typed = "",
     price: _Typed = "",
@@ -516,7 +516,11 @@ async def edit(
     """Change a stored alert into what the form says. It stays on its stock, whatever
     is sent. For an alert that is no longer there, 422 and the sentence saying so in
     the form's place."""
-    stored = await asyncio.to_thread(_stored_alert, request, alert_id)
+    edited = _id(alert_id)
+    if edited is None:
+        # No id of an alert at all: nothing a form could have sent.
+        raise HTTPException(status_code=404)
+    stored = await asyncio.to_thread(_stored_alert, request, edited)
     if stored is None:
         return _answer(request, alert_gone(), 422)
     typed = AlertTyped(
@@ -549,13 +553,16 @@ _ACTIONS: dict[str, StatusAction] = {
 
 @router.post(ALERTS_PATH + "/{alert_id}/{action}")
 def change_status(
-    request: Request, alert_id: int, action: Literal["pause", "resume", "rearm"]
+    request: Request, alert_id: str, action: Literal["pause", "resume", "rearm"]
 ) -> Response:
     """Pause an alert, resume it, or switch it back on after it fired. Each applies
     only from the status it starts from. A 404 for an alert that is not there."""
+    changed = _id(alert_id)
+    if changed is None:
+        raise HTTPException(status_code=404)
     with writing(request) as session:
         try:
-            alert = set_status(session, alert_id, _ACTIONS[action])
+            alert = set_status(session, changed, _ACTIONS[action])
         except LookupError:
             raise HTTPException(status_code=404) from None
         row = _row(alert, session.get_one(Instrument, alert.instrument_id), locale_of(request))
@@ -565,10 +572,13 @@ def change_status(
 
 
 @router.delete(ALERTS_PATH + "/{alert_id}")
-def delete_alert(request: Request, alert_id: int) -> Response:
+def delete_alert(request: Request, alert_id: str) -> Response:
     """Delete an alert. A 404 for one that is not there, so that a delete sent twice
     brings nothing back."""
+    deleted = _id(alert_id)
+    if deleted is None:
+        raise HTTPException(status_code=404)
     with writing(request) as session:
-        if not delete_alerts(session, [alert_id]):
+        if not delete_alerts(session, [deleted]):
             raise HTTPException(status_code=404)
     return Response(status_code=200)

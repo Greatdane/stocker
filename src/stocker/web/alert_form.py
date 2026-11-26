@@ -498,6 +498,9 @@ class AlertForm:
     # The target a followed cost gives now, as a page writes a price. None when no
     # cost is followed, and when there is none to follow.
     followed: str | None = None
+    # Why there is no such target just now, to be read and not as a refusal: nothing
+    # is held where the alert looks, or its cost cannot be worked out.
+    no_cost: str | None = None
     # The price typed, or the followed target, in the display currency: "£68.40". For
     # a share quoted in pence and shown in pounds, the same money in pence.
     converted: str | None = None
@@ -787,12 +790,15 @@ async def alert_form(
     cleared: str | None = None
     value: Decimal | None = None
     followed: str | None = None
+    no_cost: str | None = None
     if following:
         found = await _followed_now(
             data, instrument, typed, [number for number, _name in setting.portfolios], locale
         )
         if isinstance(found, str):
-            said.setdefault("follow", found)
+            # Said, not refused: nothing was sent that this is wrong with. A form that
+            # was refused for it has the sentence beside the checkbox already.
+            no_cost = None if "follow" in said else found
         elif found is not None:
             value = found
             followed = figures.price(found, currency, unit_scale=scale, locale=locale)
@@ -838,6 +844,7 @@ async def alert_form(
         can_follow=can_follow,
         suggestions=offered,
         followed=followed,
+        no_cost=no_cost,
         converted=converted,
         same_money=same_money,
         converted_note=note,

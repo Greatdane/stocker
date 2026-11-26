@@ -828,6 +828,59 @@ async def test_what_cannot_be_held_has_no_cost_to_follow(
         "/alerts", data=rise(index, "60", follow="1", follow_pct="20"), headers=HX
     )
     assert r.status_code == 422 and alerts(db) == []
+    found = re.search(r'<p class="error" id="[^"]+-follow-error">([^<]*)</p>', r.text)
+    assert found is not None
+    assert unescape(found[1]) == "Nothing is held of ^MADE, so there is no cost to follow."
+
+
+async def test_a_days_move_and_a_followed_cost_saved_on_a_stocks_page_are_in_the_answer(
+    client: AsyncClient, db: sessionmaker[Session], vow: Instrument, fake_provider: FakeProvider
+) -> None:
+    fake_provider.set_quote("VOWX.DE", D("55"), "EUR")
+    bought(db, account(db), vow, "20", "50")
+    r = await client.post(
+        "/alerts",
+        data={"instrument_id": str(vow.id), "where": "stock", "direction": "moves", "percent": "5"},
+        headers=HX,
+    )
+    assert r.status_code == 200 and '<section id="stock-alerts"' in r.text
+    assert "Moves 5% in a day" in words(r.text)
+    assert "There are no alerts on this." not in words(r.text)
+    r = await client.post("/alerts", data=rise(vow, "", follow="1", follow_pct="20"), headers=HX)
+    assert r.status_code == 200
+    assert "Sell €60.00, 20% above your cost" in words(r.text)
+    assert "Moves 5% in a day" in words(r.text)
+    # And on the page itself, loaded again.
+    page = words((await client.get(f"/stocks/{vow.id}")).text)
+    assert "Moves 5% in a day" in page and "€60.00, 20% above your cost" in page
+
+
+async def test_a_followed_cost_that_waits_for_one_says_so_and_is_not_marked_wrong(
+    client: AsyncClient, db: sessionmaker[Session], vow: Instrument
+) -> None:
+    account(db)
+    alert_id = stored(
+        db, vow, kind="pct_cost", threshold=D("60"), follow_pct=D("20"), target_known=False
+    )
+    r = await client.get(f"/alerts/form?alert_id={alert_id}&where=alerts", headers=HX)
+    assert r.status_code == 200
+    assert (
+        '<p class="hint">Nothing is held of VOWX.DE, so there is no cost to follow.</p>'
+        in unescape(r.text)
+    )
+    assert 'class="error"' not in r.text and "aria-invalid" not in r.text
+
+
+@pytest.mark.parametrize("number", ["9" * 10, "9" * 25, "abc"])
+async def test_an_id_longer_than_any_is_no_alert(
+    client: AsyncClient, db: sessionmaker[Session], vow: Instrument, number: str
+) -> None:
+    stored(db, vow)
+    edit = {"direction": "rises_to", "price": "80"}
+    assert (await client.post(f"/alerts/{number}", data=edit)).status_code == 404
+    assert (await client.post(f"/alerts/{number}/pause")).status_code == 404
+    assert (await client.delete(f"/alerts/{number}")).status_code == 404
+    assert [(a.threshold, a.status) for a in alerts(db)] == [(D("76"), "active")]
 
 
 async def test_a_stock_that_is_gone_and_an_alert_that_is_gone_are_422_with_a_sentence(
