@@ -377,20 +377,73 @@ def test_the_resolver_says_a_switched_off_notifier_is_switched_off(
     assert "ntfy" not in str(raised.value)
 
 
-async def test_an_address_that_cannot_be_unsealed_is_given_up_on(
+async def test_an_address_that_cannot_be_unsealed_is_a_failed_try(
     sf: sessionmaker[Session], settings: Settings, clock: SetClock, caplog: pytest.LogCaptureFixture
 ) -> None:
+    caplog.set_level(logging.DEBUG)
     sealed_with = settings.model_copy(update={"secret_key": "the key it was sealed with"})
     channel = save_notifier(sf, sealed_with, "webhook", "house", WEBHOOK_ADDRESS)
     fired(sf, channel)
+    # The app is started with no key.
     async with httpx.AsyncClient() as http:
         sent = await deliver_due_once(
             sf, settings, clock, resolve=saved_notifiers(sf, settings, http)
         )
-    assert sent == Sent(delivered=0, failed=0, given_up=1)
+    assert sent == Sent(delivered=0, failed=1, given_up=0)
     stored = row(sf, "house")
-    assert stored.next_attempt_at is None
-    assert stored.error == "The place this was to be sent to is gone."
+    assert not stored.delivered and stored.attempts == 1
+    assert stored.next_attempt_at == at("14:41")
+    assert stored.error == "SecretError"
+    assert "house" in caplog.text and "SecretError" in caplog.text
+    assert "s3cr3t" not in caplog.text and "ha.example" not in caplog.text
+
+
+async def test_a_wrong_key_put_right_lets_what_waited_be_sent(
+    sf: sessionmaker[Session], settings: Settings, clock: SetClock
+) -> None:
+    right = settings.model_copy(update={"secret_key": "the key it was sealed with"})
+    wrong = settings.model_copy(update={"secret_key": "another key"})
+    channel = save_notifier(sf, right, "webhook", "house", WEBHOOK_ADDRESS)
+    fired(sf, channel)
+    seen: list[httpx.Request] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
+        for time in ("14:40", "14:41"):
+            clock.moment = at(time)
+            sent = await deliver_due_once(
+                sf, wrong, clock, resolve=saved_notifiers(sf, wrong, http)
+            )
+            assert sent == Sent(delivered=0, failed=1, given_up=0)
+        assert seen == [] and row(sf, "house").next_attempt_at == at("14:46")
+        # Restarted with the right key: sent at its next time.
+        clock.moment = at("14:46")
+        sent = await deliver_due_once(sf, right, clock, resolve=saved_notifiers(sf, right, http))
+    assert sent == Sent(delivered=1, failed=0, given_up=0)
+    assert [str(request.url) for request in seen] == [WEBHOOK_ADDRESS]
+    stored = row(sf, "house")
+    assert stored.delivered and stored.attempts == 3
+    assert stored.error is None and stored.next_attempt_at is None
+
+
+async def test_an_address_that_can_never_be_unsealed_is_given_up_after_the_last_try(
+    sf: sessionmaker[Session], settings: Settings, clock: SetClock
+) -> None:
+    sealed_with = settings.model_copy(update={"secret_key": "the key it was sealed with"})
+    fired(sf, save_notifier(sf, sealed_with, "apprise", "phone", "ntfy://ntfy.example/topic"))
+    results: list[Sent] = []
+    async with httpx.AsyncClient() as http:
+        resolve = saved_notifiers(sf, settings, http)
+        for time in ["14:40", "14:41", "14:46", "15:16", "17:16", "23:16"]:
+            clock.moment = at(time)
+            results.append(await deliver_due_once(sf, settings, clock, resolve=resolve))
+    assert results == [Sent(0, 1, 0)] * 5 + [Sent(0, 0, 1)]
+    stored = row(sf)
+    assert stored.attempts == 6 and stored.next_attempt_at is None and not stored.delivered
+    assert stored.error == "SecretError"
 
 
 async def test_the_saved_notifiers_are_built_from_their_rows(

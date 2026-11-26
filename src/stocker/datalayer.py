@@ -191,8 +191,11 @@ class DataLayer:
     def notifier_for(self, due: Due) -> Notifier | None:
         """The saved notifier a waiting notification goes through: an ``outbox.Resolve``.
 
-        None when it was removed or its address cannot be unsealed. It reads the
-        database, so it is for a worker thread: ``deliver_due_once`` calls it on one.
+        None when it was removed. Raises ``outbox.SwitchedOff`` when it is saved but
+        switched off, and ``secrets.SecretError`` when its address cannot be unsealed,
+        which ``deliver_due_once`` counts as a failed try and makes again later. It
+        reads the database, so it is for a worker thread: ``deliver_due_once`` calls
+        it on one.
         """
         return saved_notifiers(self._session_factory, self._settings, self._http)(due)
 

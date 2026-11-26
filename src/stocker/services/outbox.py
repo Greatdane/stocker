@@ -33,7 +33,7 @@ from stocker.i18n import _
 from stocker.providers.base import Notifier
 from stocker.providers.notify.apprise_notifier import AppriseNotifier
 from stocker.providers.notify.webhook_notifier import WebhookNotifier
-from stocker.secrets import SecretError, unseal
+from stocker.secrets import unseal
 from stocker.services.alert_dispatch import redact, stock_link
 
 logger = logging.getLogger(__name__)
@@ -87,8 +87,10 @@ class SwitchedOff(Exception):
 
 
 # The notifier a claimed row goes through, or None when there is none any more. It
-# raises ``SwitchedOff`` when there is one and it is switched off. Called only on
-# ``deliver_due_once``'s worker thread, so it may read the database.
+# raises ``SwitchedOff`` when there is one and it is switched off. Anything else it
+# raises (an address that cannot be unsealed, a database that cannot be read) makes
+# the try a failed one, tried again like any other, with only the error's class kept.
+# Called only on ``deliver_due_once``'s worker thread, so it may read the database.
 Resolve = Callable[[Due], Notifier | None]
 
 
@@ -151,9 +153,11 @@ def saved_notifiers(
     """A ``Resolve`` over the saved notifiers. Reads nothing until it is called.
 
     What it returns reads the row's notifier and unseals its address, so it is for a
-    worker thread. It gives None for a row that names no saved notifier, one whose
-    notifier was removed, and one whose address cannot be unsealed, and raises
-    ``SwitchedOff`` for one whose notifier was switched off after the row was written.
+    worker thread. It gives None for a row that names no saved notifier and for one
+    whose notifier was removed. It raises ``SwitchedOff`` for one whose notifier was
+    switched off after the row was written, and ``secrets.SecretError`` for one whose
+    address cannot be unsealed: that is a failed try, as the secret key may only be
+    missing or wrong for now.
     """
 
     def resolve(due: Due) -> Notifier | None:
@@ -166,14 +170,8 @@ def saved_notifiers(
             if not row.enabled:
                 raise SwitchedOff(f"notifier {row.id} is switched off")
             kind, name, sealed = row.kind, row.name, row.address_sealed
-        try:
-            address = unseal(sealed, settings)
-        except SecretError as error:
-            logger.warning(
-                "The address of the channel %s cannot be read (%s)", name, type(error).__name__
-            )
-            return None
-        return build_notifier(kind, name, address, http)
+        # ``SecretError`` if it cannot be unsealed: the key may be right again later.
+        return build_notifier(kind, name, unseal(sealed, settings), http)
 
     return resolve
 
@@ -298,7 +296,8 @@ async def deliver_due_once(
     The rows are claimed first, then all sent at once, each with
     ``Settings.notify_timeout_seconds`` to arrive in, so a notifier that does not
     answer holds up no other. ``resolve`` is called on a worker thread. A row it gives
-    None for, or says is switched off, is given up at once. Nothing raises from here.
+    None for, or says is switched off, is given up at once; one it fails on in any
+    other way has failed this try. Nothing raises from here.
     """
     try:
         claimed = await asyncio.to_thread(

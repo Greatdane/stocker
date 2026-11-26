@@ -100,8 +100,16 @@ async def test_a_request_is_never_logged_with_its_address(
 ) -> None:
     seen: list[httpx.Request] = []
     caplog.set_level(logging.DEBUG)
-    async with client(answering(200, seen)) as http:
-        await WebhookNotifier("house", ADDRESS, http).send("A title", "A body")
+    # As in an app where nothing else has switched httpx's log of requests off yet:
+    # the filter is one for the whole process, and an earlier test may have added it.
+    httpx_log = logging.getLogger("httpx")
+    before = list(httpx_log.filters)
+    httpx_log.filters.clear()
+    try:
+        async with client(answering(200, seen)) as http:
+            await WebhookNotifier("house", ADDRESS, http).send("A title", "A body")
+    finally:
+        httpx_log.filters[:] = before
     assert len(seen) == 1
     assert "s3cr3t" not in caplog.text and "ha.example" not in caplog.text
 
