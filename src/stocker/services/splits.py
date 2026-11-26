@@ -169,12 +169,17 @@ def rescale_alerts(
 ) -> int:
     """Work out each alert target of the instrument again, from what was typed.
 
+    Only an alert of the kind "price" has a target that was typed as a price. A
+    percentage ("pct_day", and the percent of "pct_cost") is no price for a split to
+    divide, and the price a "pct_cost" alert waits for follows the cost of what is
+    held, which is worked out with the splits in it: neither is read or written here.
+
     ``splits`` are the ones that apply now, in any order. For each alert, whatever its
-    status, the ones that count have their ex-date after the day the alert was typed
-    (``created_at`` as a day in ``zone``, the instrument's exchange) and no later than
-    ``today``, the day it is there: a split that has not begun moves no target, or a
-    price of today would be compared with a target of tomorrow's shares. An alert typed on
-    an ex-date was typed against the new prices, and that split does not count. The
+    status, the ones that count have their ex-date after the day the target was typed
+    (``target_typed_at`` as a day in ``zone``, the instrument's exchange) and no later
+    than ``today``, the day it is there: a split that has not begun moves no target, or
+    a price of today would be compared with a target of tomorrow's shares. A target typed
+    on an ex-date was typed against the new prices, and that split does not count. The
     target becomes ``original_threshold`` multiplied by the old shares and divided by
     the new ones of every split that counts, rounded once to ``ALERT_PLACES``, and
     never to nothing: a target above zero stays at least ``ALERT_PLACES``, since a
@@ -187,14 +192,13 @@ def rescale_alerts(
     no longer counts. Returns how many alerts had their target changed. The caller
     commits.
 
-    The target as typed and the day it was typed go together. When an alert's target
-    can be edited, the edit must set ``original_threshold`` and the day the splits are
-    compared with at the same moment, or a split before the edit would scale a target
-    typed after it.
+    The target as typed and the day it was typed go together: an edit of the target
+    (``alerts.edit_alert``) writes ``original_threshold`` and ``target_typed_at`` at
+    the same moment, so a split before the edit does not scale a target typed after it.
     """
     changed = 0
-    for alert in session.scalars(select(Alert).where(Alert.instrument_id == instrument_id)):
-        typed = alert.created_at.astimezone(zone).date()
+    for alert in _typed_targets(session, instrument_id):
+        typed = alert.target_typed_at.astimezone(zone).date()
         counting = [split for split in splits if typed < split.ex_date <= today]
         old_shares, new_shares = 1, 1
         for split in counting:
@@ -211,6 +215,15 @@ def rescale_alerts(
             alert.threshold = target
             changed += 1
     return changed
+
+
+def _typed_targets(session: Session, instrument_id: int) -> list[Alert]:
+    """The instrument's alerts whose target is a typed price: the ones a split moves."""
+    return list(
+        session.scalars(
+            select(Alert).where(Alert.instrument_id == instrument_id, Alert.kind == "price")
+        )
+    )
 
 
 def _rounded(target: Decimal, *, above_zero: bool) -> Decimal:
@@ -522,9 +535,9 @@ class SplitsService:
         Worth announcing: its ex-date is no more than ``SPLIT_NOTICE_DAYS`` days before
         today at the instrument's exchange, and it changed something of the user's.
         Shares were held when the ex-date began (over every portfolio, counted with
-        every other split that applies), or an alert was typed before the ex-date, as
-        ``rescale_alerts`` counts it. So the first sync of an old stock, whose every
-        split is new, announces nothing.
+        every other split that applies), or an alert's price target was typed before the
+        ex-date, as ``rescale_alerts`` counts it. So the first sync of an old stock, whose
+        every split is new, announces nothing.
 
         One transaction that holds the write lock from the start. An entry already in
         the app with the same title and body is the same notice, written by another
@@ -544,10 +557,8 @@ class SplitsService:
                 for portfolio in list_portfolios(session)
             ]
             typed = [
-                alert.created_at.astimezone(zone).date()
-                for alert in session.scalars(
-                    select(Alert).where(Alert.instrument_id == instrument_id)
-                )
+                alert.target_typed_at.astimezone(zone).date()
+                for alert in _typed_targets(session, instrument_id)
             ]
             for split in new_splits:
                 if (today - split.ex_date).days > SPLIT_NOTICE_DAYS:

@@ -474,6 +474,38 @@ def test_a_split_that_has_not_begun_moves_no_target(
     assert (alert.threshold, alert.split_adjusted_through) == (D("300"), tomorrow.ex_date)
 
 
+def test_a_split_moves_only_a_price_that_was_typed(
+    session: Session, instrument: Instrument
+) -> None:
+    price = add_alert(session, instrument.id, "900")
+    day = add_alert(session, instrument.id, "5")
+    day.kind, day.direction = "pct_day", "moves"
+    cost = add_alert(session, instrument.id, "60")
+    cost.kind, cost.follow_pct = "pct_cost", D(20)
+    session.flush()
+    assert rescale_alerts(session, instrument.id, [SPLIT], UTC, TODAY) == 1
+    assert (price.threshold, price.split_adjusted_through) == (D("300"), SPLIT.ex_date)
+    # 5 percent is not a price to divide by three, and the cost is followed elsewhere.
+    for alert, as_it_was in ((day, D("5")), (cost, D("60"))):
+        assert (alert.threshold, alert.original_threshold) == (as_it_was, as_it_was)
+        assert alert.split_adjusted_through is None
+
+
+def test_the_day_that_counts_is_the_day_the_target_was_typed_not_the_day_the_alert_was_made(
+    session: Session, instrument: Instrument
+) -> None:
+    # Made before the split, its target typed again after it: against the new prices.
+    edited = add_alert(session, instrument.id, "120")
+    edited.target_typed_at = datetime(2022, 8, 26, 12, 0, tzinfo=UTC)
+    # One stored without the day its target was typed takes the day it was made.
+    as_made = add_alert(session, instrument.id, "900")
+    assert as_made.target_typed_at == TYPED
+    session.flush()
+    assert rescale_alerts(session, instrument.id, [SPLIT], UTC, TODAY) == 1
+    assert (edited.threshold, edited.split_adjusted_through) == (D("120"), None)
+    assert (as_made.threshold, as_made.split_adjusted_through) == (D("300"), SPLIT.ex_date)
+
+
 # --- a sync --------------------------------------------------------------------------------
 
 
@@ -1716,6 +1748,44 @@ async def test_a_split_of_a_stock_with_an_alert_and_no_shares_says_only_the_aler
     assert bodies(session_factory) == [
         "ZZZT split 3 for 1 on 11 Mar 2026. 1 alert target was moved."
     ]
+
+
+async def test_a_notice_counts_only_the_targets_the_split_moved(
+    splits: SplitsService,
+    fake: Breakable,
+    session_factory: sessionmaker[Session],
+    ref: InstrumentRef,
+) -> None:
+    stored_alert(session_factory, ref.instrument_id, "900", LAST_MONTH)
+    with session_factory.begin() as session:
+        # A percentage, which no split moves.
+        day = add_alert(session, ref.instrument_id, "5", LAST_MONTH)
+        day.kind, day.direction = "pct_day", "moves"
+        # Made last month, its target typed again on the ex-date: against the new prices.
+        edited = add_alert(session, ref.instrument_id, "120", LAST_MONTH)
+        edited.target_typed_at = datetime(2026, 3, 11, 9, 0, tzinfo=UTC)
+    fake.set_splits(SYMBOL, [NEW_SPLIT])
+    await splits.sync(ref)
+    assert bodies(session_factory) == [
+        "ZZZT split 3 for 1 on 11 Mar 2026. 1 alert target was moved."
+    ]
+
+
+async def test_a_split_of_a_stock_with_only_a_percentage_alert_is_not_announced(
+    splits: SplitsService,
+    fake: Breakable,
+    session_factory: sessionmaker[Session],
+    ref: InstrumentRef,
+    phone: FakeNotifier,
+) -> None:
+    with session_factory.begin() as session:
+        day = add_alert(session, ref.instrument_id, "5", LAST_MONTH)
+        day.kind, day.direction = "pct_day", "moves"
+        day_id = day.id
+    fake.set_splits(SYMBOL, [NEW_SPLIT])
+    assert (await splits.sync(ref)).notices == 0
+    assert log_rows(session_factory) == [] and phone.sent == []
+    assert target(session_factory, day_id) == (D("5"), D("5"), None)
 
 
 async def test_a_notice_that_cannot_be_written_does_not_fail_the_sync(
