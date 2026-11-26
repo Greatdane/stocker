@@ -21,6 +21,10 @@ library cannot build, and a time after a calendar's last day all read as
 ``unknown``, with the reason.
 
 Crypto trades on no exchange and never has a status: ``status_of`` is None for it.
+
+``trading_at`` is the same knowledge asked another way, for a price rather than a
+page: was the exchange in regular trading at the moment the price was made, or no
+more than ``CLOSING_GRACE`` after a stretch of it ended.
 """
 
 import logging
@@ -47,6 +51,9 @@ OVERRIDE_FILE = "calendars.toml"
 LOOK_AHEAD = timedelta(days=14)
 # How long before the clock's now a calendar starts when it is read.
 _LOOK_BACK = timedelta(days=30)
+# How long after a stretch of trading ends a price still counts as that stretch's: the
+# closing print, and the last delayed prices, are stamped a little after the bell.
+CLOSING_GRACE = timedelta(minutes=10)
 
 State = Literal["open", "break", "closed", "holiday", "unknown"]
 Unknown = Literal["no_calendar", "calendar_failed", "calendar_ended"]
@@ -71,6 +78,18 @@ class ExchangeStatus:
     next_change: datetime | None
     # Why, when the state is "unknown".
     unknown: Unknown | None
+
+
+@dataclass(frozen=True)
+class Trading:
+    """Whether an exchange was in regular trading at a moment."""
+
+    # "session": inside a stretch of regular trading, or no more than CLOSING_GRACE after
+    # one ended. "outside": not. "unknown": the hours are not known (ExchangeStatus.unknown
+    # is set).
+    state: Literal["session", "outside", "unknown"]
+    # UTC: when the first stretch of that day at the exchange began. None unless "session".
+    opened_at: datetime | None
 
 
 @dataclass(frozen=True)
@@ -135,10 +154,58 @@ class CalendarService:
         It reads no database, but the first call for a calendar takes about a second:
         call it from a worker thread.
         """
-        moment = self._clock.now() if at is None else at
-        if moment.utcoffset() is None:
+        known = self._known(mic, self._clock.now() if at is None else at)
+        if isinstance(known, ExchangeStatus):
+            return known
+        state = _state(known.day, known.moment, known.today.weekday() in known.days.weekdays)
+        return ExchangeStatus(
+            mic=mic,
+            state=state,
+            closes_early=known.day.early and state in ("open", "break"),
+            next_change=known.days.next_change(known.today, known.moment),
+            unknown=None,
+        )
+
+    def trading_at(self, mic: str, at: datetime) -> Trading:
+        """Whether the exchange ``mic`` was in regular trading at the moment ``at``.
+
+        ``at`` is the moment a price was made, not now. It is a session price inside a
+        stretch of trading, and for ``CLOSING_GRACE`` after the stretch ends, both ends
+        included: the grace follows the morning's stretch before a lunch break as it
+        follows the day's last. The day is ``at``'s day at the exchange, and only that
+        day's stretches are looked at: one that ended on the day before is not. Hours
+        the user gave for a day are that day's one stretch.
+
+        Unknown hours are "unknown", never a guess. Raises as ``status`` does, and like
+        it is for a worker thread.
+        """
+        known = self._known(mic, at)
+        if isinstance(known, ExchangeStatus):
+            return Trading(state="unknown", opened_at=None)
+        intervals = known.day.intervals
+        if any(opens <= known.moment <= closes + CLOSING_GRACE for opens, closes in intervals):
+            return Trading(state="session", opened_at=intervals[0][0])
+        return Trading(state="outside", opened_at=None)
+
+    def trading_of(self, kind: InstrumentKind, mic: str | None, at: datetime) -> Trading | None:
+        """``trading_at`` for the exchange an instrument trades on, or None if there is no asking.
+
+        None for crypto, which trades on no exchange whatever ``mic`` it comes with; for
+        a fund, which is priced once a day after its exchange has closed, so its price
+        is never a session's; and for anything with no exchange.
+        """
+        if kind in ("crypto", "fund") or mic is None:
+            return None
+        return self.trading_at(mic, at)
+
+    def _known(self, mic: str, at: datetime) -> "_Known | ExchangeStatus":
+        """The day ``at`` falls on at the exchange ``mic``, or the unknown status if none is known.
+
+        Raises ``ValueError`` as ``status`` says.
+        """
+        if at.utcoffset() is None:
             raise ValueError("the moment to give an exchange's status for needs a time zone")
-        moment = moment.astimezone(UTC)
+        moment = at.astimezone(UTC)
         exchange = self._exchanges.get(mic)
         if exchange is None:
             return _unknown(mic, "no_calendar")
@@ -157,14 +224,7 @@ class CalendarService:
             if exchange.calendar is None:
                 return _unknown(mic, "no_calendar")
             return _unknown(mic, "calendar_failed")
-        state = _state(day, moment, today.weekday() in days.weekdays)
-        return ExchangeStatus(
-            mic=mic,
-            state=state,
-            closes_early=day.early and state in ("open", "break"),
-            next_change=days.next_change(today, moment),
-            unknown=None,
-        )
+        return _Known(moment=moment, today=today, days=days, day=day)
 
     def status_of(
         self, kind: InstrumentKind, mic: str | None, at: datetime | None = None
@@ -256,6 +316,18 @@ class _Days:
                         return change if change <= limit else None
             day += _ONE_DAY
         return None
+
+
+@dataclass(frozen=True)
+class _Known:
+    """A moment on a day whose trading is known."""
+
+    # In UTC.
+    moment: datetime
+    # The moment's day at the exchange.
+    today: date
+    days: _Days
+    day: _Day
 
 
 def _state(day: _Day, moment: datetime, trades_that_weekday: bool) -> State:

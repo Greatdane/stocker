@@ -17,7 +17,13 @@ import pytest
 
 from stocker.domain.exchanges import load_exchange_table
 from stocker.services import calendars as calendars_module
-from stocker.services.calendars import LOOK_AHEAD, OVERRIDE_FILE, CalendarService
+from stocker.services.calendars import (
+    CLOSING_GRACE,
+    LOOK_AHEAD,
+    OVERRIDE_FILE,
+    CalendarService,
+    Trading,
+)
 
 # The exchanges whose calendar the library cannot build, with the pandas installed, when
 # it is asked for from 2 October 2025, as the clock of these tests has it asked. Tel
@@ -394,6 +400,182 @@ def test_an_override_for_an_exchange_nobody_knows_is_skipped(
     (record,) = caplog.records
     assert record.levelno == logging.WARNING and "XZZZ" in record.getMessage()
     assert calendars.status("XZZZ", at("2026-03-30 10:00")).unknown == "no_calendar"
+
+
+# --- was it trading when a price was made --------------------------------------------------
+
+# Wednesday 4 March 2026, winter time in New York: it trades 14:30-21:00 UTC.
+TRADING_CLOCK = FixedClock(datetime(2026, 3, 4, 12, 0, tzinfo=UTC))
+NOW = TRADING_CLOCK.now()
+SECOND = timedelta(seconds=1)
+
+
+def utc(text: str) -> datetime:
+    """``"2026-03-04 14:29:59"`` or ``"2026-03-04 14:30"`` as that moment in UTC."""
+    return datetime.fromisoformat(text).replace(tzinfo=UTC)
+
+
+def trading_service(data_dir: Path | None = None) -> CalendarService:
+    return CalendarService(load_exchange_table(), data_dir, TRADING_CLOCK)
+
+
+@pytest.fixture(scope="module")
+def sessions() -> Iterator[CalendarService]:
+    """One service whose clock stands at noon UTC on 4 March 2026, set before it is asked."""
+    yield trading_service()
+
+
+def tokyo_stretches(sessions: CalendarService) -> tuple[datetime, datetime, datetime, datetime]:
+    """Tokyo's two stretches on 4 March 2026, as the service itself has them."""
+    # Midnight in Tokyo on the 4th is 15:00 UTC on the 3rd.
+    moment = utc("2026-03-03 15:00")
+    changes = []
+    for _ in range(4):
+        change = sessions.status("XTKS", moment).next_change
+        assert change is not None
+        changes.append(change)
+        moment = change
+    opens, lunch, back, closes = changes
+    assert sessions.status("XTKS", lunch).state == "break"
+    assert closes < utc("2026-03-04 15:00")
+    return opens, lunch, back, closes
+
+
+@pytest.mark.parametrize(
+    ("at_time", "state"),
+    [
+        ("14:29:59", "outside"),
+        ("14:30:00", "session"),
+        ("20:59:59", "session"),
+        ("21:00:00", "session"),
+        ("21:10:00", "session"),
+        ("21:10:01", "outside"),
+    ],
+)
+def test_a_moment_is_in_the_session_or_within_ten_minutes_of_its_close(
+    sessions: CalendarService, at_time: str, state: str
+) -> None:
+    trading = sessions.trading_at("XNYS", utc(f"2026-03-04 {at_time}"))
+    assert trading.state == state
+    # The open is said only of a session.
+    assert trading.opened_at == (utc("2026-03-04 14:30") if state == "session" else None)
+
+
+def test_the_closing_grace_is_ten_minutes() -> None:
+    assert timedelta(minutes=10) == CLOSING_GRACE
+
+
+def test_the_open_is_when_the_days_first_stretch_began(sessions: CalendarService) -> None:
+    assert sessions.trading_at("XNYS", utc("2026-03-04 15:00")) == Trading(
+        state="session", opened_at=utc("2026-03-04 14:30")
+    )
+
+
+def test_after_a_lunch_break_the_open_is_still_the_mornings(sessions: CalendarService) -> None:
+    opens, lunch, back, closes = tokyo_stretches(sessions)
+    assert opens < lunch < back < closes
+    for moment in (opens, lunch - SECOND, back, closes - SECOND, closes + CLOSING_GRACE):
+        assert sessions.trading_at("XTKS", moment) == Trading("session", opens), moment
+    assert sessions.trading_at("XTKS", opens - SECOND) == Trading("outside", None)
+
+
+def test_more_than_ten_minutes_into_a_lunch_break_is_outside(sessions: CalendarService) -> None:
+    opens, lunch, back, _ = tokyo_stretches(sessions)
+    # The break is longer than the grace, or this would say nothing.
+    assert back - lunch > CLOSING_GRACE + SECOND
+    assert sessions.trading_at("XTKS", lunch + CLOSING_GRACE) == Trading("session", opens)
+    assert sessions.trading_at("XTKS", lunch + CLOSING_GRACE + SECOND) == Trading("outside", None)
+    assert sessions.trading_at("XTKS", back - SECOND) == Trading("outside", None)
+
+
+def test_a_weekend_and_a_holiday_are_outside(sessions: CalendarService) -> None:
+    outside = Trading(state="outside", opened_at=None)
+    assert sessions.trading_at("XNYS", utc("2026-03-07 15:00")) == outside
+    # Good Friday.
+    assert sessions.status("XNYS", utc("2026-04-03 15:00")).state == "holiday"
+    assert sessions.trading_at("XNYS", utc("2026-04-03 15:00")) == outside
+
+
+def test_a_stretch_that_ended_the_day_before_is_not_looked_at(tmp_path: Path) -> None:
+    # Hours that run to a minute before midnight: five minutes later it is the next day.
+    (tmp_path / OVERRIDE_FILE).write_text(
+        '[XLON]\nclosed = ["2026-03-05"]\n[XLON.hours]\n"2026-03-04" = "08:00-23:59"\n',
+        encoding="utf-8",
+    )
+    calendars = trading_service(tmp_path)
+    assert calendars.trading_at("XLON", utc("2026-03-04 23:59:30")).state == "session"
+    assert calendars.trading_at("XLON", utc("2026-03-05 00:04")) == Trading("outside", None)
+
+
+def test_an_exchange_with_no_calendar_has_unknown_trading(
+    sessions: CalendarService, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    unknown = Trading(state="unknown", opened_at=None)
+    # No calendar.
+    assert sessions.status("XMUN", NOW).unknown == "no_calendar"
+    assert sessions.trading_at("XMUN", utc("2026-03-04 15:00")) == unknown
+    assert sessions.trading_at("XZZZ", utc("2026-03-04 15:00")) == unknown
+    # The calendar has ended.
+    assert sessions.status("XNYS", utc("2031-01-06 15:00")).unknown == "calendar_ended"
+    assert sessions.trading_at("XNYS", utc("2031-01-06 15:00")) == unknown
+    # The calendar failed.
+    import exchange_calendars
+
+    def get_calendar(name: str, **more: Any) -> Any:
+        raise RuntimeError("made-up fault")
+
+    monkeypatch.setattr(exchange_calendars, "get_calendar", get_calendar)
+    failing = trading_service()
+    assert failing.status("XLON", utc("2026-03-04 10:00")).unknown == "calendar_failed"
+    assert failing.trading_at("XLON", utc("2026-03-04 10:00")) == unknown
+
+
+def test_a_coin_and_a_stock_with_no_exchange_have_no_trading_to_ask_about(
+    sessions: CalendarService,
+) -> None:
+    assert sessions.trading_of("crypto", "XNYS", NOW) is None
+    # A fund is priced once a day, after the close: it is never asked about either.
+    assert sessions.trading_of("fund", "XNYS", NOW) is None
+    assert sessions.trading_of("share", None, NOW) is None
+    assert sessions.trading_of("crypto", None, NOW) is None
+    in_session = Trading("session", utc("2026-03-04 14:30"))
+    assert sessions.trading_of("share", "XNYS", utc("2026-03-04 15:00")) == in_session
+    assert sessions.trading_of("etf", "XNYS", utc("2026-03-04 15:00")) == in_session
+    assert sessions.trading_of("share", "XMUN", NOW) == Trading("unknown", None)
+
+
+def test_hours_the_user_gave_are_the_session(tmp_path: Path) -> None:
+    # Munich has no calendar. 09:00-17:30 in Munich in March is 08:00-16:30 UTC.
+    (tmp_path / OVERRIDE_FILE).write_text(
+        '[XMUN]\nclosed = ["2026-03-05"]\n[XMUN.hours]\n"2026-03-04" = "09:00-17:30"\n'
+        '[XNYS.hours]\n"2026-03-04" = "10:00-12:00"\n',
+        encoding="utf-8",
+    )
+    calendars = trading_service(tmp_path)
+    opened = utc("2026-03-04 08:00")
+    assert calendars.trading_at("XMUN", utc("2026-03-04 07:59:59")) == Trading("outside", None)
+    assert calendars.trading_at("XMUN", opened) == Trading("session", opened)
+    assert calendars.trading_at("XMUN", utc("2026-03-04 16:40")) == Trading("session", opened)
+    assert calendars.trading_at("XMUN", utc("2026-03-04 16:40:01")) == Trading("outside", None)
+    # A day the user closed is outside, and a day nobody knows is unknown.
+    assert calendars.trading_at("XMUN", utc("2026-03-05 10:00")) == Trading("outside", None)
+    assert calendars.trading_at("XMUN", utc("2026-03-06 10:00")) == Trading("unknown", None)
+    # The user's hours replace the calendar's: 10:00-12:00 in New York is 15:00-17:00 UTC.
+    assert calendars.trading_at("XNYS", utc("2026-03-04 14:45")) == Trading("outside", None)
+    assert calendars.trading_at("XNYS", utc("2026-03-04 17:10")) == Trading(
+        "session", utc("2026-03-04 15:00")
+    )
+    assert calendars.trading_at("XNYS", utc("2026-03-04 20:00")) == Trading("outside", None)
+
+
+def test_trading_raises_as_the_status_does(sessions: CalendarService) -> None:
+    with pytest.raises(ValueError, match="zone"):
+        sessions.trading_at("XNYS", datetime(2026, 3, 4, 15, 0))
+    # The calendar starts 30 days before the clock's now.
+    with pytest.raises(ValueError, match="XNYS"):
+        sessions.trading_at("XNYS", utc("2026-01-05 15:00"))
+    with pytest.raises(ValueError, match="XNYS"):
+        sessions.trading_of("share", "XNYS", utc("2026-01-05 15:00"))
 
 
 # --- the library is kept out of the way --------------------------------------------------
