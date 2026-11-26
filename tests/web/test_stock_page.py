@@ -1493,3 +1493,408 @@ async def test_the_key_figures_asked_for_again_ask_no_source_for_a_price(
 
     assert figures_of(part.text)["Previous close"] == "€68.00"
     assert count(fake_provider, "get_quotes") == asked
+
+
+# --- the alerts: the track, a row each, and changing them in place -------------------------
+
+HX = {"HX-Request": "true"}
+# Each mark of the track: what it is, where along the line, and what it says.
+MARKS = re.compile(
+    r'<(?:line|circle) class="(cost|target|price)" (?:x1|cx)="([0-9.]+)%"[^>]*>'
+    r"<title>([^<]*)</title>"
+)
+# Wednesday 4 March 2026: New York opens at 14:30 UTC.
+SPLIT_DAY = date(2026, 3, 4)
+BEFORE_THE_OPEN = datetime(2026, 3, 4, 13, 0, tzinfo=UTC)
+AFTER_THE_OPEN = datetime(2026, 3, 4, 14, 40, tzinfo=UTC)
+OLD_PRICE = (
+    "Made-up Inc split today. Until its exchange opens, the price shown is from before the split."
+)
+
+
+def alert_on(db: sessionmaker[Session], instrument_id: int, **more: Any) -> int:
+    """An alert put straight into the table: rises to 76 unless told otherwise."""
+    values: dict[str, Any] = {"direction": "rises_to", "threshold": D("76"), "created_at": NOW}
+    values |= more
+    values.setdefault("original_threshold", values["threshold"])
+    with db.begin() as session:
+        row = Alert(user_id=1, instrument_id=instrument_id, **values)
+        session.add(row)
+        session.flush()
+        return row.id
+
+
+def bought(
+    db: sessionmaker[Session], instrument_id: int, quantity: str, price: str, currency: str = "EUR"
+) -> None:
+    with db.begin() as session:
+        portfolio = portfolios.find_portfolio(
+            session, "Made-up account"
+        ) or portfolios.create_portfolio(session, "Made-up account", now=NOW)
+        session.add(
+            Transaction(
+                user_id=1,
+                portfolio_id=portfolio.id,
+                instrument_id=instrument_id,
+                side="buy",
+                trade_date=date(2025, 12, 1),
+                quantity=D(quantity),
+                price=D(price),
+                fee_currency=currency,
+                paid_currency=currency,
+                created_at=NOW,
+            )
+        )
+
+
+def alert_lines_of(chart: dict[str, Any]) -> list[tuple[str, str]]:
+    return [(line["price"], line["label"]) for line in chart["lines"] if line["kind"] == "alert"]
+
+
+@pytest.fixture
+def wagen(
+    db: sessionmaker[Session], add_stock: AddStock, fake_provider: FakeProvider
+) -> Instrument:
+    """A share in euros at 69.36 as of ``NOW``, with two days of history, shown in euros."""
+    set_up(db, display="EUR")
+    fake_provider.set_quote("ZZZV.DE", D("69.36"), "EUR", NOW, prev_close=D("68"))
+    stock = add_stock("ZZZV.DE", "Made-up Wagen AG")
+    bars(fake_provider, "ZZZV.DE", TWO_DAYS, "EUR")
+    return stock
+
+
+async def test_the_track_and_its_sentence_are_on_the_page(
+    client: AsyncClient, db: sessionmaker[Session], wagen: Instrument
+) -> None:
+    """G23, with the sentence of G1."""
+    bought(db, wagen.id, "20", "50")
+    alert_on(db, wagen.id, direction="falls_to", threshold=D("60"))
+    alert_on(db, wagen.id)
+    page = unescape((await client.get(f"/stocks/{wagen.id}")).text)
+    section = page[page.index('<section id="stock-alerts"') :]
+    section = section[: section.index("</section>")]
+    assert MARKS.findall(section) == [
+        ("cost", "0", "Cost €50.00"),
+        ("target", "38.5", "Warn me €60.00"),
+        ("price", "74.5", "Price €69.36"),
+        ("target", "100", "Sell €76.00"),
+    ]
+    # No inline style: the drawing is the server's, in the page's own colours.
+    assert "<svg" in section and "style=" not in section
+    text = words(section)
+    assert "€6.64 to go before your sell reminder (9.57%)" in text
+    # The same marks, in words, for whoever cannot see the line.
+    assert "Cost €50.00 Warn me €60.00 Price €69.36 Sell €76.00" in text
+    assert "Warn me when it falls to €60.00 €9.36 away (13.49%) Active" in text
+    assert "Sell when it rises to €76.00 €6.64 away (9.57%) Active" in text
+    # The track is under the heading and over the rows.
+    order = [section.index("<h2>"), section.index("<svg"), section.index("to go before")]
+    assert order == sorted(order) and order[-1] < section.index("Warn me when it falls")
+
+
+async def test_a_stock_with_no_price_target_has_no_track(
+    client: AsyncClient, db: sessionmaker[Session], wagen: Instrument
+) -> None:
+    alert_on(db, wagen.id, kind="pct_day", direction="moves", threshold=D("5"))
+    with time_machine.travel(NOW, tick=False):
+        page = (await client.get(f"/stocks/{wagen.id}")).text
+    section = page[page.index('<section id="stock-alerts"') :]
+    assert "<svg" not in section[: section.index("</section>")]
+    # 69.36 less 68, over 68, is 2%, of the 5% it waits for.
+    assert "Moves 5% in a day moved 2% of 5% today Active" in words(page)
+
+
+async def test_adding_an_alert_in_place_redraws_the_section_and_the_chart(
+    client: AsyncClient, wagen: Instrument
+) -> None:
+    with time_machine.travel(NOW, tick=False):
+        page = unescape((await client.get(f"/stocks/{wagen.id}?range=1M&kind=candles")).text)
+        # The chart asks for itself again, as it is, when the alerts of the page change.
+        assert (
+            f'id="chart" hx-get="/stocks/{wagen.id}?range=1M&kind=candles" '
+            'hx-trigger="alerts-changed from:body"' in page
+        )
+        chart = f"/stocks/{wagen.id}/chart.json?range=1M"
+        assert alert_lines_of((await client.get(chart)).json()) == []
+
+        r = await client.post(
+            "/alerts",
+            data={
+                "instrument_id": str(wagen.id),
+                "where": "stock",
+                "direction": "rises_to",
+                "price": "76",
+            },
+            headers=HX,
+        )
+        assert r.status_code == 200 and r.headers["HX-Trigger"] == "alerts-changed"
+        assert r.headers["HX-Retarget"] == "#stock-alerts"
+        section = unescape(r.text)
+        assert '<section id="stock-alerts"' in section and "<html" not in section
+        assert "Watch when it rises to €76.00 €6.64 away (9.57%) Active" in words(section)
+        assert MARKS.findall(section) == [
+            ("price", "0", "Price €69.36"),
+            ("target", "100", "Watch €76.00"),
+        ]
+        assert "€6.64 to go before your watch alert (9.57%)" in words(section)
+
+        # What the chart is then answered with has the new line.
+        again = await client.get(
+            f"/stocks/{wagen.id}?range=1M&kind=candles",
+            headers={**HX, "HX-Target": "chart"},
+        )
+        assert again.text.lstrip().startswith('<div class="chart" id="chart"')
+        assert alert_lines_of((await client.get(chart)).json()) == [("76", "Watch €76.00")]
+
+
+async def test_each_alert_can_be_changed_from_its_row(
+    client: AsyncClient, db: sessionmaker[Session], wagen: Instrument
+) -> None:
+    one = alert_on(db, wagen.id)
+    page = unescape((await client.get(f"/stocks/{wagen.id}")).text)
+    assert f'action="/alerts/{one}/pause" hx-post="/alerts/{one}/pause"' in page
+    assert '<input type="hidden" name="where" value="stock">' in page
+    editing = f"/alerts/form?alert_id={one}&where=stock"
+    assert f'href="{editing}" hx-get="{editing}" hx-target="#stock-alert-{one} .alert-form"' in page
+    assert f'hx-delete="/alerts/{one}?where=stock"' in page
+    assert 'hx-confirm="Delete this alert?"' in page
+    text = words(page)
+    for wording in ("Pause", "Edit", "Delete", "Add an alert", "Manage alerts"):
+        assert wording in text, wording
+
+    # The form opens in the row's own place, and what it saves is answered with the section.
+    form = await client.get(editing, headers=HX)
+    assert form.status_code == 200 and 'value="76"' in form.text
+    r = await client.post(
+        f"/alerts/{one}",
+        data={"where": "stock", "direction": "rises_to", "price": "80"},
+        headers=HX,
+    )
+    assert r.status_code == 200 and r.headers["HX-Trigger"] == "alerts-changed"
+    assert "Watch when it rises to €80.00" in words(r.text)
+
+
+async def test_pausing_from_the_stock_page_keeps_its_line_on_the_chart(
+    client: AsyncClient, db: sessionmaker[Session], wagen: Instrument
+) -> None:
+    one = alert_on(db, wagen.id)
+    chart = f"/stocks/{wagen.id}/chart.json?range=1M"
+    with time_machine.travel(NOW, tick=False):
+        # The page it is paused on: every distance is measured from the price it showed.
+        await client.get(f"/stocks/{wagen.id}")
+        r = await client.post(f"/alerts/{one}/pause", data={"where": "stock"}, headers=HX)
+        assert r.status_code == 200
+        assert r.headers["HX-Retarget"] == "#stock-alerts"
+        assert r.headers["HX-Trigger"] == "alerts-changed"
+        assert '<section id="stock-alerts"' in r.text and "<tr" not in r.text
+        text = words(r.text)
+        assert "Watch when it rises to €76.00 €6.64 away (9.57%) Paused" in text
+        assert f'hx-post="/alerts/{one}/resume"' in r.text and "Resume" in text
+        # A paused target is still a target: on the track and on the chart.
+        assert ("target", "100", "Watch €76.00") in MARKS.findall(unescape(r.text))
+        assert alert_lines_of((await client.get(chart)).json()) == [("76", "Watch €76.00")]
+
+        r = await client.post(f"/alerts/{one}/resume", data={"where": "stock"}, headers=HX)
+        assert "€6.64 away (9.57%) Active" in words(r.text)
+
+    # Without scripts the browser is sent back to the stock's page, at its alerts.
+    r = await client.post(f"/alerts/{one}/pause", data={"where": "stock"})
+    assert r.status_code == 303
+    assert r.headers["location"] == f"/stocks/{wagen.id}#stock-alerts"
+    # From the Alerts page it is answered as it was: with the row of its table.
+    r = await client.post(f"/alerts/{one}/resume", headers=HX)
+    assert (
+        r.status_code == 200 and r.text.lstrip().startswith("<tr") and "HX-Trigger" not in r.headers
+    )
+    assert (await client.post("/alerts/999/pause", data={"where": "stock"})).status_code == 404
+
+
+async def test_a_fired_alert_has_no_line_and_can_be_switched_back_on(
+    client: AsyncClient, db: sessionmaker[Session], wagen: Instrument
+) -> None:
+    one = alert_on(db, wagen.id, status="fired", last_fired_at=NOW)
+    chart = f"/stocks/{wagen.id}/chart.json?range=1M"
+    with time_machine.travel(NOW, tick=False):
+        page = unescape((await client.get(f"/stocks/{wagen.id}")).text)
+        section = page[page.index('<section id="stock-alerts"') :]
+        section = section[: section.index("</section>")]
+        # Nothing is waited for: no line on the chart, and no track.
+        assert "<svg" not in section
+        assert alert_lines_of((await client.get(chart)).json()) == []
+        assert "Watch when it rises to €76.00 €6.64 away (9.57%) Fired 2 Jan 2026, 15:00 UTC" in (
+            words(section)
+        )
+        assert f'hx-post="/alerts/{one}/switch_on"' in section
+        assert "Switch back on" in words(section)
+
+        r = await client.post(f"/alerts/{one}/switch_on", data={"where": "stock"}, headers=HX)
+        assert r.status_code == 200 and r.headers["HX-Trigger"] == "alerts-changed"
+        assert "€6.64 away (9.57%) Active" in words(r.text)
+        assert alert_lines_of((await client.get(chart)).json()) == [("76", "Watch €76.00")]
+
+
+async def test_deleting_from_the_stock_page_answers_with_its_alerts(
+    client: AsyncClient, db: sessionmaker[Session], wagen: Instrument
+) -> None:
+    one = alert_on(db, wagen.id)
+    other = alert_on(db, wagen.id, direction="falls_to", threshold=D("60"))
+    chart = f"/stocks/{wagen.id}/chart.json?range=1M"
+    with time_machine.travel(NOW, tick=False):
+        r = await client.delete(f"/alerts/{one}?where=stock", headers=HX)
+        assert r.status_code == 200 and r.headers["HX-Trigger"] == "alerts-changed"
+        assert r.headers["HX-Retarget"] == "#stock-alerts"
+        text = words(r.text)
+        assert "rises to €76.00" not in text and "Buy when it falls to €60.00" in text
+        assert alert_lines_of((await client.get(chart)).json()) == [("60", "Buy €60.00")]
+        r = await client.delete(f"/alerts/{other}?where=stock", headers=HX)
+        assert "There are no alerts on this." in words(r.text)
+    # One that is not there is a 404 from here too, and from the Alerts page nothing changed.
+    assert (await client.delete(f"/alerts/{one}?where=stock", headers=HX)).status_code == 404
+    with db() as session:
+        assert session.get(Alert, one) is None and session.get(Alert, other) is None
+
+
+async def test_a_followed_cost_is_a_line_and_a_days_move_is_not(
+    client: AsyncClient, db: sessionmaker[Session], wagen: Instrument
+) -> None:
+    """G16: 20 at €50 and 20 at €70 cost €60 each, and 20% above that is €72."""
+    bought(db, wagen.id, "20", "50")
+    bought(db, wagen.id, "20", "70")
+    alert_on(db, wagen.id, kind="pct_cost", threshold=D("72"), follow_pct=D("20"))
+    alert_on(db, wagen.id, kind="pct_day", direction="moves", threshold=D("5"))
+    # One that waits for a cost has no price to be drawn at.
+    alert_on(
+        db,
+        wagen.id,
+        kind="pct_cost",
+        direction="falls_to",
+        threshold=D("54"),
+        follow_pct=D("10"),
+        target_known=False,
+    )
+    with time_machine.travel(NOW, tick=False):
+        chart = (await client.get(f"/stocks/{wagen.id}/chart.json?range=1M")).json()
+        assert alert_lines_of(chart) == [("72", "Sell €72.00")]
+        page = unescape((await client.get(f"/stocks/{wagen.id}")).text)
+    text = words(page)
+    # Each row is one whole sentence of its own (pre-flight ruling 119).
+    assert "Sell when it rises to €72.00, 20% above your cost €2.64 away (3.81%) Active" in text
+    assert "Moves 5% in a day moved 2% of 5% today Active" in text
+    assert (
+        "Warn me when it falls 10% below your cost No cost to follow just now: nothing is held, "
+        "or its cost cannot be worked out" in text
+    )
+    assert [(kind, label) for kind, _at, label in MARKS.findall(page)] == [
+        ("cost", "Cost €60.00"),
+        ("price", "Price €69.36"),
+        ("target", "Sell €72.00"),
+    ]
+
+
+async def test_a_target_a_split_made_reads_the_same_on_the_line_the_row_and_the_form(
+    client: AsyncClient,
+    db: sessionmaker[Session],
+    add_stock: AddStock,
+    fake_provider: FakeProvider,
+) -> None:
+    """G29: US$40 after a 3-for-1."""
+    set_up(db, display="USD")
+    fake_provider.set_quote("ZZZU", D("12.50"), "USD")
+    stock = add_stock("ZZZU", "Made-up Inc", currency="USD")
+    bars(fake_provider, "ZZZU", {date(2025, 12, 30): "12.40", date(2026, 1, 2): "12.50"}, "USD")
+    one = alert_on(db, stock.id, threshold=D("13.333333"), original_threshold=D("40"))
+    with time_machine.travel(NOW, tick=False):
+        chart = (await client.get(f"/stocks/{stock.id}/chart.json?range=1M")).json()
+        assert alert_lines_of(chart) == [("13.333333", "Watch US$13.3333")]
+        page = unescape((await client.get(f"/stocks/{stock.id}")).text)
+        assert "Watch when it rises to US$13.3333 US$0.833333 away (6.67%) Active" in words(page)
+        assert ("target", "100", "Watch US$13.3333") in MARKS.findall(page)
+        form = await client.get(f"/alerts/form?alert_id={one}&where=stock", headers=HX)
+    # The field holds the target as it is stored: saved unchanged, it is no new target.
+    found = re.search(r'<input[^>]*\bname="price"[^>]*>', form.text)
+    assert found is not None and 'value="13.333333"' in found[0]
+    assert "13.3333333" not in page
+
+
+def split_today(db: sessionmaker[Session], instrument_id: int) -> None:
+    with db.begin() as session:
+        session.add(
+            CorporateAction(
+                instrument_id=instrument_id,
+                type="split",
+                ex_date=SPLIT_DAY,
+                ratio_from=1,
+                ratio_to=3,
+                source="fake",
+                status="applied",
+                detected_at=NOW,
+            )
+        )
+
+
+async def test_before_the_open_on_a_splits_day_the_page_says_the_price_is_old(
+    client: AsyncClient,
+    db: sessionmaker[Session],
+    add_stock: AddStock,
+    fake_provider: FakeProvider,
+) -> None:
+    set_up(db, display="USD")
+    # The clock is set before the first calendar is read.
+    with time_machine.travel(BEFORE_THE_OPEN, tick=False):
+        # The last price of the day before, as shares were counted then.
+        fake_provider.set_quote("ZZZU", D("330"), "USD", datetime(2026, 3, 3, 21, 0, tzinfo=UTC))
+        stock = add_stock("ZZZU", "Made-up Inc", currency="USD", mic="XNYS")
+        bought(db, stock.id, "3", "100", "USD")
+        alert_on(db, stock.id, direction="falls_to", threshold=D("100"))
+        split_today(db, stock.id)
+        page = unescape((await client.get(f"/stocks/{stock.id}")).text)
+        position = page[page.index('<section id="position"') :]
+        assert OLD_PRICE in words(position[: position.index("</section>")])
+        alerts = page[page.index('<section id="stock-alerts"') :]
+        assert OLD_PRICE in words(alerts[: alerts.index("</section>")])
+        assert words(page).count(OLD_PRICE) == 2
+
+        # And in each part when it is answered alone.
+        part = await client.get(f"/stocks/{stock.id}/position")
+        assert OLD_PRICE in words(unescape(part.text))
+        (one,) = [row.id for row in _alerts_of(db)]
+        r = await client.post(f"/alerts/{one}/pause", data={"where": "stock"}, headers=HX)
+        assert OLD_PRICE in words(unescape(r.text))
+
+
+def _alerts_of(db: sessionmaker[Session]) -> list[Alert]:
+    with db() as session:
+        return list(session.query(Alert).order_by(Alert.id))
+
+
+async def test_after_the_open_it_says_nothing(
+    client: AsyncClient,
+    db: sessionmaker[Session],
+    add_stock: AddStock,
+    fake_provider: FakeProvider,
+) -> None:
+    set_up(db, display="USD")
+    with time_machine.travel(AFTER_THE_OPEN, tick=False):
+        fake_provider.set_quote("ZZZU", D("110"), "USD", datetime(2026, 3, 4, 14, 31, tzinfo=UTC))
+        stock = add_stock("ZZZU", "Made-up Inc", currency="USD", mic="XNYS")
+        bought(db, stock.id, "3", "100", "USD")
+        alert_on(db, stock.id, direction="falls_to", threshold=D("100"))
+        split_today(db, stock.id)
+        page = words(unescape((await client.get(f"/stocks/{stock.id}")).text))
+        assert "split today" not in page and "from before the split" not in page
+        assert "Warn me when it falls to US$100.00 US$10.00 away (9.09%) Active" in page
+
+
+async def test_a_day_with_no_split_says_nothing_of_an_old_price(
+    client: AsyncClient,
+    db: sessionmaker[Session],
+    add_stock: AddStock,
+    fake_provider: FakeProvider,
+) -> None:
+    set_up(db, display="USD")
+    with time_machine.travel(BEFORE_THE_OPEN, tick=False):
+        fake_provider.set_quote("ZZZU", D("330"), "USD", datetime(2026, 3, 3, 21, 0, tzinfo=UTC))
+        stock = add_stock("ZZZU", "Made-up Inc", currency="USD", mic="XNYS")
+        alert_on(db, stock.id, direction="falls_to", threshold=D("100"))
+        page = words(unescape((await client.get(f"/stocks/{stock.id}")).text))
+        assert "split today" not in page

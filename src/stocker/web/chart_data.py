@@ -163,7 +163,8 @@ class _Asked:
     trades: tuple[Trade, ...]
     # The splits that apply today, oldest first.
     splits: tuple[Split, ...]
-    # Active and paused, in the order they were made.
+    # The targets that are a price, of the active and the paused alerts, in the order
+    # they were made.
     alerts: tuple[tuple[AlertDirection, Decimal], ...]
     # What to compare with, when it is stored and is another instrument.
     other: Instrument | None
@@ -358,6 +359,8 @@ class ChartView:
     data: ChartData
     # The stock's own name, beside the other's when two are compared.
     name: str
+    # The page at these choices: where the chart asks for itself again.
+    url: str
     # Where the script fetches what it draws.
     data_url: str
     kind: Kind
@@ -398,6 +401,7 @@ def chart_view(
     return ChartView(
         data=chart,
         name=instrument.name,
+        url=url(),
         data_url=_url(f"{page}/chart.json", chart.range, "line", False, compare_id, portfolio_id),
         kind="line" if comparing else kind,
         ranges=tuple(
@@ -526,7 +530,10 @@ def _read(
             select(Alert.direction, Alert.threshold)
             .where(
                 Alert.instrument_id == instrument.id,
-                Alert.kind == "price",
+                # A day's move has no price to be drawn at, and neither has a target
+                # that follows the cost while there is no cost to follow.
+                Alert.kind.in_(("price", "pct_cost")),
+                Alert.target_known,
                 Alert.status.in_(("active", "paused")),
             )
             .order_by(Alert.id)

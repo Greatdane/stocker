@@ -15,6 +15,7 @@ import pytest
 import time_machine
 from fastapi import FastAPI
 from golden_dashboard import GoldenIds, store_golden_dashboard
+from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
 from stocker.datalayer import DataLayer
@@ -31,13 +32,15 @@ from stocker.services.key_figures import KeyFigures
 from stocker.services.portfolios import PortfolioError
 from stocker.web import figures, holdings_view, stock_view
 from stocker.web.stock_view import (
-    AlertLine,
     PositionView,
+    StockAlert,
     alert_lines,
+    alerts_view,
     fundamentals_note,
     key_figure_rows,
     key_figures_view,
     position_view,
+    price_before_split,
     trade_rows,
 )
 
@@ -565,10 +568,14 @@ def test_fees_in_another_currency_with_no_rate_typed_stand_beside_what_the_share
 
 
 def lines(
-    db: sessionmaker[Session], share: Instrument, price: Quote | None, held: bool
-) -> list[AlertLine]:
+    db: sessionmaker[Session],
+    share: Instrument,
+    price: Quote | None,
+    held: bool,
+    now: datetime = NOW,
+) -> list[StockAlert]:
     with db() as session:
-        return alert_lines(session, share, price, held, locale="en_GB")
+        return alert_lines(session, share, price, held, now=now, exchanges=None, locale="en_GB")
 
 
 def test_alerts_say_how_far_away_they_are(db: sessionmaker[Session], add_stock: AddStock) -> None:
@@ -576,21 +583,25 @@ def test_alerts_say_how_far_away_they_are(db: sessionmaker[Session], add_stock: 
     alert(db, share.id, "rises_to", "76")
     alert(db, share.id, "falls_to", "60", "paused")
     alert(db, share.id, "rises_to", "69.3604", "fired")
-    assert lines(db, share, quote("69.36"), held=False) == [
-        AlertLine("Watch", "when it rises to €76.00", "€6.64 away (9.57%)", "Active"),
-        AlertLine("Buy", "when it falls to €60.00", "€9.36 away (13.49%)", "Paused"),
+    found = lines(db, share, quote("69.36"), held=False)
+    assert [(line.said, line.progress, line.status, line.action) for line in found] == [
+        ("Watch when it rises to €76.00", "€6.64 away (9.57%)", "Active", "pause"),
+        ("Buy when it falls to €60.00", "€9.36 away (13.49%)", "Paused", "resume"),
         # A distance smaller than a cent is not rounded away.
-        AlertLine(
-            "Watch",
-            "when it rises to €69.3604",
+        (
+            "Watch when it rises to €69.3604",
             "€0.0004 away (0%)",
             "Fired 2 Jan 2026, 15:00 UTC",
+            "switch_on",
         ),
     ]
-    assert [line.label for line in lines(db, share, quote("69.36"), held=True)] == [
-        "Sell",
-        "Warn me",
-        "Sell",
+    # Each row is its alert's: what changes it is addressed by its id.
+    with db() as session:
+        assert [line.id for line in found] == list(session.scalars(select(Alert.id)))
+    assert [line.said for line in lines(db, share, quote("69.36"), held=True)] == [
+        "Sell when it rises to €76.00",
+        "Warn me when it falls to €60.00",
+        "Sell when it rises to €69.3604",
     ]
 
 
@@ -602,22 +613,173 @@ def test_a_price_at_or_past_a_target_has_reached_it(
     alert(db, share.id, "rises_to", "60")
     alert(db, share.id, "falls_to", "69.36")
     alert(db, share.id, "falls_to", "60")
-    assert [line.away for line in lines(db, share, quote("69.36"), held=False)] == [
+    assert [line.progress for line in lines(db, share, quote("69.36"), held=False)] == [
         "Target reached",
         "Target reached",
         "€9.36 away (13.49%)",
     ]
 
 
-def test_an_alert_without_a_price_says_no_distance(
-    db: sessionmaker[Session], add_stock: AddStock
-) -> None:
+def test_an_alert_without_a_price_says_so(db: sessionmaker[Session], add_stock: AddStock) -> None:
     share = add_stock("ZZZV.DE")
     alert(db, share.id, "rises_to", "76")
-    assert [line.away for line in lines(db, share, None, held=False)] == [None]
+    assert [line.progress for line in lines(db, share, None, held=False)] == ["No price just now"]
     # A price in a currency the stock is not stored in is no price to measure from.
-    assert [line.away for line in lines(db, share, quote("69.36", "USD"), held=False)] == [None]
+    assert [line.progress for line in lines(db, share, quote("69.36", "USD"), held=False)] == [
+        "No price just now"
+    ]
     assert lines(db, add_stock("ZZZO"), quote("69.36"), held=False) == []
+
+
+def percent_alert(db: sessionmaker[Session], instrument_id: int, **values: Any) -> None:
+    with db.begin() as session:
+        session.add(
+            Alert(
+                user_id=1,
+                instrument_id=instrument_id,
+                original_threshold=values["threshold"],
+                created_at=NOW,
+                **values,
+            )
+        )
+
+
+def test_every_kind_of_alert_is_one_whole_sentence(
+    db: sessionmaker[Session], add_stock: AddStock
+) -> None:
+    # Pre-flight ruling 119: no target written for another place is put into a row.
+    share = add_stock("ZZZV.DE")
+    percent_alert(db, share.id, kind="pct_day", direction="moves", threshold=D("5"))
+    follow = {"kind": "pct_cost", "follow_pct": D("20")}
+    percent_alert(db, share.id, direction="rises_to", threshold=D("72"), **follow)
+    percent_alert(db, share.id, direction="falls_to", threshold=D("48"), **follow)
+    waiting = follow | {"target_known": False}
+    percent_alert(db, share.id, direction="rises_to", threshold=D("72"), **waiting)
+    percent_alert(db, share.id, direction="falls_to", threshold=D("48"), **waiting)
+    price = quote("69.36").model_copy(update={"prev_close": D("68")})
+    no_cost = "No cost to follow just now: nothing is held, or its cost cannot be worked out"
+    found = lines(db, share, price, held=True)
+    assert [(line.said, line.progress) for line in found] == [
+        ("Moves 5% in a day", "moved 2% of 5% today"),
+        ("Sell when it rises to €72.00, 20% above your cost", "€2.64 away (3.81%)"),
+        ("Warn me when it falls to €48.00, 20% below your cost", "€21.36 away (30.8%)"),
+        ("Sell when it rises 20% above your cost", no_cost),
+        ("Warn me when it falls 20% below your cost", no_cost),
+    ]
+    assert [line.said for line in lines(db, share, price, held=False)] == [
+        "Moves 5% in a day",
+        "Watch when it rises to €72.00, 20% above your cost",
+        "Buy when it falls to €48.00, 20% below your cost",
+        "Watch when it rises 20% above your cost",
+        "Buy when it falls 20% below your cost",
+    ]
+
+
+def test_a_days_move_is_read_as_the_alert_reads_it(
+    db: sessionmaker[Session], add_stock: AddStock
+) -> None:
+    """G11: on the day of a 3-for-1 a price of 104 against a previous close of 300 has
+    moved 4%, not 65%; and a price of another day is not said of today."""
+    share = add_stock("ZZZO", currency="USD", mic="XNYS")
+    percent_alert(db, share.id, kind="pct_day", direction="moves", threshold=D("5"))
+    price = quote("104", "USD").model_copy(update={"prev_close": D("300")})
+    assert [line.progress for line in lines(db, share, price, held=False)] == [
+        "moved 65.33% of 5% today"
+    ]
+    split(db, share.id, TODAY, 3)
+    assert [line.progress for line in lines(db, share, price, held=False)] == [
+        "moved 4% of 5% today"
+    ]
+    monday = datetime(2026, 1, 5, 12, 0, tzinfo=UTC)
+    assert [line.progress for line in lines(db, share, price, held=False, now=monday)] == [
+        "moved 65.33% of 5% on 2 Jan 2026"
+    ]
+
+
+async def test_the_track_is_of_every_portfolio_and_marks_what_a_share_cost(
+    data: DataLayer, db: sessionmaker[Session], add_stock: AddStock, fake_provider: FakeProvider
+) -> None:
+    """G23: cost 50, falls to 60, price 69.36, rises to 76."""
+    account = portfolio(db)
+    share = add_stock("ZZZV.DE")
+    trade(db, account, share.id, "buy", BOUGHT, "20", "50")
+    fake_provider.set_historical_rate("EUR", "GBP", BOUGHT, D("0.86"))
+    alert(db, share.id, "falls_to", "60")
+    alert(db, share.id, "rises_to", "76")
+    alert(db, share.id, "rises_to", "90", "fired")
+    # No price is asked for: the cost needs none.
+    holdings = (await data.holdings.summary("GBP", instrument_id=share.id, priced=False)).holdings
+
+    def view(price: Quote | None, held: Any = holdings) -> Any:
+        with db() as session:
+            return alerts_view(
+                session, share, price, held, now=NOW, exchanges=data.exchanges, locale="en_GB"
+            )
+
+    found = view(quote("69.36"))
+    assert found.instrument_id == share.id and found.notice is None
+    assert [(mark.kind, mark.at, mark.label) for mark in found.track.marks] == [
+        ("cost", "0", "Cost €50.00"),
+        ("target", "38.5", "Warn me €60.00"),
+        ("price", "74.5", "Price €69.36"),
+        ("target", "100", "Sell €76.00"),
+    ]
+    assert found.track.sentence == "€6.64 to go before your sell reminder (9.57%)"
+    assert [row.said for row in found.rows] == [
+        "Warn me when it falls to €60.00",
+        "Sell when it rises to €76.00",
+        "Sell when it rises to €90.00",
+    ]
+    # Without a price there is nowhere to put the targets; nothing held, no cost.
+    assert view(None).track is None
+    bare = view(quote("69.36"), ())
+    assert [mark.label for mark in bare.track.marks] == [
+        "Buy €60.00",
+        "Price €69.36",
+        "Watch €76.00",
+    ]
+
+
+def test_a_price_from_before_todays_split_is_said_to_be(
+    data: DataLayer, db: sessionmaker[Session], add_stock: AddStock
+) -> None:
+    """Decision 12: a split begins at midnight where the stock trades."""
+    share = add_stock("ZZZO", "Made-up Inc", currency="USD", mic="XNYS")
+    coin = add_stock("ZZZC", "Made-up Coin", currency="USD", kind="crypto")
+    # 08:00 in New York on Wednesday 4 March 2026, an hour and a half before the open.
+    now = datetime(2026, 3, 4, 13, 0, tzinfo=UTC)
+    yesterday = quote("330", "USD").model_copy(
+        update={"as_of": datetime(2026, 3, 3, 21, 0, tzinfo=UTC)}
+    )
+    today = quote("110", "USD").model_copy(
+        update={"as_of": datetime(2026, 3, 4, 14, 31, tzinfo=UTC)}
+    )
+    sentence = (
+        "Made-up Inc split today. Until its exchange opens, the price shown is from before "
+        "the split."
+    )
+
+    def said(stock: Instrument, price: Quote | None, at: datetime = now) -> str | None:
+        with db() as session:
+            return price_before_split(session, stock, price, now=at, exchanges=data.exchanges)
+
+    assert said(share, yesterday) is None
+    split(db, share.id, date(2026, 3, 4), 3)
+    split(db, coin.id, date(2026, 3, 4), 3)
+    assert said(share, yesterday) == sentence
+    assert said(share, today, datetime(2026, 3, 4, 14, 40, tzinfo=UTC)) is None
+    assert said(share, None) is None
+    # 03:30 UTC on the 4th is still the 3rd in New York: the split has not begun.
+    assert said(share, yesterday, datetime(2026, 3, 4, 3, 30, tzinfo=UTC)) is None
+    # The day after, the split is no longer today's.
+    assert said(share, yesterday, datetime(2026, 3, 5, 13, 0, tzinfo=UTC)) is None
+    # What cannot split has none.
+    assert said(coin, yesterday) is None
+    with db() as session:
+        view = alerts_view(
+            session, share, yesterday, (), now=now, exchanges=data.exchanges, locale="en_GB"
+        )
+    assert view.notice == sentence
 
 
 # --- a share quoted in pence ---------------------------------------------------------------
@@ -641,13 +803,11 @@ async def test_a_pence_share_is_in_pence_a_share_and_in_pounds_in_all(
 
     with db() as session:
         (bought,) = trade_rows(session, share, None, **AT)
-        (line,) = alert_lines(session, share, quote("0.742", "GBP"), True, locale="en_GB")
+        (line,) = alert_lines(
+            session, share, quote("0.742", "GBP"), True, now=NOW, exchanges=None, locale="en_GB"
+        )
     assert (bought.price, bought.paid) == ("76.64p", "£1,916.00")
-    assert (line.label, line.sentence, line.away) == (
-        "Sell",
-        "when it rises to 80p",
-        "5.8p away (7.82%)",
-    )
+    assert (line.said, line.progress) == ("Sell when it rises to 80p", "5.8p away (7.82%)")
 
 
 # --- the key figures -----------------------------------------------------------------------

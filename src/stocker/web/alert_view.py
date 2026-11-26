@@ -16,11 +16,12 @@ from decimal import Decimal
 from fractions import Fraction
 from typing import Literal
 
-from stocker.db.models import Alert, AlertDirection, AlertKind
+from stocker.db.models import Alert, AlertDirection, AlertKind, AlertStatus
 from stocker.domain.exact import divide, maths
 from stocker.domain.types import Quote
 from stocker.i18n import _, format_date, format_percent, format_when
 from stocker.services.alert_eval import day_move_on, rearm_level, target_met
+from stocker.services.alerts import StatusAction
 from stocker.web import figures
 
 _TENTH = Decimal("0.1")
@@ -293,6 +294,14 @@ def status_text(alert: Alert, zone: str, currency: str, unit_scale: int, *, loca
     return _("Fired {time}; waits for the price to go back past {level}").format(
         time=time, level=level
     )
+
+
+def next_action(status: AlertStatus) -> StatusAction:
+    """What an alert of ``status`` can be told to do next, as its address says it:
+    one that waits is paused, a paused one resumed, a fired one switched back on."""
+    if status == "active":
+        return "pause"
+    return "resume" if status == "paused" else "switch_on"
 
 
 # --- the track -----------------------------------------------------------------------------

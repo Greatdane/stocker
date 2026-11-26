@@ -25,7 +25,6 @@ from sqlalchemy.orm import Session, sessionmaker
 from stocker.datalayer import DataLayer
 from stocker.db.models import (
     Alert,
-    AlertDirection,
     DividendEntry,
     Instrument,
     Portfolio,
@@ -33,7 +32,7 @@ from stocker.db.models import (
 )
 from stocker.domain.dividend_maths import dividend_in
 from stocker.domain.exact import divide, exact, from_fraction, maths
-from stocker.domain.exchanges import Exchange
+from stocker.domain.exchanges import Exchange, ExchangeTable
 from stocker.domain.gains import Amount, Gain, NoRate, Rate, Realised, amount_in_quote, real_rate
 from stocker.domain.lots import Side, Trade, split_factor
 from stocker.domain.types import Fundamentals, Quote
@@ -53,19 +52,27 @@ from stocker.i18n import (
 )
 from stocker.providers.registry import Credit
 from stocker.services import user_settings
+from stocker.services.alerts import StatusAction
 from stocker.services.calendars import ExchangeStatus
-from stocker.services.corporate_actions import applying_splits
+from stocker.services.corporate_actions import applying_splits, day_zone
 from stocker.services.dividends import LeftOut, entries, is_suspect
 from stocker.services.holdings import Holding, cost_and_shares, day_change_of
-from stocker.services.instruments import display_symbol
+from stocker.services.instruments import display_symbol, instrument_refs
 from stocker.services.key_figures import KeyFigures
 from stocker.services.portfolios import PortfolioError, list_portfolios, method_name
 from stocker.services.ratebook import RateBook
-from stocker.services.splits import MANUAL, StoredSplit, plural_of, stored_splits
+from stocker.services.splits import MANUAL, StoredSplit, plural_of, split_today, stored_splits
 from stocker.services.trades import as_trade, trades_of
 from stocker.services.user_settings import DEFAULT_TIME_ZONE
 from stocker.web import figures
-from stocker.web.alert_view import away, label, status_text, target_text
+from stocker.web.alert_view import (
+    Track,
+    next_action,
+    progress,
+    quote_day,
+    status_text,
+    track,
+)
 from stocker.web.figures import Change, GainView, Marks, Money, SoldView
 
 # Where a stock's page is: kept in ``pages``, and still to be had from here.
@@ -249,6 +256,9 @@ class PositionView:
     problems: tuple[str, ...]
     # "You hold none of this." when none is held.
     empty: str | None
+    # Said before the open on the day of a split, of a position that is valued: the
+    # price it is valued at is from before the split (``price_before_split``).
+    notice: str | None = None
 
 
 @dataclass(frozen=True)
@@ -888,66 +898,258 @@ def _paid(trade: Trade, q: str, locale: str) -> str:
 
 
 @dataclass(frozen=True)
-class AlertLine:
-    """One alert on the stock, to be read and not changed here."""
+class StockAlert:
+    """One alert on the stock, as its row on the stock's page shows it."""
 
-    # "Sell", "Watch", "Buy", "Warn me".
-    label: str
-    # "when it rises to €76.00", "5% in a day", "€72.00, 20% above your cost".
-    sentence: str
-    # "€6.64 away (9.57%)". None without a price.
-    away: str | None
-    # "Active", "Paused", "Fired 2 Jan 2026, 15:00 UTC".
+    id: int
+    # What it is for and what it waits for, as one sentence: "Sell when it rises to
+    # €76.00", "Moves 5% in a day", "Sell when it rises to €72.00, 20% above your cost".
+    said: str
+    # How near it is: "€6.64 away (9.57%)", "Target reached", "moved 1.8% of 5%
+    # today", or why nothing can be said: "No price just now".
+    progress: str
+    # "Active", "Paused", "Fired 2 Jan 2026, 15:00 UTC", and what one that keeps
+    # alerting waits for.
     status: str
+    # What it can be told to do next, as the address says it.
+    action: StatusAction
+
+
+@dataclass(frozen=True)
+class AlertsView:
+    """The alerts of one stock: the track its targets are drawn along, then a row each."""
+
+    instrument_id: int
+    # None with no target that is a price, and with no price to put among them.
+    track: Track | None
+    # In the order they were made.
+    rows: tuple[StockAlert, ...]
+    # Said before the open on the day of a split: the price is from before it.
+    notice: str | None
+
+
+def alerts_view(
+    session: Session,
+    instrument: Instrument,
+    quote: Quote | None,
+    holdings: Sequence[Holding],
+    *,
+    now: datetime,
+    exchanges: ExchangeTable | None,
+    locale: str,
+) -> AlertsView:
+    """The alerts of ``instrument``, for its own page.
+
+    ``quote`` is the price the page shows, which everything here is measured from.
+    ``holdings`` are those of every portfolio, as one ``HoldingsService.summary``
+    came to: whether any of the stock is held says what an alert is for, and the cost
+    of a share is marked on the track. They need no price. Reads the database on the
+    calling thread.
+    """
+    mine = [holding for holding in holdings if holding.instrument_id == instrument.id]
+    held = any(holding.quantity > 0 for holding in mine)
+    totals = cost_and_shares(mine)
+    alerts = _alerts_of(session, instrument)
+    split = _split_today(session, instrument, now, exchanges)
+    return AlertsView(
+        instrument_id=instrument.id,
+        track=track(
+            alerts,
+            quote,
+            None if totals is None else divide(*totals),
+            held,
+            instrument.quote_currency,
+            instrument.quote_unit_scale,
+            locale=locale,
+        ),
+        rows=tuple(
+            _alert_rows(
+                session,
+                alerts,
+                instrument,
+                quote,
+                held,
+                split,
+                now=now,
+                exchanges=exchanges,
+                locale=locale,
+            )
+        ),
+        notice=_price_before_split(instrument, quote, split, now, exchanges),
+    )
 
 
 def alert_lines(
-    session: Session, instrument: Instrument, quote: Quote | None, held: bool, *, locale: str
-) -> list[AlertLine]:
+    session: Session,
+    instrument: Instrument,
+    quote: Quote | None,
+    held: bool,
+    *,
+    now: datetime,
+    exchanges: ExchangeTable | None,
+    locale: str,
+) -> list[StockAlert]:
     """Every alert on ``instrument``, in the order they were made.
 
-    ``quote`` is the price the page shows, which each price target's distance is
-    measured from. ``held`` is whether any of the stock is held, which says what an
-    alert is for. A day's move and a target that follows the cost are named for what
-    they wait for, with no distance. Reads the database on the calling thread.
+    ``quote`` is the price the page shows, which each alert's distance is measured
+    from, as every page measures it (``alert_view.progress``): with the splits of the
+    day and the day the price is from, so that no row says "reached" of an alert that
+    would not fire. ``held`` is whether any of the stock is held, which says what an
+    alert is for. Reads the database on the calling thread.
     """
+    return _alert_rows(
+        session,
+        _alerts_of(session, instrument),
+        instrument,
+        quote,
+        held,
+        _split_today(session, instrument, now, exchanges),
+        now=now,
+        exchanges=exchanges,
+        locale=locale,
+    )
+
+
+def _alerts_of(session: Session, instrument: Instrument) -> list[Alert]:
+    return list(
+        session.scalars(
+            select(Alert).where(Alert.instrument_id == instrument.id).order_by(Alert.id)
+        )
+    )
+
+
+def _split_today(
+    session: Session, instrument: Instrument, now: datetime, exchanges: ExchangeTable | None
+) -> Fraction | None:
+    """What a price from before today's splits is multiplied by. None with none today."""
+    ref = instrument_refs(session, [instrument.id]).get(instrument.id)
+    return None if ref is None else split_today(session, ref, now, exchanges)
+
+
+def _alert_rows(
+    session: Session,
+    alerts: Sequence[Alert],
+    instrument: Instrument,
+    quote: Quote | None,
+    held: bool,
+    split: Fraction | None,
+    *,
+    now: datetime,
+    exchanges: ExchangeTable | None,
+    locale: str,
+) -> list[StockAlert]:
     zone = user_settings.time_zone(session)
     currency = instrument.quote_currency
     scale = instrument.quote_unit_scale
-    price = None if quote is None or quote.currency != currency else quote.price
-    rows = session.scalars(
-        select(Alert).where(Alert.instrument_id == instrument.id).order_by(Alert.id)
-    )
-    lines = []
-    for row in rows:
-        if row.kind == "price":
-            # Never rounded to the currency's decimals: a target a split made has more.
-            target = figures.per_share(row.threshold, currency, unit_scale=scale, locale=locale)[0]
-            sentence = _target(row.direction).format(price=target)
-            far = (
-                None
-                if price is None
-                else away(row.direction, row.threshold, price, currency, scale, locale)
+    made = None
+    if quote is not None:
+        made = quote_day(quote.as_of, day_zone(instrument.kind, instrument.mic, exchanges), now)
+    return [
+        StockAlert(
+            id=alert.id,
+            said=_alert_said(alert, held, currency, scale, locale),
+            progress=progress(
+                alert, quote, currency, scale, locale=locale, split_today=split, quote_day=made
+            ).text,
+            status=status_text(alert, zone, currency, scale, locale=locale),
+            action=next_action(alert.status),
+        )
+        for alert in alerts
+    ]
+
+
+def _alert_said(alert: Alert, held: bool, currency: str, scale: int, locale: str) -> str:
+    """What ``alert`` is for and what it waits for, as one sentence.
+
+    Each is a whole message of its own, by its kind, its direction and whether the
+    stock is held (pre-flight ruling 119): nothing written for another place is put
+    into it. A price is never rounded to the currency's decimals: a target a split
+    made has more.
+    """
+    if alert.kind == "pct_day":
+        return _("Moves {percent} in a day").format(percent=format_percent(alert.threshold, locale))
+    rises = alert.direction == "rises_to"
+    price = figures.price(alert.threshold, currency, unit_scale=scale, locale=locale)
+    if alert.kind != "pct_cost" or alert.follow_pct is None:
+        if rises:
+            pattern = (
+                _("Sell when it rises to {price}") if held else _("Watch when it rises to {price}")
             )
         else:
-            # A percent is no price to be away from, and a followed cost may have none.
-            sentence = target_text(row, currency, scale, locale=locale)
-            far = None
-        lines.append(
-            AlertLine(
-                label=label(row.kind, row.direction, held),
-                sentence=sentence,
-                away=far,
-                status=status_text(row, zone, currency, scale, locale=locale),
+            pattern = (
+                _("Warn me when it falls to {price}") if held else _("Buy when it falls to {price}")
             )
+        return pattern.format(price=price)
+    percent = format_percent(alert.follow_pct, locale)
+    if not alert.target_known:
+        # The price stored is from before: there is no cost to follow just now.
+        if rises:
+            pattern = (
+                _("Sell when it rises {percent} above your cost")
+                if held
+                else _("Watch when it rises {percent} above your cost")
+            )
+        else:
+            pattern = (
+                _("Warn me when it falls {percent} below your cost")
+                if held
+                else _("Buy when it falls {percent} below your cost")
+            )
+        return pattern.format(percent=percent)
+    if rises:
+        pattern = (
+            _("Sell when it rises to {price}, {percent} above your cost")
+            if held
+            else _("Watch when it rises to {price}, {percent} above your cost")
         )
-    return lines
+    else:
+        pattern = (
+            _("Warn me when it falls to {price}, {percent} below your cost")
+            if held
+            else _("Buy when it falls to {price}, {percent} below your cost")
+        )
+    return pattern.format(price=price, percent=percent)
 
 
-def _target(direction: AlertDirection) -> str:
-    if direction == "rises_to":
-        return _("when it rises to {price}")
-    return _("when it falls to {price}")
+# --- before the open on the day of a split -------------------------------------------------
+
+
+def price_before_split(
+    session: Session,
+    instrument: Instrument,
+    quote: Quote | None,
+    *,
+    now: datetime,
+    exchanges: ExchangeTable | None,
+) -> str | None:
+    """The sentence saying that ``quote`` is from before a split of today. None otherwise.
+
+    A split begins at midnight where the stock trades, and counts the shares from
+    then; until the exchange opens, the latest price is still the one of the day
+    before, as shares were counted then. Reads the database on the calling thread.
+    """
+    if quote is None:
+        return None
+    split = _split_today(session, instrument, now, exchanges)
+    return _price_before_split(instrument, quote, split, now, exchanges)
+
+
+def _price_before_split(
+    instrument: Instrument,
+    quote: Quote | None,
+    split: Fraction | None,
+    now: datetime,
+    exchanges: ExchangeTable | None,
+) -> str | None:
+    if quote is None or split is None:
+        return None
+    zone = day_zone(instrument.kind, instrument.mic, exchanges)
+    made = quote_day(quote.as_of, zone, now)
+    if made is None or made > now.astimezone(zone).date():
+        return None
+    return _(
+        "{name} split today. Until its exchange opens, the price shown is from before the split."
+    ).format(name=instrument.name)
 
 
 # --- the split history ---------------------------------------------------------------------

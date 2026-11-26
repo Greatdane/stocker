@@ -4,10 +4,15 @@
   puts only this part of the page in the place of the old one. Which range, line or
   candles and the volume pane are in the address, never a setting.
 
+  The chart draws the targets of the stock's alerts. When an alert of the page is
+  saved, paused, resumed, switched back on or deleted, the answer says so
+  ("alerts-changed", web/routes_stock.py) and this part asks for itself again, at the
+  address it is shown at: its lines are then those that are waited for now.
+
   The script (static/js/chart.js) draws into .plot from what data-url answers. It holds
   no words: every one it shows is in that answer or in this template.
 #}
-<div class="chart" id="chart" hx-boost="true" hx-target="#chart" hx-select="#chart" hx-swap="outerHTML show:none">
+<div class="chart" id="chart" hx-get="{{ chart.url }}" hx-trigger="alerts-changed from:body" hx-boost="true" hx-target="#chart" hx-select="#chart" hx-swap="outerHTML show:none">
   <div class="tabs">
     <nav aria-label="{{ _('How far back the chart goes') }}">
       {% for tab in chart.ranges -%}

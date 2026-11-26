@@ -746,6 +746,77 @@ async def test_alert_lines_carry_the_derived_label(
     )
 
 
+async def test_a_followed_cost_is_drawn_at_its_target_and_a_days_move_never(
+    data: DataLayer, db: sessionmaker[Session], add_stock: AddStock, fake_provider: FakeProvider
+) -> None:
+    """G16: 20 at €50 and 20 at €70 cost €60 each; 20% above that is €72."""
+    vow = add_stock("ZZZV.DE")
+    serve(fake_provider, "ZZZV.DE", a_month())
+    trade(db, vow, "buy", date(2025, 12, 22), "20", "50")
+    trade(db, vow, "buy", date(2025, 12, 23), "20", "70")
+    follow = {"user_id": 1, "instrument_id": vow.id, "kind": "pct_cost", "created_at": NOW}
+    with db.begin() as session:
+        session.add(
+            Alert(
+                direction="rises_to",
+                threshold=D("72"),
+                original_threshold=D("72"),
+                follow_pct=D("20"),
+                **follow,
+            )
+        )
+        # A percentage is no price: it would be a line at €5.
+        session.add(
+            Alert(
+                user_id=1,
+                instrument_id=vow.id,
+                kind="pct_day",
+                direction="moves",
+                threshold=D("5"),
+                original_threshold=D("5"),
+                created_at=NOW,
+            )
+        )
+        # With no cost to follow, the target stored is from before, and is not drawn.
+        session.add(
+            Alert(
+                direction="falls_to",
+                threshold=D("54"),
+                original_threshold=D("54"),
+                follow_pct=D("10"),
+                target_known=False,
+                **follow,
+            )
+        )
+        # Paused, it is still waited for; fired, it is not.
+        session.add(
+            Alert(
+                direction="falls_to",
+                threshold=D("48"),
+                original_threshold=D("48"),
+                follow_pct=D("20"),
+                status="paused",
+                **follow,
+            )
+        )
+        session.add(
+            Alert(
+                direction="rises_to",
+                threshold=D("66"),
+                original_threshold=D("66"),
+                follow_pct=D("10"),
+                status="fired",
+                **follow,
+            )
+        )
+    chart = await chart_data(data, vow, "1M", "EUR", locale="en_GB")
+    assert chart.lines == (
+        Line("cost", "60", "Cost €60.00"),
+        Line("alert", "72", "Sell €72.00"),
+        Line("alert", "48", "Warn me €48.00"),
+    )
+
+
 # --- a share quoted in pence ---------------------------------------------------------------
 
 

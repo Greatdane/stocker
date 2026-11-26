@@ -848,11 +848,13 @@ async def test_a_days_move_and_a_followed_cost_saved_on_a_stocks_page_are_in_the
     assert "There are no alerts on this." not in words(r.text)
     r = await client.post("/alerts", data=rise(vow, "", follow="1", follow_pct="20"), headers=HX)
     assert r.status_code == 200
-    assert "Sell €60.00, 20% above your cost" in words(r.text)
+    # Each row is a whole sentence of its own (pre-flight ruling 119).
+    assert "Sell when it rises to €60.00, 20% above your cost" in words(r.text)
     assert "Moves 5% in a day" in words(r.text)
     # And on the page itself, loaded again.
     page = words((await client.get(f"/stocks/{vow.id}")).text)
-    assert "Moves 5% in a day" in page and "€60.00, 20% above your cost" in page
+    assert "Moves 5% in a day" in page
+    assert "Sell when it rises to €60.00, 20% above your cost" in page
 
 
 async def test_a_followed_cost_that_waits_for_one_says_so_and_is_not_marked_wrong(

@@ -25,7 +25,7 @@ sentence saying why, and has changed nothing.
 
 import asyncio
 import re
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import asdict, dataclass, replace
 from datetime import date
 from decimal import Decimal
@@ -61,7 +61,7 @@ from stocker.web.chart_data import DEFAULT_RANGE, ChartData, Kind, Range, chart_
 from stocker.web.pages import data_of, is_htmx, locale_of, render, see_other, stock_url, writing
 from stocker.web.prices import price_view, quote_and_rate, remembered_quote_and_rate
 from stocker.web.stock_view import (
-    AlertLine,
+    AlertsView,
     DividendsView,
     DividendTyped,
     KeyFiguresView,
@@ -178,10 +178,12 @@ async def _position(
     ``holdings`` is what the page has worked out already, None for a part of a page
     that has not. Nothing is worked out for a stock nobody has traded.
     """
+    data = data_of(request)
+    instrument = asked.instrument
     try:
-        return await position_view(
-            data_of(request),
-            asked.instrument,
+        position = await position_view(
+            data,
+            instrument,
             asked.display,
             portfolio_id,
             locale=locale_of(request),
@@ -189,6 +191,25 @@ async def _position(
         )
     except PortfolioError:
         raise HTTPException(status_code=404) from None
+    if position.headline is None:
+        # Nothing is held, so nothing here is valued at a price.
+        return position
+    # The price the holding was just valued at, as it is remembered.
+    quote = data.quotes.remembered(instrument.id)
+    notice = await asyncio.to_thread(_price_before_split, request, instrument, quote)
+    return replace(position, notice=notice)
+
+
+def _price_before_split(
+    request: Request, instrument: Instrument, quote: Quote | None
+) -> str | None:
+    """For a worker thread: it reads the database. What is said of a price before the
+    open on the day of a split."""
+    data = data_of(request)
+    with request.app.state.session_factory() as session:
+        return stock_view.price_before_split(
+            session, instrument, quote, now=data.clock.now(), exchanges=data.exchanges
+        )
 
 
 async def _key_figures(
@@ -233,14 +254,35 @@ async def _key_figures(
     )
 
 
+def _alerts(
+    request: Request,
+    session: Session,
+    instrument: Instrument,
+    quote: Quote | None,
+    holdings: Sequence[Holding],
+) -> AlertsView:
+    """The stock's alerts, measured from ``quote``. ``holdings`` are those of every
+    portfolio: they say what an alert is for, and what a share cost."""
+    data = data_of(request)
+    return stock_view.alerts_view(
+        session,
+        instrument,
+        quote,
+        holdings,
+        now=data.clock.now(),
+        exchanges=data.exchanges,
+        locale=locale_of(request),
+    )
+
+
 def _ledger(
     request: Request,
     instrument: Instrument,
     quote: Quote | None,
-    held: bool,
+    holdings: Sequence[Holding],
     today: date,
     portfolio_id: int | None,
-) -> tuple[list[AlertLine], list[TradeRow], SplitsView | None]:
+) -> tuple[AlertsView, list[TradeRow], SplitsView | None]:
     """For a worker thread: it reads the database. The stock's alerts, your trades and
     its split history.
 
@@ -251,7 +293,7 @@ def _ledger(
     locale = locale_of(request)
     with request.app.state.session_factory() as session:
         return (
-            stock_view.alert_lines(session, instrument, quote, held, locale=locale),
+            _alerts(request, session, instrument, quote, holdings),
             stock_view.trade_rows(session, instrument, None, today=today, locale=locale),
             _splits(request, session, instrument, portfolio_id, today),
         )
@@ -382,7 +424,7 @@ async def _page(
         request,
         asked.instrument,
         quote,
-        held is not None,
+        holdings or (),
         _today(request, asked.instrument),
         portfolio,
     )
@@ -516,13 +558,13 @@ def _read_splits(
     instrument: Instrument,
     portfolio_id: int | None,
     quote: Quote | None = None,
-    held: bool = False,
-) -> tuple[SplitsView | None, list[TradeRow], list[AlertLine]]:
+    holdings: Sequence[Holding] = (),
+) -> tuple[SplitsView | None, list[TradeRow], AlertsView]:
     """For a worker thread: it reads the database. The split history, your trades and
     the stock's alerts, whose targets a split moves.
 
-    ``quote`` is the price each target's distance is measured from, and ``held``
-    whether any of the stock is held, as for the page's own alerts.
+    ``quote`` is the price each target's distance is measured from, and ``holdings``
+    those of every portfolio, as for the page's own alerts.
     """
     today = _today(request, instrument)
     locale = locale_of(request)
@@ -530,7 +572,7 @@ def _read_splits(
         return (
             _splits(request, session, instrument, portfolio_id, today),
             stock_view.trade_rows(session, instrument, None, today=today, locale=locale),
-            stock_view.alert_lines(session, instrument, quote, held, locale=locale),
+            _alerts(request, session, instrument, quote, holdings),
         )
 
 
@@ -635,7 +677,7 @@ class _Counted:
     # None for what cannot split.
     splits: SplitsView | None
     trades: list[TradeRow]
-    alerts: list[AlertLine]
+    alerts: AlertsView
 
 
 async def _counted_again(request: Request, asked: _Asked, shown: int | None) -> _Counted:
@@ -662,7 +704,7 @@ async def _counted_again(request: Request, asked: _Asked, shown: int | None) -> 
     # for, as it is remembered: no source is asked for a price for this alone.
     quote = data.quotes.remembered(instrument.id) if held is None else held.quote
     stored, trades, alerts = await asyncio.to_thread(
-        _read_splits, request, instrument, shown, quote, held is not None
+        _read_splits, request, instrument, shown, quote, holdings or ()
     )
     return _Counted(holdings, position, stored, trades, alerts)
 
@@ -706,11 +748,11 @@ async def trades_changed(
 
 
 def _only_alerts(
-    request: Request, instrument: Instrument, quote: Quote | None, held: bool
-) -> list[AlertLine]:
+    request: Request, instrument: Instrument, quote: Quote | None, holdings: Sequence[Holding]
+) -> AlertsView:
     """For a worker thread: it reads the database."""
     with request.app.state.session_factory() as session:
-        return stock_view.alert_lines(session, instrument, quote, held, locale=locale_of(request))
+        return _alerts(request, session, instrument, quote, holdings)
 
 
 async def alerts_changed(request: Request, instrument_id: int) -> HTMLResponse:
@@ -720,20 +762,21 @@ async def alerts_changed(request: Request, instrument_id: int) -> HTMLResponse:
 
     Each target's distance is measured from the price the page asked for last, as it
     is remembered: no source is asked for a price for this. The answer names what
-    happened (``ALERTS_CHANGED``), for whatever else on the page shows a target.
+    happened (``ALERTS_CHANGED``), for whatever else on the page shows a target: the
+    chart hears it, and asks for itself again (_chart.html).
     """
     asked = await _asked(request, instrument_id, None)
     data = data_of(request)
-    held = False
+    holdings: tuple[Holding, ...] = ()
     if asked.traded:
-        summary = await data.holdings.summary(
-            asked.display, instrument_id=instrument_id, priced=False
-        )
-        held = any(holding.quantity > 0 for holding in summary.holdings)
+        # Whether any is held, and what a share cost: neither needs a price.
+        holdings = (
+            await data.holdings.summary(asked.display, instrument_id=instrument_id, priced=False)
+        ).holdings
     alerts = await asyncio.to_thread(
-        _only_alerts, request, asked.instrument, data.quotes.remembered(instrument_id), held
+        _only_alerts, request, asked.instrument, data.quotes.remembered(instrument_id), holdings
     )
-    page = render(request, "_stock_alerts.html", alerts=alerts, instrument_id=instrument_id)
+    page = render(request, "_stock_alerts.html", alerts=alerts)
     # The form asked for its own place, for what is refused. This is all the alerts.
     page.headers["HX-Retarget"] = f"#{STOCK_ALERTS_ID}"
     page.headers["HX-Reswap"] = "outerHTML"

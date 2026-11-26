@@ -36,6 +36,9 @@
   {% if position.dividends %}
   <p class="line">{% trans amount=position.dividends.text %}Dividends received: {{ amount }}{% endtrans %}{% if position.dividends_marks.text %} <span class="mark">{% trans mark=position.dividends_marks.text %}({{ mark }}){% endtrans %}</span>{% endif %}</p>
   {% endif %}
+  {% if position.notice %}
+  <p class="left-out">{{ position.notice }}</p>
+  {% endif %}
   {% for sentence in position.problems %}
   <p class="left-out">{{ sentence }}</p>
   {% endfor %}

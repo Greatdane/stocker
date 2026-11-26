@@ -125,12 +125,6 @@ _STOP_ASKING = 286
 _MAY_CHANGE = frozenset({"open", "break", "unknown"})
 # Before any alert fired: an alert that fired and says no time comes last of them.
 _NEVER = datetime.min.replace(tzinfo=UTC)
-# What an alert of each status can be told to do, as its address says it.
-_NEXT: dict[AlertStatus, StatusAction] = {
-    "active": "pause",
-    "paused": "resume",
-    "fired": "switch_on",
-}
 
 
 @dataclass(frozen=True)
@@ -338,7 +332,7 @@ def _row(
         if waits
         else None,
         note=alert.note,
-        can=(_NEXT[alert.status], "edit", "delete"),
+        can=(alert_view.next_action(alert.status), "edit", "delete"),
     )
 
 
@@ -790,6 +784,18 @@ def _delete(request: Request, alert_ids: Collection[int]) -> int:
         return delete_alerts(session, alert_ids)
 
 
+def _delete_one(request: Request, alert_id: int) -> int | None:
+    """For a worker thread: the one write that deletes one alert. The stock it was on,
+    None for an alert that is not there."""
+    with writing(request) as session:
+        alert = session.get(Alert, alert_id)
+        if alert is None:
+            return None
+        instrument_id = alert.instrument_id
+        delete_alerts(session, [alert_id])
+        return instrument_id
+
+
 # Before the addresses of one alert: "delete" is no alert's id.
 @router.post(ALERTS_PATH + "/delete")
 async def delete_selected(
@@ -873,27 +879,36 @@ async def edit(
 # --- pause, resume, switch back on, delete -------------------------------------------------
 
 
-def _set(request: Request, alert_id: int, action: StatusAction) -> bool:
-    """For a worker thread: the one write that changes an alert's status. False for
-    an alert that is not there."""
+def _set(request: Request, alert_id: int, action: StatusAction) -> int | None:
+    """For a worker thread: the one write that changes an alert's status. The stock
+    the alert is on, None for an alert that is not there."""
     with writing(request) as session:
         try:
-            set_status(session, alert_id, action)
+            return set_status(session, alert_id, action).instrument_id
         except LookupError:
-            return False
-    return True
+            return None
 
 
 @router.post(ALERTS_PATH + "/{alert_id}/{action}")
-async def change_status(request: Request, alert_id: str, action: StatusAction) -> Response:
+async def change_status(
+    request: Request, alert_id: str, action: StatusAction, where: _Typed = ""
+) -> Response:
     """Pause an alert, resume it, or switch it back on after it fired. Each applies
     only from the status it starts from. A 404 for an alert that is not there.
 
     To HTMX the answer is the alert's row, read again, for the place of the old one.
+    From a stock's own page (``where``) it is all the alerts of that stock, read
+    again, as for an alert that was saved there: its track and the chart show the
+    targets that are waited for.
     """
     changed = _id(alert_id)
-    if changed is None or not await asyncio.to_thread(_set, request, changed, action):
+    instrument_id = None
+    if changed is not None:
+        instrument_id = await asyncio.to_thread(_set, request, changed, action)
+    if changed is None or instrument_id is None:
         raise HTTPException(status_code=404)
+    if _where(where) == "stock":
+        return await _saved(request, instrument_id, "stock")
     if not is_htmx(request):
         return see_other(ALERTS_PATH)
     listed = await _listed(request, only=changed)
@@ -904,10 +919,19 @@ async def change_status(request: Request, alert_id: str, action: StatusAction) -
 
 
 @router.delete(ALERTS_PATH + "/{alert_id}")
-async def delete_alert(request: Request, alert_id: str) -> Response:
+async def delete_alert(request: Request, alert_id: str, where: str = "") -> Response:
     """Delete an alert. A 404 for one that is not there, so that a delete sent twice
-    brings nothing back. What it sent stays in the log."""
+    brings nothing back. What it sent stays in the log.
+
+    From a stock's own page (``where``, in the address: a delete carries no form) the
+    answer is all the alerts of that stock, read again.
+    """
     deleted = _id(alert_id)
-    if deleted is None or not await asyncio.to_thread(_delete, request, [deleted]):
+    instrument_id = None
+    if deleted is not None:
+        instrument_id = await asyncio.to_thread(_delete_one, request, deleted)
+    if instrument_id is None:
         raise HTTPException(status_code=404)
+    if _where(where) == "stock" and is_htmx(request):
+        return await routes_stock.alerts_changed(request, instrument_id)
     return Response(status_code=200)
