@@ -10,6 +10,7 @@ from decimal import Decimal as D
 from html import unescape
 
 import money_data
+import pytest
 import time_machine
 from httpx import AsyncClient
 from sqlalchemy import select
@@ -111,10 +112,12 @@ def alert(
     follow: str | None = None,
     known: bool = True,
     armed: bool = True,
+    status: str = "active",
 ) -> None:
     with db.begin() as session:
         session.add(
             Alert(
+                status=status,
                 user_id=1,
                 instrument_id=instrument_id,
                 kind="pct_day"
@@ -693,6 +696,32 @@ async def test_a_days_move_from_another_days_price_names_that_day_on_a_row(
     assert "moved 1.8% of 5% on 6 Mar 2026" in row and "today" not in row
 
 
+@pytest.mark.parametrize("status", ["paused", "fired"])
+async def test_a_card_says_no_alert_only_of_a_stock_that_has_none(
+    client: AsyncClient,
+    db: sessionmaker[Session],
+    add_stock: AddStock,
+    fake_provider: FakeProvider,
+    status: str,
+) -> None:
+    off, none = (
+        add_stock(f"ZZZ{letter}", f"Made-up {letter}", currency="USD", mic="XNYS")
+        for letter in "ON"
+    )
+    with db.begin() as session:
+        add_pin(session, off.id)
+        add_pin(session, none.id)
+    for symbol in ("ZZZO", "ZZZN"):
+        fake_provider.set_quote(symbol, D("102"), "USD")
+    alert(db, off.id, "rises_to", "110", status=status)
+    with time_machine.travel(FRIDAY, tick=False):
+        cards = (await client.get("/dashboard/pins", headers=HX)).text
+    card = text_of(cards.split(f'id="pin-{off.id}"', 1)[1].split("</article>", 1)[0])
+    assert "No alert" not in card and "US$110.00" not in card
+    card = text_of(cards.split(f'id="pin-{none.id}"', 1)[1].split("</article>", 1)[0])
+    assert "No alert" in card
+
+
 async def test_an_alert_that_has_fired_and_waits_is_not_the_nearest_on_a_row_or_a_card(
     client: AsyncClient, db: sessionmaker[Session], add_stock: AddStock, fake_provider: FakeProvider
 ) -> None:
@@ -723,7 +752,9 @@ async def test_an_alert_that_has_fired_and_waits_is_not_the_nearest_on_a_row_or_
     # A stock whose only alert waits is sorted as one with none: last, as listed.
     assert by_alert == [both.id, plain.id, waits.id]
     card = text_of(cards.split(f'id="pin-{waits.id}"', 1)[1].split("</article>", 1)[0])
-    assert "No alert" in card and "Target reached" not in card
+    # It has an alert, which waits: the card says nothing of it, as the row does,
+    # and never "No alert".
+    assert "No alert" not in card and "Target reached" not in card
     card = text_of(cards.split(f'id="pin-{both.id}"', 1)[1].split("</article>", 1)[0])
     assert "Watch US$110.00 US$8.00 away (7.84%)" in card and "Target reached" not in card
 

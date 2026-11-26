@@ -191,7 +191,7 @@ number of minutes have passed, 2% and 60 minutes unless you say otherwise
 there or with `stocker settings alert-defaults`. A target is typed in the
 stock's own currency: pounds for a share quoted in pence, which is asked about
 when it looks typed in pence. A target the price has met already is asked
-about too, since it would fire straight away.
+about too, since it would fire at the first price it can be judged on.
 
 An alert that fires shows up under the bell at the top of every page, and is
 sent to the places you have saved. The **notification log**

@@ -442,8 +442,8 @@ async def test_a_target_already_met_is_asked_about_on_add_and_on_edit(
     assert r.status_code == 200
     said = words(r.text)
     assert (
-        "VOWX.DE is already at €69.36, so this alert would fire straight away. "
-        "Price from Fake. Save it anyway?" in said
+        "VOWX.DE is already at €69.36, so this alert would fire at the first price it "
+        "can be judged on. Price from Fake. Save it anyway?" in said
     )
     assert "Save it anyway" in said and "Change it" in said
     assert 'class="credit"' not in r.text
@@ -489,7 +489,7 @@ async def test_saying_save_it_anyway_is_for_the_target_it_was_said_of(
         data=rise(vow, "65") | {"confirm_met": "1", "met_asked": unescape(met[1])},
         headers=HX,
     )
-    assert "so this alert would fire straight away" in words(r.text)
+    assert "so this alert would fire at the first price it can be judged on" in words(r.text)
     assert alerts(db) == []
 
 

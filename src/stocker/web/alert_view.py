@@ -308,7 +308,8 @@ class Track:
     # From the lowest value to the highest.
     marks: tuple[Mark, ...]
     # "€6.64 to go before your sell reminder (9.57%)": the nearest target still to
-    # reach. None when every target is reached.
+    # reach, of the alerts that can fire as they are. None when every such target is
+    # reached, and with no such alert.
     sentence: str | None
 
 
@@ -397,9 +398,16 @@ def _to_go_sentence(
     unit_scale: int,
     locale: str,
 ) -> str | None:
-    """About the target still to reach that the price is nearest to. None with none."""
+    """About the target still to reach that the price is nearest to. None with none.
+
+    Of the alerts that can fire as they are, switched on and armed: a paused one, and
+    one that has fired and waits to be armed again, is marked on the track and not
+    counted down to, as no list of the nearest alerts counts it.
+    """
     nearest: tuple[tuple[int, Decimal, int], Alert, Progress] | None = None
     for alert in targets:
+        if alert.status != "active" or not alert.armed:
+            continue
         # Price targets only: neither a split today nor the price's day changes them.
         near = progress(
             alert, quote, currency, unit_scale, locale=locale, split_today=None, quote_day=None

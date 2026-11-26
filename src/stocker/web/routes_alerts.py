@@ -7,9 +7,11 @@ from, the gap in money and as a part of the price, when the alert was made and l
 fired, and its note. The alerts that are switched on come first, the nearest first
 (``alert_view.order``); then the paused; then those that fired, the last fired first.
 How near is said by the one view every page uses (web/alert_view.py), with the splits
-of the day and the day the price is from, so that no row says "reached" of an alert
-that would not fire. An alert is added on a stock that is followed already, or on one
-found with the search.
+of the day and the day the price is from, so that a move on a split day is read as
+the check reads it. A row can say "Target reached" of an alert that does not fire as
+it is, one that waits to be armed again or whose price is from outside the session:
+its status and the time of its price say so beside it. An alert is added on a stock
+that is followed already, or on one found with the search.
 
 While the price of a stock with an alert that is switched on can still move, the
 list asks for its rows again every ``Settings.page_refresh_seconds``. Each row of
@@ -703,8 +705,8 @@ async def _save(
                 return await answer(422, errors={beside_what: mismatch})
             if quote is not None and target_met(new.direction, new.threshold, quote.price):
                 sentence = _(
-                    "{ticker} is already at {price}, so this alert would fire straight away. "
-                    "Price from {source}. Save it anyway?"
+                    "{ticker} is already at {price}, so this alert would fire at the first "
+                    "price it can be judged on. Price from {source}. Save it anyway?"
                 ).format(
                     ticker=ticker,
                     price=figures.price(
@@ -784,16 +786,17 @@ def _delete(request: Request, alert_ids: Collection[int]) -> int:
         return delete_alerts(session, alert_ids)
 
 
-def _delete_one(request: Request, alert_id: int) -> int | None:
-    """For a worker thread: the one write that deletes one alert. The stock it was on,
-    None for an alert that is not there."""
+def _delete_one(request: Request, alert_id: int) -> tuple[int, bool] | None:
+    """For a worker thread: the one write that deletes one alert. The stock it was on
+    and whether any alert at all is left, None for an alert that is not there."""
     with writing(request) as session:
         alert = session.get(Alert, alert_id)
         if alert is None:
             return None
         instrument_id = alert.instrument_id
         delete_alerts(session, [alert_id])
-        return instrument_id
+        left = session.scalar(select(Alert.id).limit(1)) is not None
+        return instrument_id, left
 
 
 # Before the addresses of one alert: "delete" is no alert's id.
@@ -924,14 +927,19 @@ async def delete_alert(request: Request, alert_id: str, where: str = "") -> Resp
     brings nothing back. What it sent stays in the log.
 
     From a stock's own page (``where``, in the address: a delete carries no form) the
-    answer is all the alerts of that stock, read again.
+    answer is all the alerts of that stock, read again. On the Alerts page nothing
+    takes the row's place, until the last alert goes: then the answer is the whole
+    list, which says there is none, in place of a table with no rows.
     """
     deleted = _id(alert_id)
-    instrument_id = None
+    gone = None
     if deleted is not None:
-        instrument_id = await asyncio.to_thread(_delete_one, request, deleted)
-    if instrument_id is None:
+        gone = await asyncio.to_thread(_delete_one, request, deleted)
+    if gone is None:
         raise HTTPException(status_code=404)
+    instrument_id, left = gone
     if _where(where) == "stock" and is_htmx(request):
         return await routes_stock.alerts_changed(request, instrument_id)
+    if not left and is_htmx(request):
+        return await _panel(request)
     return Response(status_code=200)

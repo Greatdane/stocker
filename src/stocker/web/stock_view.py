@@ -993,8 +993,10 @@ def alert_lines(
 
     ``quote`` is the price the page shows, which each alert's distance is measured
     from, as every page measures it (``alert_view.progress``): with the splits of the
-    day and the day the price is from, so that no row says "reached" of an alert that
-    would not fire. ``held`` is whether any of the stock is held, which says what an
+    day and the day the price is from, so that a move on a split day is read as the
+    check reads it. A row can still say "Target reached" of an alert that waits to be
+    armed again or whose price is from outside the session: its status and the time of
+    the price say so. ``held`` is whether any of the stock is held, which says what an
     alert is for. Reads the database on the calling thread.
     """
     return _alert_rows(

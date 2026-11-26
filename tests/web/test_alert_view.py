@@ -493,6 +493,27 @@ def test_the_sentence_is_about_the_nearest_target_still_to_reach() -> None:
     )
 
 
+def test_the_sentence_is_only_about_an_alert_that_can_fire() -> None:
+    # As "Alerts closest to firing", a watchlist's row and a pinned card (ruling
+    # R-T14): a paused alert, and one that has fired and waits to be armed again,
+    # are marked on the track and not counted down to.
+    paused = rises("72", 1, "paused")
+    waits = rises("70", 2)
+    waits.armed = False
+    alerts = [paused, waits, rises("76", 3)]
+    t = track(alerts, quote("69.36"), None, True, "EUR", 1, locale="en_GB")
+    assert t is not None
+    assert [m.label for m in t.marks if m.kind == "target"] == [
+        "Sell €70.00",
+        "Sell €72.00",
+        "Sell €76.00",
+    ]
+    assert t.sentence == "€6.64 to go before your sell reminder (9.57%)"
+    # With none that can fire there are marks and no sentence.
+    t = track([paused, waits], quote("69.36"), None, True, "EUR", 1, locale="en_GB")
+    assert t is not None and len(t.marks) == 3 and t.sentence is None
+
+
 def test_the_track_has_the_targets_that_are_active_or_paused_and_known() -> None:
     alerts = [
         rises("76", 1),

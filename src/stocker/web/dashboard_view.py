@@ -209,6 +209,10 @@ class WatchRow:
     # What the small chart shows, for whoever cannot see it. None with no chart.
     spark_says: str | None
     alert: NearestAlert | None
+    # Whether the stock has an alert at all, in any state. With one and no ``alert``,
+    # none of them can fire as it is, or there is no price: nothing is said, and
+    # never that it has none.
+    has_alerts: bool
     note: str
     # Whether its price can still change today: its exchange is open, on its break or
     # of unknown hours, or it trades on none.
@@ -230,6 +234,9 @@ class _Known:
     # The alerts of each instrument that can fire (switched on and armed), of every
     # kind, in the order they were made.
     alerts: Mapping[int, Sequence[Alert]]
+    # The instruments with an alert of any kind and in any state: paused, fired and
+    # waiting to be armed again too.
+    alerted: frozenset[int]
     # For each instrument a split takes effect on today: see ``splits.split_today``.
     splits_today: Mapping[int, Fraction]
     # Those of the instruments that any portfolio has a trade in.
@@ -249,6 +256,11 @@ def _read(data: DataLayer, instruments: Sequence[Instrument], now: datetime) -> 
         )
         for alert in waiting:
             alerts.setdefault(alert.instrument_id, []).append(alert)
+        alerted = frozenset(
+            session.scalars(
+                select(Alert.instrument_id).where(Alert.instrument_id.in_(ids)).distinct()
+            )
+        )
         splits_today = _splits_today(session, data, alerts, now)
         traded = frozenset(held_instrument_ids(session) & set(ids))
     by_mic: dict[str, ExchangeStatus] = {}
@@ -264,7 +276,7 @@ def _read(data: DataLayer, instruments: Sequence[Instrument], now: datetime) -> 
         # One instrument after another: each is one short read of what is stored.
         bars = data.history.stored_bars(instrument.id, "1d", now - _SPARK_LOOK_BACK, now)
         closes[instrument.id] = [bar.close for bar in bars][-SPARK_CLOSES:]
-    return _Known(statuses, closes, alerts, splits_today, traded)
+    return _Known(statuses, closes, alerts, alerted, splits_today, traded)
 
 
 def _splits_today(
@@ -375,6 +387,7 @@ async def _watch_rows(
                     split_today=known.splits_today.get(instrument.id),
                     quote_day=None if quote is None else _quote_day(data, instrument, quote, now),
                 ),
+                has_alerts=instrument.id in known.alerted,
                 note=notes.get(instrument.id, ""),
                 moving=status is None or status.state in _MAY_CHANGE,
                 day_move=_day_move(quote),
@@ -441,8 +454,10 @@ class PinCard:
     position: str
     # What the gain in ``position`` is marked with: "(estimated)". Empty without a gain.
     marks: Marks
-    # None prints "No alert".
+    # None prints nothing of an alert, or "No alert" when the stock has none at all.
     alert: NearestAlert | None
+    # As ``WatchRow.has_alerts``.
+    has_alerts: bool
     # Whether its price can still change today.
     moving: bool
 
@@ -518,6 +533,7 @@ async def pin_cards(data: DataLayer, display: str, *, locale: str) -> list[PinCa
                 position=position,
                 marks=marks,
                 alert=row.alert,
+                has_alerts=row.has_alerts,
                 moving=row.moving,
             )
         )

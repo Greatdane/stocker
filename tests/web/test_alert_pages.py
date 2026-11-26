@@ -543,8 +543,17 @@ async def test_deleting_deletes_and_the_log_stays(
     # The row and the place a form opens under it go together.
     assert f'<tbody id="alert-{alert_id}">' in page
     assert f'hx-delete="/alerts/{alert_id}" hx-target="closest tbody"' in page
+    other = stored(db, wagen)
+    r = await client.delete(f"/alerts/{other}", headers=HTMX)
+    # Another alert is left: nothing takes the row's place.
+    assert r.status_code == 200 and r.text == "" and "HX-Retarget" not in r.headers
     r = await client.delete(f"/alerts/{alert_id}", headers=HTMX)
-    assert r.status_code == 200 and r.text == ""
+    # The last one: the whole list is answered, which says there is none, in place of
+    # a table with a heading, no rows and a button that deletes what is ticked.
+    assert r.status_code == 200
+    assert (r.headers["HX-Retarget"], r.headers["HX-Reswap"]) == ("#alerts-panel", "outerHTML")
+    assert 'id="alerts-panel"' in r.text and "No alerts yet." in r.text
+    assert "<table" not in r.text and "Delete the selected alerts" not in r.text
     assert stored_alerts(db) == []
     with db() as session:
         kept = session.get_one(NotificationLog, entry)

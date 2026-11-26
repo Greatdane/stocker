@@ -2,7 +2,8 @@
   One pinned stock: its name and ticker, its exchange and whether it is trading, its
   price in its own currency with the display currency and the day's change beside,
   where the price came from and when, its last closes drawn small, what is held of it
-  and the alert nearest its price. Every figure comes worked out and written
+  and the alert nearest its price ("No alert" only when it has none at all: of alerts
+  that are paused, fired or waiting nothing is said). Every figure comes worked out and written
   (web/dashboard_view.py). What could not be had is left out, never shown as nought.
 
   While the dashboard is being edited, the card can be moved one place or removed
@@ -31,7 +32,7 @@
   </div>
   <div class="foot">
     <span>{{ m.marked(card.position, card.marks) }}</span>
-    <span>{% if card.alert %}<b>{{ card.alert.text }}</b> {{ card.alert.progress.text }}{% else %}{{ _("No alert") }}{% endif %}</span>
+    <span>{% if card.alert %}<b>{{ card.alert.text }}</b> {{ card.alert.progress.text }}{% elif not card.has_alerts %}{{ _("No alert") }}{% endif %}</span>
   </div>
   {% set one = "/dashboard/pins/%d"|format(card.instrument_id) %}
   <div class="acts pin-edit">
