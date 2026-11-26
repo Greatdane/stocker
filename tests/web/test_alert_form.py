@@ -9,8 +9,10 @@ from decimal import Decimal as D
 import pytest
 
 from stocker.db.models import AlertDirection
+from stocker.services import alerts
 from stocker.services.alerts import MAX_NOTE_LENGTH, AlertError, NewAlert
 from stocker.services.user_settings import AlertDefaults
+from stocker.web import alert_form
 from stocker.web.alert_form import (
     AlertTyped,
     Refused,
@@ -332,6 +334,26 @@ def test_a_portfolio_that_is_no_portfolio_is_refused(portfolio: str) -> None:
     typed = AlertTyped(direction="rises_to", follow="on", follow_pct="20", portfolio=portfolio)
 
     assert refusals(typed) == {"portfolio": "That portfolio is no longer there."}
+
+
+@pytest.mark.parametrize("digits", ["9" * 10, "9" * 5000])
+def test_a_whole_number_longer_than_any_is_refused_and_never_read(digits: str) -> None:
+    """Python reads no number of 5000 digits: it would be a ValueError and no sentence."""
+    typed = AlertTyped(
+        direction="rises_to", follow="on", follow_pct="20", portfolio=digits, cooldown=digits
+    )
+
+    assert refusals(typed) == {
+        "portfolio": "That portfolio is no longer there.",
+        "cooldown": "Enter a whole number of minutes, like 60.",
+    }
+
+
+def test_the_ends_of_a_followed_cost_are_the_writers() -> None:
+    """One rule: the form reads the numbers the writer refuses by."""
+    assert (D(1000), D(100)) == (alerts.MAX_FOLLOW_RISE_PCT, alerts.FOLLOW_FALL_BELOW_PCT)
+    assert alert_form.MAX_FOLLOW_RISE_PCT is alerts.MAX_FOLLOW_RISE_PCT
+    assert alert_form.FOLLOW_FALL_BELOW_PCT is alerts.FOLLOW_FALL_BELOW_PCT
 
 
 def test_a_note_too_long_is_refused_and_one_just_long_enough_is_not() -> None:

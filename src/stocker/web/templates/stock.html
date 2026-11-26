@@ -1,6 +1,7 @@
 {% extends "base.html" %}
 {% block title %}{{ stock.name }}{% endblock %}
 {% block content %}
+{% set instrument_id = stock.instrument_id %}
 <div class="sheet">
   {% include "_stock_header.html" %}
   <div class="body">
@@ -13,7 +14,6 @@
     </div>
     {# Under the chart: your trades, then what changed how they count, then what they paid. #}
     <div class="ledger">
-      {% set instrument_id = stock.instrument_id %}
       {% include "_trades_table.html" %}
       {% if splits %}{% include "_splits.html" %}{% endif %}
       {% if dividends %}{% include "_dividends.html" %}{% endif %}

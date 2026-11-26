@@ -1,6 +1,7 @@
 {#
   The alerts on the stock, to be read here: what each is for, its target, how far the
-  price is from it, and whether it is switched on. They are changed on the alerts page.
+  price is from it, and whether it is switched on. "Add an alert" opens the form in
+  place, under the list; the others are changed on the alerts page.
 #}
 {% import "_macros.html" as m %}
 <section id="stock-alerts"{% if oob %} hx-swap-oob="true"{% endif %}>
@@ -14,5 +15,7 @@
   {% else %}
   {{ m.empty(_("There are no alerts on this.")) }}
   {% endif %}
-  <p class="more"><a class="act" href="/alerts">{{ _("Manage alerts") }}</a></p>
+  {% set adding = "/alerts/form?instrument_id=%d&where=stock"|format(instrument_id) %}
+  <p class="more"><a class="act add" href="{{ adding }}" hx-get="{{ adding }}" hx-target="next .alert-form" hx-swap="outerHTML">{{ _("Add an alert") }}</a> <a class="act" href="/alerts">{{ _("Manage alerts") }}</a></p>
+  <div class="alert-form"></div>
 </section>

@@ -463,6 +463,8 @@ def _refused(share: Instrument, index: Instrument, portfolio_id: int) -> dict[st
         "pct_cost with no percent": replace(cost, follow_pct=None),
         "pct_cost of 0 percent": replace(cost, follow_pct=D(0)),
         "pct_cost of NaN percent": replace(cost, follow_pct=D("NaN")),
+        "a followed rise of 1000.01": replace(cost, follow_pct=D("1000.01")),
+        "a followed fall of 100": replace(cost, direction="falls_to", follow_pct=D(100)),
         "a percent on a price": replace(price, follow_pct=D(20)),
         "pct_cost that moves": replace(cost, direction="moves"),
         "a price that moves": replace(price, direction="moves"),
@@ -492,6 +494,8 @@ def _refused(share: Instrument, index: Instrument, portfolio_id: int) -> dict[st
         ("pct_cost with no percent", "follow"),
         ("pct_cost of 0 percent", "follow"),
         ("pct_cost of NaN percent", "follow"),
+        ("a followed rise of 1000.01", "follow_pct"),
+        ("a followed fall of 100", "follow_pct"),
         ("a percent on a price", "follow"),
         ("pct_cost that moves", "direction"),
         ("a price that moves", "direction"),
@@ -532,6 +536,9 @@ def test_what_is_at_the_edge_is_taken(session: Session, share: Instrument) -> No
         replace(price, note="n" * MAX_NOTE_LENGTH),
         # The spaces round a note are not part of it.
         replace(price, note=" " + "n" * MAX_NOTE_LENGTH + " "),
+        # Ruling 108: a followed rise of a thousand percent, a fall of less than all.
+        NewAlert(share.id, "pct_cost", "rises_to", D(660), follow_pct=D(1000)),
+        NewAlert(share.id, "pct_cost", "falls_to", D("0.006"), follow_pct=D("99.99")),
     ]
     for new in edges:
         create_alert(session, new, TYPED)

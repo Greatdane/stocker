@@ -56,6 +56,7 @@ from stocker.services.portfolios import PortfolioError
 from stocker.services.splits import SPLITTABLE, NearbySplit, SplitError
 from stocker.services.trades import as_trade, held_instrument_ids, trades_of
 from stocker.web import stock_view
+from stocker.web.alert_form import STOCK_ALERTS_ID
 from stocker.web.chart_data import DEFAULT_RANGE, ChartData, Kind, Range, chart_data, chart_view
 from stocker.web.pages import data_of, is_htmx, locale_of, render, see_other, stock_url, writing
 from stocker.web.prices import price_view, quote_and_rate, remembered_quote_and_rate
@@ -84,6 +85,8 @@ router = APIRouter()
 CHART_ID = "chart"
 # The ``id`` of your trades' part of the page.
 TRADES_ID = "trades"
+# What an answer that changed the alerts of a stock tells the page it happened.
+ALERTS_CHANGED = "alerts-changed"
 
 _RangeAsked = Annotated[Range, Query(alias="range")]
 # How many times the key figures have asked for themselves again already.
@@ -699,6 +702,42 @@ async def trades_changed(
     # The form asked for its own place, for what is refused. This is all the trades.
     page.headers["HX-Retarget"] = f"#{TRADES_ID}"
     page.headers["HX-Reswap"] = "outerHTML"
+    return page
+
+
+def _only_alerts(
+    request: Request, instrument: Instrument, quote: Quote | None, held: bool
+) -> list[AlertLine]:
+    """For a worker thread: it reads the database."""
+    with request.app.state.session_factory() as session:
+        return stock_view.alert_lines(session, instrument, quote, held, locale=locale_of(request))
+
+
+async def alerts_changed(request: Request, instrument_id: int) -> HTMLResponse:
+    """What a change to the alerts of a stock is answered with on its own page, with
+    scripts on: its alerts, read after the change was written, for the place of the
+    old ones. A 404 for a stock that is not stored.
+
+    Each target's distance is measured from the price the page asked for last, as it
+    is remembered: no source is asked for a price for this. The answer names what
+    happened (``ALERTS_CHANGED``), for whatever else on the page shows a target.
+    """
+    asked = await _asked(request, instrument_id, None)
+    data = data_of(request)
+    held = False
+    if asked.traded:
+        summary = await data.holdings.summary(
+            asked.display, instrument_id=instrument_id, priced=False
+        )
+        held = any(holding.quantity > 0 for holding in summary.holdings)
+    alerts = await asyncio.to_thread(
+        _only_alerts, request, asked.instrument, data.quotes.remembered(instrument_id), held
+    )
+    page = render(request, "_stock_alerts.html", alerts=alerts, instrument_id=instrument_id)
+    # The form asked for its own place, for what is refused. This is all the alerts.
+    page.headers["HX-Retarget"] = f"#{STOCK_ALERTS_ID}"
+    page.headers["HX-Reswap"] = "outerHTML"
+    page.headers["HX-Trigger"] = ALERTS_CHANGED
     return page
 
 

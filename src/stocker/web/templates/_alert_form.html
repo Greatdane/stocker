@@ -1,45 +1,174 @@
-<details{% if form.unfolded %} open{% endif %}>
-  <summary class="act add">{{ _("Add an alert") }}</summary>
-  <form class="form" method="post" action="/alerts" hx-post="/alerts" hx-target="#alerts-panel" hx-swap="outerHTML" novalidate>
-    <div class="field">
-      <label for="alert-symbol">{{ _("Stock") }}</label>
-      <input class="input" id="alert-symbol" name="symbol" type="text" value="{{ form.symbol }}" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="32"
-             aria-describedby="alert-symbol-hint{% if form.errors.symbol %} alert-symbol-error{% endif %}"{% if form.errors.symbol %} aria-invalid="true"{% endif %}>
-      <p class="hint" id="alert-symbol-hint">{{ _("Yahoo symbol, like VOW3.DE or BTC-USD") }}</p>
-      {% if form.errors.symbol %}<p class="error" id="alert-symbol-error">{{ form.errors.symbol }}</p>{% endif %}
-    </div>
+{#
+  The form that adds an alert or edits one (web/routes_alerts.py), or the one sentence
+  that stands in its place: the stock or the alert is no longer there.
 
+  It is sent and answered. With scripts on, HTMX puts the answer in this form's place
+  when it is refused or asked about, and an alert that was saved is answered with the
+  part of the page the form was opened on, read again. Nothing changes before the
+  server has said what it did.
+
+  While it is typed into, the form asks for itself again and takes one part of the
+  answer: all of what the target is (the part "target") when the direction is
+  changed, a suggestion is clicked or what is followed is chosen, and only what
+  stands beside the price (the part "beside") when the price is left. So every price
+  on it was written by the server, and no script holds a word or a number.
+
+  The price is typed in the stock's currency, in its major unit. A price that looks
+  typed in the smaller unit, and a target the price has met already, are each asked
+  about: the two buttons under the question then stand where the one that saves stood.
+#}
+<div class="alert-form">
+{% if form.sentence is defined %}
+  <p class="error" role="alert">{{ form.sentence }}</p>
+{% else %}
+  {% set t = form.typed %}
+  {% set e = form.errors %}
+  {% set id = form.prefix %}
+  {% set again = "/alerts/form" %}
+  <form class="form" method="post" action="{{ form.action }}" hx-post="{{ form.action }}" hx-target="closest .alert-form" hx-swap="outerHTML" novalidate>
+    <input type="hidden" name="instrument_id" value="{{ form.instrument_id }}">
+    {% if form.editing %}<input type="hidden" name="alert_id" value="{{ form.alert_id }}">{% endif %}
+    <input type="hidden" name="where" value="{{ form.where }}">
+    <p class="what">{% if form.editing %}{% trans name=form.name %}Edit the alert on {{ name }}{% endtrans %}{% else %}{% trans name=form.name %}Add an alert on {{ name }}{% endtrans %}{% endif %} <span class="tick">{{ form.ticker }}</span></p>
+    {% if form.error %}
+    <p class="error" role="alert">{{ form.error }}</p>
+    {% endif %}
+
+    {# Choosing another direction asks for the part "target" again: its fields and its suggestions. #}
     <fieldset class="field">
       <legend>{{ _("Alert me when the price") }}</legend>
-      <div class="seg">
-        <label><input type="radio" name="direction" value="rises_to"{% if form.direction == "rises_to" %} checked{% endif %}><span>{{ _("Rises to") }}</span></label>
-        <label><input type="radio" name="direction" value="falls_to"{% if form.direction == "falls_to" %} checked{% endif %}><span>{{ _("Falls to") }}</span></label>
+      <div class="seg" hx-get="{{ again }}?switched=1" hx-trigger="change" hx-include="closest form" hx-target="#{{ id }}-target" hx-select="#{{ id }}-target" hx-swap="outerHTML">
+        <label><input type="radio" name="direction" value="rises_to"{% if t.direction == "rises_to" %} checked{% endif %}{% if e.direction %} aria-invalid="true" aria-describedby="{{ id }}-direction-error"{% endif %}><span>{{ _("Rises to") }}</span></label>
+        <label><input type="radio" name="direction" value="falls_to"{% if t.direction == "falls_to" %} checked{% endif %}><span>{{ _("Falls to") }}</span></label>
+        <label><input type="radio" name="direction" value="moves"{% if t.direction == "moves" %} checked{% endif %}><span>{{ _("Moves in a day") }}</span></label>
       </div>
-      {% if form.errors.direction %}<p class="error">{{ form.errors.direction }}</p>{% endif %}
+      {% if e.direction %}<p class="error" id="{{ id }}-direction-error">{{ e.direction }}</p>{% endif %}
+    </fieldset>
+
+    <div class="fields" id="{{ id }}-target">
+      {% if t.direction == "moves" %}
+      <div class="field">
+        <label for="{{ id }}-percent">{{ _("Percent") }}</label>
+        <input class="input amount" id="{{ id }}-percent" name="percent" type="text" inputmode="decimal" value="{{ t.percent }}" autocomplete="off"
+               {%- if e.percent %} aria-invalid="true" aria-describedby="{{ id }}-percent-error"{% endif %}>
+        {% if e.percent %}<p class="error" id="{{ id }}-percent-error">{{ e.percent }}</p>{% endif %}
+      </div>
+      {% else %}
+      <div class="field">
+        {% if form.followed %}
+        {# A target that follows the cost is shown, not typed. What was in the field is kept for when it is typed again. #}
+        <label for="{{ id }}-price">{{ _("Price") }}</label>
+        <output class="shown" id="{{ id }}-price">{{ form.followed }}</output>
+        <input type="hidden" name="price" value="{{ t.price }}">
+        {% else %}
+        <label for="{{ id }}-price">{% trans currency=form.currency %}Price, in {{ currency }}{% endtrans %}</label>
+        {# Above the field: which unit the price is typed in is read before it is typed. #}
+        {% if form.unit_hint %}<p class="hint" id="{{ id }}-price-hint">{{ form.unit_hint }}</p>{% endif %}
+        <input class="input amount" id="{{ id }}-price" name="price" type="text" inputmode="decimal" value="{{ t.price }}" autocomplete="off"
+               hx-get="{{ again }}" hx-trigger="change" hx-include="closest form" hx-target="#{{ id }}-beside" hx-select="#{{ id }}-beside" hx-swap="outerHTML"
+               {%- if form.unit_hint or e.price %} aria-describedby="{% if form.unit_hint %}{{ id }}-price-hint{% endif %}{% if form.unit_hint and e.price %} {% endif %}{% if e.price %}{{ id }}-price-error{% endif %}"{% endif %}{% if e.price %} aria-invalid="true"{% endif %}>
+        {% if e.price %}<p class="error" id="{{ id }}-price-error">{{ e.price }}</p>{% endif %}
+        {% endif %}
+        {# Asked for again when the price is left: that it was cleared is said until one is typed. #}
+        <div class="beside" id="{{ id }}-beside">
+          {% if form.cleared %}<p class="said" role="status">{{ form.cleared }}</p>{% endif %}
+          <p class="hint">
+            {%- if form.converted %}{% if form.same_money %}{{ form.converted }}{% else %}{% trans converted=form.converted %}≈ {{ converted }}{% endtrans %}{% endif %}{% endif %}
+            {%- if form.converted_note %} <span>{{ form.converted_note }}</span>{% endif -%}
+          </p>
+        </div>
+      </div>
+
+      {% if form.suggestions %}
+      {# One click fills the price: the form is asked for again with it. #}
+      <ul class="suggest">
+        {% for one in form.suggestions %}
+        <li><button type="button" class="act" hx-get="{{ again }}" hx-vals='{{ {"price": one.value, "follow_pct": one.follow_pct or "", "follow": ""}|tojson }}' hx-include="closest form" hx-target="#{{ id }}-target" hx-select="#{{ id }}-target" hx-swap="outerHTML">{{ one.text }}</button> <span class="num">{{ one.price }}</span></li>
+        {% endfor %}
+      </ul>
+      {% endif %}
+
+      <input type="hidden" name="follow_pct" value="{{ t.follow_pct }}">
+      {# Offered once a price worked out from the cost is chosen, and for an alert that follows one already. #}
+      {% if form.can_follow and (t.follow_pct or form.following) %}
+      {% set wrong = e.follow or e.follow_pct %}
+      <div class="field">
+        <label class="check"><input type="checkbox" id="{{ id }}-follow" name="follow" value="1"{% if form.following %} checked{% endif %}
+               hx-get="{{ again }}" hx-trigger="change" hx-include="closest form" hx-target="#{{ id }}-target" hx-select="#{{ id }}-target" hx-swap="outerHTML"
+               {%- if wrong %} aria-invalid="true" aria-describedby="{{ id }}-follow-error"{% endif %}> <span>{{ _("Follow my cost if I buy or sell more") }}</span></label>
+        {% if wrong %}<p class="error" id="{{ id }}-follow-error">{{ wrong }}</p>{% endif %}
+      </div>
+      {% if form.following %}
+      <div class="field">
+        <label for="{{ id }}-portfolio">{{ _("Whose cost") }}</label>
+        <select class="input" id="{{ id }}-portfolio" name="portfolio"
+                hx-get="{{ again }}" hx-trigger="change" hx-include="closest form" hx-target="#{{ id }}-target" hx-select="#{{ id }}-target" hx-swap="outerHTML"
+                {%- if e.portfolio %} aria-invalid="true" aria-describedby="{{ id }}-portfolio-error"{% endif %}>
+          <option value="">{{ _("All portfolios") }}</option>
+          {% for number, name in form.portfolios %}
+          <option value="{{ number }}"{% if number|string == t.portfolio %} selected{% endif %}>{{ name }}</option>
+          {% endfor %}
+        </select>
+        {% if e.portfolio %}<p class="error" id="{{ id }}-portfolio-error">{{ e.portfolio }}</p>{% endif %}
+      </div>
+      {% endif %}
+      {% endif %}
+      {% endif %}
+    </div>
+
+    {# What an alert that keeps alerting waits for is asked only of one that does. #}
+    <fieldset class="field" x-data="{ after: '{{ t.after_fire }}' }">
+      <legend>{{ _("After it fires") }}</legend>
+      <div class="seg">
+        <label><input type="radio" name="after_fire" value="spend" x-model="after"{% if t.after_fire == "spend" %} checked{% endif %}{% if e.after_fire %} aria-invalid="true" aria-describedby="{{ id }}-after_fire-error"{% endif %}><span>{{ _("Stop after it fires once") }}</span></label>
+        <label><input type="radio" name="after_fire" value="keep" x-model="after"{% if t.after_fire == "keep" %} checked{% endif %}><span>{{ _("Keep alerting") }}</span></label>
+      </div>
+      {% if e.after_fire %}<p class="error" id="{{ id }}-after_fire-error">{{ e.after_fire }}</p>{% endif %}
+      <div class="fields" x-show="after === 'keep'"{% if t.after_fire != "keep" and not e.margin and not e.cooldown %} x-cloak{% endif %}>
+        <div class="field">
+          <label for="{{ id }}-margin">{{ _("Fire again once the price has gone back by this much, in percent") }}</label>
+          <input class="input" id="{{ id }}-margin" name="margin" type="text" inputmode="decimal" value="{{ t.margin }}" autocomplete="off"
+                 {%- if e.margin %} aria-invalid="true" aria-describedby="{{ id }}-margin-error"{% endif %}>
+          {% if e.margin %}<p class="error" id="{{ id }}-margin-error">{{ e.margin }}</p>{% endif %}
+        </div>
+        <div class="field">
+          <label for="{{ id }}-cooldown">{{ _("and this many minutes have passed") }}</label>
+          <input class="input" id="{{ id }}-cooldown" name="cooldown" type="text" inputmode="numeric" value="{{ t.cooldown }}" autocomplete="off"
+                 {%- if e.cooldown %} aria-invalid="true" aria-describedby="{{ id }}-cooldown-error"{% endif %}>
+          {% if e.cooldown %}<p class="error" id="{{ id }}-cooldown-error">{{ e.cooldown }}</p>{% endif %}
+        </div>
+      </div>
     </fieldset>
 
     <div class="field">
-      <label for="alert-price">{{ _("Price") }}</label>
-      <input class="input amount" id="alert-price" name="price" type="text" inputmode="decimal" value="{{ form.price }}" autocomplete="off"
-             {% if form.errors.price %}aria-invalid="true" aria-describedby="alert-price-error"{% endif %}>
-      {% if form.errors.price %}<p class="error" id="alert-price-error">{{ form.errors.price }}</p>{% endif %}
+      <label for="{{ id }}-note">{{ _("Note to self") }}</label>
+      <input class="input" id="{{ id }}-note" name="note" type="text" value="{{ t.note }}" maxlength="200" autocomplete="off"
+             {%- if e.note %} aria-invalid="true" aria-describedby="{{ id }}-note-error"{% endif %}>
+      {% if e.note %}<p class="error" id="{{ id }}-note-error">{{ e.note }}</p>{% endif %}
     </div>
 
-    <div class="field">
-      <label for="alert-note">{{ _("Note to self") }}</label>
-      <input class="input" id="alert-note" name="note" type="text" value="{{ form.note }}" maxlength="200" autocomplete="off"
-             {% if form.errors.note %}aria-invalid="true" aria-describedby="alert-note-error"{% endif %}>
-      {% if form.errors.note %}<p class="error" id="alert-note-error">{{ form.errors.note }}</p>{% endif %}
-    </div>
-
-    {% if form.confirm %}
-    <p class="confirm" role="alert">{{ form.confirm }}</p>
-    {% if form.confirm_credit %}
-    <p class="credit"><a href="{{ form.confirm_credit.url }}" rel="noopener noreferrer">{{ form.confirm_credit.text }}</a></p>
+    {% if form.kept %}
+    {# The price was asked about and is meant as it is: said again, so that it is not asked about twice. #}
+    <input type="hidden" name="asked" value="{{ form.kept }}">
+    <input type="hidden" name="confirmed" value="1">
     {% endif %}
-    <button class="btn" name="confirm_met" value="1">{{ _("Save anyway") }}</button>
+    {% if form.question %}
+    <p class="confirm" role="alert">{{ form.question.sentence }}</p>
+    <input type="hidden" name="asked" value="{{ form.question.asked }}">
+    <button class="btn" name="price_meant" value="{{ form.question.meant }}">{{ form.question.use }}</button>
+    <button class="act" name="confirmed" value="1">{{ form.question.keep }}</button>
+    {% elif form.confirm %}
+    <p class="confirm" role="alert">{{ form.confirm.sentence }}</p>
+    {% if form.confirm.credit %}
+    <p class="credit"><a href="{{ form.confirm.credit.url }}" rel="noopener noreferrer">{{ form.confirm.credit.text }}</a></p>
+    {% endif %}
+    <input type="hidden" name="met_asked" value="{{ form.confirm.asked }}">
+    <button class="btn" name="confirm_met" value="1">{{ _("Save it anyway") }}</button>
+    <button class="act" name="change" value="1">{{ _("Change it") }}</button>
     {% else %}
     <button class="btn">{{ _("Save alert") }}</button>
     {% endif %}
+    <a class="act" href="{{ form.back }}">{{ _("Cancel") }}</a>
   </form>
-</details>
+{% endif %}
+</div>

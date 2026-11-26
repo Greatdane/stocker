@@ -1,0 +1,17 @@
+{#
+  The form that adds or edits an alert, on a page of its own: where its links go
+  without scripts.
+#}
+{% extends "base.html" %}
+{% set section = "alerts" %}
+{% block title %}{{ _("Alerts") }}{% endblock %}
+{% block content %}
+<div class="sheet">
+  <div class="head">
+    <h1>{{ _("Alerts") }}</h1>
+  </div>
+  <div class="adder">
+    {% include "_alert_form.html" %}
+  </div>
+</div>
+{% endblock %}

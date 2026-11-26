@@ -1180,6 +1180,42 @@
     outline-offset: 2px;
   }
 
+  /* ---- The alert form: the prices one click fills in, and a target that is shown ---- */
+  .suggest {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.25rem 1rem;
+    font-size: var(--text-small);
+  }
+  .suggest .num {
+    color: var(--color-soft);
+  }
+  /* A target that follows the cost: as large as one that is typed, and in no box. */
+  .field > .shown {
+    font-size: var(--text-big);
+    font-weight: 500;
+  }
+  .check {
+    display: flex;
+    align-items: baseline;
+    gap: 0.5rem;
+    cursor: pointer;
+  }
+  .beside .said {
+    margin-block-end: 0.25rem;
+  }
+  .beside .hint:empty {
+    display: none;
+  }
+  /* "Add an alert" beside "Manage alerts". */
+  .more .act + .act {
+    margin-inline-start: 0.875rem;
+  }
+  /* The place a form opens in, under the alerts of a stock. */
+  .alert-form:empty {
+    display: none;
+  }
+
   .btn {
     padding: 0.5rem 1.125rem;
     background: var(--color-ink);

@@ -17,8 +17,7 @@ id appears in only two places, both by design: the default of the
 `STOCKER_PROVIDER` setting in `src/stocker/config.py`, which is `yfinance`,
 and the default chains in `src/stocker/services/provider_config.py`. A new
 provider is put in neither: the user adds it to a chain. A test keeps it
-that way. (The alerts page still says "Yahoo symbol" in its wording. That
-is text for the reader, not an id.)
+that way.
 
 ### What it can do
 

@@ -327,7 +327,10 @@ async def test_a_target_of_nothing_or_less_is_not_known(data: DataLayer) -> None
     # Ruling 108: a fall of all of the cost is a target of nothing.
     zzzt, a = share(data), broker(data)
     trade(data, a, zzzt, "buy", JANUARY, 20, 50)
-    alert = following(data, zzzt, pct="100", direction="falls_to", threshold="45")
+    # The writer refuses one now: this is a row from before it did, put there directly.
+    alert = following(data, zzzt, pct="10", direction="falls_to", threshold="45")
+    with data.session_factory.begin() as session:
+        session.get_one(Alert, alert).follow_pct = D("100")
     assert await data.follow_targets.target_for(zzzt.id, None, "falls_to", D("100")) is None
     assert await data.follow_targets.target_for(zzzt.id, None, "falls_to", D("250")) is None
     assert await data.follow_targets.refresh() == 1

@@ -69,6 +69,7 @@ from stocker.services.trades import (
 from stocker.web import routes_holdings, routes_stock
 from stocker.web.holdings_view import By
 from stocker.web.pages import data_of, is_htmx, locale_of, render, see_other, stock_url, writing
+from stocker.web.questions import Question, unit_hint
 
 router = APIRouter()
 
@@ -291,19 +292,6 @@ class TradeTyped:
 
 
 @dataclass(frozen=True)
-class Question:
-    """What is asked before a price that looks typed in the smaller unit is stored."""
-
-    sentence: str
-    # The price that is asked about, as it was typed.
-    asked: str
-    # The smaller price, as it would be typed, and what the two buttons say.
-    meant: str
-    use: str
-    keep: str
-
-
-@dataclass(frozen=True)
 class TradeForm:
     """The form that adds a trade or edits one, as a page shows it."""
 
@@ -428,25 +416,6 @@ def _back(instrument_id: int, where: Where) -> str:
     return f"{stock_url(instrument_id)}{query}#{routes_stock.TRADES_ID}"
 
 
-def _unit_hint(request: Request, instrument: Instrument) -> str | None:
-    """For a share quoted in a smaller unit, its latest price both ways, so that the
-    unit the price is typed in is plain. None when no price of it is remembered: no
-    source is asked for one for this."""
-    if instrument.quote_unit_scale <= 1:
-        return None
-    quote = data_of(request).quotes.remembered(instrument.id)
-    if quote is None or quote.currency != instrument.quote_currency:
-        return None
-    locale = locale_of(request)
-    major = format_money_in_full(quote.price, quote.currency, locale)
-    quoted = format_quoted(quote.price, quote.currency, instrument.quote_unit_scale, locale)
-    if quoted == major:
-        return None
-    return _("This share is quoted in a smaller unit: {quoted} is {major}.").format(
-        quoted=quoted, major=major
-    )
-
-
 def _form(
     request: Request,
     setting: _Setting,
@@ -482,7 +451,7 @@ def _form(
         where=where,
         back=_back(instrument.id, where),
         prefix=f"{where.slot or 'trade'}-f",
-        unit_hint=_unit_hint(request, instrument),
+        unit_hint=unit_hint(request, instrument),
         question=question,
         said=said,
         error=next(

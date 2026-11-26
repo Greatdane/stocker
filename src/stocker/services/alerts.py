@@ -51,6 +51,10 @@ from stocker.services.user_settings import MAX_COOLDOWN_MINUTES, MAX_REARM_MARGI
 MAX_NOTE_LENGTH = 200
 # The most a "pct_day" alert can ask the price to move in a day, in percent.
 MAX_DAY_MOVE_PCT = Decimal(1000)
+# The most a followed rise can be above the cost, in percent. A followed fall is less
+# than all of the cost: its target would be nothing or less.
+MAX_FOLLOW_RISE_PCT = Decimal(1000)
+FOLLOW_FALL_BELOW_PCT = Decimal(100)
 
 StatusAction = Literal["pause", "resume", "switch_on"]
 
@@ -346,6 +350,10 @@ def _check_shape(session: Session, new: NewAlert, instrument: Instrument) -> Non
             raise AlertError("follow", _("Enter how far from your cost, as a percent above 0."))
         if places(follow) > MAX_PLACES:
             raise AlertError("follow", _("A percent can have 18 decimal places at most."))
+        if new.direction == "rises_to" and follow > MAX_FOLLOW_RISE_PCT:
+            raise AlertError("follow_pct", _("Enter a percentage above 0, up to 1,000."))
+        if new.direction == "falls_to" and follow >= FOLLOW_FALL_BELOW_PCT:
+            raise AlertError("follow_pct", _("Enter a percentage above 0 and below 100."))
         if new.portfolio_id is not None and session.get(Portfolio, new.portfolio_id) is None:
             raise AlertError("portfolio_id", _("That portfolio is no longer there."))
     else:

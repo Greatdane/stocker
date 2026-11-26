@@ -1,26 +1,36 @@
-"""The form that adds an alert or edits one: what it suggests, asks and reads.
+"""The form that adds an alert or edits one: what it suggests, asks, reads and shows.
 
 The prices one click fills in, the question asked before a price that looks typed in
-pence is stored, and what is read from what was typed. Pure: nothing here reads the
-database or asks for a price.
+pence is stored, what is read from what was typed, and the form as a page shows it
+(``alert_form``). All but the last part, the form as a page shows it, is pure: it
+reads no database and asks for no price.
 
 A typed price is in the major unit of the instrument's currency, pounds for a share
 quoted in pence, as a trade's is. It is read as it was typed and never rounded. Only
 a suggestion is rounded, since it is a price nobody typed: to what the currency is
-written with.
+written with. A target that follows the cost is not typed either: the form shows the
+one the alert will have, worked out as it will be stored, not the suggestion.
 
 What is read here is what only the form can know: what the text in each field says.
 What an alert can be is the writer's to say (``services.alerts``), and its refusal is
 put beside the field it is about by ``beside``.
 """
 
-from collections.abc import Mapping
-from dataclasses import dataclass
+import asyncio
+from collections.abc import Collection, Mapping
+from dataclasses import dataclass, field, replace
 from decimal import ROUND_HALF_UP, Decimal
+from typing import Literal
 
-from stocker.db.models import AfterFire, AlertDirection, AlertKind
-from stocker.domain.exact import MAX_PLACES, maths, places
+from fastapi import Request
+
+from stocker.datalayer import DataLayer
+from stocker.db.models import AfterFire, Alert, AlertDirection, AlertKind, Instrument
+from stocker.domain.exact import MAX_PLACES, divide, maths, places
+from stocker.domain.gains import Rate
+from stocker.domain.types import Quote
 from stocker.i18n import (
+    QUOTED_PATTERNS,
     AmountError,
     PriceError,
     _,
@@ -31,21 +41,36 @@ from stocker.i18n import (
     parse_amount,
     parse_price,
 )
-from stocker.services.alerts import MAX_DAY_MOVE_PCT, MAX_NOTE_LENGTH, AlertError, NewAlert
+from stocker.providers.registry import Credit
+from stocker.services import user_settings
+from stocker.services.alert_eval import target_met
+from stocker.services.alerts import (
+    FOLLOW_FALL_BELOW_PCT,
+    MAX_DAY_MOVE_PCT,
+    MAX_FOLLOW_RISE_PCT,
+    MAX_NOTE_LENGTH,
+    AlertError,
+    NewAlert,
+)
+from stocker.services.holdings import cost_and_shares
+from stocker.services.instruments import display_symbol
+from stocker.services.key_figures import key_figures
+from stocker.services.portfolios import PortfolioError, list_portfolios
+from stocker.services.ratebook import RateBook
+from stocker.services.trades import HOLDABLE
 from stocker.services.user_settings import AlertDefaults
 from stocker.web import figures
-from stocker.web.routes_trades import Question
+from stocker.web.pages import data_of, locale_of, stock_url
+from stocker.web.prices import converted_price, quote_and_rate
+from stocker.web.questions import Question, unit_hint
 
 # How far from the price a click suggests, in percent, and how far from the cost.
 _STEPS = (5, 10, 20)
 _FROM_COST = 20
 # A suggestion below 1 keeps this many digits that say something.
 _SMALL_DIGITS = 6
-# The most a followed rise can be above the cost, in percent; a followed fall is less
-# than all of the cost, or its target would be nothing or less.
-MAX_FOLLOW_RISE_PCT = Decimal(1000)
-_ALL_OF_IT = Decimal(100)
-
+# As many digits as a whole number typed into the form can have.
+_WHOLE_DIGITS = 9
 
 # --- the suggestions -----------------------------------------------------------------------
 
@@ -304,7 +329,7 @@ def read(typed: AlertTyped, defaults: AlertDefaults, *, locale: str) -> AlertRea
         if direction == "rises_to":
             if follow_pct is None or follow_pct > MAX_FOLLOW_RISE_PCT:
                 errors["follow_pct"] = _("Enter a percentage above 0, up to 1,000.")
-        elif follow_pct is None or follow_pct >= _ALL_OF_IT:
+        elif follow_pct is None or follow_pct >= FOLLOW_FALL_BELOW_PCT:
             errors["follow_pct"] = _("Enter a percentage above 0 and below 100.")
         chosen = typed.portfolio.strip()
         if chosen:
@@ -417,7 +442,410 @@ def _percent(text: str, locale: str) -> Decimal | None:
 
 
 def _whole(text: str) -> int | None:
-    """The whole number typed, of nothing or more. None for anything else."""
-    if not (text.isascii() and text.isdigit()):
+    """The whole number typed, of nothing or more. None for anything else, and for one
+    longer than any id or any number of minutes is."""
+    if len(text) > _WHOLE_DIGITS or not (text.isascii() and text.isdigit()):
         return None
     return int(text)
+
+
+# --- the form as a page shows it -----------------------------------------------------------
+
+# The page the form was opened on: a stock's own, or the Alerts page.
+Where = Literal["stock", "alerts"]
+# The part of a stock's page its alerts are in.
+STOCK_ALERTS_ID = "stock-alerts"
+ALERTS_PATH = "/alerts"
+
+
+@dataclass(frozen=True)
+class Confirm:
+    """What is asked before a target the price has met already is stored."""
+
+    sentence: str
+    # The credit the source of the price in the sentence asks for beside its prices.
+    credit: Credit | None
+    # The target it is asked of: "yes" is an answer for that one and for no other.
+    asked: str
+
+
+@dataclass(frozen=True)
+class AlertForm:
+    """The form that adds an alert or edits one, as a page shows it."""
+
+    # Where it is sent.
+    action: str
+    editing: bool
+    instrument_id: int
+    # The stored alert's id. None for a new one.
+    alert_id: int | None
+    name: str
+    ticker: str
+    # The currency the price is typed in: the stock's own, in its major unit.
+    currency: str
+    # What was typed, with what was left empty of what happens after a firing filled
+    # in, and the direction always one of the three.
+    typed: AlertTyped
+    where: Where
+    # Where to go to leave the form.
+    back: str
+    # What the ids of its fields begin with: several forms can be on one page.
+    prefix: str
+    # Whether the stock can be held, and so has a cost to follow.
+    can_follow: bool
+    # What one click fills the price with, for the direction chosen.
+    suggestions: tuple[Suggestion, ...] = ()
+    # The target a followed cost gives now, as a page writes a price. None when no
+    # cost is followed, and when there is none to follow.
+    followed: str | None = None
+    # The price typed, or the followed target, in the display currency: "£68.40". For
+    # a share quoted in pence and shown in pounds, the same money in pence.
+    converted: str | None = None
+    # ``converted`` is the same money, not a conversion: no "approximately" before it.
+    same_money: bool = False
+    # "at the rate of 17 Nov 2026", or that there is no rate.
+    converted_note: str | None = None
+    # For a share quoted in a smaller unit: its latest price both ways.
+    unit_hint: str | None = None
+    # The question about a price that looks typed in pence.
+    question: Question | None = None
+    # The price that was asked about and is meant as it is: sent along again, so that
+    # it is not asked about twice.
+    kept: str = ""
+    # The question about a target the price has met already.
+    confirm: Confirm | None = None
+    # Why the price field was emptied: the direction chosen meets it already.
+    cleared: str | None = None
+    # The sentence beside each field that was refused, by its name in ``AlertTyped``.
+    errors: Mapping[str, str] = field(default_factory=dict)
+    # Every portfolio's id and name, for whose cost to follow.
+    portfolios: tuple[tuple[int, str], ...] = ()
+
+    @property
+    def following(self) -> bool:
+        """Whether the form shows a target that follows the cost."""
+        return self.can_follow and _following(self.typed)
+
+    @property
+    def error(self) -> str | None:
+        """What no field of the form is at fault for."""
+        return next(
+            (said for name, said in self.errors.items() if name not in _FIELDS),
+            None,
+        )
+
+
+@dataclass(frozen=True)
+class NoAlertForm:
+    """What stands in the form's place when there is nothing to edit: one sentence."""
+
+    sentence: str
+
+
+# The fields a refusal can stand beside.
+_FIELDS = frozenset(AlertTyped.__dataclass_fields__)
+
+
+def stock_gone() -> NoAlertForm:
+    return NoAlertForm(_("That stock is no longer there."))
+
+
+def alert_gone() -> NoAlertForm:
+    return NoAlertForm(_("That alert is no longer there."))
+
+
+def back(instrument_id: int, where: Where) -> str:
+    """Where leaving the form goes, and an alert saved without scripts: the page the
+    form was opened on."""
+    if where == "stock":
+        return f"{stock_url(instrument_id)}#{STOCK_ALERTS_ID}"
+    return ALERTS_PATH
+
+
+def stored_typed(alert: Alert, locale: str) -> AlertTyped:
+    """A stored alert as it would be typed into the form.
+
+    Its target with every digit that is stored, never as a page writes a price: what
+    the form sends back is then the target in use, and an edit of the note is no new
+    target. The target of one that follows a cost is not typed, and is left out.
+    """
+    return AlertTyped(
+        direction=alert.direction,
+        price=format_typed(alert.threshold, locale) if alert.kind == "price" else "",
+        percent=format_typed(alert.threshold, locale) if alert.kind == "pct_day" else "",
+        follow="1" if alert.kind == "pct_cost" else "",
+        follow_pct="" if alert.follow_pct is None else format_typed(alert.follow_pct, locale),
+        portfolio="" if alert.portfolio_id is None else str(alert.portfolio_id),
+        after_fire=alert.after_fire,
+        margin=format_typed(alert.rearm_margin_pct, locale),
+        cooldown=str(alert.cooldown_minutes),
+        note=alert.note,
+    )
+
+
+def same_target(alert: Alert, read: AlertRead) -> bool:
+    """Whether what was read leaves the stored alert's target as it is: the same kind,
+    direction, percent from the cost and portfolio, and the target in use where one
+    was typed. An edit of the note, or of what happens after a firing."""
+    return (
+        read.kind == alert.kind
+        and read.direction == alert.direction
+        and read.follow_pct == alert.follow_pct
+        and read.portfolio_id == alert.portfolio_id
+        and (read.threshold is None or read.threshold == alert.threshold)
+    )
+
+
+@dataclass(frozen=True)
+class _Setting:
+    """What the database says before the form is shown."""
+
+    defaults: AlertDefaults
+    display: str
+    portfolios: tuple[tuple[int, str], ...]
+
+
+def _setting(request: Request) -> _Setting:
+    """For a worker thread: it reads the database."""
+    with request.app.state.session_factory() as session:
+        return _Setting(
+            defaults=user_settings.alert_defaults(session),
+            display=user_settings.display_currency(session),
+            portfolios=tuple((row.id, row.name) for row in list_portfolios(session)),
+        )
+
+
+async def _held(data: DataLayer, instrument: Instrument, portfolio_id: int | None) -> bool:
+    """Whether any of the instrument is held in the portfolio, or in any when none is
+    named. Not in a portfolio that is not there."""
+    try:
+        summary = await data.holdings.summary(
+            instrument.quote_currency, portfolio_id, instrument_id=instrument.id, priced=False
+        )
+    except PortfolioError:
+        return False
+    return any(holding.quantity > 0 for holding in summary.holdings)
+
+
+async def _cost_each(data: DataLayer, instrument: Instrument) -> Decimal | None:
+    """What one share of what is held cost, over every portfolio, in the instrument's
+    currency. None when nothing is held, and when the cost cannot be worked out."""
+    summary = await data.holdings.summary(
+        instrument.quote_currency, instrument_id=instrument.id, priced=False
+    )
+    totals = cost_and_shares(summary.holdings)
+    if totals is None:
+        return None
+    cost, shares = totals
+    return divide(cost, shares)
+
+
+async def followed_target(
+    data: DataLayer,
+    instrument: Instrument,
+    direction: AlertDirection,
+    follow_pct: Decimal,
+    portfolio_id: int | None,
+) -> Decimal | str:
+    """The target ``follow_pct`` percent from the cost of what is held now, as an alert
+    stores it, or the sentence saying why there is none: nothing is held where the
+    alert looks, or what is held has a cost that cannot be worked out."""
+    target = await data.follow_targets.target_for(
+        instrument.id, portfolio_id, direction, follow_pct
+    )
+    if target is not None:
+        return target
+    return no_cost_to_follow(
+        display_symbol(instrument), held=await _held(data, instrument, portfolio_id)
+    )
+
+
+async def _followed_now(
+    data: DataLayer,
+    instrument: Instrument,
+    typed: AlertTyped,
+    portfolios: Collection[int],
+    locale: str,
+) -> Decimal | str | None:
+    """``followed_target`` for what the form says as it stands. None for what cannot
+    be read yet: the form says so when it is sent."""
+    direction = _direction(typed.direction)
+    follow_pct = _percent(typed.follow_pct, locale)
+    if direction is None or direction == "moves" or follow_pct is None:
+        return None
+    if direction == "rises_to" and follow_pct > MAX_FOLLOW_RISE_PCT:
+        return None
+    if direction == "falls_to" and follow_pct >= FOLLOW_FALL_BELOW_PCT:
+        return None
+    portfolio_id: int | None = None
+    if typed.portfolio.strip():
+        portfolio_id = _whole(typed.portfolio.strip())
+        if portfolio_id not in portfolios:
+            return None
+    return await followed_target(data, instrument, direction, follow_pct, portfolio_id)
+
+
+async def _current_rate(data: DataLayer, currency: str, display: str) -> Rate | None:
+    book = RateBook(data.fx)
+    await book.load([(currency, display, None)])
+    return book.live(currency, display)
+
+
+async def _beside_price(
+    data: DataLayer,
+    instrument: Instrument,
+    value: Decimal | None,
+    display: str,
+    rate: Rate | None,
+    *,
+    typed: bool,
+    locale: str,
+) -> tuple[str | None, bool, str | None]:
+    """What stands beside the price in the form: the text, whether it is the same
+    money, and its note. ``typed``: the price is in the field, in the major unit, and
+    not shown as a page writes one."""
+    if value is None:
+        return None, False, None
+    currency = instrument.quote_currency
+    scale = instrument.quote_unit_scale
+    if display == currency:
+        if not typed or scale == 1 or (currency, scale) not in QUOTED_PATTERNS:
+            return None, False, None
+        # Typed in pounds: beside it, the same money as its market quotes it.
+        return figures.price(value, currency, unit_scale=scale, locale=locale), True, None
+    if rate is None:
+        rate = await _current_rate(data, currency, display)
+    return converted_price(value, currency, scale, display, rate, locale)
+
+
+async def alert_form(
+    request: Request,
+    instrument: Instrument,
+    typed: AlertTyped,
+    *,
+    alert: Alert | None,
+    where: Where,
+    errors: Mapping[str, str] | None = None,
+    question: Question | None = None,
+    confirm: Confirm | None = None,
+    kept: str = "",
+    switched: bool = False,
+) -> AlertForm:
+    """The form for an alert on ``instrument`` with ``typed`` in it: a new one, or the
+    stored ``alert`` edited.
+
+    The price is asked for, and the cost of what is held and the year's range read,
+    for what one click suggests; the display currency's rate, for what stands beside
+    the price. None of them is needed: without one, what it is for is left out.
+
+    ``switched`` says the direction was just changed. A typed price the new direction
+    meets already is then emptied, and the form says so: it is never left there to be
+    saved by a click.
+
+    ``errors``, ``question`` and ``confirm`` are what the form was answered with when
+    it was sent; ``kept`` is the price a question about pence was answered for.
+    """
+    data = data_of(request)
+    locale = locale_of(request)
+    currency = instrument.quote_currency
+    scale = instrument.quote_unit_scale
+    setting = await asyncio.to_thread(_setting, request)
+    said = dict(errors or {})
+
+    direction: AlertDirection = _direction(typed.direction) or "rises_to"
+    after_fire = _after_fire(typed.after_fire, setting.defaults) or setting.defaults.after_fire
+    typed = replace(
+        typed,
+        direction=direction,
+        after_fire=after_fire,
+        margin=typed.margin.strip() or format_typed(setting.defaults.rearm_margin_pct, locale),
+        cooldown=typed.cooldown.strip() or str(setting.defaults.cooldown_minutes),
+    )
+    can_follow = instrument.kind in HOLDABLE
+    following = can_follow and _following(typed)
+
+    quote: Quote | None
+    quote, rate = await quote_and_rate(data, instrument, setting.display)
+    if quote is not None and quote.currency != currency:
+        # No price of it: nothing is suggested from it, or set beside a target.
+        quote = None
+
+    offered: tuple[Suggestion, ...] = ()
+    if direction != "moves":
+        year = await key_figures(data, instrument, quote)
+        offered = suggestions(
+            direction,
+            None if quote is None else quote.price,
+            await _cost_each(data, instrument) if can_follow else None,
+            year.year_low,
+            year.year_high,
+            currency,
+            scale,
+            locale=locale,
+        )
+
+    cleared: str | None = None
+    value: Decimal | None = None
+    followed: str | None = None
+    if following:
+        found = await _followed_now(
+            data, instrument, typed, [number for number, _name in setting.portfolios], locale
+        )
+        if isinstance(found, str):
+            said.setdefault("follow", found)
+        elif found is not None:
+            value = found
+            followed = figures.price(found, currency, unit_scale=scale, locale=locale)
+    elif direction != "moves":
+        try:
+            value = parse_price(typed.price, locale)
+        except PriceError:
+            value = None
+        if (
+            switched
+            and value is not None
+            and quote is not None
+            and target_met(direction, value, quote.price)
+        ):
+            value = None
+            typed = replace(typed, price="")
+            cleared = (
+                _(
+                    "The price is already at or above that, so it was cleared. "
+                    "Type the price it should rise to."
+                )
+                if direction == "rises_to"
+                else _(
+                    "The price is already at or below that, so it was cleared. "
+                    "Type the price it should fall to."
+                )
+            )
+    converted, same_money, note = await _beside_price(
+        data, instrument, value, setting.display, rate, typed=not following, locale=locale
+    )
+    return AlertForm(
+        action=ALERTS_PATH if alert is None else f"{ALERTS_PATH}/{alert.id}",
+        editing=alert is not None,
+        instrument_id=instrument.id,
+        alert_id=None if alert is None else alert.id,
+        name=instrument.name,
+        ticker=display_symbol(instrument),
+        currency=currency,
+        typed=typed,
+        where=where,
+        back=back(instrument.id, where),
+        prefix=f"alert-new-{instrument.id}" if alert is None else f"alert-{alert.id}",
+        can_follow=can_follow,
+        suggestions=offered,
+        followed=followed,
+        converted=converted,
+        same_money=same_money,
+        converted_note=note,
+        unit_hint=unit_hint(request, instrument),
+        question=question,
+        kept=kept,
+        confirm=confirm,
+        cleared=cleared,
+        errors=said,
+        portfolios=setting.portfolios if can_follow else (),
+    )

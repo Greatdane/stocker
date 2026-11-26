@@ -1,7 +1,10 @@
 <li class="row alert-row">
   <span class="who">{{ alert.name }} <span class="tick">{{ alert.ticker }}</span></span>
   <span class="target">
-    {% if alert.direction == "rises_to" %}
+    {% if alert.kind != "price" %}
+    {# A day's move and a followed cost: what it is for, and what it waits for, each whole. #}
+    <b>{{ alert.label }}</b> {{ alert.target }}
+    {% elif alert.direction == "rises_to" %}
     {% trans price=alert.target %}<b>Watch</b> when it rises to {{ price }}{% endtrans %}
     {% else %}
     {% trans price=alert.target %}<b>Buy</b> when it falls to {{ price }}{% endtrans %}
