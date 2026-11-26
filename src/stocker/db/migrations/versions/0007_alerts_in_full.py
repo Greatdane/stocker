@@ -121,8 +121,9 @@ def downgrade() -> None:
       works every split after ``created_at`` into a target, and a target typed after a
       split would be divided by it. So an alert whose target was edited says afterwards
       that it was made when its target was last typed.
-    - An active alert that is not armed becomes ``fired``. Revision 0006 spends every
-      alert that fires; one that had fired and was waiting to arm again would fire at once.
+    - An active or paused alert that is not armed becomes ``fired``. Revision 0006
+      spends every alert that fires; one that had fired and was waiting to arm again
+      would fire at once, a paused one as soon as it was resumed.
 
     What is lost: when an unsent notification was to be tried again, so none is retried
     (each stays in the log as one that failed); how often each was tried; which stock a
@@ -143,7 +144,9 @@ def downgrade() -> None:
         )
 
     op.execute("UPDATE alerts SET created_at = target_typed_at WHERE target_typed_at != created_at")
-    op.execute("UPDATE alerts SET status = 'fired' WHERE status = 'active' AND armed = 0")
+    op.execute(
+        "UPDATE alerts SET status = 'fired' WHERE status IN ('active', 'paused') AND armed = 0"
+    )
 
     with op.batch_alter_table("corporate_actions") as batch:
         batch.drop_column("announced_at")

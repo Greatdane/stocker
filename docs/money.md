@@ -417,6 +417,12 @@ says "No cost to follow just now", and does not fire on the target it had
 before. An alert that follows the cost in one portfolio is deleted with that
 portfolio.
 
+A target that moves arms nothing. An alert that has fired and waits for the
+price to go back still waits, now for a price back across its new target by
+the margin. A split moves the cost of a share and its price together: 20% above
+a cost of 50.00 is 60.00, and after a 2-for-1 split it is 30.00, which a price
+of 30.50 meets as 61.00 met 60.00. That is the same firing, not a second one.
+
 ### A target for a share quoted in pence
 
 A target is typed in the currency itself, as a trade's price is: `0.80` for
@@ -491,9 +497,10 @@ An alert first held at 14:40 is still held at 15:38, which is 58 minutes. At
 15:40 it is 60, and the alert fires, with that sentence.
 
 The count is of being held without a break. It starts again when a check has a
-price for the stock and the alert is not due on it, when the alert was last
-held more than ten minutes and more than three checks ago, as after a night,
-and when stocker is restarted, since the count is kept in memory only. When
+price for the stock and no alert is due on it, when the stock's alerts were
+last held more than ten minutes and more than three checks ago, as after a
+night, and when stocker is restarted, since the count is kept in memory only.
+It is one count for a stock, whichever of its alerts was held. When
 no source in use has the stock's splits at all, waiting changes nothing, and
 the alert fires on the price alone at once.
 

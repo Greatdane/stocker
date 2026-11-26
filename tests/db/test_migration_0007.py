@@ -731,12 +731,15 @@ def test_downgrade_keeps_an_edited_target_from_being_scaled_by_an_older_split(
 
 
 def test_downgrade_spends_an_alert_that_waits_to_arm_again(at_0006: Engine) -> None:
-    """Revision 0006 spends every alert that fires: one left active would fire at once."""
+    """Revision 0006 spends every alert that fires: one left active would fire at once,
+    and one left paused would as soon as it was resumed."""
     run_migrations(at_0006, REVISION)
     insert(at_0006, "alerts", id=20, **alert(after_fire="keep", armed=0, last_fired_at=LATER))
     insert(at_0006, "alerts", id=21, **alert(after_fire="keep", armed=1, last_fired_at=LATER))
-    # Paused while it waited: it stays paused, and fires only if it is switched on.
+    # Paused while it waited: spent too, since resuming it would fire it at once.
     insert(at_0006, "alerts", id=22, **alert(after_fire="keep", armed=0, status="paused"))
+    # Paused and armed: it had not fired, and stays paused.
+    insert(at_0006, "alerts", id=23, **alert(after_fire="keep", armed=1, status="paused"))
 
     downgrade(at_0006, "0006")
 
@@ -745,7 +748,8 @@ def test_downgrade_spends_an_alert_that_waits_to_arm_again(at_0006: Engine) -> N
         (4, "paused"),
         (20, "fired"),
         (21, "active"),
-        (22, "paused"),
+        (22, "fired"),
+        (23, "paused"),
     ]
 
 

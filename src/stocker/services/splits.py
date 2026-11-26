@@ -371,10 +371,13 @@ class SplitsService:
         """
         async with self._lock(ref.instrument_id):
             result = await self._actions.sync(ref)
-            if result.splits_error is None:
-                self._synced_at[ref.instrument_id] = self._clock.now()
             rescaled = await asyncio.to_thread(self._rescale, ref.instrument_id)
             notices = await self._announce(ref.instrument_id)
+            # Only now: the split guard goes by this, and an alert check running beside
+            # this sync must not take the splits for fetched while a target is still on
+            # the old share basis. A sync whose scaling raised is not one either.
+            if result.splits_error is None:
+                self._synced_at[ref.instrument_id] = self._clock.now()
             recent = await self._refetch_recently_split(ref.instrument_id)
             return SplitSync(
                 result=result,
@@ -384,8 +387,8 @@ class SplitsService:
             )
 
     def synced_at(self, instrument_id: int) -> datetime | None:
-        """When the instrument's splits were last fetched with an answer. None if never
-        since the app started."""
+        """When the instrument's splits were last fetched with an answer, and the alert
+        targets scaled by them. None if never since the app started."""
         return self._synced_at.get(instrument_id)
 
     async def refetch_recently_split(self, instrument_id: int) -> bool:

@@ -555,6 +555,58 @@ async def test_sync_stores_the_split_rescales_and_discards_history(
     assert splits.synced_at(ref.instrument_id) == clock.now()
 
 
+async def test_a_sync_is_not_one_until_the_targets_are_scaled_and_the_split_announced(
+    splits: SplitsService,
+    fake: Breakable,
+    session_factory: sessionmaker[Session],
+    ref: InstrumentRef,
+    clock: ManualClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The split guard goes by ``synced_at``: were it set while the targets are still
+    # on the old share basis, a check running beside the sync would judge on them.
+    stored_alert(session_factory, ref.instrument_id, "900")
+    fake.set_splits(SYMBOL, [SPLIT])
+    seen: dict[str, datetime | None] = {}
+    rescale, write_notices = splits._rescale, splits._write_notices
+
+    def rescaling(instrument_id: int) -> int:
+        seen["rescale"] = splits.synced_at(instrument_id)
+        return rescale(instrument_id)
+
+    def announcing(instrument_id: int) -> int:
+        seen["announce"] = splits.synced_at(instrument_id)
+        return write_notices(instrument_id)
+
+    monkeypatch.setattr(splits, "_rescale", rescaling)
+    monkeypatch.setattr(splits, "_write_notices", announcing)
+
+    await splits.sync(ref)
+
+    assert seen == {"rescale": None, "announce": None}
+    assert splits.synced_at(ref.instrument_id) == clock.now()
+
+
+async def test_a_sync_whose_targets_could_not_be_scaled_is_not_a_sync(
+    splits: SplitsService,
+    fake: Breakable,
+    ref: InstrumentRef,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake.set_splits(SYMBOL, [SPLIT])
+
+    def failing(instrument_id: int) -> int:
+        raise RuntimeError("the database is locked")
+
+    monkeypatch.setattr(splits, "_rescale", failing)
+
+    with pytest.raises(RuntimeError):
+        await splits.sync(ref)
+
+    # The guard asks again before any alert fires.
+    assert splits.synced_at(ref.instrument_id) is None
+
+
 async def test_a_second_sync_rescales_nothing_and_discards_nothing(
     splits: SplitsService,
     fake: Breakable,

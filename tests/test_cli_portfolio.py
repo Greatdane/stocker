@@ -2141,6 +2141,28 @@ def test_a_trade_from_the_command_line_moves_the_target_that_follows_the_cost(
     assert followed(tmp_path, alert) == (Decimal("60"), False)
 
 
+@pytest.mark.parametrize("command", [["sync"], ["split", "sync", "FAKE:DEMO.A"]])
+def test_a_split_that_a_sync_stores_moves_the_target_that_follows_the_cost(
+    run: CliRunner, tmp_path: Path, command: list[str]
+) -> None:
+    run(["portfolio", "add", "Broker A"])
+
+    def no_splits_yet(data: DataLayer) -> None:
+        assert data.fake is not None
+        data.fake.set_splits("DEMO.A", [])
+
+    run.on_build.append(no_splits_yet)
+    trade = ["trade", "add", "Broker A", "FAKE:DEMO.A", "buy", "2025-05-01", "20", "50"]
+    assert run(trade)[0] == 0
+    alert = follow(tmp_path)
+    run.on_build.clear()
+
+    # The source's 2-for-1 of 2 June 2025 is new to this sync: 1000 / 40 = 25; x 1.20
+    code, out, err = run(command)
+    assert code == 0 and err == "" and "New splits: 1" in out
+    assert followed(tmp_path, alert) == (Decimal("30"), True)
+
+
 def test_changing_the_method_or_deleting_a_portfolio_moves_the_targets(
     broker: CliRunner, tmp_path: Path
 ) -> None:

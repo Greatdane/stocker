@@ -563,18 +563,20 @@ def follows(session: Session, share: Instrument, target: str = "60") -> tuple[Al
     return alert, Followed(alert.id, "rises_to", D("20.0"), None)
 
 
-def test_a_followed_target_that_moved_is_written_and_arms_the_alert(
+def test_a_followed_target_that_moved_is_written_and_arms_nothing(
     session: Session, share: Instrument
 ) -> None:
+    # Ruling R-F1: a split moves a followed target as much as a trade does, and an
+    # alert that has fired and waits must not fire again for that alone.
     alert, worked = follows(session, share)
     alert.armed = False
     alert.status = "fired"
-    # The same target is no change: nothing is armed, whatever the zeros at its end.
+    # The same target is no change, whatever the zeros at its end.
     assert follow_cost(session, worked, D("60.00")) is False
     assert alert.armed is False
     assert follow_cost(session, worked, D("72")) is True
     assert (alert.threshold, alert.original_threshold) == (D("72"), D("72"))
-    assert (alert.armed, alert.target_known, alert.status) == (True, True, "fired")
+    assert (alert.armed, alert.target_known, alert.status) == (False, True, "fired")
     # The day it was typed is the day the alert was asked for, still.
     assert (alert.target_typed_at, alert.created_at) == (TYPED, TYPED)
     assert alert.split_adjusted_through is None and alert.last_fired_at is None
@@ -593,10 +595,19 @@ def test_no_cost_to_follow_leaves_the_last_target_and_says_it_is_not_known(
     # alert that fired and waits for the price to move back still waits.
     assert follow_cost(session, worked, D("60")) is True
     assert (alert.target_known, alert.armed) == (True, False)
-    # Not known, and then known at another price: that is a new target, and arms it.
+    # Not known, and then known at another price: a new target, and it still waits.
     assert follow_cost(session, worked, None) is True
     assert follow_cost(session, worked, D("72")) is True
-    assert (alert.threshold, alert.target_known, alert.armed) == (D("72"), True, True)
+    assert (alert.threshold, alert.target_known, alert.armed) == (D("72"), True, False)
+
+
+def test_a_followed_target_that_moved_leaves_an_armed_alert_armed(
+    session: Session, share: Instrument
+) -> None:
+    alert, worked = follows(session, share)
+    assert alert.armed is True
+    assert follow_cost(session, worked, D("72")) is True
+    assert (alert.threshold, alert.armed) == (D("72"), True)
 
 
 def test_a_followed_target_is_written_only_to_the_alert_it_was_worked_out_for(

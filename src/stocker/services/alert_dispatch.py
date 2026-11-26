@@ -276,7 +276,8 @@ def record_fire(
     "fired". One that keeps alerting stays active and is no longer armed: it waits
     for ``rearm``.
 
-    Raises ``AlreadyFired`` if the alert is not active and armed any more, and
+    Raises ``AlreadyFired`` if the alert is not active and armed any more, or follows a
+    cost that is not known any more (everything was sold since it was judged), and
     ``StaleEvaluation`` if its kind, direction or threshold is no longer what ``fire``
     was evaluated against; either way nothing is changed. ``session`` must hold
     no uncommitted changes: SQLite refuses to start the transaction otherwise.
@@ -293,7 +294,13 @@ def record_fire(
     session.execute(text("BEGIN IMMEDIATE"))
     try:
         alert = session.get(Alert, fire.alert_id, populate_existing=True)
-        if alert is None or alert.status != "active" or not alert.armed:
+        if (
+            alert is None
+            or alert.status != "active"
+            or not alert.armed
+            # A cost that was followed and is gone: the target is not the alert's now.
+            or not alert.target_known
+        ):
             raise AlreadyFired(f"alert {fire.alert_id} is not active and armed any more")
         if (alert.kind, alert.direction, alert.threshold) != (
             fire.kind,

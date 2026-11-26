@@ -867,6 +867,7 @@ async def sync_actions_once(
     dividends: DividendService,
     *,
     failure_log: FailureLog | None = None,
+    follow: FollowTargets | None = None,
 ) -> ActionsResult:
     """Fetch the splits and dividends of every share and fund somebody follows, once.
 
@@ -878,6 +879,12 @@ async def sync_actions_once(
     so that an estimate follows a new split, a new dividend gets one, and so does a
     dividend whose ex-date has begun since the last run. The estimates are refreshed
     from what is stored even when nothing could be fetched.
+
+    With ``follow``, a split that is new to this sync has the target of each alert
+    that follows the cost of that instrument worked out again at once, as a split
+    typed on a page has: the cost of a share is another one now. If that cannot be
+    done it is logged by its class and fails nothing: the split is stored, and the
+    next alert check works the targets out before it judges any.
 
     An instrument fails when either question could not be asked for a reason that
     passes: what is not known is never taken for "there is none", and the next run
@@ -932,6 +939,8 @@ async def sync_actions_once(
             new_splits += len(synced.result.new_splits)
             new_dividends += synced.result.new_dividends
             alerts_rescaled += synced.alerts_rescaled
+            if follow is not None and synced.result.new_splits:
+                await _follow_after_split(follow, ref)
             # One that cannot be known, beside one that was answered, is no problem.
             for what, unanswered in (
                 ("splits", synced.result.splits_error),
@@ -964,6 +973,20 @@ async def sync_actions_once(
         skipped=skipped,
         failures=failures,
     )
+
+
+async def _follow_after_split(follow: FollowTargets, ref: InstrumentRef) -> None:
+    """Work out again the targets that follow the cost of ``ref``. Never raises."""
+    try:
+        await follow.refresh(ref.instrument_id)
+    except Exception as exc:
+        # Only the class: a database error's text repeats the row it could not write.
+        logger.warning(
+            "Followed costs of %s: could not be worked out after its split, "
+            "the next alert check does it (%s)",
+            _symbol(ref),
+            type(exc).__name__,
+        )
 
 
 async def backfill_history_once(
@@ -1092,11 +1115,12 @@ async def run_daily_once(
     *,
     actions_log: FailureLog | None = None,
     history_log: FailureLog | None = None,
+    follow: FollowTargets | None = None,
 ) -> tuple[ActionsResult, BackfillResult]:
     """The daily job, once: ``sync_actions_once``, then ``backfill_history_once``.
 
     In that order: a split that is new, or recent, discards the stored prices, and the
-    second step fetches them whole.
+    second step fetches them whole. ``follow`` is passed to the first.
 
     When it started is stored before anything is asked, and when it ran to its end is
     stored after both steps, whatever failed for one instrument or another: so that a
@@ -1104,7 +1128,9 @@ async def run_daily_once(
     ``DailyRuns``). A run that is cut short stores no end.
     """
     await asyncio.to_thread(_record, session_factory, DAILY_STARTED_KEY, clock.now())
-    actions = await sync_actions_once(session_factory, splits, dividends, failure_log=actions_log)
+    actions = await sync_actions_once(
+        session_factory, splits, dividends, failure_log=actions_log, follow=follow
+    )
     filled = await backfill_history_once(session_factory, history, clock, failure_log=history_log)
     await asyncio.to_thread(_record, session_factory, DAILY_COMPLETED_KEY, clock.now())
     return actions, filled

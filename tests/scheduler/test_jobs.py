@@ -3058,6 +3058,44 @@ async def test_a_followed_cost_is_worked_out_again_after_the_guard_stores_a_spli
     assert "target_reached" not in market.causes()
 
 
+async def test_a_split_does_not_fire_a_followed_alert_that_waits_a_second_time(
+    market: Market,
+) -> None:
+    # Ruling R-F1. 20 bought at 50: 20% above the cost is 60 (G15). The alert keeps
+    # alerting, fires at 61 and waits. A 2-for-1 split takes effect, the 40 shares cost
+    # 25 each and the target is 30. A price of 30.50 is the 61 of before the split: it
+    # is not a second firing, however long ago the first one was.
+    instrument_id = market.stock("ZZZE", mic="XETR", currency="EUR")
+    bought(market, instrument_id, "20", "50")
+    alert_id = follows_cost(market, instrument_id, "60", after_fire="keep", cooldown_minutes=1)
+
+    async def check_at(when: str, price: str, prev: str) -> CheckResult:
+        return await market.check_at(
+            when, "ZZZE", price, prev=prev, currency="EUR", guarded=True, follow=market.follow
+        )
+
+    assert (await check_at("10:00", "61", "58")).fired == 1
+    assert market.alert_row(alert_id).armed is False
+
+    market.provider.set_splits(
+        "ZZZE", [Split(ex_date=date(2026, 3, 4), ratio_from=1, ratio_to=2, source="fake")]
+    )
+    halved = await check_at("15:10", "30.50", "61")
+    again = await check_at("15:12", "30.50", "61")
+
+    assert (halved.fired, again.fired) == (0, 0)
+    alert = market.alert_row(alert_id)
+    assert (alert.threshold, alert.armed, alert.status) == (Decimal("30"), False, "active")
+    assert market.causes().count("target_reached") == 1
+
+    # Back across the new target by the margin: at or below 30 x 0.98 = 29.40.
+    assert (await check_at("15:14", "29.41", "61")).armed == 0
+    assert (await check_at("15:16", "29.40", "61")).armed == 1
+    assert market.alert_row(alert_id).armed is True
+    assert (await check_at("15:18", "30.50", "61")).fired == 1
+    assert market.causes().count("target_reached") == 2
+
+
 class BreakableFollow(FollowTargets):
     """The real working out of costs, which fails when told to and remembers what it was asked."""
 
@@ -3544,6 +3582,54 @@ async def test_the_sync_asks_about_what_is_held_watched_or_alerted_and_nothing_e
     # One at a time, in the order they were stored, and each asked both questions once.
     assert asked(stock, "get_splits") == ["ZZZA", "ZZZB", "ZZZC"]
     assert asked(stock, "get_dividends") == ["ZZZA", "ZZZB", "ZZZC"]
+
+
+async def test_the_daily_sync_works_out_a_followed_cost_again_after_a_new_split(
+    market: Market,
+) -> None:
+    # 20 bought at 50: 20% above the cost is 60 (G15). The daily sync stores a 2-for-1
+    # split: the 40 shares cost 25 each, and the target is 30 before any check runs.
+    market.clock.moment = at("15:00")
+    daily = daily_over(market.session_factory, market.settings, market.clock, market.provider)
+    instrument_id = market.stock("ZZZE", mic="XETR", currency="EUR")
+    bought(market, instrument_id, "20", "50")
+    alert_id = follows_cost(market, instrument_id, "60")
+    market.provider.set_splits(
+        "ZZZE", [Split(ex_date=date(2026, 3, 4), ratio_from=1, ratio_to=2, source="fake")]
+    )
+
+    result = await sync_actions_once(
+        market.session_factory, daily.splits, daily.dividends, follow=market.follow
+    )
+
+    assert (result.new_splits, result.failures) == (1, 0)
+    assert market.alert_row(alert_id).threshold == Decimal("30")
+
+
+async def test_a_followed_cost_that_cannot_be_worked_out_does_not_fail_the_daily_sync(
+    market: Market, caplog: pytest.LogCaptureFixture
+) -> None:
+    market.clock.moment = at("15:00")
+    daily = daily_over(market.session_factory, market.settings, market.clock, market.provider)
+    instrument_id = market.stock("ZZZE", mic="XETR", currency="EUR")
+    bought(market, instrument_id, "20", "50")
+    alert_id = follows_cost(market, instrument_id, "60")
+    market.provider.set_splits(
+        "ZZZE", [Split(ex_date=date(2026, 3, 4), ratio_from=1, ratio_to=2, source="fake")]
+    )
+    follow = BreakableFollow(market)
+    follow.broken_for = {instrument_id}
+
+    with caplog.at_level(logging.WARNING, logger="stocker.scheduler.jobs"):
+        result = await sync_actions_once(
+            market.session_factory, daily.splits, daily.dividends, follow=follow
+        )
+
+    # The split is stored and the sync is a sync: the next check works the cost out.
+    assert (result.new_splits, result.failures) == (1, 0)
+    assert market.alert_row(alert_id).threshold == Decimal("60")
+    assert "a secret the log must not repeat" not in caplog.text
+    assert "RuntimeError" in caplog.text
 
 
 async def test_a_coin_and_an_index_are_not_asked_for_splits(

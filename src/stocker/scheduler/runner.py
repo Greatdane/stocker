@@ -201,6 +201,7 @@ def start_scheduler(
             clock,
             actions_log=actions_log,
             history_log=history_log,
+            follow=data.follow_targets,
         )
         logger.info(
             "Splits and dividends: %d asked about, %d new splits, %d new dividends, "

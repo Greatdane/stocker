@@ -1326,6 +1326,9 @@ async def _sync_splits(data: DataLayer, canonical: str, instrument_id: int, out:
     # A dividend that is new has no estimate yet, and a split that is new moves the others.
     for line in await _dividends_follow(data, None, instrument_id):
         print(line, file=out)
+    if result.new_splits:
+        # And the cost of a share, which an alert may follow.
+        await alerts_follow(data, instrument_id)
     code = OK
     if result.splits_error is not None:
         fail(_("The splits could not be fetched.") + " " + problem(canonical, result.splits_error))
@@ -1350,7 +1353,12 @@ async def run_sync(data: DataLayer, args: argparse.Namespace, out: TextIO) -> in
     counts its interval from it at the next start.
     """
     actions, filled = await run_daily_once(
-        data.session_factory, data.splits, data.dividends, data.history, data.clock
+        data.session_factory,
+        data.splits,
+        data.dividends,
+        data.history,
+        data.clock,
+        follow=data.follow_targets,
     )
     print(
         _(

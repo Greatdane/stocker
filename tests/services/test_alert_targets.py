@@ -164,7 +164,8 @@ async def test_buying_more_moves_the_target(data: DataLayer) -> None:
     assert await data.follow_targets.refresh() == 1
     now = stored(data, alert)
     assert (now.threshold, now.original_threshold) == (D("72"), D("72"))
-    assert now.target_known is True and now.armed is True
+    # Ruling R-F1: a target that moved arms nothing. The alert waits for the price.
+    assert now.target_known is True and now.armed is False
     # When it was typed is not the refresh's to say.
     assert now.target_typed_at == TYPED and now.created_at == TYPED
     assert await data.follow_targets.target_for(zzzt.id, None, "falls_to", D("10")) == D("54")
@@ -204,7 +205,7 @@ async def test_selling_everything_leaves_the_alert_waiting(data: DataLayer) -> N
     assert await data.follow_targets.refresh() == 0
 
 
-async def test_buying_again_makes_the_target_known_and_arms_it(data: DataLayer) -> None:
+async def test_buying_again_makes_the_target_known_and_arms_nothing(data: DataLayer) -> None:
     zzzt, a = share(data), broker(data)
     trade(data, a, zzzt, "buy", JANUARY, 20, 50)
     alert = following(data, zzzt, threshold="60")
@@ -213,11 +214,12 @@ async def test_buying_again_makes_the_target_known_and_arms_it(data: DataLayer) 
     change(data, alert, armed=False)
     assert stored(data, alert).target_known is False
 
-    # At another price: 70 x 1.20 is a new target, and a new thing to wait for.
+    # At another price: 70 x 1.20 is a new target. An alert that has fired and waits
+    # still waits (ruling R-F1): only a price back across the new target arms it.
     trade(data, a, zzzt, "buy", MARCH, 10, 70)
     assert await data.follow_targets.refresh() == 1
     now = stored(data, alert)
-    assert (now.threshold, now.target_known, now.armed) == (D("84"), True, True)
+    assert (now.threshold, now.target_known, now.armed) == (D("84"), True, False)
 
 
 async def test_a_target_known_again_at_the_same_price_arms_nothing(data: DataLayer) -> None:
@@ -252,6 +254,22 @@ async def test_a_split_leaves_a_followed_target_on_todays_shares(data: DataLayer
     assert (now.threshold, now.original_threshold) == (D("30"), D("30"))
     # A split is worked into a typed target, never into one that follows the cost.
     assert now.split_adjusted_through is None
+
+
+async def test_a_split_does_not_arm_a_followed_alert_that_waits(data: DataLayer) -> None:
+    # Ruling R-F1. 20% above a cost of 50 is 60. The alert fired at 61 and waits. A
+    # 2-for-1 split halves the cost and the target, and the price with them: nothing
+    # has moved back, and the alert must not fire again at 30.50.
+    zzzt, a = share(data), broker(data)
+    trade(data, a, zzzt, "buy", JANUARY, 20, 50)
+    alert = following(data, zzzt, threshold="60", after_fire="keep")
+    change(data, alert, armed=False)
+    with data.session_factory.begin() as session:
+        money_data.stored_split(session, session.get_one(Instrument, zzzt.id), FEBRUARY, 1, 2)
+    # 1000 / 40 = 25; x 1.20
+    assert await after_trade.alerts_follow(data, zzzt.id) == 1
+    now = stored(data, alert)
+    assert (now.threshold, now.target_known, now.armed) == (D("30"), True, False)
 
 
 async def test_a_cost_that_cannot_be_worked_out_is_not_known(data: DataLayer) -> None:

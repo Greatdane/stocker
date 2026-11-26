@@ -1,3 +1,4 @@
+import dataclasses
 import logging
 from collections.abc import Mapping
 from datetime import UTC, datetime
@@ -849,6 +850,25 @@ def test_record_fire_on_an_alert_that_is_not_active_changes_nothing(
     session.expire_all()
     assert alert.status == status
     assert alert.last_fired_at is None
+    assert session.scalars(select(NotificationLog)).all() == []
+
+
+def test_record_fire_on_a_followed_alert_whose_cost_is_not_known_changes_nothing(
+    session: Session, session_factory: sessionmaker[Session], alert: Alert
+) -> None:
+    # Everything was sold between the judging and the writing: the target the price
+    # met is no longer one the alert has.
+    alert.kind = "pct_cost"
+    alert.follow_pct = Decimal(20)
+    session.commit()
+    fire = dataclasses.replace(fire_for(alert), kind="pct_cost")
+    with session_factory() as other:
+        other.get_one(Alert, alert.id).target_known = False
+        other.commit()
+    with pytest.raises(AlreadyFired):
+        record_fire(session, fire, NOW, LOCALE, source_name="Yahoo")
+    session.expire_all()
+    assert (alert.status, alert.armed, alert.last_fired_at) == ("active", True, None)
     assert session.scalars(select(NotificationLog)).all() == []
 
 
