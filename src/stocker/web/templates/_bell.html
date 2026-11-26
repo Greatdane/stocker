@@ -16,11 +16,12 @@
   </div>
   {% for entry in entries %}
   <div class="bell-entry{% if entry.unread %} unread{% endif %}">
-    <div class="bell-title">{{ entry.title }}</div>
+    <div class="bell-title">{% if entry.url %}<a href="{{ entry.url }}">{{ entry.title }}</a>{% else %}{{ entry.title }}{% endif %}</div>
     <div class="bell-body">{{ entry.body }}</div>
     <div class="bell-when">{{ entry.sent_at|when }}</div>
   </div>
   {% else %}
   <p class="bell-empty">{{ _("Nothing yet. An alert that fires shows up here.") }}</p>
   {% endfor %}
+  <p class="bell-foot"><a class="bell-all" href="{{ log_url }}">{{ _("All notifications") }}</a></p>
 </div>

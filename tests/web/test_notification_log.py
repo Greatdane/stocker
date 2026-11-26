@@ -5,8 +5,10 @@ from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import pytest
+import time_machine
 from fastapi import FastAPI
 from httpx import AsyncClient
 from sqlalchemy import func, select
@@ -176,7 +178,9 @@ async def test_a_failure_says_when_it_is_tried_again_and_why(
         )
     )
 
-    page = (await client.get(LOG)).text
+    # Read on the day of the new try, its time of day is enough.
+    with time_machine.travel(FIRED + timedelta(seconds=30), tick=False):
+        page = (await client.get(LOG)).text
     (row,) = _rows(page)
     assert "Failed, trying again at 14:41: DeliveryError: The webhook answered 503." in row
     assert 'class="outcome failed"' in row
@@ -454,7 +458,7 @@ def test_log_rows_are_every_channels_newest_first(session: Session) -> None:
     phone = _log(session, instrument_id=instrument_id, channel="Phone", attempts=1)
     session.commit()
 
-    rows = notifications_view.log_rows(session, locale="en_GB")
+    rows = notifications_view.log_rows(session, locale="en_GB", now=FIRED)
     assert [row.id for row in rows] == [phone, in_app]
     assert rows[1] == notifications_view.LogRow(
         id=in_app,
@@ -468,7 +472,63 @@ def test_log_rows_are_every_channels_newest_first(session: Session) -> None:
         failed=False,
     )
     assert (rows[0].channel, rows[0].outcome) == ("Phone", "Delivered")
-    assert [row.id for row in notifications_view.log_rows(session, limit=1, locale="en_GB")] == [
-        phone
-    ]
+    assert [
+        row.id for row in notifications_view.log_rows(session, limit=1, locale="en_GB", now=FIRED)
+    ] == [phone]
     assert notifications_view.log_size(session) == 2
+
+
+def test_a_new_try_on_another_day_names_its_day(session: Session) -> None:
+    # The last of the new tries comes six hours after the one before it.
+    late = datetime(2026, 3, 4, 23, 30, tzinfo=UTC)
+    _log(
+        session,
+        channel="Hook",
+        delivered=False,
+        attempts=5,
+        next_attempt_at=late + timedelta(hours=6),
+        error="DeliveryError: The webhook answered 503.",
+    )
+    session.commit()
+
+    def outcome(now: datetime) -> str:
+        (row,) = notifications_view.log_rows(session, locale="en_GB", now=now)
+        return row.outcome
+
+    # Tomorrow's is written as the row's own time is: the day, the time and the zone.
+    assert outcome(late) == (
+        "Failed, trying again at 5 Mar 2026, 05:30 UTC: DeliveryError: The webhook answered 503."
+    )
+    # Once that day has come, the time of day says it.
+    assert outcome(late + timedelta(hours=1)) == (
+        "Failed, trying again at 05:30: DeliveryError: The webhook answered 503."
+    )
+    # A try that is long overdue (stocker was off) is not taken for one of today.
+    assert "at 5 Mar 2026, 05:30 UTC:" in outcome(late + timedelta(days=3))
+    # The day is the log's own, UTC, whatever zone the moment is given in.
+    in_tokyo = (late + timedelta(hours=1)).astimezone(ZoneInfo("Asia/Tokyo"))
+    assert "trying again at 05:30:" in outcome(in_tokyo)
+
+
+async def test_deleting_every_entry_says_what_else_is_emptied(
+    client: AsyncClient, add_row: AddRow
+) -> None:
+    add_row()
+    page = (await client.get(LOG)).text
+    assert (
+        "Delete every entry in the log? No alert is deleted. The bell and the “Fired "
+        "recently” list of the dashboard are emptied too."
+    ) in page
+
+
+async def test_a_delete_has_the_bell_ask_again(client: AsyncClient, add_row: AddRow) -> None:
+    # A deleted entry is gone from the bell too, so its count is asked for again.
+    one, _other = add_row(), add_row()
+    r = await client.delete(f"{LOG}/{one}", headers=HTMX)
+    assert r.status_code == 200 and r.headers["HX-Trigger"] == "bell-refresh"
+    r = await client.post(f"{LOG}/delete", data={"all": "1"}, headers=HTMX)
+    assert r.status_code == 200 and r.headers["HX-Trigger"] == "bell-refresh"
+    assert 'data-unread="0"' in (await client.get("/notifications/bell")).text
+    # A delete that is refused changes nothing, and says nothing of the bell.
+    r = await client.post(f"{LOG}/delete", headers=HTMX)
+    assert r.status_code == 422 and "HX-Trigger" not in r.headers

@@ -307,6 +307,18 @@
     color: var(--color-faint);
     font-size: var(--text-tiny);
   }
+  /* A title that leads to its stock shows it under the pointer. */
+  .bell-title a:hover,
+  .bell-all {
+    text-decoration: underline;
+    text-underline-offset: 3px;
+  }
+  /* The way to the log of every notification, at the end of the panel. */
+  .bell-foot {
+    padding: 0.625rem 1rem;
+    border-block-start: 1px solid var(--color-rule);
+    font-size: var(--text-small);
+  }
 
   /* ---- The page and its one white sheet, divided by hairlines ---- */
   .page {

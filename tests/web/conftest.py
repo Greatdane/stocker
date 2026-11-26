@@ -156,6 +156,8 @@ def add_entry(db: sessionmaker[Session]) -> AddEntry:
         body: str = "VOW3.DE rose to €76.40.",
         price: str | None = "76.40",
         cause: str = "target_reached",
+        instrument_id: int | None = None,
+        target: str | None = None,
     ) -> int:
         with db.begin() as session:
             entry = NotificationLog(
@@ -163,6 +165,8 @@ def add_entry(db: sessionmaker[Session]) -> AddEntry:
                 sent_at=sent_at,
                 cause=cause,
                 price=None if price is None else Decimal(price),
+                target=None if target is None else Decimal(target),
+                instrument_id=instrument_id,
                 channel=channel,
                 title=title,
                 body=body,

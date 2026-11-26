@@ -171,6 +171,48 @@ some markets show it) and `stocker settings time-zone`. An open page asks for
 its prices again every `STOCKER_PAGE_REFRESH_SECONDS` while a market it shows
 is open, or may be.
 
+## Notifications for a script
+
+The notifications the bell lists can be read as JSON:
+
+```
+curl http://localhost:8080/api/v1/notifications
+curl "http://localhost:8080/api/v1/notifications?since=2026-03-04T14:40:00Z"
+```
+
+The answer is a list, the newest first, of at most a hundred. With `since`,
+only what came later than that moment; a time written without a zone is read
+as UTC. It holds what was written into the app and nothing about where else a
+notification was sent. Anyone who can open stocker's pages can read it.
+
+A webhook is sent the same facts when an alert fires or a split is applied,
+as one JSON document in a `POST`. Any answer from 200 to 299 counts as
+delivered; anything else is tried again later. The fields of both:
+
+| Field | In `/api/v1/notifications` | In a webhook | What it is |
+| --- | --- | --- | --- |
+| `id` | `id` | not sent | The number of the entry in stocker's log. |
+| `event` | not given | `event` | `"alert"` for an alert that fired, `"split"` for a split that was applied. |
+| `cause` | `cause` | `cause` | Why: `"target_reached"`, `"opened_past"` (the day opened past the target), `"moved_in_a_day"` or `"split_applied"`. |
+| `title`, `body` | `title`, `body` | `title`, `body` | The notification in words, as the bell shows it. |
+| `price` | `price` | `price` | The price that fired the alert, as a string, in the major unit of the currency: `"0.69"` for 69p. Null for a split. |
+| `target` | `target` | `target` | The target price, written as `price` is. It is only ever a price: null for an alert on a move within a day, whose threshold is a percentage, and for a split. |
+| `percent` | not given | `alert.percent` | The percentage of an alert on a move within a day, or how far from your cost an alert that follows it is set, as a string. Null for an alert on a price. |
+| `currency` | `currency` | `stock.currency` | The currency the stock is priced in, for example `"USD"`. |
+| `symbol` | `symbol` | `stock.symbol` | The stock's ticker, as the pages show it. |
+| `name` | not given | `stock.name` | The stock's name. |
+| `instrument_id` | `instrument_id` | not sent | The number of the stock in stocker, as in the address of its page. |
+| `alert_id` | `alert_id` | `alert.id` | The number of the alert. In the list it is null for a split, and once the alert is deleted. |
+| `kind`, `direction` | not given | `alert.kind`, `alert.direction` | `"price"`, `"pct_day"` (a move within a day) or `"pct_cost"` (a distance from your cost); and `"rises_to"`, `"falls_to"` or `"moves"`. |
+| `sent_at` | `sent_at` | `time` | When it happened, in UTC: `"2026-03-04T14:40:00+00:00"`. |
+| `note` | not given | `note` | The note you gave the alert. Empty when there is none. |
+| `link` | `link` | `link` | The stock's page. A whole address when `STOCKER_PUBLIC_URL` is set, otherwise a path such as `/stocks/1`. |
+| `read` | `read` | not sent | Whether it has been marked as read in the bell. |
+
+In the list, `currency`, `symbol`, `instrument_id` and `link` stay when the
+alert is deleted, and are null only when the entry is about no stock stocker
+still knows. In a webhook, `alert` is null for a split.
+
 ## Settings
 
 stocker is set up with environment variables. All of them are optional.

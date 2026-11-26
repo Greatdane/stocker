@@ -50,7 +50,7 @@
     <form id="log-bulk" method="post" action="/notifications/log/delete" hx-post="/notifications/log/delete" hx-target="#log-panel" hx-swap="outerHTML" hx-confirm="{{ _('Delete the selected entries?') }}">
       <button class="act">{{ _("Delete the selected entries") }}</button>
     </form>
-    <form method="post" action="/notifications/log/delete" hx-post="/notifications/log/delete" hx-target="#log-panel" hx-swap="outerHTML" hx-confirm="{{ _('Delete every entry in the log? No alert is deleted.') }}">
+    <form method="post" action="/notifications/log/delete" hx-post="/notifications/log/delete" hx-target="#log-panel" hx-swap="outerHTML" hx-confirm="{{ _('Delete every entry in the log? No alert is deleted. The bell and the “Fired recently” list of the dashboard are emptied too.') }}">
       <input type="hidden" name="all" value="1">
       <button class="act">{{ _("Delete every entry") }}</button>
     </form>

@@ -13,6 +13,7 @@ as it was stored, which is with the address already taken out of it
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -86,6 +87,18 @@ def recent(session: Session, *, since: datetime | None = None, limit: int) -> li
     ]
 
 
+def unread_count(session: Session) -> int:
+    """How many notifications written into the app have not been marked as read."""
+    return (
+        session.scalar(
+            select(func.count())
+            .select_from(NotificationLog)
+            .where(NotificationLog.channel == IN_APP_CHANNEL, NotificationLog.read_at.is_(None))
+        )
+        or 0
+    )
+
+
 @dataclass(frozen=True)
 class LogRow:
     """One row of the log as its page shows it: everything already written out."""
@@ -123,8 +136,17 @@ def cause_in_words(cause: str) -> str:
     return _("Notification")
 
 
-def _outcome(row: NotificationLog, locale: str) -> tuple[str, bool]:
-    """What came of ``row``, and whether that is a failure."""
+def _retry_time(at: datetime, now: datetime, locale: str) -> str:
+    """When a send is tried again: the time of day, and the day too when it is not
+    today's (in the log's zone), written as the row's own time is."""
+    zone = ZoneInfo(LOG_ZONE)
+    if at.astimezone(zone).date() == now.astimezone(zone).date():
+        return format_time(at, locale, LOG_ZONE)
+    return format_when(at, locale, LOG_ZONE)
+
+
+def _outcome(row: NotificationLog, locale: str, now: datetime) -> tuple[str, bool]:
+    """What came of ``row`` as it stands at ``now``, and whether that is a failure."""
     if row.channel == IN_APP_CHANNEL:
         return _("Shown"), False
     if row.delivered:
@@ -135,7 +157,7 @@ def _outcome(row: NotificationLog, locale: str) -> tuple[str, bool]:
             return _("Waiting to be sent"), False
         return (
             _("Failed, trying again at {time}: {error}").format(
-                time=format_time(row.next_attempt_at, locale, LOG_ZONE), error=row.error
+                time=_retry_time(row.next_attempt_at, now, locale), error=row.error
             ),
             True,
         )
@@ -159,8 +181,12 @@ def _outcome(row: NotificationLog, locale: str) -> tuple[str, bool]:
     )
 
 
-def log_rows(session: Session, *, limit: int = 200, locale: str) -> list[LogRow]:
-    """The newest ``limit`` rows of the log, of every channel, the newest first."""
+def log_rows(session: Session, *, limit: int = 200, locale: str, now: datetime) -> list[LogRow]:
+    """The newest ``limit`` rows of the log, of every channel, the newest first.
+
+    ``now`` (timezone-aware) is the moment the page is read at: a new try on another
+    day than this one is written with its day.
+    """
     query = (
         select(NotificationLog, Instrument)
         .outerjoin(Instrument, Instrument.id == NotificationLog.instrument_id)
@@ -169,7 +195,7 @@ def log_rows(session: Session, *, limit: int = 200, locale: str) -> list[LogRow]
     )
     rows: list[LogRow] = []
     for row, instrument in session.execute(query):
-        outcome, failed = _outcome(row, locale)
+        outcome, failed = _outcome(row, locale, now)
         price = None
         if row.price is not None and instrument is not None:
             price = format_price(

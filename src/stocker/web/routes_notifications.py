@@ -11,7 +11,7 @@ from urllib.parse import quote, urlsplit
 from fastapi import APIRouter, Form, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse, Response
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import delete, select, update
 from sqlalchemy.orm import Session, sessionmaker
 
 from stocker.config import Settings
@@ -23,7 +23,7 @@ from stocker.providers.notify.apprise_notifier import AppriseNotifier, valid_app
 from stocker.secrets import SecretError, mask, seal, unseal
 from stocker.services.alert_dispatch import IN_APP_CHANNEL, redact
 from stocker.web import notifications_view
-from stocker.web.pages import is_htmx, locale_of, render, see_other, writing
+from stocker.web.pages import is_htmx, locale_of, render, see_other, stock_url, writing
 
 router = APIRouter()
 
@@ -33,6 +33,9 @@ DEFAULT_NTFY_SERVER = "https://ntfy.sh"
 MAX_NAME_LENGTH = 60
 BELL_ENTRIES = 20
 LOG_PATH = "/notifications/log"
+# The event a response names when the count of unread notifications has changed. The
+# bell in ``base.html`` asks for itself again on hearing it.
+BELL_REFRESH = "bell-refresh"
 # How many rows the log page shows, the newest.
 LOG_ENTRIES = 200
 
@@ -69,14 +72,6 @@ class NotifierForm:
     email_to: str = ""
     # Message by field name.
     errors: dict[str, str] = field(default_factory=dict)
-
-
-@dataclass(frozen=True)
-class BellEntry:
-    title: str
-    body: str
-    sent_at: datetime
-    unread: bool
 
 
 def _row(notifier: Notifier, settings: Settings) -> NotifierRow:
@@ -319,30 +314,40 @@ def delete_notifier(request: Request, notifier_id: int) -> Response:
     return Response(status_code=200)
 
 
+@dataclass(frozen=True)
+class BellLine:
+    """One notification as the bell lists it."""
+
+    title: str
+    body: str
+    sent_at: datetime
+    unread: bool
+    # The page of the stock it is about. None when it is about none that is known.
+    url: str | None
+
+
+def _bell_asked_again(answer: HTMLResponse) -> HTMLResponse:
+    """``answer``, also telling the page that what the bell shows has changed."""
+    answer.headers["HX-Trigger"] = BELL_REFRESH
+    return answer
+
+
 def _bell(request: Request) -> HTMLResponse:
-    in_app = NotificationLog.channel == IN_APP_CHANNEL
+    """The bell: how many notifications are unread, and the newest of them all."""
     with request.app.state.session_factory() as session:
-        unread = session.scalar(
-            select(func.count())
-            .select_from(NotificationLog)
-            .where(in_app, NotificationLog.read_at.is_(None))
+        unread = notifications_view.unread_count(session)
+        entries = notifications_view.recent(session, limit=BELL_ENTRIES)
+    lines = [
+        BellLine(
+            title=entry.title,
+            body=entry.body,
+            sent_at=entry.sent_at,
+            unread=not entry.read,
+            url=None if entry.instrument_id is None else stock_url(entry.instrument_id),
         )
-        newest = session.scalars(
-            select(NotificationLog)
-            .where(in_app)
-            .order_by(NotificationLog.sent_at.desc(), NotificationLog.id.desc())
-            .limit(BELL_ENTRIES)
-        ).all()
-        entries = [
-            BellEntry(
-                title=entry.title,
-                body=entry.body,
-                sent_at=entry.sent_at,
-                unread=entry.read_at is None,
-            )
-            for entry in newest
-        ]
-    return render(request, "_bell.html", unread=Decimal(unread or 0), entries=entries)
+        for entry in entries
+    ]
+    return render(request, "_bell.html", unread=Decimal(unread), entries=lines, log_url=LOG_PATH)
 
 
 @router.get("/notifications/bell")
@@ -352,16 +357,21 @@ def bell(request: Request) -> HTMLResponse:
 
 @router.post("/notifications/read")
 def mark_all_read(request: Request) -> Response:
-    state = request.app.state
-    with state.session_factory.begin() as session:
+    """Mark every notification written into the app as read.
+
+    The answer to HTMX is the bell, read again, and it says ``bell-refresh``: the bell
+    of the page listens for that, so its count is right at once wherever on the page
+    the request came from.
+    """
+    with writing(request) as session:
         session.execute(
             update(NotificationLog)
             .where(NotificationLog.channel == IN_APP_CHANNEL, NotificationLog.read_at.is_(None))
-            .values(read_at=state.clock.now())
+            .values(read_at=request.app.state.clock.now())
         )
-    if is_htmx(request):
-        return _bell(request)
-    return see_other("/alerts")
+    if not is_htmx(request):
+        return see_other("/alerts")
+    return _bell_asked_again(_bell(request))
 
 
 # --- the notification log ------------------------------------------------------------------
@@ -380,7 +390,12 @@ def _log(
     ``said`` is what a delete just did; ``problem`` is why one was refused.
     """
     with request.app.state.session_factory() as session:
-        rows = notifications_view.log_rows(session, limit=LOG_ENTRIES, locale=locale_of(request))
+        rows = notifications_view.log_rows(
+            session,
+            limit=LOG_ENTRIES,
+            locale=locale_of(request),
+            now=request.app.state.clock.now(),
+        )
         total = notifications_view.log_size(session)
     template = "_log_rows.html" if is_htmx(request) else "notification_log.html"
     return render(
@@ -434,7 +449,7 @@ def delete_entries(
         ).format(count=format_number(Decimal(count), locale_of(request)))
     else:
         said = _("Those entries were deleted already.")
-    return _log(request, said=said)
+    return _bell_asked_again(_log(request, said=said))
 
 
 @router.delete(LOG_PATH + "/{entry_id}")
@@ -450,5 +465,5 @@ def delete_entry(request: Request, entry_id: str) -> Response:
             raise HTTPException(status_code=404)
         session.delete(entry)
     if is_htmx(request):
-        return _log(request, said=_("The entry was deleted."))
+        return _bell_asked_again(_log(request, said=_("The entry was deleted.")))
     return Response(status_code=200)
