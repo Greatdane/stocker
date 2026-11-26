@@ -341,12 +341,17 @@ def test_resuming_one_that_keeps_alerting_leaves_it_waiting(
     assert (alert.status, alert.armed) == ("active", False)
 
 
-def test_resuming_one_that_fires_once_arms_it(session: Session, share: Instrument) -> None:
-    # It has no move back to wait for: not armed, it would never fire.
-    alert = create_alert(session, rises_to(share), TYPED)
-    alert.status, alert.armed = "paused", False
+def test_resuming_one_changed_to_fire_once_while_it_waited_leaves_it_waiting(
+    session: Session, share: Instrument
+) -> None:
+    alert = create_alert(session, replace(rises_to(share), after_fire="keep"), TYPED)
+    alert.armed, alert.last_fired_at = False, TYPED
+    edit_alert(session, alert.id, replace(as_new(alert), after_fire="spend"), EDITED)
+    assert (alert.after_fire, alert.armed) == ("spend", False)
+    set_status(session, alert.id, "pause")
     set_status(session, alert.id, "resume")
-    assert (alert.status, alert.armed) == ("active", True)
+    # Armed, it would fire again at once at the target it has just fired at.
+    assert (alert.status, alert.armed) == ("active", False)
 
 
 @pytest.mark.parametrize("after_fire", ["spend", "keep"])

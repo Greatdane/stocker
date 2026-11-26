@@ -175,11 +175,11 @@ def set_status(session: Session, alert_id: int, action: StatusAction) -> Alert:
     from any other: "pause" an active alert, "resume" a paused one, "switch_on" a
     fired one.
 
-    Switching back on arms the alert: it was asked to fire again. Resuming leaves an
-    alert that keeps alerting as it was, so one that has fired and waits for the price
-    to move back still waits, and a pause is no way round the wait. Resuming an alert
-    that fires once arms it: it has no move back to wait for, and one that was not
-    armed would not fire while its target stayed met.
+    Switching back on arms the alert: it was asked to fire again. Resuming never
+    writes whether it is armed, whatever happens after it fires: one that has fired
+    and waits for the price to move back still waits, and a pause is no way round the
+    wait. A waiting alert is armed again by the price alone, when the check sees it
+    back across the target.
 
     Raises ``LookupError`` when the alert is gone.
     """
@@ -192,8 +192,6 @@ def set_status(session: Session, alert_id: int, action: StatusAction) -> Alert:
         alert.status = "paused"
     elif action == "resume" and alert.status == "paused":
         alert.status = "active"
-        if alert.after_fire == "spend":
-            alert.armed = True
     elif action == "switch_on" and alert.status == "fired":
         alert.status = "active"
         alert.armed = True
