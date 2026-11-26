@@ -2629,6 +2629,81 @@ async def test_an_alert_that_waits_and_is_spent_by_firing_is_armed_again_too(
     assert market.alert_row(alert_id).status == "fired"
 
 
+async def test_keep_alerting_arms_again_through_the_guard_when_nothing_split(
+    market: Market,
+) -> None:
+    # G7 again, with the guard asked before every firing and every arming: the source
+    # reports no split, and the day goes as it does without one.
+    alert_id = market.alert(market.stock("ZZZN"), "400", after_fire="keep")
+    runs = [
+        ("14:45", "401"),
+        ("14:47", "395"),
+        ("14:49", "405"),
+        ("14:51", "391.99"),
+        ("14:53", "402"),
+        ("15:45", "402"),
+    ]
+
+    results = []
+    for when, price in runs:
+        market.clock.moment = at(when)
+        market.price("ZZZN", price, prev="399")
+        results.append(await market.check(guarded=True))
+
+    assert [result.fired for result in results] == [1, 0, 0, 0, 0, 1]
+    assert [result.armed for result in results] == [0, 0, 0, 1, 0, 0]
+    assert [(result.checked, result.failures) for result in results] == [(1, 0)] * 6
+    alert = market.alert_row(alert_id)
+    assert (alert.status, alert.armed, alert.threshold) == ("active", False, Decimal("400"))
+
+
+@pytest.mark.parametrize("after_fire", ["keep", "spend"])
+async def test_a_split_days_price_does_not_arm_a_waiting_alert(
+    market: Market, after_fire: str
+) -> None:
+    # Rises to 400, fired before the split and waiting. A 3-for-1 takes effect and is
+    # not stored yet: 135 is 405 on the old basis, not a price back across the target.
+    alert_id = market.alert(
+        market.stock("ZZZS"), "400", after_fire=after_fire, armed=False, last_fired_at=DAY_BEFORE
+    )
+    market.provider.set_splits("ZZZS", [SPLIT_ON_THE_DAY])
+    market.clock.moment = at("15:00")
+    market.price("ZZZS", "135", prev="405")
+
+    result = await market.check(guarded=True)
+
+    # The guard stored the split, the target was scaled, and the alert still waits.
+    assert market.provider.asked_for_splits() == 1
+    assert result == CheckResult(checked=1, fired=0, failures=0)
+    alert = market.alert_row(alert_id)
+    assert (alert.threshold, alert.armed, alert.status) == (Decimal("133.333333"), False, "active")
+    # It waits at the next run as well, and nothing fires.
+    assert await market.check(guarded=True) == CheckResult(checked=1, fired=0, failures=0)
+    assert market.alert_row(alert_id).armed is False
+    assert market.phone.sent == []
+
+    # A price back across the scaled target, 2% below 133.33, arms it.
+    market.price("ZZZS", "130", prev="405")
+    assert (await market.check(guarded=True)).armed == 1
+    assert market.alert_row(alert_id).armed is True
+
+
+async def test_a_waiting_alert_is_not_armed_while_the_splits_cannot_be_fetched(
+    market: Market,
+) -> None:
+    alert_id = market.alert(
+        market.stock("ZZZS"), "400", after_fire="keep", armed=False, last_fired_at=DAY_BEFORE
+    )
+    market.provider.splits_error = ProviderUnavailable("no answer")
+    market.clock.moment = at("15:00")
+    market.price("ZZZS", "135", prev="405")
+
+    held = await market.check(guarded=True)
+
+    assert held == CheckResult(checked=0, fired=0, failures=1)
+    assert market.alert_row(alert_id).armed is False
+
+
 async def test_a_paused_alert_fires_once_resumed(market: Market) -> None:
     alert_id = market.alert(market.stock("ZZZN"), "400", status="paused")
 

@@ -432,15 +432,16 @@ async def check_alerts_once(
     the saved notifiers, found through ``resolve``, or, without one, built here over a
     client of this run's own.
 
-    With a ``guard``, an alert of any kind that is due is not fired at once when the
-    guard wants the stock's splits fetched first: on the day a split takes effect the
-    price falls to a fraction, and the target has to be scaled before the two are
-    compared. Then the alert and today's splits are read again and the alert is judged
-    again on the same price, with what was known of the session, and fires only if it
-    is still due. If the splits cannot be fetched this time, the alert is held back,
-    counted as not checked, and the next run tries again. If no provider in use has
-    the stock's splits at all, the alert fires on the price alone, and that is logged
-    once for the stock. Without a guard, nothing asks about splits.
+    With a ``guard``, an alert of any kind that is due is not fired at once, and one
+    that waits is not armed at once, when the guard wants the stock's splits fetched
+    first: on the day a split takes effect the price falls to a fraction, and the
+    target has to be scaled before the two are compared. Then the alert and today's
+    splits are read again and the alert is judged again on the same price, with what
+    was known of the session, and fires, or is armed, only if that is still due. If
+    the splits cannot be fetched this time, the alert is held back, counted as not
+    checked, and the next run tries again. If no provider in use has the stock's
+    splits at all, the alert is judged on the price alone, and that is logged once for
+    the stock. Without a guard, nothing asks about splits.
 
     Whatever cannot be checked is logged through ``failure_log``. Pass the same
     one to every run and a lasting failure is logged once; without one, each
@@ -602,11 +603,10 @@ async def check_alerts_once(
         try:
             ref = asked[alert.instrument_id]
             result = _judge(alert.view, sitting, now)
-            if isinstance(result, Rearm):
-                if await asyncio.to_thread(_arm_again, session_factory, result):
-                    armed += 1
-            elif result is not None:
-                fire: Fire | None = result
+            if result is not None:
+                # Before an alert fires, and before one that waits is armed again: on
+                # the day of a split a price that is a fraction of the last one has not
+                # come back across a target that is still on the old share basis.
                 symbol = symbols[alert.instrument_id]
                 splits = await split_checks.before_firing(ref, quote, symbol)
                 if splits == "try_later":
@@ -616,10 +616,18 @@ async def check_alerts_once(
                     )
                     continue
                 if splits is not None:
-                    fire = await _judged_again(
+                    again = await _judged_again(
                         session_factory, alert.view.id, ref, sitting, clock, exchanges
                     )
-                if fire is not None and await asyncio.to_thread(
+                    # Only what it was due for: one that was to fire is not armed
+                    # instead, and one that was to be armed does not fire instead.
+                    result = again if type(again) is type(result) else None
+            if isinstance(result, Rearm):
+                if await asyncio.to_thread(_arm_again, session_factory, result):
+                    armed += 1
+            elif result is not None:
+                fire = result
+                if await asyncio.to_thread(
                     _fire,
                     session_factory,
                     fire,
@@ -670,8 +678,8 @@ async def _judged_again(
     sitting: _Sitting,
     clock: Clock,
     exchanges: ExchangeTable | None,
-) -> Fire | None:
-    """The firing of an alert that was due, judged again once the split guard has run.
+) -> Fire | Rearm | None:
+    """An alert that was due to fire or to be armed, judged again once the split guard has run.
 
     The sync may have stored a split and scaled the target, and took a while. So the
     alert and today's splits are read as they are stored now, and the alert is judged
@@ -684,8 +692,7 @@ async def _judged_again(
     )
     if view is None:
         return None
-    result = _judge(view, sitting, clock.now())
-    return result if isinstance(result, Fire) else None
+    return _judge(view, sitting, clock.now())
 
 
 # --- the daily job: splits and dividends, then price history -------------------------------
