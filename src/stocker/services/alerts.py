@@ -218,10 +218,13 @@ def follow_cost(session: Session, worked: Followed, target: Decimal | None) -> b
 
     ``target`` is the price ``worked.follow_pct`` percent from the cost. It is the
     target in use and the one a split has no part in, the alert's target is known,
-    and the alert is armed when the target is another one than before or was not
-    known: a cost that has moved is a new thing to wait for. The same target as
-    before, known already, changes nothing. None is for no cost to follow: the
-    target is then not known, and the last one stays where it is, to be shown.
+    and the alert is armed only when the target is another one than before: a cost
+    that has moved is a new thing to wait for. A target that is known again at the
+    price it had arms nothing: a cost can be unknown for a moment, for want of a
+    rate, and that is no way round the wait of an alert that has fired. The same
+    target as before, known already, changes nothing. None is for no cost to
+    follow: the target is then not known, and the last one stays where it is, to
+    be shown.
 
     The day the target was typed is never written, nor the alert's status: a fired
     alert and a paused one follow the cost as an active one does.
@@ -256,7 +259,7 @@ def follow_cost(session: Session, worked: Followed, target: Decimal | None) -> b
     moved = alert.threshold != target
     if not moved and alert.original_threshold == target and alert.target_known:
         return False
-    if moved or not alert.target_known:
+    if moved:
         alert.armed = True
     alert.threshold = target
     alert.original_threshold = target

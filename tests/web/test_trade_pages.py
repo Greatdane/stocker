@@ -1043,3 +1043,33 @@ async def test_a_trade_typed_on_a_page_moves_the_target_at_once(
     r = await client.delete(f"/trades/{first}?origin=stock&slot=trades", headers=HX)
     assert r.status_code == 200
     assert followed(db, alert) == (D("60"), False)
+
+
+async def test_a_trade_is_saved_and_answered_as_saved_when_the_targets_cannot_follow(
+    client: AsyncClient,
+    db: sessionmaker[Session],
+    euro: Instrument,
+    data: DataLayer,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    a = account(db)
+    stored(db, a, euro.id, quantity=D("20"), price=D("50"))
+    alert = following(db, euro.id, "60")
+
+    async def failing(instrument_id: int | None = None) -> int:
+        raise RuntimeError("a secret that must not be logged")
+
+    monkeypatch.setattr(data.follow_targets, "refresh", failing)
+    more = typed(a, euro.id, quantity="20", price="70")
+    r = await client.post("/trades", data=more, headers=HX)
+    # The trade is stored, and the answer says so: a 500 would have it typed again.
+    assert r.status_code == 200 and len(trades(db)) == 2
+    assert "RuntimeError" in caplog.text and "a secret" not in caplog.text
+    # The target waits for the next refresh, which puts it right.
+    assert followed(db, alert) == (D("60"), True)
+    second = trades(db)[1].id
+    r = await client.delete(f"/trades/{second}?origin=stock&slot=trades", headers=HX)
+    assert r.status_code == 200 and len(trades(db)) == 1
+    monkeypatch.undo()
+    assert await data.follow_targets.refresh() == 0

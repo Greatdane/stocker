@@ -36,6 +36,7 @@ from fastapi import APIRouter, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse, Response
 from sqlalchemy.orm import Session
 
+from stocker.after_trade import all_alerts_follow
 from stocker.datalayer import DataLayer
 from stocker.db.models import Instrument, Portfolio
 from stocker.domain.gains import Gain
@@ -665,7 +666,7 @@ async def change_method(
     )
     if refused is None:
         # Of every instrument: the cost of all that the portfolio holds may have changed.
-        await data_of(request).follow_targets.refresh()
+        await all_alerts_follow(data_of(request))
         return await _changed(request, shown, spread)
     return await _refused(request, refused, shown, spread)
 
@@ -702,6 +703,6 @@ async def delete(
     refused = await asyncio.to_thread(_delete, request, portfolio_id, with_trades == "1")
     if refused is None:
         # Its own alerts went with it. Those for all portfolios follow what is left.
-        await data_of(request).follow_targets.refresh()
+        await all_alerts_follow(data_of(request))
         return await _changed(request, shown, spread)
     return await _refused(request, refused, shown, spread)

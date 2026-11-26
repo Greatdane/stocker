@@ -11,11 +11,14 @@ it did: the caller says it its own way.
 """
 
 import asyncio
+import logging
 
 from stocker.datalayer import DataLayer
 from stocker.domain.errors import ProviderError
 from stocker.providers.router import InstrumentRef
 from stocker.services.instruments import instrument_refs
+
+logger = logging.getLogger(__name__)
 
 
 async def splits_synced(data: DataLayer, instrument_id: int) -> bool:
@@ -53,10 +56,31 @@ async def alerts_follow(data: DataLayer, instrument_id: int) -> int:
 
     Of every portfolio's and of all together: a trade in one moves the cost of all.
     Answers how many alerts changed. After a change that is of no one instrument, of
-    how a portfolio works out cost or the deletion of one, ask
-    ``data.follow_targets.refresh()`` for every instrument instead.
+    how a portfolio works out cost or the deletion of one, ask ``all_alerts_follow``.
+
+    Never raises: what it follows is stored already, and its caller has that to
+    say. A refresh that failed is logged, and the next one, at the next check of
+    the alerts, puts the targets right.
     """
-    return await data.follow_targets.refresh(instrument_id)
+    return await _followed(data, instrument_id)
+
+
+async def all_alerts_follow(data: DataLayer) -> int:
+    """``alerts_follow`` for every instrument: after a portfolio's way of working out
+    cost has changed, or a portfolio is deleted."""
+    return await _followed(data, None)
+
+
+async def _followed(data: DataLayer, instrument_id: int | None) -> int:
+    try:
+        return await data.follow_targets.refresh(instrument_id)
+    except Exception as error:
+        # Only the class: a database error's text repeats the row it could not write.
+        logger.warning(
+            "The targets of the alerts that follow a cost could not be worked out again (%s)",
+            type(error).__name__,
+        )
+        return 0
 
 
 def _ref(data: DataLayer, instrument_id: int) -> InstrumentRef | None:

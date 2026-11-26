@@ -54,7 +54,12 @@ from typing import TextIO
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from stocker.after_trade import alerts_follow, dividends_follow, splits_synced
+from stocker.after_trade import (
+    alerts_follow,
+    all_alerts_follow,
+    dividends_follow,
+    splits_synced,
+)
 from stocker.cli_data import (
     FAILED,
     OK,
@@ -269,7 +274,7 @@ async def run_portfolio(data: DataLayer, args: argparse.Namespace, out: TextIO) 
     if args.action in ("method", "delete"):
         # Of every instrument: the cost of all that the portfolio holds has changed,
         # or is no longer part of what is held.
-        await data.follow_targets.refresh()
+        await all_alerts_follow(data)
     for line in lines:
         print(line, file=out)
     return OK

@@ -11,11 +11,13 @@ from decimal import Decimal as D
 from html import unescape
 
 import money_data
+import pytest
 from golden_dashboard import GoldenIds, store_golden_dashboard
 from httpx import AsyncClient
 from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
+from stocker.datalayer import DataLayer
 from stocker.db.models import Alert, DividendEntry, Instrument, Portfolio, Transaction
 from stocker.providers.fake import FakeProvider
 from stocker.services import alerts, user_settings
@@ -471,3 +473,24 @@ async def test_deleting_a_portfolio_deletes_its_alert_and_moves_the_one_for_all(
     # What is left is the ten in the first, at 20 each; x 1.20. With the second it
     # would be (200 + 400) / 20 = 30; x 1.20 = 36.
     assert target(db, of_all) == D("24")
+
+
+async def test_a_portfolio_is_changed_and_deleted_when_the_targets_cannot_follow(
+    client: AsyncClient,
+    db: sessionmaker[Session],
+    add_stock: AddStock,
+    data: DataLayer,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _share, a, b = buys_and_a_sell(db, add_stock)
+
+    async def failing(instrument_id: int | None = None) -> int:
+        raise RuntimeError("a secret that must not be logged")
+
+    monkeypatch.setattr(data.follow_targets, "refresh", failing)
+    change = {"cost_method": "average", "confirmed": "1"}
+    r = await client.post(f"/portfolios/{a}/method", data=change, headers=HX)
+    assert r.status_code == 200
+    r = await client.delete(f"/portfolios/{b}?with_trades=1", headers=HX)
+    assert r.status_code == 200
+    assert [(name, method) for name, method, _note in portfolios(db)] == [("Broker A", "average")]

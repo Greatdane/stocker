@@ -582,9 +582,14 @@ def test_no_cost_to_follow_leaves_the_last_target_and_says_it_is_not_known(
     assert (alert.threshold, alert.original_threshold) == (D("60"), D("60"))
     assert (alert.target_known, alert.armed) == (False, False)
     assert follow_cost(session, worked, None) is False
-    # Known again, at the same price: that arms it.
+    # Known again, at the same price: a row changed, and nothing is armed by it. An
+    # alert that fired and waits for the price to move back still waits.
     assert follow_cost(session, worked, D("60")) is True
-    assert (alert.target_known, alert.armed) == (True, True)
+    assert (alert.target_known, alert.armed) == (True, False)
+    # Not known, and then known at another price: that is a new target, and arms it.
+    assert follow_cost(session, worked, None) is True
+    assert follow_cost(session, worked, D("72")) is True
+    assert (alert.threshold, alert.target_known, alert.armed) == (D("72"), True, True)
 
 
 def test_a_followed_target_is_written_only_to_the_alert_it_was_worked_out_for(

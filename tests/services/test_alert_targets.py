@@ -4,6 +4,7 @@ The provider is the fake one. Every symbol, price and split is made up. The cloc
 stands at noon on Thursday 12 March 2026.
 """
 
+import asyncio
 import logging
 from collections.abc import AsyncIterator
 from datetime import date, datetime, timedelta
@@ -212,11 +213,31 @@ async def test_buying_again_makes_the_target_known_and_arms_it(data: DataLayer) 
     change(data, alert, armed=False)
     assert stored(data, alert).target_known is False
 
-    # At the price of the first time: the same target, and yet it is known again.
+    # At another price: 70 x 1.20 is a new target, and a new thing to wait for.
+    trade(data, a, zzzt, "buy", MARCH, 10, 70)
+    assert await data.follow_targets.refresh() == 1
+    now = stored(data, alert)
+    assert (now.threshold, now.target_known, now.armed) == (D("84"), True, True)
+
+
+async def test_a_target_known_again_at_the_same_price_arms_nothing(data: DataLayer) -> None:
+    # A cost can be unknown for a moment. An alert that fired and waits for the price
+    # to move back must not fire again for that alone.
+    zzzt, a = share(data), broker(data)
+    trade(data, a, zzzt, "buy", JANUARY, 20, 50)
+    alert = following(data, zzzt, threshold="60", after_fire="keep")
+    change(data, alert, armed=False, target_known=False)
+    assert await data.follow_targets.refresh() == 1
+    now = stored(data, alert)
+    assert (now.threshold, now.target_known, now.armed) == (D("60"), True, False)
+
+    # And after everything was sold and bought again at the price of the first time.
+    trade(data, a, zzzt, "sell", FEBRUARY, 20, 80)
+    assert await data.follow_targets.refresh() == 1
     trade(data, a, zzzt, "buy", MARCH, 10, 50)
     assert await data.follow_targets.refresh() == 1
     now = stored(data, alert)
-    assert (now.threshold, now.target_known, now.armed) == (D("60"), True, True)
+    assert (now.threshold, now.target_known, now.armed) == (D("60"), True, False)
 
 
 async def test_a_split_leaves_a_followed_target_on_todays_shares(data: DataLayer) -> None:
@@ -468,3 +489,53 @@ async def test_nothing_is_followed_for_a_stock_that_is_not_stored(data: DataLaye
     assert await data.follow_targets.refresh(99) == 0
     assert await data.follow_targets.refresh() == 0
     assert isinstance(data.follow_targets, FollowTargets)
+
+
+async def test_two_refreshes_at_once_do_not_cross(
+    data: DataLayer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    zzzt, a = share(data), broker(data)
+    trade(data, a, zzzt, "buy", JANUARY, 20, 50)
+    alert = following(data, zzzt)
+    summary = data.holdings.summary
+    asked: list[int] = []
+    has_read, may_go_on = asyncio.Event(), asyncio.Event()
+
+    async def slow(*args: Any, **more: Any) -> Any:
+        asked.append(len(asked))
+        answer = await summary(*args, **more)
+        if len(asked) == 1:
+            # The first refresh holds the cost of 20 at 50, and is kept from writing it.
+            has_read.set()
+            await may_go_on.wait()
+        return answer
+
+    monkeypatch.setattr(data.holdings, "summary", slow)
+    first = asyncio.create_task(data.follow_targets.refresh())
+    await has_read.wait()
+    # Meanwhile more is bought, and the refresh that follows the trade is asked for.
+    trade(data, a, zzzt, "buy", FEBRUARY, 20, 70)
+    second = asyncio.create_task(after_trade.alerts_follow(data, zzzt.id))
+    await asyncio.sleep(0.2)
+    # It waits: it has asked for no cost, and has written nothing.
+    assert len(asked) == 1 and not second.done()
+    assert stored(data, alert).threshold == D("1")
+
+    may_go_on.set()
+    assert await first == 1
+    assert await second == 1
+    # The newer cost is the one that stays: G16, not G15 written over it.
+    assert stored(data, alert).threshold == D("72")
+
+
+async def test_a_refresh_that_fails_after_a_change_is_logged_and_not_raised(
+    data: DataLayer, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    async def failing(instrument_id: int | None = None) -> int:
+        raise RuntimeError("a secret that must not be logged")
+
+    monkeypatch.setattr(data.follow_targets, "refresh", failing)
+    with caplog.at_level(logging.WARNING):
+        assert await after_trade.alerts_follow(data, 1) == 0
+        assert await after_trade.all_alerts_follow(data) == 0
+    assert caplog.text.count("RuntimeError") == 2 and "a secret" not in caplog.text

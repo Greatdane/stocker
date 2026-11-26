@@ -75,6 +75,10 @@ class FollowTargets:
     def __init__(self, session_factory: sessionmaker[Session], holdings: HoldingsService) -> None:
         self._session_factory = session_factory
         self._holdings = holdings
+        # One refresh at a time, from its reading to its writing: of two at once,
+        # the one that read the older cost could write last. Every caller of a
+        # layer is on the layer's one event loop.
+        self._one_at_a_time = asyncio.Lock()
 
     async def target_for(
         self,
@@ -106,7 +110,15 @@ class FollowTargets:
         still the alert its target was worked out for (``alerts.follow_cost``). An
         alert whose cost could not be asked for is marked as not knowing its target,
         logged by the class of what went wrong, and the rest go on.
+
+        One refresh at a time: another one asked for meanwhile waits until this one
+        has written, and so reads what is held after it. Raises only for a database
+        that could not be read or written.
         """
+        async with self._one_at_a_time:
+            return await self._refresh(instrument_id)
+
+    async def _refresh(self, instrument_id: int | None) -> int:
         following = await asyncio.to_thread(self._following, instrument_id)
         if not following:
             return 0
