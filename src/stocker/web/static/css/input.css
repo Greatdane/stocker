@@ -1209,6 +1209,9 @@
   /* The "Rises to / Falls to" switch: radio buttons drawn as one two-part control. */
   .seg {
     display: inline-flex;
+    /* More choices than a narrow screen is wide go on to a second line. */
+    flex-wrap: wrap;
+    row-gap: 0.125rem;
     justify-self: start;
     background: var(--color-sheet);
     border: 1px solid var(--color-rule);

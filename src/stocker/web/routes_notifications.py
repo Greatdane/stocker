@@ -33,6 +33,8 @@ SETTINGS_PATH = "/settings/notifications"
 NOTIFIERS_PATH = "/settings/notifiers"
 DEFAULT_NTFY_SERVER = "https://ntfy.sh"
 MAX_NAME_LENGTH = 60
+# The longest address that is typed whole (a webhook's, an Apprise one) and stored.
+MAX_ADDRESS_LENGTH = 2048
 BELL_ENTRIES = 20
 LOG_PATH = "/notifications/log"
 # The event a response names when the count of unread notifications has changed. The
@@ -231,9 +233,17 @@ def create_notifier(
     state = request.app.state
     settings: Settings = state.settings
     name = name.strip()
-    filled = [one.strip() for one in address or () if one.strip()]
-    # Two that differ say nothing of which was meant: neither is taken.
-    typed_address = filled[0] if len(set(filled)) == 1 else ""
+    filled = {one.strip() for one in address or () if one.strip()}
+    typed_address = filled.pop() if len(filled) == 1 else ""
+    # Why the address typed whole is refused before it is looked at, if it is. Two
+    # that differ say nothing of which was meant: neither is taken.
+    unusable: str | None = None
+    if filled:
+        unusable = _("Fill in one address only.")
+    elif len(typed_address) > MAX_ADDRESS_LENGTH:
+        unusable = _("Keep the address to {limit} characters or fewer.").format(
+            limit=format_number(Decimal(MAX_ADDRESS_LENGTH), settings.locale)
+        )
     errors: dict[str, str] = {}
     typed = NotifierForm(
         name=name,
@@ -266,12 +276,17 @@ def create_notifier(
         built = _telegram_address(bot_token.strip(), typed.chat_id, errors)
     elif kind == "webhook":
         stored_as = "webhook"
-        if valid_webhook_address(typed_address):
+        if unusable is not None:
+            errors["webhook"] = unusable
+        elif valid_webhook_address(typed_address):
             built = typed_address
         else:
             errors["webhook"] = _("Enter a web address starting with http:// or https://.")
     elif kind == "apprise":
-        built = typed_address
+        if unusable is not None:
+            errors["apprise"] = unusable
+        else:
+            built = typed_address
     else:
         errors["kind"] = _("Choose ntfy, email, Telegram, a webhook or another Apprise address.")
     if stored_as == "apprise" and built is not None and not valid_apprise_address(built):

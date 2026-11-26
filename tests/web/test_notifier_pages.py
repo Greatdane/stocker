@@ -693,8 +693,11 @@ async def test_deleting_a_notifier_leaves_its_log_and_gives_up_what_waits(
         assert waiting.error == "The place this was to be sent to is gone."
 
 
+@pytest.mark.parametrize(
+    ("kind", "described"), [("webhook", "notifier-webhook"), ("apprise", "notifier-address")]
+)
 async def test_two_addresses_that_differ_are_not_guessed_between(
-    client: AsyncClient, db: sessionmaker[Session]
+    client: AsyncClient, db: sessionmaker[Session], kind: str, described: str
 ) -> None:
     r = await client.post(
         "/settings/notifiers",
@@ -702,7 +705,7 @@ async def test_two_addresses_that_differ_are_not_guessed_between(
             httpx.QueryParams(
                 [
                     ("name", "House"),
-                    ("kind", "webhook"),
+                    ("kind", kind),
                     ("address", HOOK),
                     ("address", "json://chat.lan/hook-abc"),
                 ]
@@ -711,7 +714,44 @@ async def test_two_addresses_that_differ_are_not_guessed_between(
         headers={"Content-Type": "application/x-www-form-urlencoded"},
     )
     assert r.status_code == 422
-    assert "Enter a web address starting with http:// or https://." in r.text
+    page = unescape(r.text)
+    assert f'<p class="error" id="{described}-error">Fill in one address only.</p>' in page
+    assert "Enter a web address" not in page and "Apprise doesn't know" not in page
     for part in (*HOOK_PARTS, "hook-abc"):
-        assert part not in r.text
+        assert part not in page
     assert stored_notifiers(db) == []
+
+
+@pytest.mark.parametrize(
+    ("kind", "described", "start"),
+    [
+        ("webhook", "notifier-webhook", "https://ha.example/s3cr3t/"),
+        ("apprise", "notifier-address", "json://ha.example/s3cr3t/"),
+    ],
+)
+async def test_an_address_too_long_to_keep_is_refused(
+    client: AsyncClient,
+    db: sessionmaker[Session],
+    settings: Settings,
+    kind: str,
+    described: str,
+    start: str,
+) -> None:
+    longest = start + "a" * (2048 - len(start))
+    r = await client.post(
+        "/settings/notifiers", data={"name": "House", "kind": kind, "address": longest + "a"}
+    )
+    assert r.status_code == 422
+    page = unescape(r.text)
+    assert (
+        f'<p class="error" id="{described}-error">'
+        "Keep the address to 2,048 characters or fewer.</p>"
+    ) in page
+    assert "s3cr3t" not in page and "ha.example" not in page
+    assert stored_notifiers(db) == []
+
+    r = await client.post(
+        "/settings/notifiers", data={"name": "House", "kind": kind, "address": longest}
+    )
+    assert r.status_code == 303
+    assert stored_addresses(db, settings) == [longest]

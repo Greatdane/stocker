@@ -115,8 +115,9 @@
           <div class="field">
             <label for="notifier-address">{{ _("Apprise address") }}</label>
             <input class="input" id="notifier-address" name="address" type="text" autocomplete="off" spellcheck="false" x-bind:disabled="kind !== 'apprise'"
-                   aria-describedby="notifier-address-hint">
+                   aria-describedby="notifier-address-hint{% if form.errors.apprise %} notifier-address-error{% endif %}"{% if form.errors.apprise %} aria-invalid="true"{% endif %}>
             <p class="hint" id="notifier-address-hint">{{ _("An address in the form Apprise uses, like tgram://token/chat. Once saved it is never shown again.") }}</p>
+            {% if form.errors.apprise %}<p class="error" id="notifier-address-error">{{ form.errors.apprise }}</p>{% endif %}
           </div>
         </div>
 
