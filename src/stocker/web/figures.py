@@ -30,26 +30,20 @@ from stocker.domain.dividend_maths import with_dividends
 from stocker.domain.exact import MAX_PLACES, divide, maths
 from stocker.domain.gains import Amount, Gain, Realised, display_parts
 from stocker.i18n import (
-    QUOTED_PATTERNS,
     _,
     currency_places,
     format_date,
     format_money,
-    format_money_in_full,
     format_number,
     format_percent,
-    format_quoted,
+    format_price,
+    format_price_in_full,
 )
 from stocker.services.holdings import DayChange, Holding, MissingRate, figures_missing
 
 Direction = Literal["up", "down", "flat"]
 
 _SMALLEST_PLACE = Decimal(1).scaleb(-MAX_PLACES)
-# A per-share cost of 1 or more: this many decimals beyond the currency's, and never
-# fewer than the least. Below 1: this many digits that say something.
-_PER_SHARE_EXTRA_PLACES = 2
-_PER_SHARE_LEAST_PLACES = 4
-_PER_SHARE_DIGITS = 6
 # A share of a whole is printed to one decimal: there are a thousand tenths in 100%.
 _TENTHS = 1000
 
@@ -197,30 +191,6 @@ def price_change(
     return Change(_direction(value), Money(text, size, currency), _percent(value, of, locale))
 
 
-def _quoted_in_a_smaller_unit(currency: str, unit_scale: int) -> bool:
-    """Whether a price is written in a unit smaller than ``currency``, as ``format_quoted`` can."""
-    return unit_scale != 1 and (currency, unit_scale) in QUOTED_PATTERNS
-
-
-def _cut_for_reading(value: Decimal, currency: str) -> Decimal:
-    """A price per share, or a difference of two, with as many decimals as are read.
-
-    Of 1 or more: the currency's decimals and two more, and never fewer than four. Of
-    less than 1: six digits that say something. Never past eighteen places.
-    """
-    with maths():
-        if abs(value) >= 1:
-            places = max(
-                currency_places(currency) + _PER_SHARE_EXTRA_PLACES, _PER_SHARE_LEAST_PLACES
-            )
-        elif value.is_zero():
-            places = currency_places(currency)
-        else:
-            # ``adjusted`` is where the first digit that is not zero stands: -5 in 0.0000123.
-            places = _PER_SHARE_DIGITS - 1 - value.adjusted()
-        return value.quantize(Decimal(1).scaleb(-min(places, MAX_PLACES)))
-
-
 def gain_view(
     gain: Gain, *, in_parts: bool, dividends: Amount | None = None, locale: str
 ) -> GainView:
@@ -330,7 +300,7 @@ def per_share(
         full = value.quantize(_SMALLEST_PLACE)
     return (
         price(value, currency, unit_scale=unit_scale, locale=locale),
-        _as_quoted(full, currency, unit_scale, locale),
+        format_price_in_full(full, currency, locale, unit_scale=unit_scale),
     )
 
 
@@ -339,18 +309,11 @@ def price(value: Decimal, currency: str, *, unit_scale: int = 1, locale: str) ->
 
     The one way every page writes one: a quote, the price before the open, a close on
     the chart, a cost per share, an alert's target and how far a price is from it. So
-    the same price is the same string wherever it is. ``value`` is in the major unit
-    of ``currency``; cut as ``per_share`` says.
+    the same price is the same string wherever it is, and in a message too:
+    ``i18n.format_price`` writes it, for the pages and the services alike. ``value``
+    is in the major unit of ``currency``; cut as ``per_share`` says.
     """
-    return _as_quoted(_cut_for_reading(value, currency), currency, unit_scale, locale)
-
-
-def _as_quoted(value: Decimal, currency: str, unit_scale: int, locale: str) -> str:
-    """``value`` written in the unit its market quotes in, with every digit it has."""
-    if _quoted_in_a_smaller_unit(currency, unit_scale):
-        return format_quoted(value, currency, unit_scale, locale)
-    # Not ``format_quoted``, whose major form rounds to the currency's decimals.
-    return format_money_in_full(value, currency, locale)
+    return format_price(value, currency, locale, unit_scale=unit_scale)
 
 
 def quantity(value: Decimal, *, locale: str) -> str:

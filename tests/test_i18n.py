@@ -25,6 +25,7 @@ from stocker.i18n import (
     format_month,
     format_number,
     format_percent,
+    format_price,
     format_quoted,
     format_time,
     format_typed,
@@ -548,3 +549,15 @@ def test_a_number_for_a_field_is_written_as_the_locale_types_it() -> None:
     assert format_typed(Decimal("0.000000000000000001"), "en_GB") == "0.000000000000000001"
     # What is written is read back as it was.
     assert parse_amount(format_typed(Decimal("1234.5"), "de_DE"), "de_DE") == Decimal("1234.5")
+
+
+def test_a_price_is_written_the_same_in_a_message_as_on_a_page() -> None:
+    assert format_price(Decimal("13.333333"), "USD", "en_GB") == "US$13.3333"  # G29
+    assert format_price(Decimal("0.80"), "GBP", "en_GB", unit_scale=100) == "80p"  # G20
+    assert format_price(Decimal("0.742"), "GBP", "en_GB", unit_scale=100) == "74.2p"
+    assert format_price(Decimal("2845.5"), "JPY", "en_GB") == "JP¥2,845.5"
+    assert format_price(Decimal("412"), "USD", "en_GB") == "US$412.00"
+
+
+def test_a_price_in_a_unit_there_is_no_way_of_writing_is_in_the_major_unit() -> None:
+    assert format_price(Decimal("0.742"), "EUR", "en_GB", unit_scale=100) == "€0.742"

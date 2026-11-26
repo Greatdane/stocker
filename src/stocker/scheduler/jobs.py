@@ -118,8 +118,14 @@ def _view(alert: Alert) -> AlertView | None:
     """What evaluation needs of an alert on a typed price. None for one of any other kind."""
     if alert.kind != "price" or alert.direction == "moves":
         return None
+    # ``armed``: an alert that keeps alerting has fired and waits, and is not judged
+    # as if it could fire again. Nothing arms it here yet.
     return AlertView(
-        id=alert.id, direction=alert.direction, threshold=alert.threshold, status=alert.status
+        id=alert.id,
+        direction=alert.direction,
+        threshold=alert.threshold,
+        status=alert.status,
+        armed=alert.armed,
     )
 
 
@@ -205,8 +211,17 @@ async def _fire(
     """
     with session_factory() as session:
         try:
+            # No place is handed over: until what waits is sent from the rows themselves,
+            # ``deliver`` sends, and a row beside it would be a second message owed.
             entry = record_fire(
-                session, fire, now, settings.locale, source_name=source_name, credit=credit
+                session,
+                fire,
+                now,
+                settings.locale,
+                source_name=source_name,
+                credit=credit,
+                channels=(),
+                public_url=settings.public_url,
             )
         except AlreadyFired:
             # Another run got there first, or the alert was paused or deleted meanwhile.

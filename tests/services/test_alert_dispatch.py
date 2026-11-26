@@ -16,18 +16,25 @@ from stocker.domain.errors import DeliveryError
 from stocker.providers.fake import FakeNotifier
 from stocker.providers.registry import Credit
 from stocker.secrets import seal
+from stocker.services import alert_dispatch
 from stocker.services.alert_dispatch import (
     AlreadyFired,
+    Channel,
     StaleEvaluation,
     deliver,
+    enqueue,
     load_notifiers,
+    rearm,
     record_fire,
+    saved_channels,
+    stock_link,
 )
-from stocker.services.alert_eval import Fire
+from stocker.services.alert_eval import Cause, Fire, Rearm
 
 CREATED = datetime(2026, 3, 1, 9, 0, tzinfo=UTC)
 QUOTED = datetime(2026, 3, 4, 11, 58, tzinfo=UTC)
 NOW = datetime(2026, 3, 4, 12, 0, tzinfo=UTC)
+LATER = datetime(2026, 3, 4, 13, 30, tzinfo=UTC)
 LOCALE = "en_GB"
 SECRET_ADDRESS = "ntfy://ntfy.sh/secret-topic"
 
@@ -195,16 +202,547 @@ def test_message_follows_the_locale(session: Session, alert: Alert) -> None:
     assert entry.title == "Volkswagen AG reached 76,40\xa0€"
 
 
-def test_alert_that_keeps_alerting_is_spent_too(session: Session, instrument: Instrument) -> None:
+def test_an_alert_that_keeps_alerting_stays_active_and_waits(
+    session: Session, instrument: Instrument
+) -> None:
     alert = add_alert(session, instrument, after_fire="keep")
     record_fire(session, fire_for(alert), NOW, LOCALE, source_name="Yahoo")
     session.expire_all()
-    assert alert.status == "fired"
+    assert alert.status == "active"
+    assert alert.armed is False
     assert alert.last_fired_at == NOW
-    assert alert.after_fire == "keep"  # the choice is kept for when re-arming exists
+    assert alert.after_fire == "keep"
+
+
+def test_an_alert_that_is_spent_stays_armed(session: Session, alert: Alert) -> None:
+    record_fire(session, fire_for(alert), NOW, LOCALE, source_name="Yahoo")
+    session.expire_all()
+    assert (alert.status, alert.armed) == ("fired", True)
+
+
+def test_an_alert_that_waits_cannot_be_fired_again(
+    session: Session, instrument: Instrument
+) -> None:
+    alert = add_alert(session, instrument, after_fire="keep")
+    record_fire(session, fire_for(alert), NOW, LOCALE, source_name="Yahoo")
     with pytest.raises(AlreadyFired):
-        record_fire(session, fire_for(alert), NOW, LOCALE, source_name="Yahoo")
+        record_fire(session, fire_for(alert, "77.00"), LATER, LOCALE, source_name="Yahoo")
+    session.expire_all()
+    assert alert.last_fired_at == NOW
     assert len(session.scalars(select(NotificationLog)).all()) == 1
+
+
+def waiting(session: Session, instrument: Instrument) -> Alert:
+    """An alert that keeps alerting, has fired, and waits for the price to move back."""
+    alert = add_alert(session, instrument, after_fire="keep")
+    record_fire(session, fire_for(alert), NOW, LOCALE, source_name="Yahoo")
+    session.expire_all()
+    assert alert.armed is False
+    return alert
+
+
+def rearm_for(alert: Alert) -> Rearm:
+    return Rearm(alert_id=alert.id, direction=alert.direction, threshold=alert.threshold)
+
+
+def test_arming_again(
+    session: Session, session_factory: sessionmaker[Session], instrument: Instrument
+) -> None:
+    alert = waiting(session, instrument)
+    again = rearm_for(alert)
+    session.commit()
+
+    assert rearm(session, again) is True
+
+    with session_factory() as other:
+        stored = other.get_one(Alert, alert.id)
+        assert (stored.status, stored.armed, stored.last_fired_at) == ("active", True, NOW)
+    # Armed, it fires again, and a second time it is not armed twice.
+    assert rearm(session, again) is False
+    record_fire(session, fire_for(alert, "77.00"), LATER, LOCALE, source_name="Yahoo")
+    assert len(session.scalars(select(NotificationLog)).all()) == 2
+
+
+def test_a_paused_alert_is_not_armed_again(session: Session, instrument: Instrument) -> None:
+    alert = waiting(session, instrument)
+    again = rearm_for(alert)
+    alert.status = "paused"
+    session.commit()
+    assert rearm(session, again) is False
+    session.expire_all()
+    assert (alert.status, alert.armed) == ("paused", False)
+
+
+@pytest.mark.parametrize("direction,threshold", [("falls_to", "76.00"), ("rises_to", "80.00")])
+def test_an_edited_alert_is_not_armed_again(
+    session: Session,
+    instrument: Instrument,
+    direction: Literal["rises_to", "falls_to"],
+    threshold: str,
+) -> None:
+    alert = waiting(session, instrument)
+    again = rearm_for(alert)
+    alert.direction = direction
+    alert.threshold = Decimal(threshold)
+    session.commit()
+    assert rearm(session, again) is False
+    session.expire_all()
+    assert alert.armed is False
+
+
+def test_a_deleted_alert_is_not_armed_again(session: Session, instrument: Instrument) -> None:
+    alert = waiting(session, instrument)
+    again = rearm_for(alert)
+    session.delete(alert)
+    session.commit()
+    assert rearm(session, again) is False
+
+
+def test_an_alert_of_another_kind_now_is_not_fired(session: Session, alert: Alert) -> None:
+    fire = fire_for(alert)
+    alert.kind = "pct_cost"
+    alert.follow_pct = Decimal(20)
+    session.commit()
+    with pytest.raises(StaleEvaluation):
+        record_fire(session, fire, NOW, LOCALE, source_name="Yahoo")
+    session.expire_all()
+    assert alert.status == "active"
+    assert session.scalars(select(NotificationLog)).all() == []
+
+
+def test_the_entry_in_the_app_says_which_stock_and_which_target(
+    session: Session, alert: Alert
+) -> None:
+    entry = record_fire(session, fire_for(alert), NOW, LOCALE, source_name="Yahoo")
+    assert entry.instrument_id == alert.instrument_id
+    assert entry.target == Decimal("76.00")
+    assert (entry.notifier_id, entry.attempts, entry.next_attempt_at) == (None, 0, None)
+    assert entry.payload is None
+
+
+# The messages. All symbols and prices are made up.
+
+OPENED = datetime(2026, 3, 4, 14, 31, tzinfo=UTC)
+FIRED = datetime(2026, 3, 4, 14, 40, tzinfo=UTC)
+
+
+def add_made_up(
+    session: Session,
+    ticker: str,
+    name: str,
+    currency: str = "USD",
+    unit_scale: int = 1,
+    mic: str = "XNYS",
+) -> Instrument:
+    instrument = Instrument(
+        kind="share",
+        mic=mic,
+        ticker=ticker,
+        name=name,
+        quote_currency=currency,
+        quote_unit_scale=unit_scale,
+        created_at=CREATED,
+    )
+    session.add(instrument)
+    session.commit()
+    return instrument
+
+
+@pytest.fixture
+def dollar(session: Session, user: User) -> Instrument:
+    return add_made_up(session, "ZZZU", "Made-up Dollar Co")
+
+
+@pytest.fixture
+def dollar_alert(session: Session, dollar: Instrument) -> Alert:
+    return add_alert(session, dollar, threshold="400", note="sell half")
+
+
+def fired(
+    alert: Alert,
+    price: str,
+    cause: Cause = "target_reached",
+    moved: Decimal | None = None,
+    as_of: datetime = OPENED,
+    unchecked_splits: bool = False,
+) -> Fire:
+    return Fire(
+        alert_id=alert.id,
+        direction=alert.direction,
+        threshold=alert.threshold,
+        price=Decimal(price),
+        cause=cause,
+        source="fake",
+        as_of=as_of,
+        kind=alert.kind,
+        moved=moved,
+        unchecked_splits=unchecked_splits,
+    )
+
+
+def test_the_message_of_an_open_past_the_target(session: Session, dollar_alert: Alert) -> None:
+    # G24
+    fire = fired(dollar_alert, "412", "opened_past")
+    entry = record_fire(session, fire, FIRED, LOCALE, source_name="Fake")
+    assert entry.cause == "opened_past"
+    assert entry.title == "Made-up Dollar Co opened at US$412.00"
+    assert entry.body == (
+        "ZZZU opened at US$412.00, past your US$400.00 target. "
+        "Price from Fake at 4 Mar 2026, 14:31 UTC.\nsell half"
+    )
+
+
+def test_an_open_past_a_target_from_above_reads_the_same(
+    session: Session, dollar: Instrument
+) -> None:
+    alert = add_alert(session, dollar, direction="falls_to", threshold="400")
+    entry = record_fire(
+        session, fired(alert, "388.5", "opened_past"), FIRED, LOCALE, source_name="Fake"
+    )
+    assert entry.title == "Made-up Dollar Co opened at US$388.50"
+    assert entry.body.startswith("ZZZU opened at US$388.50, past your US$400.00 target. ")
+
+
+def test_the_message_of_a_target_reached_later_in_the_day(
+    session: Session, dollar_alert: Alert
+) -> None:
+    # G25
+    entry = record_fire(session, fired(dollar_alert, "412"), FIRED, LOCALE, source_name="Fake")
+    assert entry.title == "Made-up Dollar Co reached US$412.00"
+    assert entry.body.startswith(
+        "ZZZU rose to US$412.00, at or above your target of US$400.00. Price from Fake at "
+    )
+
+
+def test_a_target_is_never_rounded_to_the_currencys_decimals(
+    session: Session, dollar: Instrument
+) -> None:
+    # G29
+    alert = add_alert(session, dollar, direction="falls_to", threshold="13.333333")
+    entry = record_fire(session, fired(alert, "13.3301"), FIRED, LOCALE, source_name="Fake")
+    assert entry.title == "Made-up Dollar Co reached US$13.3301"
+    assert "ZZZU fell to US$13.3301, at or below your target of US$13.3333." in entry.body
+
+
+def add_followed(
+    session: Session,
+    instrument: Instrument,
+    direction: Literal["rises_to", "falls_to"],
+    threshold: str,
+    percent: str,
+) -> Alert:
+    alert = Alert(
+        user_id=1,
+        instrument_id=instrument.id,
+        kind="pct_cost",
+        direction=direction,
+        threshold=Decimal(threshold),
+        original_threshold=Decimal(threshold),
+        follow_pct=Decimal(percent),
+        created_at=CREATED,
+    )
+    session.add(alert)
+    session.commit()
+    return alert
+
+
+def test_the_message_of_a_followed_cost(session: Session, user: User) -> None:
+    # G16
+    euro = add_made_up(session, "ZZZE", "Made-up Euro Co", "EUR", mic="XETR")
+    alert = add_followed(session, euro, "rises_to", "72", "20")
+    entry = record_fire(session, fired(alert, "72.50"), FIRED, LOCALE, source_name="Fake")
+    assert entry.title == "Made-up Euro Co reached €72.50"
+    assert entry.body == (
+        "ZZZE rose to €72.50, at or above €72.00, which is 20% above your cost. "
+        "Price from Fake at 4 Mar 2026, 14:31 UTC."
+    )
+    assert entry.target == Decimal(72)
+
+
+def test_the_message_of_a_followed_cost_from_above(session: Session, user: User) -> None:
+    euro = add_made_up(session, "ZZZE", "Made-up Euro Co", "EUR", mic="XETR")
+    alert = add_followed(session, euro, "falls_to", "54", "10")
+    entry = record_fire(session, fired(alert, "53.90"), FIRED, LOCALE, source_name="Fake")
+    assert entry.title == "Made-up Euro Co reached €53.90"
+    assert "ZZZE fell to €53.90, at or below €54.00, which is 10% below your cost." in entry.body
+
+
+def add_day_move(session: Session, instrument: Instrument, percent: str = "5") -> Alert:
+    alert = Alert(
+        user_id=1,
+        instrument_id=instrument.id,
+        kind="pct_day",
+        direction="moves",
+        threshold=Decimal(percent),
+        original_threshold=Decimal(percent),
+        created_at=CREATED,
+    )
+    session.add(alert)
+    session.commit()
+    return alert
+
+
+@pytest.fixture
+def day_move(session: Session, user: User) -> Alert:
+    return add_day_move(session, add_made_up(session, "ZZZD", "Made-up Day Co"))
+
+
+# As ``alert_eval`` hands a move over: equal to -5.1, and written with many zeros.
+DOWN = Decimal("-5.100000000000000000000000000000")
+UP = Decimal("6.000000000000000000000000000000")
+
+
+def test_the_message_of_a_days_move(session: Session, day_move: Alert) -> None:
+    # G14
+    fire = fired(day_move, "94.90", "moved_in_a_day", DOWN)
+    entry = record_fire(session, fire, FIRED, LOCALE, source_name="Fake")
+    assert entry.cause == "moved_in_a_day"
+    assert entry.title == "Made-up Day Co moved 5.1% today"
+    assert entry.body == (
+        "ZZZD is down 5.1% today, at US$94.90. Your alert is for a move of 5% in a day. "
+        "Price from Fake at 4 Mar 2026, 14:31 UTC."
+    )
+
+
+def test_the_message_of_a_days_move_up(session: Session, day_move: Alert) -> None:
+    # G12
+    fire = fired(day_move, "106", "moved_in_a_day", UP)
+    entry = record_fire(session, fire, FIRED, LOCALE, source_name="Fake")
+    assert entry.title == "Made-up Day Co moved 6% today"
+    assert "ZZZD is up 6% today, at US$106.00. Your alert is for a move of 5% in a day." in (
+        entry.body
+    )
+
+
+def test_a_days_move_is_stored_with_no_target(
+    session: Session, day_move: Alert, user: User
+) -> None:
+    # Ruling 95: its number is a percentage, and a target is read as a price.
+    add_notifier_row(session, "Hook", "sealed", kind="webhook")
+    fire = fired(day_move, "94.90", "moved_in_a_day", DOWN)
+    entry = record_fire(session, fire, FIRED, LOCALE, source_name="Fake")
+    hook = session.scalars(select(NotificationLog).where(NotificationLog.channel == "Hook")).one()
+    assert entry.target is None and hook.target is None
+    assert entry.price == Decimal("94.90")
+    assert hook.payload is not None
+    assert hook.payload["target"] is None
+    assert hook.payload["price"] == "94.90"
+    assert hook.payload["cause"] == "moved_in_a_day"
+    assert hook.payload["alert"] == {
+        "id": day_move.id,
+        "kind": "pct_day",
+        "direction": "moves",
+        "percent": "5",
+    }
+    assert "000" not in str(hook.payload)
+
+
+def test_a_followed_cost_is_sent_with_its_percentage(session: Session, user: User) -> None:
+    euro = add_made_up(session, "ZZZE", "Made-up Euro Co", "EUR", mic="XETR")
+    alert = add_followed(session, euro, "rises_to", "72", "20")
+    add_notifier_row(session, "Hook", "sealed", kind="webhook")
+    record_fire(session, fired(alert, "72.50"), FIRED, LOCALE, source_name="Fake")
+    hook = session.scalars(select(NotificationLog).where(NotificationLog.channel == "Hook")).one()
+    assert hook.payload is not None
+    assert hook.payload["alert"] == {
+        "id": alert.id,
+        "kind": "pct_cost",
+        "direction": "rises_to",
+        "percent": "20",
+    }
+    assert (hook.payload["target"], hook.payload["price"]) == ("72", "72.50")
+
+
+def test_a_pence_share_fires_in_pence(session: Session, user: User) -> None:
+    # G18, G20: stored in pounds, written in pence.
+    pence = add_made_up(session, "ZZZP", "Made-up Pence plc", "GBP", 100, mic="XLON")
+    alert = add_alert(session, pence, direction="falls_to", threshold="0.70")
+    add_notifier_row(session, "Hook", "sealed", kind="webhook")
+    entry = record_fire(session, fired(alert, "0.69"), FIRED, LOCALE, source_name="Fake")
+    assert entry.title == "Made-up Pence plc reached 69p"
+    assert "ZZZP fell to 69p, at or below your target of 70p." in entry.body
+    assert "£" not in entry.title + entry.body
+    # Ruling 117: what a script is sent is in the major unit, as stored.
+    hook = session.scalars(select(NotificationLog).where(NotificationLog.channel == "Hook")).one()
+    assert hook.payload is not None
+    assert (hook.payload["target"], hook.payload["price"]) == ("0.70", "0.69")
+    assert hook.payload["stock"]["currency"] == "GBP"
+
+
+def test_a_pence_share_between_two_pence_keeps_its_digits(session: Session, user: User) -> None:
+    pence = add_made_up(session, "ZZZP", "Made-up Pence plc", "GBP", 100, mic="XLON")
+    alert = add_alert(session, pence, threshold="0.80")
+    entry = record_fire(session, fired(alert, "0.8042"), FIRED, LOCALE, source_name="Fake")
+    assert "ZZZP rose to 80.42p, at or above your target of 80p." in entry.body
+
+
+def test_a_fire_the_guard_gave_up_on_says_so(session: Session, dollar_alert: Alert) -> None:
+    fire = fired(dollar_alert, "412", unchecked_splits=True)
+    entry = record_fire(session, fire, FIRED, LOCALE, source_name="Fake", credit=CREDIT)
+    assert entry.body == (
+        "ZZZU rose to US$412.00, at or above your target of US$400.00. "
+        "Price from Fake at 4 Mar 2026, 14:31 UTC. "
+        "Its splits could not be checked first, so a split may be behind this. "
+        "Prices by Nobody (https://example.invalid)\nsell half"
+    )
+
+
+def test_a_fire_whose_splits_were_checked_does_not_say_so(
+    session: Session, dollar_alert: Alert
+) -> None:
+    entry = record_fire(session, fired(dollar_alert, "412"), FIRED, LOCALE, source_name="Fake")
+    assert "splits" not in entry.body
+
+
+def test_a_message_carries_no_cost_and_no_other_currency(
+    session: Session, dollar_alert: Alert
+) -> None:
+    # Owner decision 4.
+    entry = record_fire(session, fired(dollar_alert, "412"), FIRED, LOCALE, source_name="Fake")
+    assert "cost" not in entry.body and "£" not in entry.body and "≈" not in entry.body
+
+
+# What is to be sent.
+
+
+def test_one_row_waits_for_each_saved_place(
+    session: Session, session_factory: sessionmaker[Session], dollar_alert: Alert
+) -> None:
+    phone = add_notifier_row(session, "Phone", "sealed")
+    off = add_notifier_row(session, "Old phone", "sealed")
+    off.enabled = False
+    hook = add_notifier_row(session, "Hook", "sealed", kind="webhook")
+    session.commit()
+
+    entry = record_fire(session, fired(dollar_alert, "412"), FIRED, LOCALE, source_name="Fake")
+
+    with session_factory() as other:
+        rows = other.scalars(select(NotificationLog).order_by(NotificationLog.id)).all()
+        assert [row.channel for row in rows] == ["in_app", "Phone", "Hook"]
+        in_app, *waiting_rows = rows
+        assert (in_app.delivered, in_app.next_attempt_at, in_app.notifier_id) == (True, None, None)
+        assert [row.notifier_id for row in waiting_rows] == [phone.id, hook.id]
+        for row in waiting_rows:
+            assert (row.delivered, row.attempts, row.next_attempt_at) == (False, 0, FIRED)
+            assert (row.error, row.read_at) == (None, None)
+            assert (row.alert_id, row.instrument_id) == (entry.alert_id, entry.instrument_id)
+            assert (row.sent_at, row.cause) == (FIRED, "target_reached")
+            assert (row.price, row.target) == (Decimal(412), Decimal(400))
+            assert (row.title, row.body) == (entry.title, entry.body)
+        # Only a webhook is sent more than the words.
+        assert waiting_rows[0].payload is None
+        assert waiting_rows[1].payload is not None
+
+
+def test_the_saved_places_are_the_enabled_ones_in_order(session: Session, user: User) -> None:
+    phone = add_notifier_row(session, "Phone", "sealed")
+    off = add_notifier_row(session, "Old phone", "sealed")
+    off.enabled = False
+    hook = add_notifier_row(session, "Hook", "sealed", kind="webhook")
+    session.commit()
+    assert saved_channels(session) == [
+        Channel(phone.id, "Phone", "apprise"),
+        Channel(hook.id, "Hook", "webhook"),
+    ]
+
+
+def test_with_no_place_saved_only_the_app_is_written(session: Session, dollar_alert: Alert) -> None:
+    record_fire(session, fired(dollar_alert, "412"), FIRED, LOCALE, source_name="Fake")
+    rows = session.scalars(select(NotificationLog)).all()
+    assert [row.channel for row in rows] == ["in_app"]
+
+
+def test_places_handed_over_are_used_and_not_the_saved_ones(
+    session: Session, dollar_alert: Alert
+) -> None:
+    add_notifier_row(session, "Phone", "sealed")
+    record_fire(session, fired(dollar_alert, "412"), FIRED, LOCALE, source_name="Fake", channels=())
+    assert [row.channel for row in session.scalars(select(NotificationLog))] == ["in_app"]
+
+
+def test_enqueue_says_how_many_rows_it_wrote(session: Session, dollar_alert: Alert) -> None:
+    entry = record_fire(
+        session, fired(dollar_alert, "412"), FIRED, LOCALE, source_name="Fake", channels=()
+    )
+    count = enqueue(session, entry, [Channel(None, "Elsewhere", "apprise")], {"event": "alert"})
+    session.commit()
+    assert count == 1
+    row = session.scalars(select(NotificationLog).where(NotificationLog.channel != "in_app")).one()
+    assert (row.channel, row.notifier_id, row.payload) == ("Elsewhere", None, None)
+    assert (row.delivered, row.next_attempt_at) == (False, FIRED)
+
+
+def test_a_fire_and_its_rows_are_one_transaction(
+    session: Session,
+    session_factory: sessionmaker[Session],
+    dollar_alert: Alert,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    add_notifier_row(session, "Phone", "sealed")
+
+    def fails(*args: object, **kwargs: object) -> int:
+        raise RuntimeError("no room")
+
+    monkeypatch.setattr(alert_dispatch, "enqueue", fails)
+    with pytest.raises(RuntimeError):
+        record_fire(session, fired(dollar_alert, "412"), FIRED, LOCALE, source_name="Fake")
+
+    with session_factory() as other:
+        stored = other.get_one(Alert, dollar_alert.id)
+        assert (stored.status, stored.armed, stored.last_fired_at) == ("active", True, None)
+        assert other.scalars(select(NotificationLog)).all() == []
+    # And the session is left usable: the alert fires the next time.
+    monkeypatch.undo()
+    record_fire(session, fired(dollar_alert, "412"), FIRED, LOCALE, source_name="Fake")
+    assert len(session.scalars(select(NotificationLog)).all()) == 2
+
+
+def test_what_a_webhook_is_sent(session: Session, dollar: Instrument, dollar_alert: Alert) -> None:
+    add_notifier_row(session, "Hook", "sealed", kind="webhook")
+    entry = record_fire(session, fired(dollar_alert, "412"), FIRED, LOCALE, source_name="Fake")
+    hook = session.scalars(select(NotificationLog).where(NotificationLog.channel == "Hook")).one()
+    assert hook.payload == {
+        "event": "alert",
+        "cause": "target_reached",
+        "stock": {"symbol": "ZZZU", "name": "Made-up Dollar Co", "currency": "USD"},
+        "alert": {
+            "id": dollar_alert.id,
+            "kind": "price",
+            "direction": "rises_to",
+            "percent": None,
+        },
+        "target": "400",
+        "price": "412",
+        "time": "2026-03-04T14:40:00+00:00",
+        "note": "sell half",
+        "link": f"/stocks/{dollar.id}",
+        "title": entry.title,
+        "body": entry.body,
+    }
+
+
+def test_a_webhooks_link_is_whole_when_the_address_is_known(
+    session: Session, dollar: Instrument, dollar_alert: Alert
+) -> None:
+    add_notifier_row(session, "Hook", "sealed", kind="webhook")
+    record_fire(
+        session,
+        fired(dollar_alert, "412"),
+        FIRED,
+        LOCALE,
+        source_name="Fake",
+        public_url="https://stocker.example",
+    )
+    hook = session.scalars(select(NotificationLog).where(NotificationLog.channel == "Hook")).one()
+    assert hook.payload is not None
+    assert hook.payload["link"] == f"https://stocker.example/stocks/{dollar.id}"
+
+
+def test_a_link_is_whole_when_the_address_is_known() -> None:
+    assert stock_link(3, "https://stocker.example") == "https://stocker.example/stocks/3"
+    assert stock_link(3, None) == "/stocks/3"
+    assert stock_link(None, None) is None
+    assert stock_link(None, "https://stocker.example") is None
 
 
 def test_source_name_is_required(session: Session, alert: Alert) -> None:
@@ -425,11 +963,13 @@ def add_notifier_row(
     address_sealed: str,
     kind: Literal["apprise", "webhook"] = "apprise",
     enabled: bool = True,
-) -> None:
-    session.add(
-        NotifierRow(user_id=1, kind=kind, name=name, address_sealed=address_sealed, enabled=enabled)
+) -> NotifierRow:
+    row = NotifierRow(
+        user_id=1, kind=kind, name=name, address_sealed=address_sealed, enabled=enabled
     )
+    session.add(row)
     session.commit()
+    return row
 
 
 def test_load_notifiers_unseals_enabled_apprise_rows(

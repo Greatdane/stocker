@@ -17,7 +17,7 @@ from babel import Locale, dates, numbers
 from jinja2 import Environment, FileSystemLoader
 
 from stocker.config import Settings
-from stocker.domain.exact import maths
+from stocker.domain.exact import MAX_PLACES, maths
 
 TEMPLATES_DIR = Path(__file__).parent / "web" / "templates"
 
@@ -243,6 +243,62 @@ def format_quoted(price: Decimal, currency: str, unit_scale: int, locale: str) -
         # Never a zero below nothing.
         quoted = abs(quoted)
     return pattern.format(amount=format_number(quoted, locale, MAX_PRICE_DECIMAL_PLACES))
+
+
+# A price per share of 1 or more: this many decimals beyond the currency's, and never
+# fewer than the least. Below 1: this many digits that say something.
+_PRICE_EXTRA_PLACES = 2
+_PRICE_LEAST_PLACES = 4
+_PRICE_DIGITS = 6
+
+
+def _cut_for_reading(value: Decimal, currency: str) -> Decimal:
+    """A price per share, or a difference of two, with as many decimals as are read.
+
+    Of 1 or more: the currency's decimals and two more, and never fewer than four. Of
+    less than 1: six digits that say something. Never past eighteen places.
+    """
+    with maths():
+        if abs(value) >= 1:
+            places = max(currency_places(currency) + _PRICE_EXTRA_PLACES, _PRICE_LEAST_PLACES)
+        elif value.is_zero():
+            places = currency_places(currency)
+        else:
+            # ``adjusted`` is where the first digit that is not zero stands: -5 in 0.0000123.
+            places = _PRICE_DIGITS - 1 - value.adjusted()
+        return value.quantize(Decimal(1).scaleb(-min(places, MAX_PLACES)))
+
+
+def format_price_in_full(value: Decimal, currency: str, locale: str, *, unit_scale: int = 1) -> str:
+    """A price per share in the unit its market quotes in, with every digit it has.
+
+    ``value`` is in the major unit of ``currency``. Nothing is rounded here: what is
+    given is what is written, less the zeros at its end beyond the currency's decimals.
+    """
+    if unit_scale != 1 and (currency, unit_scale) in QUOTED_PATTERNS:
+        return format_quoted(value, currency, unit_scale, locale)
+    # Not ``format_quoted``, whose major form rounds to the currency's decimals.
+    return format_money_in_full(value, currency, locale)
+
+
+def format_price(value: Decimal, currency: str, locale: str, *, unit_scale: int = 1) -> str:
+    """A price per share, or a difference of two, cut for reading, as its market quotes it.
+
+    The one way a price per share is written, in a page and in a message alike: a
+    quote, a cost per share, an alert's target and how far a price is from it. So the
+    same price is the same string wherever it is. It is never rounded to the
+    currency's decimals, where a move of 0.4p would vanish and 2,845.5 yen would be
+    2,846. ``value`` is in the major unit of ``currency``, and of a share its market
+    quotes in a smaller unit (``unit_scale`` above 1) it is written in that unit:
+    0.742 pounds is ``74.2p``.
+
+    Cut: of 1 or more, to the currency's decimals and two more, and never fewer than
+    four; of less than 1, to six digits that say something; never past eighteen
+    places. Zeros at the end beyond the currency's decimals are dropped.
+    """
+    return format_price_in_full(
+        _cut_for_reading(value, currency), currency, locale, unit_scale=unit_scale
+    )
 
 
 def format_number(value: Decimal, locale: str, max_places: int = 8) -> str:

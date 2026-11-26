@@ -684,7 +684,11 @@ async def test_alert_that_keeps_alerting_fires_once_and_not_on_the_next_run(
 
     assert (first.fired, second.fired) == (1, 0)
     assert len(phone.sent) == 1
-    assert status_of(session_factory, alert_id) == "fired"
+    # It stays active and waits: nothing arms it again yet.
+    with session_factory() as session:
+        alert = session.get_one(Alert, alert_id)
+        assert (alert.status, alert.armed) == ("active", False)
+    assert [row.channel for row in log_rows(session_factory)] == ["in_app", "phone"]
 
 
 async def test_alert_edited_while_prices_were_fetched_is_left_for_the_next_run(
@@ -756,7 +760,12 @@ def test_two_sessions_racing_on_one_alert_fire_it_once(
         thread.join(timeout=30)
 
     assert sorted(outcomes) == ["already fired"] * (racers - 1) + ["fired"]
-    assert status_of(session_factory, alert_id) == "fired"
+    # Spent, it is fired. Kept, it stays active and is not armed: either stops the rest.
+    with session_factory() as session:
+        alert = session.get_one(Alert, alert_id)
+        assert (alert.status, alert.armed) == (
+            ("fired", True) if after_fire == "spend" else ("active", False)
+        )
     assert len(log_rows(session_factory)) == 1
 
 
