@@ -11,6 +11,7 @@ the alert fires by: ``alert_eval.target_met``.
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+from datetime import date, datetime, tzinfo
 from decimal import Decimal
 from fractions import Fraction
 from typing import Literal
@@ -18,7 +19,7 @@ from typing import Literal
 from stocker.db.models import Alert, AlertDirection, AlertKind
 from stocker.domain.exact import divide, maths
 from stocker.domain.types import Quote
-from stocker.i18n import _, format_percent, format_when
+from stocker.i18n import _, format_date, format_percent, format_when
 from stocker.services.alert_eval import day_move_on, rearm_level, target_met
 from stocker.web import figures
 
@@ -164,7 +165,8 @@ def progress(
     unit_scale: int,
     *,
     locale: str,
-    split_today: Fraction | None = None,
+    split_today: Fraction | None,
+    quote_day: date | None,
 ) -> Progress:
     """How near ``alert`` is, measured from ``quote``.
 
@@ -176,6 +178,11 @@ def progress(
     ``split_today`` is what a price from before today's splits is multiplied by (a
     third for a 3-for-1), None with no split today. A day's move is then read as the
     alert reads it, ``alert_eval.day_move_on``: never reached on the split alone.
+
+    ``quote_day`` is the day the price is from when that is not today where the
+    instrument trades, else None: ``quote_day`` here works it out. A day's move
+    measured from a price of another day names that day, and is not said of today.
+    Neither is used for a target that is a price.
     """
     if alert.kind == "pct_cost" and not alert.target_known:
         return _nothing(
@@ -184,7 +191,7 @@ def progress(
     if quote is None or quote.currency != currency:
         return _nothing(_("No price just now"))
     if alert.kind == "pct_day":
-        return _day_progress(alert.threshold, quote, split_today, locale)
+        return _day_progress(alert.threshold, quote, split_today, quote_day, locale)
     far = distance(alert.direction, alert.threshold, quote.price, currency, unit_scale, locale)
     return Progress(
         reached=far.reached,
@@ -199,8 +206,22 @@ def _nothing(text: str) -> Progress:
     return Progress(reached=False, text=text, to_go=None)
 
 
+def quote_day(as_of: datetime, zone: tzinfo, now: datetime) -> date | None:
+    """The day a price was made on, when that is not today. None when it is today's.
+
+    ``as_of`` is the quote's own time and ``zone`` where the instrument's day is
+    counted: its exchange's zone, UTC for a coin and for what has no exchange.
+    """
+    made = as_of.astimezone(zone).date()
+    return None if made == now.astimezone(zone).date() else made
+
+
 def _day_progress(
-    threshold: Decimal, quote: Quote, split_today: Fraction | None, locale: str
+    threshold: Decimal,
+    quote: Quote,
+    split_today: Fraction | None,
+    quote_day: date | None,
+    locale: str,
 ) -> Progress:
     """The day's move as a share of ``threshold``, a rise and a fall alike."""
     moved = day_move_on(quote.price, quote.prev_close, split_today)
@@ -210,13 +231,18 @@ def _day_progress(
     reached = size >= threshold
     with maths():
         to_go = Decimal(0) if reached else 1 - divide(size, threshold)
-    return Progress(
-        reached=reached,
-        text=_("moved {moved} of {threshold} today").format(
-            moved=format_percent(size, locale), threshold=format_percent(threshold, locale)
-        ),
-        to_go=to_go,
-    )
+    moved_text = format_percent(size, locale)
+    threshold_text = format_percent(threshold, locale)
+    if quote_day is None:
+        text = _("moved {moved} of {threshold} today").format(
+            moved=moved_text, threshold=threshold_text
+        )
+    else:
+        # The price is from another day: a weekend, a holiday, before the open.
+        text = _("moved {moved} of {threshold} on {day}").format(
+            moved=moved_text, threshold=threshold_text, day=format_date(quote_day, locale)
+        )
+    return Progress(reached=reached, text=text, to_go=to_go)
 
 
 def order(progress: Progress, alert_id: int) -> tuple[int, Decimal, int]:
@@ -237,7 +263,8 @@ def status_text(alert: Alert, zone: str, currency: str, unit_scale: int, *, loca
     keeps alerting waits for before it can fire again.
 
     The level it waits for is the one that arms it: ``alert_eval.rearm_level``. None
-    is named for a target that follows the cost while there is no cost to follow.
+    is named for a target that follows the cost while there is no cost to follow: it
+    waits for a cost.
     """
     if alert.status == "paused":
         return _("Paused")
@@ -252,7 +279,9 @@ def status_text(alert: Alert, zone: str, currency: str, unit_scale: int, *, loca
             return _("Waits for the next day")
         return _("Fired {time}; waits for the next day").format(time=time)
     if not alert.target_known:
-        return _("Active") if time is None else _("Fired {time}").format(time=time)
+        if time is None:
+            return _("Waits for a cost to follow")
+        return _("Fired {time}; waits for a cost to follow").format(time=time)
     level = figures.price(
         rearm_level(alert.direction, alert.threshold, alert.rearm_margin_pct),
         currency,
@@ -363,7 +392,10 @@ def _to_go_sentence(
     """About the target still to reach that the price is nearest to. None with none."""
     nearest: tuple[tuple[int, Decimal, int], Alert, Progress] | None = None
     for alert in targets:
-        near = progress(alert, quote, currency, unit_scale, locale=locale)
+        # Price targets only: neither a split today nor the price's day changes them.
+        near = progress(
+            alert, quote, currency, unit_scale, locale=locale, split_today=None, quote_day=None
+        )
         if near.reached or near.to_go is None or near.amount is None or near.percent is None:
             continue
         key = order(near, alert.id)

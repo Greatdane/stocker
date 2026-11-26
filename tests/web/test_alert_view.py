@@ -4,9 +4,10 @@ the price is from it, the order of a list, and the track.
 Every symbol and price is made up.
 """
 
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal as D
 from fractions import Fraction
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -19,6 +20,7 @@ from stocker.web.alert_view import (
     label,
     order,
     progress,
+    quote_day,
     status_text,
     target_text,
     track,
@@ -98,7 +100,7 @@ def quote(price: str, currency: str = "EUR", prev: str | None = None) -> Quote:
 
 
 def near(alert: Alert, price: Quote | None, currency: str = "EUR", scale: int = 1) -> Progress:
-    return progress(alert, price, currency, scale, locale="en_GB")
+    return progress(alert, price, currency, scale, locale="en_GB", split_today=None, quote_day=None)
 
 
 # --- what an alert is for, and its target --------------------------------------------------
@@ -201,7 +203,13 @@ def test_on_a_splits_day_the_move_is_the_smaller_of_its_two_readings() -> None:
 
     def on_the_day(price: str, prev: str) -> Progress:
         return progress(
-            moves("5"), quote(price, prev=prev), "EUR", 1, locale="en_GB", split_today=third
+            moves("5"),
+            quote(price, prev=prev),
+            "EUR",
+            1,
+            locale="en_GB",
+            split_today=third,
+            quote_day=None,
         )
 
     # G11: as given (104 - 300) / 300 = -65.33%; scaled 300 / 3 = 100: 4%. 1 - 4/5 = 0.2.
@@ -218,8 +226,37 @@ def test_on_a_splits_day_the_move_is_the_smaller_of_its_two_readings() -> None:
     assert near(moves("5"), quote("104", prev="300")).text == "moved 65.33% of 5% today"
     # A price target is not touched by it.
     assert progress(
-        rises("76"), quote("69.36"), "EUR", 1, locale="en_GB", split_today=third
+        rises("76"), quote("69.36"), "EUR", 1, locale="en_GB", split_today=third, quote_day=None
     ) == near(rises("76"), quote("69.36"))
+
+
+def test_a_move_measured_from_another_days_price_names_that_day() -> None:
+    friday = date(2026, 2, 27)
+
+    def on(alert: Alert, price: Quote) -> Progress:
+        return progress(alert, price, "EUR", 1, locale="en_GB", split_today=None, quote_day=friday)
+
+    # A weekend, a holiday, before the open: the move is the last session's, not today's.
+    p = on(moves("5"), quote("101.80", prev="100"))
+    assert (p.text, p.reached, p.to_go) == ("moved 1.8% of 5% on 27 Feb 2026", False, D("0.64"))
+    p = on(moves("5"), quote("94.90", prev="100"))
+    assert (p.text, p.reached, p.to_go) == ("moved 5.1% of 5% on 27 Feb 2026", True, D(0))
+    assert on(moves("5"), quote("101.80")).text == "No previous close to measure from"
+    # A distance from a price is the same whatever day the price is from.
+    assert on(rises("76"), quote("69.36")) == near(rises("76"), quote("69.36"))
+
+
+def test_the_day_of_a_price_is_named_only_when_it_is_not_today() -> None:
+    new_york = ZoneInfo("America/New_York")
+    friday_close = datetime(2026, 2, 27, 21, 0, tzinfo=UTC)
+    assert quote_day(friday_close, new_york, NOW) == date(2026, 2, 27)
+    assert quote_day(datetime(2026, 3, 4, 14, 31, tzinfo=UTC), new_york, NOW) is None
+    # The day is the exchange's: 01:00 UTC on the 5th is still the 4th in New York,
+    # and already the 5th for a coin, whose day is UTC's.
+    late = datetime(2026, 3, 5, 1, 0, tzinfo=UTC)
+    made = datetime(2026, 3, 4, 20, 0, tzinfo=UTC)
+    assert quote_day(made, new_york, late) is None
+    assert quote_day(made, UTC, late) == date(2026, 3, 4)
 
 
 def test_a_pence_share() -> None:
@@ -376,7 +413,8 @@ def test_a_waiting_alert_that_is_paused_or_has_no_cost_names_no_level() -> None:
     assert said(waiting("price", "rises_to", "400", status="paused")) == "Paused"
     # Its target is not known, so neither is the level the price has to go back past.
     lost = waiting("pct_cost", "rises_to", "400", follow_pct=D(20), target_known=False)
-    assert said(lost) == "Fired 4 Mar 2026, 14:40 UTC"
+    # Not "Fired" alone, which is what a spent alert says.
+    assert said(lost) == "Fired 4 Mar 2026, 14:40 UTC; waits for a cost to follow"
     known = waiting("pct_cost", "rises_to", "400", follow_pct=D(20))
     assert said(known) == (
         "Fired 4 Mar 2026, 14:40 UTC; waits for the price to go back past US$392.00"
@@ -391,7 +429,7 @@ def test_a_waiting_alert_with_no_firing_on_record_still_says_it_waits() -> None:
     lost = waiting(
         "pct_cost", "rises_to", "400", follow_pct=D(20), target_known=False, last_fired_at=None
     )
-    assert said(lost) == "Active"
+    assert said(lost) == "Waits for a cost to follow"
 
 
 # --- the track -----------------------------------------------------------------------------
