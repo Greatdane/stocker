@@ -294,4 +294,5 @@ def test_only_gains_and_losses_use_the_colours_that_swap() -> None:
         ".row .result-failed": "error",
         '.input[aria-invalid="true"]': "error",
         ".error": "error",
+        ".logged .held .failed": "error",
     }

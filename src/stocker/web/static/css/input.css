@@ -1577,6 +1577,47 @@
     padding: 0.75rem var(--spacing-pad);
     border-block-start: 1px solid var(--color-rule);
   }
+  /* ---- The notification log: a row for each place a notification went ---- */
+  .logged > .said,
+  .logged > .said-more {
+    padding: 0.625rem var(--spacing-pad) 0;
+  }
+  .logged > .said-more {
+    color: var(--color-soft);
+    font-size: var(--text-small);
+  }
+  /* The box that ticks an entry for deleting, before its time. */
+  .logged .held th input {
+    margin-inline-end: 0.375rem;
+  }
+  /* What came of it is a sentence, and an error in it can be one long word. */
+  .logged .held td small,
+  .logged .held .outcome {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .logged .held .failed {
+    color: var(--color-error);
+  }
+  .logged .held .acts {
+    justify-content: flex-end;
+    margin-block-start: 0;
+  }
+  .logged .bulk,
+  .logged > .more {
+    margin-block-start: 0;
+    padding: 0.75rem var(--spacing-pad);
+    border-block-start: 1px solid var(--color-rule);
+  }
+  .logged .bulk {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 0.5rem 0.875rem;
+  }
+  .logged .bulk .error {
+    flex-basis: 100%;
+  }
   /* The search that puts a stock on the list: a smaller heading than the page's. */
   .head h2 {
     font-size: var(--text-row);

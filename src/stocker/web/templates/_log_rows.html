@@ -1,0 +1,62 @@
+{#
+  The list of the notification log: a row for each place a notification went, the
+  newest first, then what deletes the rows that are ticked, and what deletes all of
+  them: two forms, each asking first in its own words. It is
+  also what a delete is answered with, read again. Everything comes written out
+  (web/notifications_view.py): nothing is worked out or rounded here.
+
+  A row is deleted by itself: the other places the same notification went keep
+  theirs, and no alert is touched. The boxes say they belong to the form under the
+  table (``form``).
+
+  On a phone a row is a block, and each figure carries the name of its column.
+#}
+<div id="log-panel" class="holdings logged">
+  {% if said %}<p class="said" role="status">{{ said }}</p>{% endif %}
+  {% if rows %}
+  {% if total > shown %}
+  <p class="said-more">{% trans count=total|int, shown=shown|number, total=total|number %}The newest {{ shown }} of {{ total }} entry is shown.{% pluralize count %}The newest {{ shown }} of {{ total }} entries are shown.{% endtrans %}</p>
+  {% endif %}
+  <div class="wide">
+    <table class="held">
+      <thead>
+        <tr>
+          <th scope="col">{{ _("Time") }}</th>
+          <th scope="col">{{ _("What happened") }}</th>
+          <th scope="col">{{ _("Price at the time") }}</th>
+          <th scope="col">{{ _("Sent to") }}</th>
+          <th scope="col">{{ _("What came of it") }}</th>
+          <th scope="col"><span class="sr-only">{{ _("Delete the entry") }}</span></th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for row in rows %}
+        <tr id="log-row-{{ row.id }}">
+          <th scope="row"><input type="checkbox" id="log-pick-{{ row.id }}" name="ids" value="{{ row.id }}" form="log-bulk" aria-label="{% trans when=row.when, channel=row.channel %}Select the entry of {{ when }}, sent to {{ channel }}{% endtrans %}"> {{ row.when }}</th>
+          <td data-label="{{ _('What happened') }}"><div>{{ row.cause }}<small>{% if row.url %}<a href="{{ row.url }}">{{ row.title }}</a>{% else %}{{ row.title }}{% endif %}</small></div></td>
+          <td data-label="{{ _('Price at the time') }}">{% if row.price %}<div><span class="num">{{ row.price }}</span></div>{% endif %}</td>
+          <td data-label="{{ _('Sent to') }}"><div>{{ row.channel }}</div></td>
+          <td data-label="{{ _('What came of it') }}"><div><span class="outcome{% if row.failed %} failed{% endif %}">{{ row.outcome }}</span></div></td>
+          <td data-label="{{ _('Delete the entry') }}"><div class="acts">
+            <button type="button" class="act" hx-delete="/notifications/log/{{ row.id }}" hx-target="#log-panel" hx-swap="outerHTML" hx-confirm="{{ _('Delete this entry?') }}">{{ _("Delete") }}</button>
+          </div></td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  <div class="bulk">
+    {% if problem %}<p class="error" role="alert">{{ problem }}</p>{% endif %}
+    <form id="log-bulk" method="post" action="/notifications/log/delete" hx-post="/notifications/log/delete" hx-target="#log-panel" hx-swap="outerHTML" hx-confirm="{{ _('Delete the selected entries?') }}">
+      <button class="act">{{ _("Delete the selected entries") }}</button>
+    </form>
+    <form method="post" action="/notifications/log/delete" hx-post="/notifications/log/delete" hx-target="#log-panel" hx-swap="outerHTML" hx-confirm="{{ _('Delete every entry in the log? No alert is deleted.') }}">
+      <input type="hidden" name="all" value="1">
+      <button class="act">{{ _("Delete every entry") }}</button>
+    </form>
+  </div>
+  {% else %}
+  <p class="empty">{{ _("Nothing has been sent yet.") }}</p>
+  {% endif %}
+  <p class="more"><a class="act" href="/alerts">{{ _("Alerts") }}</a></p>
+</div>

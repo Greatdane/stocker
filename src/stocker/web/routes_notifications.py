@@ -1,4 +1,5 @@
-"""Where notifications go (the notifier settings) and where they show up in the app (the bell)."""
+"""Where notifications go (the notifier settings), where they show up in the app (the
+bell), and the log of every one of them."""
 
 import re
 from dataclasses import dataclass, field
@@ -10,18 +11,19 @@ from urllib.parse import quote, urlsplit
 from fastapi import APIRouter, Form, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse, Response
-from sqlalchemy import func, select, update
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.orm import Session, sessionmaker
 
 from stocker.config import Settings
 from stocker.db.models import NotificationLog, Notifier
 from stocker.db.session import LOCAL_USER_ID
 from stocker.domain.errors import DeliveryError
-from stocker.i18n import _, format_number
+from stocker.i18n import _, format_number, ngettext
 from stocker.providers.notify.apprise_notifier import AppriseNotifier, valid_apprise_address
 from stocker.secrets import SecretError, mask, seal, unseal
 from stocker.services.alert_dispatch import IN_APP_CHANNEL, redact
-from stocker.web.pages import is_htmx, render, see_other
+from stocker.web import notifications_view
+from stocker.web.pages import is_htmx, locale_of, render, see_other, writing
 
 router = APIRouter()
 
@@ -30,10 +32,15 @@ NOTIFIERS_PATH = "/settings/notifiers"
 DEFAULT_NTFY_SERVER = "https://ntfy.sh"
 MAX_NAME_LENGTH = 60
 BELL_ENTRIES = 20
+LOG_PATH = "/notifications/log"
+# How many rows the log page shows, the newest.
+LOG_ENTRIES = 200
 
 _NTFY_TOPIC = re.compile(r"[A-Za-z0-9_-]{1,64}")
 _HOST = re.compile(r"[A-Za-z0-9.-]{1,253}")
 _EMAIL = re.compile(r"[^@\s,;<>]+@[^@\s,;<>]+")
+# An id, as it is sent: no longer than any that is one.
+_ID = re.compile(r"[0-9]{1,9}")
 
 
 @dataclass(frozen=True)
@@ -355,3 +362,93 @@ def mark_all_read(request: Request) -> Response:
     if is_htmx(request):
         return _bell(request)
     return see_other("/alerts")
+
+
+# --- the notification log ------------------------------------------------------------------
+
+
+def _entry_id(typed: str) -> int | None:
+    """An id as it is sent. None for what is none."""
+    return int(typed) if _ID.fullmatch(typed.strip()) else None
+
+
+def _log(
+    request: Request, status_code: int = 200, *, said: str | None = None, problem: str | None = None
+) -> HTMLResponse:
+    """The log, read again: its list alone for HTMX, in the whole page otherwise.
+
+    ``said`` is what a delete just did; ``problem`` is why one was refused.
+    """
+    with request.app.state.session_factory() as session:
+        rows = notifications_view.log_rows(session, limit=LOG_ENTRIES, locale=locale_of(request))
+        total = notifications_view.log_size(session)
+    template = "_log_rows.html" if is_htmx(request) else "notification_log.html"
+    return render(
+        request,
+        template,
+        status_code,
+        rows=rows,
+        shown=Decimal(len(rows)),
+        total=Decimal(total),
+        said=said,
+        problem=problem,
+    )
+
+
+@router.get(LOG_PATH)
+def notification_log(request: Request) -> HTMLResponse:
+    """Every notification, each place it went and what came of it, the newest first."""
+    return _log(request)
+
+
+# Before the address of one entry: "delete" is no entry's id.
+@router.post(LOG_PATH + "/delete")
+def delete_entries(
+    request: Request,
+    ids: Annotated[list[str] | None, Form()] = None,
+    every: Annotated[str, Form(alias="all")] = "",
+) -> Response:
+    """Delete the entries that are ticked, or every entry (``all=1``). No alert is
+    touched: an entry only says what an alert did.
+
+    An entry still waiting to be sent is not sent once it is deleted. With none
+    ticked nothing is deleted: 422, and the sentence saying so beside the button. An
+    id of no entry, and of one deleted meanwhile, is passed over.
+    """
+    everything = every == "1"
+    ticked = {found for typed in ids or () if (found := _entry_id(typed)) is not None}
+    if not everything and not ticked:
+        return _log(request, 422, problem=_("Select at least one entry."))
+    with writing(request) as session:
+        wanted = delete(NotificationLog)
+        if not everything:
+            wanted = wanted.where(NotificationLog.id.in_(ticked))
+        count: int = session.execute(wanted).rowcount  # type: ignore[attr-defined]
+    if not is_htmx(request):
+        return see_other(LOG_PATH)
+    if everything:
+        said = _("Every entry was deleted.")
+    elif count:
+        said = ngettext(
+            "{count} entry was deleted.", "{count} entries were deleted.", count
+        ).format(count=format_number(Decimal(count), locale_of(request)))
+    else:
+        said = _("Those entries were deleted already.")
+    return _log(request, said=said)
+
+
+@router.delete(LOG_PATH + "/{entry_id}")
+def delete_entry(request: Request, entry_id: str) -> Response:
+    """Delete one entry of the log, and no alert. A 404 for one that is not there, so
+    that a delete sent twice brings nothing back."""
+    found = _entry_id(entry_id)
+    if found is None:
+        raise HTTPException(status_code=404)
+    with writing(request) as session:
+        entry = session.get(NotificationLog, found)
+        if entry is None:
+            raise HTTPException(status_code=404)
+        session.delete(entry)
+    if is_htmx(request):
+        return _log(request, said=_("The entry was deleted."))
+    return Response(status_code=200)

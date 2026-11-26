@@ -1,0 +1,12 @@
+{% extends "base.html" %}
+{% set section = "alerts" %}
+{% block title %}{{ _("Notification log") }}{% endblock %}
+{% block content %}
+<div class="sheet">
+  <div class="head">
+    <h1>{{ _("Notification log") }}</h1>
+    <p class="lede">{{ _("Deleting an entry here never deletes an alert.") }}</p>
+  </div>
+  {% include "_log_rows.html" %}
+</div>
+{% endblock %}
