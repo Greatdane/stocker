@@ -44,6 +44,14 @@ async def test_apprise_appends_the_link_to_the_body(monkeypatch: pytest.MonkeyPa
     assert calls[0]["body"] == "A body\nhttp://nas.example/"
 
 
+async def test_apprise_sends_the_words_whatever_payload_comes_with_them(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = stub_async_notify(monkeypatch, True)
+    await AppriseNotifier("phone", ADDRESS).send("A title", "A body", payload={"event": "alert"})
+    assert (calls[0]["title"], calls[0]["body"]) == ("A title", "A body")
+
+
 async def test_apprise_failure_raises_delivery_error(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:

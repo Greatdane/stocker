@@ -44,7 +44,8 @@ def _no_addresses(record: logging.LogRecord) -> bool:
     return record.levelno >= logging.WARNING
 
 
-def _keep_addresses_out_of_the_log() -> None:
+def keep_addresses_out_of_the_log() -> None:
+    """Have httpx log no request: it logs each with its whole address."""
     # The same function every time, so it is added once however often this is called.
     logging.getLogger("httpx").addFilter(_no_addresses)
 
@@ -90,7 +91,7 @@ class JsonClient:
         headers: Mapping[str, str] | None = None,
         timeout: float = 15.0,
     ) -> None:
-        _keep_addresses_out_of_the_log()
+        keep_addresses_out_of_the_log()
         self._provider_id = provider_id
         self._http = http
         # Awaited once before each request.

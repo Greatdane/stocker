@@ -5,7 +5,8 @@ nothing that merely imports this module should pay for it.
 """
 
 import logging
-from typing import TYPE_CHECKING
+from collections.abc import Mapping
+from typing import TYPE_CHECKING, Any
 
 from stocker.domain.errors import DeliveryError
 from stocker.i18n import _
@@ -60,7 +61,15 @@ class AppriseNotifier:
         # Kept so that callers can remove it from error text. Never logged.
         self.address: str | None = address
 
-    async def send(self, title: str, body: str, *, url: str | None = None) -> None:
+    async def send(
+        self,
+        title: str,
+        body: str,
+        *,
+        url: str | None = None,
+        payload: Mapping[str, Any] | None = None,
+    ) -> None:
+        # Apprise sends words: ``payload`` is for a webhook.
         # None of the errors raised here may carry the address or Apprise's own text.
         target = _new_apprise()
         if self.address is None or _is_local(self.address) or not target.add(self.address):

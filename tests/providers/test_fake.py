@@ -225,6 +225,15 @@ async def test_fake_notifier_records_what_it_sent() -> None:
         ("Title", "Body", None),
         ("Second", "Body two", "https://example.test/alerts/1"),
     ]
+    assert notifier.payloads == [None, None]
+
+
+async def test_fake_notifier_records_the_payload_each_message_came_with() -> None:
+    notifier = FakeNotifier()
+    await notifier.send("Title", "Body", payload={"event": "alert"})
+    await notifier.send("Second", "Body two")
+    assert notifier.payloads == [{"event": "alert"}, None]
+    assert len(notifier.sent) == 2
 
 
 def test_fake_notifier_defaults_and_overrides() -> None:

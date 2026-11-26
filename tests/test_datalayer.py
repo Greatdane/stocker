@@ -566,3 +566,70 @@ async def test_the_layer_has_the_one_that_works_out_followed_targets(
     assert await data.follow_targets.refresh() == 0
     assert await data.follow_targets.target_for(1, None, "rises_to", Decimal("20")) is None
     await data.aclose()
+
+
+async def test_the_layer_sends_what_is_waiting_through_the_saved_notifiers(
+    settings: Settings, session_factory: sessionmaker[Session], clock: FixedClock
+) -> None:
+    from stocker.db.models import NotificationLog
+    from stocker.db.models import Notifier as NotifierRow
+    from stocker.db.session import ensure_local_user
+    from stocker.secrets import seal
+    from stocker.services.outbox import Sent, deliver_due_once
+
+    address = "https://ha.example/api/webhook/s3cr3t-token"
+    with session_factory.begin() as session:
+        ensure_local_user(session)
+        saved = NotifierRow(
+            user_id=1, kind="webhook", name="house", address_sealed=seal(address, settings)
+        )
+        session.add(saved)
+        session.flush()
+        session.add(
+            NotificationLog(
+                sent_at=NOON,
+                cause="target_reached",
+                channel="house",
+                notifier_id=saved.id,
+                title="A title",
+                body="A body",
+                delivered=False,
+                attempts=0,
+                next_attempt_at=NOON,
+                payload={"event": "alert"},
+            )
+        )
+    seen: list[httpx.Request] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200)
+
+    # Over the layer's own client.
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
+        data = build_data_layer(settings, clock, session_factory, http=http)
+        sent = await deliver_due_once(session_factory, settings, clock, resolve=data.notifier_for)
+        await data.aclose()
+    assert sent == Sent(delivered=1, failed=0, given_up=0)
+    assert [str(request.url) for request in seen] == [address]
+
+
+async def test_the_layer_builds_a_notifier_for_an_address_not_yet_saved(
+    settings: Settings, session_factory: sessionmaker[Session], clock: FixedClock
+) -> None:
+    from stocker.providers.notify.apprise_notifier import AppriseNotifier
+
+    seen: list[httpx.Request] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
+        data = build_data_layer(settings, clock, session_factory, http=http)
+        phone = data.build_notifier("apprise", "phone", "ntfy://ntfy.example/quiet-topic")
+        assert isinstance(phone, AppriseNotifier) and phone.channel == "phone"
+        hook = data.build_notifier("webhook", "house", "https://ha.example/hook")
+        await hook.send("A title", "A body", url="/stocks/1")
+        await data.aclose()
+    assert [str(request.url) for request in seen] == ["https://ha.example/hook"]

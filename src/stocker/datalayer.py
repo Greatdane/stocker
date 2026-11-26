@@ -9,7 +9,8 @@ fetched before an alert on it fires, the one that keeps each portfolio's dividen
 entries, the one that works holdings and gains out from those, the one that works
 out the target of each alert that follows what the shares held cost, the one that
 says whether an exchange is open, and the one that keeps each stock's market value
-and price to earnings.
+and price to earnings. It also builds the notifier of a saved channel, over the same
+HTTP client.
 """
 
 import asyncio
@@ -25,9 +26,10 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from stocker.clock import Clock
 from stocker.config import Settings
+from stocker.db.models import NotifierKind
 from stocker.domain.exchanges import ExchangeTable, load_exchange_table
 from stocker.domain.types import Capability
-from stocker.providers.base import Provider
+from stocker.providers.base import Notifier, Provider
 from stocker.providers.fake import FakeProvider
 from stocker.providers.health import Health, HealthBoard
 from stocker.providers.ratelimit import Limits, RateLimiter
@@ -47,6 +49,7 @@ from stocker.services.fundamentals import FundamentalsService
 from stocker.services.fx import FxService
 from stocker.services.history import HistoryService
 from stocker.services.holdings import HoldingsService
+from stocker.services.outbox import Due, build_notifier, saved_notifiers
 from stocker.services.provider_config import (
     Chains,
     api_key,
@@ -184,6 +187,18 @@ class DataLayer:
     @property
     def session_factory(self) -> sessionmaker[Session]:
         return self._session_factory
+
+    def notifier_for(self, due: Due) -> Notifier | None:
+        """The saved notifier a waiting notification goes through: an ``outbox.Resolve``.
+
+        None when it was removed or its address cannot be unsealed. It reads the
+        database, so it is for a worker thread: ``deliver_due_once`` calls it on one.
+        """
+        return saved_notifiers(self._session_factory, self._settings, self._http)(due)
+
+    def build_notifier(self, kind: NotifierKind, name: str, address: str) -> Notifier:
+        """A notifier for ``address``, saved or not: for sending a test. Sends nothing."""
+        return build_notifier(kind, name, address, self._http)
 
     async def reload(self) -> None:
         """Rebuild the providers and the chains from what is saved now.

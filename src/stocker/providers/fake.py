@@ -4,10 +4,11 @@ Tests and local development use these: they never touch the network and
 answer only what they were told to.
 """
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
-from typing import TYPE_CHECKING, ClassVar, get_args
+from typing import TYPE_CHECKING, Any, ClassVar, get_args
 
 from stocker.clock import Clock
 from stocker.domain.errors import DeliveryError, ProviderError, SymbolNotSupported
@@ -488,11 +489,21 @@ class FakeNotifier:
         self._fail_with = fail_with
         # Each delivered message as (title, body, url).
         self.sent: list[tuple[str, str, str | None]] = []
+        # The payload each of them came with, in the same order.
+        self.payloads: list[Mapping[str, Any] | None] = []
 
-    async def send(self, title: str, body: str, *, url: str | None = None) -> None:
+    async def send(
+        self,
+        title: str,
+        body: str,
+        *,
+        url: str | None = None,
+        payload: Mapping[str, Any] | None = None,
+    ) -> None:
         if self._fail_with is not None:
             raise self._fail_with
         self.sent.append((title, body, url))
+        self.payloads.append(payload)
 
 
 if TYPE_CHECKING:

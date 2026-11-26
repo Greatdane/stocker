@@ -8,7 +8,7 @@ them keeps.
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import date, datetime
-from typing import ClassVar, Literal, Protocol
+from typing import Any, ClassVar, Literal, Protocol
 
 from stocker.domain.errors import (
     AuthError,
@@ -204,6 +204,17 @@ class Notifier(Protocol):
     # The secret address, used only to redact it from error text. Never logged.
     address: str | None
 
-    async def send(self, title: str, body: str, *, url: str | None = None) -> None:
-        """Deliver one message. Raises ``DeliveryError`` if it cannot be delivered."""
+    async def send(
+        self,
+        title: str,
+        body: str,
+        *,
+        url: str | None = None,
+        payload: Mapping[str, Any] | None = None,
+    ) -> None:
+        """Deliver one message. Raises ``DeliveryError`` if it cannot be delivered.
+
+        ``url`` is where to read more. ``payload`` is what a webhook is sent in place of
+        the words; a notifier that sends words takes no notice of it.
+        """
         ...
