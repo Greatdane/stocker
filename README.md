@@ -183,7 +183,7 @@ stocker is set up with environment variables. All of them are optional.
 | `STOCKER_ALERT_INTERVAL_SECONDS` | `120` | How often, in seconds, prices are checked against your alerts. The least it can be is `30`. |
 | `STOCKER_LOCALE` | `en_GB` | How numbers, money and dates are written, for example `en_US` or `de_DE`. |
 | `STOCKER_PROVIDER` | `yfinance` | Where prices come from. `fake` is for trying stocker out without Yahoo Finance: it knows three made-up stocks and nothing else, `DEMO.A` (always 100 euros), `DEMO.B` (always 2.50 pounds) and `DEMO-USD` (always 25,000 dollars). |
-| `STOCKER_SCHEDULER_ENABLED` | `true` | Set to `false` to stop checking alerts, and to stop the fetching of splits, dividends and price history that stocker otherwise does by itself once a day. The pages still work. |
+| `STOCKER_SCHEDULER_ENABLED` | `true` | Set to `false` to stop checking alerts, and to stop the fetching of splits, dividends and price history that stocker otherwise does by itself once a day. Notifications waiting to be sent, the notice of a split that a page fetched among them, are sent only while it is `true`. The pages still work. |
 | `STOCKER_HOST` | `127.0.0.1` (`0.0.0.0` in the image) | The address stocker listens on. Outside Docker the default lets only the computer it runs on reach it; `0.0.0.0` lets other devices in. In Docker leave it alone, and choose who can reach stocker where you publish the port. |
 | `STOCKER_PORT` | `8080` | The port stocker listens on. In Docker leave it alone and change the first number of the published port instead, for example `-p 9000:8080`. |
 | `STOCKER_QUOTE_BATCH_SIZE` | `50` | The most symbols stocker asks a price source about in one request, from `1` to `200`. |

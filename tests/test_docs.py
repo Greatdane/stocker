@@ -494,9 +494,10 @@ def test_the_money_doc_says_what_the_pages_add() -> None:
     ):
         assert known in said, known
     splits_part = said.split("## Splits", 1)[1].split(" ## ", 1)[0]
-    # Announced once, in the app and to each notifier; a failure is logged, not retried.
+    # Announced once, in the app and to each notifier; a failure is tried again.
     assert "announced once" in splits_part
-    assert "logged, not retried" in splits_part
+    assert "is tried again, as an alert's is" in splits_part
+    assert "logged, not retried" not in splits_part
     assert "--two-splits" in splits_part
 
 

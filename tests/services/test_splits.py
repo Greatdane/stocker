@@ -7,7 +7,7 @@ which are public facts.
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from typing import Any, Literal
@@ -219,7 +219,6 @@ def build_service(
     clock: ManualClock,
     fake: Breakable,
     history: HistoryService,
-    notifiers: list[Notifier] | None,
 ) -> SplitsService:
     """A service of its own on the database, as a process that has just started has."""
     router, _registry = wired(settings, clock, [fake])
@@ -231,7 +230,6 @@ def build_service(
         load_exchange_table(settings.data_dir),
         settings,
         clock,
-        notifiers=notifiers,
     )
 
 
@@ -268,7 +266,9 @@ def splits(
     history: HistoryService,
     phone: FakeNotifier,
 ) -> SplitsService:
-    return build_service(session_factory, settings, clock, fake, history, [phone])
+    # The one place a notice is to be sent beside the app, until a test saves another.
+    save_notifier(session_factory, settings, phone.channel, "ntfy://made-up-topic-name")
+    return build_service(session_factory, settings, clock, fake, history)
 
 
 @pytest.fixture
@@ -1849,7 +1849,7 @@ async def test_a_notice_that_cannot_be_written_does_not_fail_the_sync(
     assert "RuntimeError" in caplog.text and "ZZZT" not in caplog.text
 
 
-async def test_notifiers_that_cannot_be_read_leave_the_notice_in_the_app(
+async def test_a_notice_whose_places_cannot_be_read_is_written_whole_by_the_next_sync(
     session_factory: sessionmaker[Session],
     settings: Settings,
     clock: ManualClock,
@@ -1859,17 +1859,27 @@ async def test_notifiers_that_cannot_be_read_leave_the_notice_in_the_app(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
+    """The notice and the rows that wait for it are one write: neither without the other."""
+
     def refuse(*_args: object) -> list[Channel]:
         raise RuntimeError("ntfy://secret-topic")
 
-    monkeypatch.setattr(splits_module, "saved_channels", refuse)
-    service = build_service(session_factory, settings, clock, fake, history, None)
+    save_notifier(session_factory, settings, "phone", "ntfy://made-up-topic-name")
+    service = build_service(session_factory, settings, clock, fake, history)
     buy(session_factory, ref, 100)
     fake.set_splits(SYMBOL, [NEW_SPLIT])
-    with caplog.at_level(logging.WARNING, logger="stocker.services.splits"):
-        synced = await service.sync(ref)
-    assert synced.notices == 1 and bodies(session_factory) == [BODY]
+    with monkeypatch.context() as patched:
+        patched.setattr(splits_module, "saved_channels", refuse)
+        with caplog.at_level(logging.WARNING, logger="stocker.services.splits"):
+            synced = await service.sync(ref)
+    assert synced.result.new_splits == (NEW_SPLIT,) and synced.notices == 0
+    assert log_rows(session_factory) == []
+    assert announced_at(session_factory, ref.instrument_id) == [None]
     assert "RuntimeError" in caplog.text and "secret-topic" not in caplog.text
+
+    assert (await service.sync(ref)).notices == 1
+    assert [row.channel for row in log_rows(session_factory)] == [IN_APP_CHANNEL, "phone"]
+    assert bodies(session_factory) == [BODY]
 
 
 async def test_one_split_is_pushed_once_across_restarts_and_resyncs(
@@ -1889,7 +1899,7 @@ async def test_one_split_is_pushed_once_across_restarts_and_resyncs(
     await send_due(phone)
     await splits.sync(ref)
     # A restart: a new service, with nothing in memory.
-    again = build_service(session_factory, settings, clock, fake, history, [phone])
+    again = build_service(session_factory, settings, clock, fake, history)
     assert (await again.sync(ref)).notices == 0
     await again.ignore(ref.instrument_id, EX_DATE)
     await again.sync(ref)
@@ -1977,7 +1987,7 @@ async def test_two_processes_syncing_at_once_announce_a_split_once(
     buy(session_factory, ref, 100)
     fake.set_splits(SYMBOL, [NEW_SPLIT])
     # Each with locks of its own, as the running app and `stocker sync` beside it have.
-    other = build_service(session_factory, settings, clock, fake, history, [phone])
+    other = build_service(session_factory, settings, clock, fake, history)
 
     first, second = await asyncio.gather(splits.sync(ref), other.sync(ref))
 
@@ -2004,7 +2014,9 @@ async def test_a_push_that_fails_is_logged_as_an_alerts_is_and_the_others_still_
         address=address,
         fail_with=DeliveryError(f"could not reach {address}"),
     )
-    service = build_service(session_factory, settings, clock, fake, history, [broken, phone])
+    save_notifier(session_factory, settings, broken.channel, address)
+    save_notifier(session_factory, settings, phone.channel, "ntfy://another-made-up")
+    service = build_service(session_factory, settings, clock, fake, history)
     buy(session_factory, ref, 100)
     fake.set_splits(SYMBOL, [NEW_SPLIT])
 
@@ -2033,7 +2045,7 @@ async def test_with_no_notifier_saved_the_notice_is_in_the_app_alone(
     history: HistoryService,
     ref: InstrumentRef,
 ) -> None:
-    service = build_service(session_factory, settings, clock, fake, history, None)
+    service = build_service(session_factory, settings, clock, fake, history)
     buy(session_factory, ref, 100)
     fake.set_splits(SYMBOL, [NEW_SPLIT])
     assert (await service.sync(ref)).notices == 1
@@ -2075,7 +2087,7 @@ async def test_with_none_given_a_notice_waits_for_every_saved_notifier_that_is_s
     hook_id = save_notifier(
         session_factory, settings, "house", "https://ha.example/api/webhook/s3cr3t", "webhook"
     )
-    service = build_service(session_factory, settings, clock, fake, history, None)
+    service = build_service(session_factory, settings, clock, fake, history)
     # Nothing new, then an old split of a stock that is not held: nothing waits.
     await service.sync(ref)
     fake.set_splits(SYMBOL, [SPLIT])
@@ -2110,21 +2122,89 @@ async def test_with_none_given_a_notice_waits_for_every_saved_notifier_that_is_s
     }
 
 
-async def test_a_sync_leaves_its_notice_waiting_once_the_instrument_is_free_and_sends_nothing(
+def announced_at(
+    session_factory: sessionmaker[Session], instrument_id: int
+) -> list[datetime | None]:
+    """When each stored split of the instrument was announced or judged, oldest split first."""
+    with session_factory() as session:
+        return list(
+            session.scalars(
+                select(CorporateAction.announced_at)
+                .where(
+                    CorporateAction.instrument_id == instrument_id,
+                    CorporateAction.type == "split",
+                )
+                .order_by(CorporateAction.ex_date)
+            )
+        )
+
+
+async def test_a_sync_writes_the_notice_and_a_row_for_each_place_and_sends_nothing(
+    splits: SplitsService,
+    fake: Breakable,
+    session_factory: sessionmaker[Session],
+    settings: Settings,
+    ref: InstrumentRef,
+    phone: FakeNotifier,
+) -> None:
+    save_notifier(
+        session_factory, settings, "house", "https://ha.example/api/webhook/s3cr3t", "webhook"
+    )
+    buy(session_factory, ref, 100)
+    fake.set_splits(SYMBOL, [NEW_SPLIT])
+
+    synced = await splits.sync(ref)
+
+    assert synced.notices == 1
+    in_app, to_phone, to_house = log_rows(session_factory)
+    assert [row.channel for row in (in_app, to_phone, to_house)] == [
+        IN_APP_CHANNEL,
+        "phone",
+        "house",
+    ]
+    assert (in_app.delivered, in_app.next_attempt_at) == (True, None)
+    for row in (in_app, to_phone, to_house):
+        # The stock it is about: what a push and the pages link to.
+        assert (row.instrument_id, row.alert_id) == (ref.instrument_id, None)
+        assert (row.title, row.body, row.cause, row.sent_at) == (TITLE, BODY, SPLIT_CAUSE, NOON)
+    for waiting in (to_phone, to_house):
+        assert (waiting.delivered, waiting.attempts, waiting.next_attempt_at) == (False, 0, NOON)
+    assert to_phone.payload is None and to_house.payload is not None
+    assert to_house.payload["link"] == f"/stocks/{ref.instrument_id}"
+    assert announced_at(session_factory, ref.instrument_id) == [NOON]
+    assert phone.sent == []
+
+
+async def test_a_push_of_a_split_links_to_its_stock(
+    splits: SplitsService,
+    fake: Breakable,
     session_factory: sessionmaker[Session],
     settings: Settings,
     clock: ManualClock,
-    fake: Breakable,
-    history: HistoryService,
     ref: InstrumentRef,
-    monkeypatch: pytest.MonkeyPatch,
+    phone: FakeNotifier,
 ) -> None:
-    """A sync waits for no notifier, and nobody who waits for the instrument waits for
-    the rows to be written."""
-    locked_while_leaving: list[bool] = []
-    written_before_leaving: list[int] = []
+    buy(session_factory, ref, 100)
+    fake.set_splits(SYMBOL, [NEW_SPLIT])
+    await splits.sync(ref)
+    at_home = settings.model_copy(update={"public_url": "https://stocker.example"})
+    await deliver_due_once(session_factory, at_home, clock, resolve=lambda due: phone)
+    assert phone.sent == [(TITLE, BODY, f"https://stocker.example/stocks/{ref.instrument_id}")]
 
-    class NeverAsked(FakeNotifier):
+
+async def test_a_slow_notifier_does_not_hold_up_a_sync(
+    splits: SplitsService,
+    fake: Breakable,
+    session_factory: sessionmaker[Session],
+    settings: Settings,
+    clock: ManualClock,
+    ref: InstrumentRef,
+) -> None:
+    """A sync asks no notifier anything, so one that never answers holds up none: not
+    the sync that wrote the notice, and not one made while it is being sent."""
+    asked = asyncio.Event()
+
+    class NeverAnswers(FakeNotifier):
         async def send(
             self,
             title: str,
@@ -2133,27 +2213,234 @@ async def test_a_sync_leaves_its_notice_waiting_once_the_instrument_is_free_and_
             url: str | None = None,
             payload: Mapping[str, Any] | None = None,
         ) -> None:
-            raise AssertionError("a sync sends nothing")
+            asked.set()
+            await asyncio.Event().wait()
 
-    slow = NeverAsked("slow")
-    service = build_service(session_factory, settings, clock, fake, history, [slow])
-    leave = service._enqueue_notices
-
-    def watching(notices: Sequence[object]) -> None:
-        locked_while_leaving.append(service._lock(ref.instrument_id).locked())
-        written_before_leaving.append(len(log_rows(session_factory, IN_APP_CHANNEL)))
-        leave(notices)  # type: ignore[arg-type]
-
-    monkeypatch.setattr(service, "_enqueue_notices", watching)
+    slow = NeverAnswers("phone")
     buy(session_factory, ref, 100)
     fake.set_splits(SYMBOL, [NEW_SPLIT])
-    await service.sync(ref)
-    # The entry in the app is committed first: the caller that wrote it is the one to
-    # leave it waiting.
-    assert (locked_while_leaving, written_before_leaving) == ([False], [1])
-    (waiting,) = log_rows(session_factory, "slow")
-    assert (waiting.notifier_id, waiting.delivered, waiting.attempts) == (None, False, 0)
-    assert waiting.payload is None
+
+    first = await asyncio.wait_for(splits.sync(ref), timeout=5)
+
+    assert first.notices == 1
+    (waiting,) = log_rows(session_factory, "phone")
+    assert (waiting.delivered, waiting.attempts) == (False, 0)
+
+    sending = asyncio.create_task(
+        deliver_due_once(session_factory, settings, clock, resolve=lambda due: slow)
+    )
+    try:
+        await asyncio.wait_for(asked.wait(), timeout=5)
+        today = Split(ex_date=TODAY, ratio_from=1, ratio_to=2, source=MAIN)
+        fake.set_splits(SYMBOL, [NEW_SPLIT, today])
+        second = await asyncio.wait_for(splits.sync(ref), timeout=5)
+        assert second.notices == 1 and not sending.done()
+    finally:
+        sending.cancel()
+        await asyncio.gather(sending, return_exceptions=True)
+
+
+async def test_a_split_stored_without_its_notice_is_announced_by_the_next_sync(
+    splits: SplitsService,
+    fake: Breakable,
+    session_factory: sessionmaker[Session],
+    ref: InstrumentRef,
+    phone: FakeNotifier,
+    send_due: SendDue,
+) -> None:
+    buy(session_factory, ref, 100)
+    # The app stopped between storing the split and writing its notice.
+    store_split(session_factory, ref.instrument_id, NEW_SPLIT)
+    assert announced_at(session_factory, ref.instrument_id) == [None]
+    fake.set_splits(SYMBOL, [NEW_SPLIT])
+
+    synced = await splits.sync(ref)
+
+    # Not new to this sync, and announced by it all the same.
+    assert (synced.result.new_splits, synced.notices) == ((), 1)
+    assert bodies(session_factory) == [BODY]
+    assert announced_at(session_factory, ref.instrument_id) == [NOON]
+    assert (await splits.sync(ref)).notices == 0
+    await send_due(phone)
+    assert phone.sent == [(TITLE, BODY, None)]
+    assert len(log_rows(session_factory)) == 2
+
+
+async def test_a_split_whose_source_could_not_be_asked_is_announced_from_what_is_stored(
+    splits: SplitsService,
+    fake: Breakable,
+    session_factory: sessionmaker[Session],
+    ref: InstrumentRef,
+) -> None:
+    buy(session_factory, ref, 100)
+    store_split(session_factory, ref.instrument_id, NEW_SPLIT)
+    fake.broken["get_splits"] = ProviderUnavailable("down")
+    synced = await splits.sync(ref)
+    assert synced.result.splits_error is not None and synced.notices == 1
+    assert bodies(session_factory) == [BODY]
+
+
+async def test_a_split_that_changed_nothing_is_judged_once_and_never_announced(
+    splits: SplitsService,
+    fake: Breakable,
+    session_factory: sessionmaker[Session],
+    ref: InstrumentRef,
+    clock: ManualClock,
+) -> None:
+    fake.set_splits(SYMBOL, [NEW_SPLIT])
+    assert (await splits.sync(ref)).notices == 0
+    assert announced_at(session_factory, ref.instrument_id) == [NOON]
+    assert log_rows(session_factory) == []
+
+    # A trade from before the split, typed in afterwards: the page that took it said so.
+    buy(session_factory, ref, 100)
+    clock.advance(hours=1)
+    assert (await splits.sync(ref)).notices == 0
+    assert announced_at(session_factory, ref.instrument_id) == [NOON]
+    assert log_rows(session_factory) == []
+
+
+async def test_a_split_too_old_to_announce_is_judged_once(
+    splits: SplitsService,
+    fake: Breakable,
+    session_factory: sessionmaker[Session],
+    ref: InstrumentRef,
+) -> None:
+    buy(session_factory, ref, 100, on=date(2019, 5, 6))
+    fake.set_splits(SYMBOL, [OLD_SPLITS[1], SPLIT])
+    assert (await splits.sync(ref)).notices == 0
+    assert announced_at(session_factory, ref.instrument_id) == [NOON, NOON]
+
+
+async def test_a_split_typed_by_hand_is_never_announced(
+    splits: SplitsService,
+    session_factory: sessionmaker[Session],
+    ref: InstrumentRef,
+    clock: ManualClock,
+) -> None:
+    buy(session_factory, ref, 100)
+    stored_alert(session_factory, ref.instrument_id, "900", LAST_MONTH)
+    await splits.add_manual(ref.instrument_id, A_MANUAL_DAY, 1, 3)
+    assert announced_at(session_factory, ref.instrument_id) == [NOON]
+    clock.advance(hours=1)
+    assert (await splits.sync(ref)).notices == 0
+    assert log_rows(session_factory) == []
+    assert announced_at(session_factory, ref.instrument_id) == [NOON]
+
+
+@pytest.mark.parametrize("change", ["correct", "ignore_and_restore"])
+async def test_a_split_the_user_changes_before_its_notice_is_never_announced(
+    splits: SplitsService,
+    fake: Breakable,
+    session_factory: sessionmaker[Session],
+    ref: InstrumentRef,
+    change: str,
+) -> None:
+    buy(session_factory, ref, 100)
+    store_split(session_factory, ref.instrument_id, NEW_SPLIT)
+    fake.set_splits(SYMBOL, [NEW_SPLIT])
+    if change == "correct":
+        await splits.correct(ref.instrument_id, EX_DATE, 1, 4)
+        assert announced_at(session_factory, ref.instrument_id) == [NOON]
+    else:
+        await splits.ignore(ref.instrument_id, EX_DATE)
+        assert announced_at(session_factory, ref.instrument_id) == [NOON]
+        await splits.restore(ref.instrument_id, EX_DATE)
+    assert (await splits.sync(ref)).notices == 0
+    assert log_rows(session_factory) == []
+
+
+async def test_a_change_by_the_user_keeps_the_time_a_split_was_announced(
+    splits: SplitsService,
+    fake: Breakable,
+    session_factory: sessionmaker[Session],
+    ref: InstrumentRef,
+    clock: ManualClock,
+) -> None:
+    buy(session_factory, ref, 100)
+    fake.set_splits(SYMBOL, [NEW_SPLIT])
+    await splits.sync(ref)
+    clock.advance(hours=1)
+    await splits.correct(ref.instrument_id, EX_DATE, 1, 4)
+    assert announced_at(session_factory, ref.instrument_id) == [NOON]
+
+
+async def test_a_split_before_its_day_is_neither_announced_nor_judged(
+    splits: SplitsService,
+    session_factory: sessionmaker[Session],
+    ref: InstrumentRef,
+    clock: ManualClock,
+) -> None:
+    buy(session_factory, ref, 100)
+    # Stored by an older version, which stored a split before its day.
+    tomorrow = Split(ex_date=date(2026, 3, 13), ratio_from=1, ratio_to=3, source=MAIN)
+    store_split(session_factory, ref.instrument_id, tomorrow)
+
+    assert (await splits.sync(ref)).notices == 0
+    assert announced_at(session_factory, ref.instrument_id) == [None]
+    assert log_rows(session_factory) == []
+
+    clock.advance(days=1)
+    assert (await splits.sync(ref)).notices == 1
+    assert announced_at(session_factory, ref.instrument_id) == [NOON + timedelta(days=1)]
+    assert bodies(session_factory) == [
+        "ZZZT split 3 for 1 on 13 Mar 2026. Your 100 shares are now 300."
+    ]
+
+
+async def test_a_dividend_is_never_looked_at_for_a_notice(
+    splits: SplitsService,
+    session_factory: sessionmaker[Session],
+    ref: InstrumentRef,
+) -> None:
+    buy(session_factory, ref, 100)
+    with session_factory.begin() as session:
+        session.add(
+            CorporateAction(
+                instrument_id=ref.instrument_id,
+                type="dividend",
+                ex_date=EX_DATE,
+                amount=D("0.5"),
+                currency="EUR",
+                source=MAIN,
+                status="applied",
+                detected_at=NOON,
+            )
+        )
+    assert (await splits.sync(ref)).notices == 0
+    with session_factory() as session:
+        assert session.scalars(select(CorporateAction.announced_at)).all() == [None]
+    assert log_rows(session_factory) == []
+
+
+async def test_a_failed_push_of_a_split_is_tried_again(
+    splits: SplitsService,
+    fake: Breakable,
+    session_factory: sessionmaker[Session],
+    ref: InstrumentRef,
+    clock: ManualClock,
+    phone: FakeNotifier,
+    send_due: SendDue,
+) -> None:
+    broken = FakeNotifier(channel="phone", fail_with=DeliveryError("made-up"))
+    buy(session_factory, ref, 100)
+    fake.set_splits(SYMBOL, [NEW_SPLIT])
+    await splits.sync(ref)
+
+    assert await send_due(broken) == Sent(delivered=0, failed=1, given_up=0)
+    (failed,) = log_rows(session_factory, "phone")
+    assert (failed.delivered, failed.attempts) == (False, 1)
+    assert failed.next_attempt_at == NOON + timedelta(minutes=1)
+    # Not due yet, and no sync makes it so or writes it again.
+    assert (await splits.sync(ref)).notices == 0
+    assert await send_due(phone) == Sent(delivered=0, failed=0, given_up=0)
+
+    clock.advance(minutes=1)
+    assert await send_due(phone) == Sent(delivered=1, failed=0, given_up=0)
+    (sent,) = log_rows(session_factory, "phone")
+    assert (sent.delivered, sent.attempts, sent.next_attempt_at) == (True, 2, None)
+    assert phone.sent == [(TITLE, BODY, None)]
+    assert len(log_rows(session_factory, IN_APP_CHANNEL)) == 1
 
 
 async def test_a_split_that_has_not_happened_yet_changes_nothing_until_its_day(
@@ -2304,7 +2591,7 @@ def test_a_split_ignored_since_it_was_stored_is_not_announced(
     """Another process may ignore it between this one's storing it and its notice."""
     buy(session_factory, ref, 100)
     store_ignored(session_factory, ref.instrument_id, EX_DATE, 3)
-    assert splits._write_notices(ref.instrument_id, [NEW_SPLIT]) == []
+    assert splits._write_notices(ref.instrument_id) == 0
     assert log_rows(session_factory) == []
 
 

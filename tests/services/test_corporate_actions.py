@@ -52,6 +52,7 @@ from stocker.services.corporate_actions import (
     CorporateActionsService,
     SyncResult,
     applying_splits,
+    unannounced_splits,
 )
 from stocker.services.history import HistoryService
 
@@ -776,6 +777,50 @@ def test_a_stored_split_applies_from_its_ex_date_on(
         assert applying_splits(session, ref.instrument_id, TOMORROW.ex_date) == [SPLIT, TOMORROW]
         assert applying_splits(session, ref.instrument_id, SPLIT.ex_date) == [SPLIT]
         assert applying_splits(session, ref.instrument_id, date(2022, 8, 24)) == []
+
+
+def test_the_splits_still_to_announce_are_those_that_apply_today_and_were_never_looked_at(
+    session_factory: sessionmaker[Session], ref: InstrumentRef
+) -> None:
+    earlier, ignored, looked_at = date(2020, 8, 31), date(2021, 5, 3), date(2014, 6, 9)
+    add_split(session_factory, ref.instrument_id, "applied")
+    add_split(session_factory, ref.instrument_id, "manual", ex_date=earlier, ratio_to=4)
+    add_split(session_factory, ref.instrument_id, "ignored", ex_date=ignored)
+    add_split(session_factory, ref.instrument_id, "applied", ex_date=looked_at, ratio_to=7)
+    add_split(session_factory, ref.instrument_id, "applied", ex_date=TOMORROW.ex_date)
+    # A dividend has no notice: its row is never among them.
+    add_dividend(session_factory, ref.instrument_id, "applied", "0.24")
+    with session_factory.begin() as session:
+        row = session.scalars(
+            select(CorporateAction).where(CorporateAction.ex_date == looked_at)
+        ).one()
+        row.announced_at = NOON
+
+    def waiting(today: date) -> list[tuple[str, date]]:
+        with session_factory() as session:
+            found = unannounced_splits(session, ref.instrument_id, today)
+            return [(row.type, row.ex_date) for row in found]
+
+    # Oldest first; not the ignored one, the one looked at, or the one of tomorrow.
+    assert waiting(NOON.date()) == [("split", earlier), ("split", SPLIT.ex_date)]
+    assert waiting(TOMORROW.ex_date)[-1] == ("split", TOMORROW.ex_date)
+    assert waiting(date(2020, 8, 30)) == []
+    other = stored_ref(session_factory, "ZZZU")
+    with session_factory() as session:
+        assert unannounced_splits(session, other.instrument_id, NOON.date()) == []
+
+
+async def test_a_sync_stores_a_split_as_not_yet_announced(
+    actions: CorporateActionsService,
+    fake: Breakable,
+    session_factory: sessionmaker[Session],
+    ref: InstrumentRef,
+) -> None:
+    fake.set_splits(SYMBOL, [SPLIT])
+    await actions.sync(ref)
+    with session_factory() as session:
+        (found,) = unannounced_splits(session, ref.instrument_id, NOON.date())
+        assert (found.ex_date, found.announced_at) == (SPLIT.ex_date, None)
 
 
 def test_the_splits_of_the_service_are_those_that_have_begun_at_the_exchange(

@@ -242,8 +242,9 @@ class CorporateActionsService:
 
         The transaction holds SQLite's write lock from before it reads what is stored.
         Another process storing the same actions (``stocker sync`` beside the running
-        app) waits there, and then reads what this one stored: a split is new to one of
-        them only, and so is announced by one of them only.
+        app) waits there, and then reads what this one stored: a split is stored by one
+        of them only. A split is stored with no ``announced_at``: whether it is said to
+        the user is for ``SplitsService`` to settle, in this sync or a later one.
         """
         new_splits: list[Split] = []
         new_dividends = 0
@@ -381,6 +382,30 @@ def applying_splits(session: Session, instrument_id: int, today: date) -> list[S
         # The table's CHECK keeps both present on a split.
         if row.ratio_from is not None and row.ratio_to is not None and row.ex_date <= today
     ]
+
+
+def unannounced_splits(session: Session, instrument_id: int, today: date) -> list[CorporateAction]:
+    """The stored splits of the instrument that no notice was written or ruled out for.
+
+    Those that apply (``applied`` or ``manual``), whose ex-date is no later than
+    ``today`` (the day at the instrument's exchange, as for ``applying_splits``) and
+    whose ``announced_at`` is not set, oldest first. Splits only: a dividend is never
+    announced, and its ``announced_at`` is never read or written. Reads the database on
+    the calling thread; the rows belong to ``session``, for the caller to mark.
+    """
+    return list(
+        session.scalars(
+            select(CorporateAction)
+            .where(
+                CorporateAction.instrument_id == instrument_id,
+                CorporateAction.type == "split",
+                CorporateAction.status.in_(("applied", "manual")),
+                CorporateAction.announced_at.is_(None),
+                CorporateAction.ex_date <= today,
+            )
+            .order_by(CorporateAction.ex_date)
+        )
+    )
 
 
 def _applying(session: Session, instrument_id: int, type_: str) -> list[CorporateAction]:

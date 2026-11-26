@@ -248,14 +248,17 @@ Ignoring a split is never refused, and neither is correcting a split that
 applies to the ratio it already has. On a stock's page the same refusal names
 the other split and offers a button that says they are two splits.
 
-A split that a sync has just stored, and that changed something of yours (the
+A split that a source reported, and that changed something of yours (the
 shares you held when it took effect, or the target of an alert), is announced
 once: in the app, as a notice at the top of every page, and once to each
 notifier you have saved, as an alert is sent. A notice that fails to reach a
-notifier is logged, not retried, again as an alert's is: the app still shows it.
-A split more than 30 days old when it is first stored is not announced, and
-neither is one you typed, corrected, ignored or restored yourself, since the
-page or the command that did it said what changed.
+notifier is tried again, as an alert's is: the app shows it all the while.
+Each stored split is looked at once for this, by the sync that stored it or,
+if stocker stopped before it got that far, by the next one. So a trade from
+before a split that you type in afterwards announces nothing. A split more
+than 30 days old when it is looked at is not announced, and neither is one you
+typed, corrected, ignored or restored yourself, since the page or the command
+that did it said what changed.
 
 ### Alerts and splits
 

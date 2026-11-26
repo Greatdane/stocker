@@ -24,9 +24,11 @@ alert that waits for a fall would fire on it. ``SplitGuard`` is what the alert c
 asks before it fires anything: it has the splits fetched first, so the target is
 scaled before the price is compared with it.
 
-A split a sync has just stored, of a stock that was held or alerted on when it took
-effect, is said to the user: once in the app, and once to each saved notifier. A split
-the user typed or changed is not: the page that did it says what changed.
+A split a source reported, of a stock that was held or alerted on when it took effect,
+is said to the user: once in the app, and once to each saved notifier. Each stored split
+says when that was done or found not to be needed (``announced_at``), so a sync
+announces whatever an earlier one stored and did not get to. A split the user typed or
+changed is not announced: the page that did it says what changed.
 """
 
 import asyncio
@@ -52,11 +54,9 @@ from stocker.domain.exact import divide, maths
 from stocker.domain.exchanges import ExchangeTable
 from stocker.domain.types import InstrumentKind, Quote, Split
 from stocker.i18n import _, format_date, format_number, ngettext
-from stocker.providers.base import Notifier
 from stocker.providers.router import InstrumentRef, nobody_to_ask
 from stocker.services.alert_dispatch import (
     IN_APP_CHANNEL,
-    Channel,
     enqueue,
     saved_channels,
     stock_link,
@@ -67,6 +67,7 @@ from stocker.services.corporate_actions import (
     SyncResult,
     applying_splits,
     same_split,
+    unannounced_splits,
 )
 from stocker.services.history import HistoryService
 from stocker.services.instruments import display_symbol
@@ -81,8 +82,8 @@ ALERT_PLACES = Decimal("0.000001")
 MANUAL: Final = "manual"
 # The ``cause`` of a ``notification_log`` row that says a split was applied.
 SPLIT_CAUSE: Final = "split_applied"
-# A split whose ex-date is more than this many days back is not announced when a sync
-# first stores it: on the first sync of a stock that is every split it ever had.
+# A split whose ex-date is more than this many days back is not announced: on the first
+# sync of a stock that is every split it ever had.
 SPLIT_NOTICE_DAYS = 30
 # What can split or pay a dividend.
 SPLITTABLE: frozenset[InstrumentKind] = frozenset({"share", "etf", "fund"})
@@ -275,17 +276,6 @@ class SplitSync:
     notices: int = 0
 
 
-@dataclass(frozen=True)
-class _Notice:
-    """What was written into the app about one split, as plain values: the row itself
-    belongs to a session that is closed by the time it is sent on."""
-
-    instrument_id: int
-    title: str
-    body: str
-    sent_at: datetime
-
-
 @contextmanager
 def _writing(session_factory: sessionmaker[Session], *, write: bool = True) -> Iterator[Session]:
     """A session that holds the write lock from the start, and commits at the end.
@@ -308,9 +298,8 @@ class SplitsService:
 
     One operation at a time for an instrument: a second one waits.
 
-    ``notifiers`` are where the notice of a split is to be sent beside the app, each
-    by its channel's name. None means every saved notifier that is enabled. Nothing is
-    sent from here: a notice is left waiting for each place (see ``_send_on``).
+    Nothing is sent from here: the notice of a split is written into the app and left
+    waiting for every saved notifier that is enabled (see ``_write_notices``).
     """
 
     def __init__(
@@ -321,7 +310,6 @@ class SplitsService:
         exchanges: ExchangeTable,
         settings: Settings,
         clock: Clock,
-        notifiers: list[Notifier] | None = None,
     ) -> None:
         self._session_factory = session_factory
         self._actions = actions
@@ -329,7 +317,6 @@ class SplitsService:
         self._exchanges = exchanges
         self._settings = settings
         self._clock = clock
-        self._notifiers = notifiers
         self._locks: dict[int, asyncio.Lock] = {}
         # Kept in memory only: after a restart every instrument is simply synced once more.
         self._synced_at: dict[int, datetime] = {}
@@ -346,39 +333,32 @@ class SplitsService:
         The stored price history is discarded when a split was new and when one is
         recent (see ``refetch_recently_split``).
 
-        A split that is new to this sync, took effect within ``SPLIT_NOTICE_DAYS`` days,
-        and changed a holding or an alert target is announced: written into the app, and
-        then left waiting to be sent to each notifier (see ``_write_notices`` and
-        ``_send_on``). It is written as soon as the targets are scaled: the split is new
-        to this sync alone, so nothing that can go wrong afterwards may come between. It
-        is left waiting also when the sync fails after writing it. A sync sends nothing
-        itself and waits for no notifier. Nothing about a notice fails the sync.
+        A split a source reported that no sync has announced or judged yet, new to
+        this sync or not, is announced if it took effect within ``SPLIT_NOTICE_DAYS``
+        days and changed a holding or an alert target: written into the app, and left
+        waiting there for each notifier (see ``_write_notices``). That is done as soon
+        as the targets are scaled, before the history is touched, and whatever fails
+        after it leaves it done. A sync sends nothing itself and waits for no
+        notifier. Nothing about a notice fails the sync: one that could not be written
+        is written by the next sync.
 
         Raises what ``CorporateActionsService.sync`` raises: the provider's error when
         neither question could be asked, and ``ValueError`` for an instrument that is
-        not stored. Nothing is scaled or discarded then.
+        not stored. Nothing is scaled, announced or discarded then.
         """
-        notices: list[_Notice] = []
-        try:
-            async with self._lock(ref.instrument_id):
-                result = await self._actions.sync(ref)
-                if result.splits_error is None:
-                    self._synced_at[ref.instrument_id] = self._clock.now()
-                rescaled = await asyncio.to_thread(self._rescale, ref.instrument_id)
-                notices = await self._announce(ref.instrument_id, result.new_splits)
-                recent = await self._refetch_recently_split(ref.instrument_id)
-                synced = SplitSync(
-                    result=result,
-                    alerts_rescaled=rescaled,
-                    history_discarded=bool(result.new_splits) or recent,
-                    notices=len(notices),
-                )
-        except Exception:
-            # What was written is this caller's to leave waiting, and no later sync will.
-            await self._send_on(notices)
-            raise
-        await self._send_on(notices)
-        return synced
+        async with self._lock(ref.instrument_id):
+            result = await self._actions.sync(ref)
+            if result.splits_error is None:
+                self._synced_at[ref.instrument_id] = self._clock.now()
+            rescaled = await asyncio.to_thread(self._rescale, ref.instrument_id)
+            notices = await self._announce(ref.instrument_id)
+            recent = await self._refetch_recently_split(ref.instrument_id)
+            return SplitSync(
+                result=result,
+                alerts_rescaled=rescaled,
+                history_discarded=bool(result.new_splits) or recent,
+                notices=notices,
+            )
 
     def synced_at(self, instrument_id: int) -> datetime | None:
         """When the instrument's splits were last fetched with an answer. None if never
@@ -483,12 +463,13 @@ class SplitsService:
 
     # --- the notice of a split --------------------------------------------------------------
 
-    async def _announce(self, instrument_id: int, new_splits: Sequence[Split]) -> list[_Notice]:
-        """Write the notices of ``new_splits`` into the app. Returns the ones written."""
-        if not new_splits:
-            return []
+    async def _announce(self, instrument_id: int) -> int:
+        """Announce the splits of the instrument that are waiting for it (see
+        ``_write_notices``). Returns how many notices were written. Never raises: what
+        could not be written is left for the next sync, which finds it as this one did.
+        """
         try:
-            return await asyncio.to_thread(self._write_notices, instrument_id, new_splits)
+            return await asyncio.to_thread(self._write_notices, instrument_id)
         except Exception as error:
             # Only the class: a database error's text repeats the row it could not write.
             logger.warning(
@@ -496,83 +477,15 @@ class SplitsService:
                 instrument_id,
                 type(error).__name__,
             )
-            return []
+            return 0
 
-    async def _send_on(self, notices: Sequence[_Notice]) -> None:
-        """Leave each notice this caller wrote waiting to be sent to every notifier.
+    def _write_notices(self, instrument_id: int) -> int:
+        """Announce or pass over each split of the instrument not yet looked at.
 
-        Nothing is sent from here, and no notifier is waited for: one row for each
-        place is written, in a worker thread, and whoever next sends what is due
-        (``outbox.deliver_due_once``) sends it, and tries again when it fails. Only the
-        caller that wrote a notice ever leaves it waiting, so it is never sent twice
-        over. Were the app to stop before this, the phone misses the notice and the app
-        still shows it. Never raises.
-        """
-        if not notices:
-            return
-        try:
-            await asyncio.to_thread(self._enqueue_notices, notices)
-        except Exception as error:
-            # Only the class: a database error's text repeats the row it could not write.
-            logger.warning(
-                "The notice of a split could not be left for the notifiers (%s)",
-                type(error).__name__,
-            )
-
-    def _enqueue_notices(self, notices: Sequence[_Notice]) -> None:
-        """One waiting row for each notice and each place, in one transaction.
-
-        The places are the notifiers this service was given, each by its channel's
-        name, or else every saved notifier that is enabled.
-        """
-        with _writing(self._session_factory) as session:
-            channels: Sequence[Channel]
-            if self._notifiers is None:
-                channels = saved_channels(session)
-            else:
-                names = dict.fromkeys(notifier.channel for notifier in self._notifiers)
-                channels = [Channel(notifier_id=None, name=name, kind="apprise") for name in names]
-            if not channels:
-                return
-            for notice in notices:
-                instrument = session.get(Instrument, notice.instrument_id)
-                # An entry that belongs to no session: it only says what the rows say.
-                entry = NotificationLog(
-                    alert_id=None,
-                    sent_at=notice.sent_at,
-                    cause=SPLIT_CAUSE,
-                    price=None,
-                    channel=IN_APP_CHANNEL,
-                    title=notice.title,
-                    body=notice.body,
-                    delivered=True,
-                )
-                enqueue(session, entry, channels, self._payload(instrument, notice))
-
-    def _payload(self, instrument: Instrument | None, notice: _Notice) -> dict[str, Any]:
-        """What a webhook is sent for ``notice``, in the shape an alert's firing has."""
-        return {
-            "event": "split",
-            "cause": SPLIT_CAUSE,
-            "stock": None
-            if instrument is None
-            else {
-                "symbol": display_symbol(instrument),
-                "name": instrument.name,
-                "currency": instrument.quote_currency,
-            },
-            "alert": None,
-            "target": None,
-            "price": None,
-            "time": notice.sent_at.astimezone(UTC).isoformat(),
-            "note": "",
-            "link": stock_link(notice.instrument_id, self._settings.public_url),
-            "title": notice.title,
-            "body": notice.body,
-        }
-
-    def _write_notices(self, instrument_id: int, new_splits: Sequence[Split]) -> list[_Notice]:
-        """Write one entry into the app for each of ``new_splits`` worth announcing.
+        Those are its stored splits that apply today at its exchange and have no
+        ``announced_at`` (``unannounced_splits``): the ones this sync stored, and any
+        an earlier sync stored and then did not get this far with. One whose day has
+        not come is left for the first sync on or after it.
 
         Worth announcing: its ex-date is no more than ``SPLIT_NOTICE_DAYS`` days before
         today at the instrument's exchange, and it changed something of the user's.
@@ -581,18 +494,32 @@ class SplitsService:
         ex-date, as ``rescale_alerts`` counts it. So the first sync of an old stock, whose
         every split is new, announces nothing.
 
-        One transaction that holds the write lock from the start. An entry already in
-        the app with the same title and body is the same notice, written by another
-        process: it is not written again, and not returned, so it is not sent again.
+        A split worth announcing gets one entry in the app and one waiting row for
+        every saved notifier that is enabled, each naming the instrument. Whoever next
+        sends what is due (``outbox.deliver_due_once``) sends those, and tries again
+        when one fails. An entry already in the app with the same title and body is
+        the same notice, however it came to be there without the split's
+        ``announced_at``: it is not written again, and nothing is left waiting for it.
+
+        Announced or not, each split looked at gets ``announced_at``: it is judged
+        once, and what is typed in later (a trade from before it, say) announces nothing.
+
+        One transaction that holds the write lock from the start: the entry, its
+        waiting rows and ``announced_at`` are written together or not at all, and of
+        two processes the second finds nothing left to announce. Returns how many
+        notices were written.
         """
         now = self._clock.now()
-        written: list[_Notice] = []
+        written = 0
         with _writing(self._session_factory) as session:
             instrument = session.get(Instrument, instrument_id)
             if instrument is None or instrument.kind not in SPLITTABLE:
-                return []
+                return 0
             zone = self._zone(instrument)
             today = self._today(instrument)
+            waiting = unannounced_splits(session, instrument_id, today)
+            if not waiting:
+                return 0
             applying = applying_splits(session, instrument_id, today)
             held = [
                 [as_trade(row) for row in trades_of(session, portfolio.id, instrument_id)]
@@ -602,11 +529,17 @@ class SplitsService:
                 alert.target_typed_at.astimezone(zone).date()
                 for alert in _typed_targets(session, instrument_id)
             ]
-            for split in new_splits:
+            channels = saved_channels(session)
+            for row in waiting:
+                row.announced_at = now
+                # The table's CHECK keeps both present on a split.
+                split = Split(
+                    ex_date=row.ex_date,
+                    ratio_from=row.ratio_from or 0,
+                    ratio_to=row.ratio_to or 0,
+                    source=row.source,
+                )
                 if (today - split.ex_date).days > SPLIT_NOTICE_DAYS:
-                    continue
-                if all(other.ex_date != split.ex_date for other in applying):
-                    # Ignored since it was stored: it changes nothing.
                     continue
                 others = [other for other in applying if other.ex_date != split.ex_date]
                 with maths():
@@ -622,22 +555,42 @@ class SplitsService:
                 title, body = self._notice(instrument, split, before, after, alerts)
                 if _announced(session, title, body):
                     continue
-                session.add(
-                    NotificationLog(
-                        alert_id=None,
-                        sent_at=now,
-                        cause=SPLIT_CAUSE,
-                        price=None,
-                        channel=IN_APP_CHANNEL,
-                        title=title,
-                        body=body,
-                        delivered=True,
-                    )
+                entry = NotificationLog(
+                    alert_id=None,
+                    instrument_id=instrument_id,
+                    sent_at=now,
+                    cause=SPLIT_CAUSE,
+                    price=None,
+                    channel=IN_APP_CHANNEL,
+                    title=title,
+                    body=body,
+                    delivered=True,
                 )
-                written.append(
-                    _Notice(instrument_id=instrument_id, title=title, body=body, sent_at=now)
-                )
+                session.add(entry)
+                enqueue(session, entry, channels, self._payload(instrument, entry))
+                written += 1
         return written
+
+    def _payload(self, instrument: Instrument, entry: NotificationLog) -> dict[str, Any]:
+        """What a webhook is sent for the notice ``entry``, in the shape an alert's
+        firing has."""
+        return {
+            "event": "split",
+            "cause": SPLIT_CAUSE,
+            "stock": {
+                "symbol": display_symbol(instrument),
+                "name": instrument.name,
+                "currency": instrument.quote_currency,
+            },
+            "alert": None,
+            "target": None,
+            "price": None,
+            "time": entry.sent_at.astimezone(UTC).isoformat(),
+            "note": "",
+            "link": stock_link(instrument.id, self._settings.public_url),
+            "title": entry.title,
+            "body": entry.body,
+        }
 
     def _notice(
         self, instrument: Instrument, split: Split, before: Decimal, after: Decimal, alerts: int
@@ -813,6 +766,7 @@ class SplitsService:
         self, instrument_id: int, write: bool, ex_date: date, ratio_from: int, ratio_to: int
     ) -> None:
         self._checked_ratio(ratio_from, ratio_to)
+        now = self._clock.now()
         with _writing(self._session_factory, write=write) as session:
             instrument = self._instrument(session, instrument_id)
             if ex_date > self._today(instrument):
@@ -855,7 +809,9 @@ class SplitsService:
                     ratio_to=ratio_to,
                     source=MANUAL,
                     status=MANUAL,
-                    detected_at=self._clock.now(),
+                    detected_at=now,
+                    # Typed by the user, on a page that says what it changed: no notice.
+                    announced_at=now,
                 )
             )
 
@@ -879,6 +835,7 @@ class SplitsService:
             row.ratio_from = ratio_from
             row.ratio_to = ratio_to
             row.status = MANUAL
+            self._decided(row)
 
     def _set_status(
         self,
@@ -898,6 +855,7 @@ class SplitsService:
                         _("The split of {id} on {date} is already ignored.").format(**where)
                     )
                 row.status = "ignored"
+                self._decided(row)
             else:
                 if row.status != "ignored":
                     raise SplitError(
@@ -912,6 +870,14 @@ class SplitsService:
                         session, instrument, row, row.ratio_from or 0, row.ratio_to or 0
                     )
                 row.status = MANUAL
+                self._decided(row)
+
+    def _decided(self, row: CorporateAction) -> None:
+        """Note that the user has decided about the split ``row``: it is theirs now, and
+        the page that did it said what changed, so no sync announces it. One announced
+        or judged before keeps the time of that."""
+        if row.announced_at is None:
+            row.announced_at = self._clock.now()
 
 
 class SplitGuard:
