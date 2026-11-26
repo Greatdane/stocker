@@ -31,7 +31,7 @@ from stocker.domain.errors import (
     RateLimited,
     SymbolNotSupported,
 )
-from stocker.domain.exchanges import load_exchange_table
+from stocker.domain.exchanges import ExchangeTable, load_exchange_table
 from stocker.domain.types import (
     Bar,
     BarSeries,
@@ -67,6 +67,8 @@ from stocker.secrets import seal
 from stocker.services import outbox
 from stocker.services.alert_dispatch import AlreadyFired, record_fire
 from stocker.services.alert_eval import Fire
+from stocker.services.alerts import set_status
+from stocker.services.calendars import CalendarService, Trading
 from stocker.services.corporate_actions import CorporateActionsService
 from stocker.services.dividends import DividendService, RefreshResult, entries
 from stocker.services.fx import FxService
@@ -223,14 +225,17 @@ def add_instrument(
     currency: str = "EUR",
     provider: str = "fake",
     kind: InstrumentKind = "share",
+    mic: str | None = None,
+    unit_scale: int = 1,
 ) -> int:
     with session_factory.begin() as session:
         instrument = Instrument(
             kind=kind,
+            mic=mic,
             ticker=(symbol or "NONE").split(".")[0],
             name=f"{symbol} plc",
             quote_currency=currency,
-            quote_unit_scale=1,
+            quote_unit_scale=unit_scale,
             created_at=NOW,
         )
         session.add(instrument)
@@ -376,7 +381,9 @@ async def test_pence_quote_against_pound_target(
     threshold: str,
     fired: int,
 ) -> None:
-    add_alert(session_factory, add_instrument(session_factory, "VOD.L", "GBP"), threshold)
+    # A share quoted in pence: its target is typed, and stored, in pounds.
+    instrument_id = add_instrument(session_factory, "VOD.L", "GBP", unit_scale=100)
+    add_alert(session_factory, instrument_id, threshold)
     fake_provider.set_quote("VOD.L", Decimal("74.2"), "GBp")  # served as 0.742 GBP
 
     result = await check_alerts_once(session_factory, quotes, settings, clock, [phone])
@@ -384,7 +391,9 @@ async def test_pence_quote_against_pound_target(
     assert result.fired == fired
     assert len(phone.sent) == fired
     if fired:
-        assert phone.sent[0][0] == "VOD.L plc reached £0.742"
+        # Written in pence, as the pages write it.
+        assert phone.sent[0][0] == "VOD.L plc reached 74.2p"
+        assert phone.sent[0][1].startswith("VOD rose to 74.2p, at or above your target of 74p.")
 
 
 async def test_falls_to_alert_fires_at_or_below_its_target(
@@ -549,7 +558,7 @@ async def test_paused_and_fired_alerts_are_not_checked(
     assert phone.sent == []
 
 
-async def test_an_alert_that_is_not_on_a_typed_price_is_not_judged_as_one(
+async def test_a_percentage_is_not_judged_as_a_price(
     session_factory: sessionmaker[Session],
     fake_provider: RecordingProvider,
     quotes: QuoteService,
@@ -557,34 +566,28 @@ async def test_an_alert_that_is_not_on_a_typed_price_is_not_judged_as_one(
     clock: FixedClock,
     phone: FakeNotifier,
 ) -> None:
-    # A move of 5% in a day, and 20% above the cost: neither number is a price, and a
-    # price of 10 is not "at or above" either.
+    # A move of 5% in a day: the 5 is no price, and a price of 10 is not "at or above" it.
     instrument_id = add_instrument(session_factory, "GOOD")
     with session_factory.begin() as session:
-        for kind, direction, follow in (
-            ("pct_day", "moves", None),
-            ("pct_cost", "rises_to", Decimal(20)),
-        ):
-            session.add(
-                Alert(
-                    user_id=1,
-                    instrument_id=instrument_id,
-                    kind=kind,
-                    direction=direction,
-                    threshold=Decimal(5),
-                    original_threshold=Decimal(5),
-                    follow_pct=follow,
-                    created_at=NOW,
-                )
+        session.add(
+            Alert(
+                user_id=1,
+                instrument_id=instrument_id,
+                kind="pct_day",
+                direction="moves",
+                threshold=Decimal(5),
+                original_threshold=Decimal(5),
+                created_at=NOW,
             )
-    fake_provider.set_quote("GOOD", Decimal("10"), "EUR")
+        )
+    fake_provider.set_quote("GOOD", Decimal("10"), "EUR", prev_close=Decimal("9.80"))
 
     result = await check_alerts_once(session_factory, quotes, settings, clock, [phone])
 
-    assert result == CheckResult(checked=0, fired=0, failures=0)
-    assert fake_provider.batches == []
+    # Judged, as what it is: up 2.04% of 5%.
+    assert result == CheckResult(checked=1, fired=0, failures=0)
     with session_factory() as session:
-        assert [alert.status for alert in session.scalars(select(Alert))] == ["active", "active"]
+        assert [alert.status for alert in session.scalars(select(Alert))] == ["active"]
     assert phone.sent == [] and log_rows(session_factory) == []
 
 
@@ -691,7 +694,7 @@ async def test_alert_that_keeps_alerting_fires_once_and_not_on_the_next_run(
 
     assert (first.fired, second.fired) == (1, 0)
     assert len(phone.sent) == 1
-    # It stays active and waits: nothing arms it again yet.
+    # It stays active and waits: the price has not been back across its target.
     with session_factory() as session:
         alert = session.get_one(Alert, alert_id)
         assert (alert.status, alert.armed) == ("active", False)
@@ -2246,6 +2249,615 @@ async def test_a_fault_in_the_guard_does_not_stop_the_other_alerts(
     assert job_messages(caplog, logging.WARNING) == [
         f"Alert {broken}: could not be checked (RuntimeError)"
     ]
+
+
+# --- the check in full: session prices, arming again, every kind (plan 5, task 8) -----------
+
+# Wednesday 4 March 2026: New York (XNYS) trades 14:30-21:00 UTC.
+DAY_BEFORE = datetime(2026, 3, 3, 16, 0, tzinfo=UTC)
+SPLIT_ON_THE_DAY = Split(ex_date=date(2026, 3, 4), ratio_from=1, ratio_to=3, source="fake")
+
+
+def at(clock_time: str, day: str = "2026-03-04") -> datetime:
+    return datetime.fromisoformat(f"{day} {clock_time}").replace(tzinfo=UTC)
+
+
+class AskedCalendars(CalendarService):
+    """The real calendars, remembering what they were asked, and failing for ``broken``."""
+
+    def __init__(self, exchanges: ExchangeTable, settings: Settings, clock: FixedClock) -> None:
+        super().__init__(exchanges, settings.data_dir, clock)
+        self.asked: list[tuple[str | None, datetime]] = []
+        self.broken: str | None = None
+
+    def trading_of(self, kind: InstrumentKind, mic: str | None, at: datetime) -> Trading | None:
+        self.asked.append((mic, at))
+        if mic is not None and mic == self.broken:
+            raise ValueError("a secret the log must not repeat")
+        return super().trading_of(kind, mic, at)
+
+
+@dataclasses.dataclass
+class Market:
+    """The check as the scheduler runs it: real calendars, a fake clock, one fake source."""
+
+    session_factory: sessionmaker[Session]
+    settings: Settings
+    clock: FixedClock
+    provider: SplittingProvider
+    quotes: QuoteService
+    calendars: AskedCalendars
+    exchanges: ExchangeTable
+    phone: FakeNotifier
+    guard: SplitGuard
+
+    def stock(
+        self,
+        symbol: str,
+        mic: str | None = "XNYS",
+        kind: InstrumentKind = "share",
+        currency: str = "USD",
+    ) -> int:
+        return add_instrument(self.session_factory, symbol, currency, kind=kind, mic=mic)
+
+    def alert(self, instrument_id: int, threshold: str, **fields: Any) -> int:
+        """An alert typed the day before, on a price unless ``fields`` say otherwise."""
+        values: dict[str, Any] = {
+            "direction": "rises_to",
+            "created_at": DAY_BEFORE,
+            "target_typed_at": DAY_BEFORE,
+        } | fields
+        with self.session_factory.begin() as session:
+            alert = Alert(
+                user_id=1,
+                instrument_id=instrument_id,
+                threshold=Decimal(threshold),
+                original_threshold=Decimal(threshold),
+                **values,
+            )
+            session.add(alert)
+            session.flush()
+            return alert.id
+
+    def price(
+        self,
+        symbol: str,
+        price: str,
+        prev: str | None = None,
+        as_of: datetime | None = None,
+        currency: str = "USD",
+    ) -> None:
+        """The source's price for ``symbol``, stamped now unless ``as_of`` says when."""
+        self.provider.set_quote(
+            symbol,
+            Decimal(price),
+            currency,
+            as_of=as_of,
+            prev_close=None if prev is None else Decimal(prev),
+        )
+
+    async def check(self, *, guarded: bool = False) -> CheckResult:
+        return await check_alerts_once(
+            self.session_factory,
+            self.quotes,
+            self.settings,
+            self.clock,
+            [self.phone],
+            guard=self.guard if guarded else None,
+            calendars=self.calendars,
+            exchanges=self.exchanges,
+        )
+
+    async def check_at(
+        self,
+        clock_time: str,
+        symbol: str,
+        price: str,
+        prev: str | None = None,
+        currency: str = "USD",
+    ) -> CheckResult:
+        """Move the clock, let the source stamp ``price`` then, and check."""
+        self.clock.moment = at(clock_time)
+        self.price(symbol, price, prev, currency=currency)
+        return await self.check()
+
+    def alert_row(self, alert_id: int) -> Alert:
+        with self.session_factory() as session:
+            return session.get_one(Alert, alert_id)
+
+    def causes(self) -> list[str]:
+        return [row.cause for row in log_rows(self.session_factory) if row.channel == "in_app"]
+
+    def bodies(self) -> list[str]:
+        return [body for _title, body, _url in self.phone.sent]
+
+
+@pytest.fixture
+def market(
+    session_factory: sessionmaker[Session],
+    settings: Settings,
+    clock: FixedClock,
+    phone: FakeNotifier,
+) -> Market:
+    provider = SplittingProvider(clock)
+    exchanges = load_exchange_table(settings.data_dir)
+    return Market(
+        session_factory=session_factory,
+        settings=settings,
+        clock=clock,
+        provider=provider,
+        quotes=service_over(session_factory, settings, clock, provider),
+        calendars=AskedCalendars(exchanges, settings, clock),
+        exchanges=exchanges,
+        phone=phone,
+        guard=guard_over(session_factory, settings, clock, provider),
+    )
+
+
+async def test_a_price_stamped_now_before_the_open_fires_nothing(
+    market: Market, caplog: pytest.LogCaptureFixture
+) -> None:
+    # Review Focus 1: the source stamps its price "now", a minute before New York opens.
+    alert_id = market.alert(market.stock("ZZZN"), "400")
+
+    with caplog.at_level(logging.DEBUG, logger="stocker.scheduler.jobs"):
+        result = await market.check_at("14:29", "ZZZN", "412", prev="395")
+
+    assert result == CheckResult(checked=0, fired=0, failures=0, closed=1)
+    assert market.alert_row(alert_id).status == "active"
+    assert market.phone.sent == [] and log_rows(market.session_factory) == []
+    # Closed is not a failure, and nothing is said of it.
+    assert job_messages(caplog, logging.WARNING) == []
+
+
+@pytest.mark.parametrize("guarded", [False, True])
+async def test_the_same_price_two_minutes_later_fires_as_an_open_past_the_target(
+    market: Market, guarded: bool
+) -> None:
+    # G24. With the guard as well: it runs for the first alert of a day, and the alert
+    # is judged again after it with what is known of the session (ruling 88).
+    alert_id = market.alert(market.stock("ZZZN"), "400")
+    assert (await market.check_at("14:29", "ZZZN", "412", prev="395")).closed == 1
+
+    market.clock.moment = at("14:31")
+    market.price("ZZZN", "412", prev="395")
+    result = await market.check(guarded=guarded)
+
+    assert result == CheckResult(checked=1, fired=1, failures=0)
+    assert market.alert_row(alert_id).status == "fired"
+    assert market.causes() == ["opened_past"]
+    assert market.bodies() == [
+        "ZZZN opened at US$412.00, past your US$400.00 target. "
+        "Price from Fake at 4 Mar 2026, 14:31 UTC."
+    ]
+
+
+@pytest.mark.parametrize("clock_time,prev", [("14:45", "395"), ("14:31", "401")])
+async def test_a_target_met_later_or_already_at_the_close_was_not_opened_past(
+    market: Market, clock_time: str, prev: str
+) -> None:
+    # G25: fifteen minutes after the open, or a previous close that had met the target.
+    market.alert(market.stock("ZZZN"), "400")
+
+    result = await market.check_at(clock_time, "ZZZN", "412", prev=prev)
+
+    assert result == CheckResult(checked=1, fired=1, failures=0)
+    assert market.causes() == ["target_reached"]
+    assert market.bodies()[0].startswith("ZZZN rose to US$412.00, at or above your target of")
+
+
+@pytest.mark.parametrize(
+    "now,as_of,expected",
+    [
+        # Ruling 101: the closing price, stamped five minutes after the close.
+        ("21:08", "21:05:00", CheckResult(checked=1, fired=1, failures=0)),
+        # G26: ten minutes after the close is the last of it.
+        ("21:11", "21:10:00", CheckResult(checked=1, fired=1, failures=0)),
+        ("21:12", "21:10:01", CheckResult(checked=0, fired=0, failures=0, closed=1)),
+        # And the first of it is the open, to the second.
+        ("14:30", "14:29:59", CheckResult(checked=0, fired=0, failures=0, closed=1)),
+        ("14:30", "14:30:00", CheckResult(checked=1, fired=1, failures=0)),
+    ],
+)
+async def test_a_closing_price_that_arrives_late_still_fires(
+    market: Market, now: str, as_of: str, expected: CheckResult
+) -> None:
+    market.alert(market.stock("ZZZN"), "400")
+    market.clock.moment = at(now)
+    market.price("ZZZN", "412", prev="395", as_of=at(as_of))
+
+    assert await market.check() == expected
+
+
+async def test_a_holiday_fires_nothing_and_logs_nothing(
+    market: Market, caplog: pytest.LogCaptureFixture
+) -> None:
+    # Good Friday: New York does not trade, at an hour when it otherwise would.
+    alert_id = market.alert(market.stock("ZZZN"), "400")
+    market.clock.moment = at("15:00", day="2026-04-03")
+    market.price("ZZZN", "412", prev="395")
+
+    with caplog.at_level(logging.DEBUG, logger="stocker.scheduler.jobs"):
+        first = await market.check()
+        second = await market.check()
+
+    assert first == second == CheckResult(checked=0, fired=0, failures=0, closed=1)
+    assert market.alert_row(alert_id).status == "active"
+    assert market.phone.sent == [] and log_rows(market.session_factory) == []
+    assert job_messages(caplog, logging.WARNING) == []
+    assert job_messages(caplog, logging.INFO) == []
+
+
+async def test_an_exchange_of_unknown_hours_is_judged_on_any_fresh_price(market: Market) -> None:
+    # No exchange in the table has this code: nothing says when it trades.
+    market.alert(market.stock("ZZZX", mic="XZZZ"), "400")
+
+    result = await market.check_at("03:00", "ZZZX", "412", prev="395")
+
+    assert result == CheckResult(checked=1, fired=1, failures=0)
+    # And it never "opened at": nobody knows when it opened.
+    assert market.causes() == ["target_reached"]
+
+
+async def test_a_coin_is_judged_around_the_clock(market: Market) -> None:
+    # Sunday, three in the morning. The exchange code a coin comes with is not asked about.
+    market.alert(market.stock("ZZZC-USD", mic="XNYS", kind="crypto"), "400")
+    market.clock.moment = at("03:00", day="2026-03-08")
+    market.price("ZZZC-USD", "412", prev="395")
+
+    assert await market.check() == CheckResult(checked=1, fired=1, failures=0)
+    assert market.causes() == ["target_reached"]
+
+
+async def test_a_fund_priced_after_the_close_is_judged_on_any_fresh_price(market: Market) -> None:
+    # Ruling 93: a fund's one price of the day is made after its exchange has closed.
+    market.alert(market.stock("ZZZF", kind="fund"), "400")
+
+    result = await market.check_at("22:30", "ZZZF", "412", prev="395")
+
+    assert result == CheckResult(checked=1, fired=1, failures=0)
+    assert market.causes() == ["target_reached"]
+
+
+async def test_the_exchange_is_asked_about_once_for_a_stock_and_not_at_all_for_an_old_price(
+    market: Market,
+) -> None:
+    # Ruling 102.
+    fresh = market.stock("ZZZN")
+    market.alert(fresh, "400")
+    market.alert(fresh, "500")
+    market.alert(market.stock("ZZZO"), "400")
+    market.clock.moment = at("15:00")
+    market.price("ZZZN", "412")
+    # Older than the calendar reaches back: asking about it would raise.
+    long_ago = datetime(2025, 6, 2, 15, 0, tzinfo=UTC)
+    market.price("ZZZO", "412", as_of=long_ago)
+
+    result = await market.check()
+
+    # The old price fires nothing, and is not a failure: it is as it was before the gate.
+    assert result == CheckResult(checked=3, fired=1, failures=0)
+    assert market.calendars.asked == [("XNYS", at("15:00"))]
+
+
+async def test_an_exchange_that_cannot_be_asked_about_does_not_stop_the_rest(
+    market: Market, caplog: pytest.LogCaptureFixture
+) -> None:
+    broken = market.alert(market.stock("ZZZE", mic="XETR", currency="EUR"), "70")
+    other = market.alert(market.stock("ZZZN"), "400")
+    market.calendars.broken = "XETR"
+    market.clock.moment = at("15:00")
+    market.price("ZZZE", "76", currency="EUR")
+    market.price("ZZZN", "412")
+    log = FailureLog()
+
+    async def check() -> CheckResult:
+        return await check_alerts_once(
+            market.session_factory,
+            market.quotes,
+            market.settings,
+            market.clock,
+            [market.phone],
+            failure_log=log,
+            calendars=market.calendars,
+            exchanges=market.exchanges,
+        )
+
+    with caplog.at_level(logging.INFO, logger="stocker.scheduler.jobs"):
+        first = await check()
+        second = await check()
+        market.calendars.broken = None
+        third = await check()
+
+    assert first == CheckResult(checked=1, fired=1, failures=1)
+    assert second == CheckResult(checked=0, fired=0, failures=1)
+    assert third == CheckResult(checked=1, fired=1, failures=0)
+    assert market.alert_row(other).status == "fired"
+    assert market.alert_row(broken).status == "fired"
+    # Said once while it lasts, by the class of the error alone, and once when it is over.
+    assert job_messages(caplog, logging.WARNING) == [
+        "Trading hours of ZZZE: could not be asked about, its alerts were not checked (ValueError)"
+    ]
+    assert job_messages(caplog, logging.INFO) == ["Trading hours of ZZZE: working again"]
+
+
+async def test_keep_alerting_fires_twice_in_the_golden_day(market: Market) -> None:
+    # G7: rises to 400, margin 2% (armed again at or below 392.00), cooldown 60 minutes.
+    alert_id = market.alert(market.stock("ZZZN"), "400", after_fire="keep")
+    runs = [
+        ("14:45", "401"),  # fires
+        ("14:47", "395"),  # not back across: 395 is above 392
+        ("14:49", "405"),  # waiting
+        ("14:51", "391.99"),  # armed again
+        ("14:53", "402"),  # 8 minutes since it fired: the cooldown has not passed
+        ("15:45", "402"),  # 60 minutes: fires
+    ]
+
+    results = [await market.check_at(when, "ZZZN", price, prev="399") for when, price in runs]
+
+    assert [result.fired for result in results] == [1, 0, 0, 0, 0, 1]
+    assert [result.armed for result in results] == [0, 0, 0, 1, 0, 0]
+    # Every run looked at it, and none failed.
+    assert [(result.checked, result.failures) for result in results] == [(1, 0)] * 6
+    assert market.causes() == ["target_reached", "target_reached"]
+    assert [body.split(",")[0] for body in market.bodies()] == [
+        "ZZZN rose to US$401.00",
+        "ZZZN rose to US$402.00",
+    ]
+    alert = market.alert_row(alert_id)
+    assert (alert.status, alert.armed, alert.last_fired_at) == ("active", False, at("15:45"))
+
+
+async def test_an_alert_that_waits_and_is_spent_by_firing_is_armed_again_too(
+    market: Market,
+) -> None:
+    # Ruling R-T4a: an alert changed from keeping on to firing once, while it waited.
+    # Only a price back across its target arms it, and then it fires once.
+    alert_id = market.alert(
+        market.stock("ZZZN"), "400", after_fire="spend", armed=False, last_fired_at=DAY_BEFORE
+    )
+
+    waiting = await market.check_at("14:45", "ZZZN", "405", prev="399")
+    back = await market.check_at("14:47", "ZZZN", "392", prev="399")
+    met = await market.check_at("14:49", "ZZZN", "400", prev="399")
+    after = await market.check_at("14:51", "ZZZN", "410", prev="399")
+
+    assert waiting == CheckResult(checked=1, fired=0, failures=0)
+    assert back == CheckResult(checked=1, fired=0, failures=0, armed=1)
+    assert met == CheckResult(checked=1, fired=1, failures=0)
+    assert after == CheckResult(checked=0, fired=0, failures=0)
+    assert market.alert_row(alert_id).status == "fired"
+
+
+async def test_a_paused_alert_fires_once_resumed(market: Market) -> None:
+    alert_id = market.alert(market.stock("ZZZN"), "400", status="paused")
+
+    paused = await market.check_at("14:45", "ZZZN", "412", prev="399")
+    assert paused == CheckResult(checked=0, fired=0, failures=0)
+    assert market.provider.batches == []  # its stock is not even asked about
+
+    with market.session_factory.begin() as session:
+        set_status(session, alert_id, "resume")
+    resumed = await market.check_at("14:47", "ZZZN", "412", prev="399")
+    again = await market.check_at("14:49", "ZZZN", "412", prev="399")
+
+    assert resumed == CheckResult(checked=1, fired=1, failures=0)
+    assert again == CheckResult(checked=0, fired=0, failures=0)
+    assert len(market.phone.sent) == 1
+
+
+async def test_a_spent_alert_is_not_read_again(market: Market) -> None:
+    market.alert(market.stock("ZZZN"), "400")
+
+    assert (await market.check_at("14:45", "ZZZN", "412", prev="399")).fired == 1
+    asked = len(market.provider.batches)
+    second = await market.check_at("14:47", "ZZZN", "415", prev="399")
+
+    assert second == CheckResult(checked=0, fired=0, failures=0)
+    assert len(market.provider.batches) == asked  # no price asked for its stock
+    assert len(market.phone.sent) == 1
+
+
+def moves_in_a_day(market: Market, instrument_id: int, percent: str = "5", **fields: Any) -> int:
+    return market.alert(instrument_id, percent, kind="pct_day", direction="moves", **fields)
+
+
+async def test_a_days_move_fires_at_its_threshold(market: Market) -> None:
+    alert_id = moves_in_a_day(market, market.stock("ZZZD"))
+
+    # G2: 1.8% of 5%.
+    small = await market.check_at("15:00", "ZZZD", "101.80", prev="100.00")
+    assert small == CheckResult(checked=1, fired=0, failures=0)
+    assert market.alert_row(alert_id).status == "active"
+
+    # G14: down 5.1%.
+    fired = await market.check_at("15:02", "ZZZD", "94.90", prev="100.00")
+    assert fired == CheckResult(checked=1, fired=1, failures=0)
+    assert market.causes() == ["moved_in_a_day"]
+    assert market.bodies() == [
+        "ZZZD is down 5.1% today, at US$94.90. Your alert is for a move of 5% in a day. "
+        "Price from Fake at 4 Mar 2026, 15:02 UTC."
+    ]
+    (entry, _sent) = log_rows(market.session_factory)
+    assert entry.target is None  # the number of a day's move is no price
+
+
+async def test_a_days_move_of_exactly_its_threshold_fires(market: Market) -> None:
+    moves_in_a_day(market, market.stock("ZZZD"))
+
+    result = await market.check_at("15:00", "ZZZD", "95.00", prev="100.00")  # G14: exactly -5%
+
+    assert result == CheckResult(checked=1, fired=1, failures=0)
+    assert market.bodies()[0].startswith("ZZZD is down 5% today, at US$95.00.")
+
+
+async def test_a_days_move_with_nothing_to_measure_from_fires_nothing(market: Market) -> None:
+    # Review Focus 4: no previous close, or one of nothing.
+    alert_id = moves_in_a_day(market, market.stock("ZZZD"))
+
+    none = await market.check_at("15:00", "ZZZD", "94.90")
+    zero = await market.check_at("15:02", "ZZZD", "94.90", prev="0")
+
+    assert none == zero == CheckResult(checked=1, fired=0, failures=0)
+    assert market.alert_row(alert_id).status == "active"
+
+
+async def test_a_days_move_that_keeps_alerting_fires_once_a_day(market: Market) -> None:
+    alert_id = moves_in_a_day(market, market.stock("ZZZD"), after_fire="keep", cooldown_minutes=0)
+
+    first = await market.check_at("15:00", "ZZZD", "94", prev="100")
+    same_day = await market.check_at("20:00", "ZZZD", "90", prev="100")
+    market.clock.moment = at("14:40", day="2026-03-05")
+    market.price("ZZZD", "84", prev="90")
+    armed = await market.check()
+    next_day = await market.check()
+
+    assert (first.fired, same_day.fired, armed.fired, next_day.fired) == (1, 0, 0, 1)
+    assert (first.armed, same_day.armed, armed.armed, next_day.armed) == (0, 0, 1, 0)
+    assert market.alert_row(alert_id).status == "active"
+
+
+@pytest.mark.parametrize(
+    "prev,price,fired,sentence",
+    [
+        # G11: as the source gives it, -65.33%; from a third of 300, 4%.
+        ("300", "104", 0, None),
+        # G12: -64.67% and 6%: the smaller reading is the move.
+        ("300", "106", 1, "ZZZD is up 6% today, at US$106.00."),
+        # G13: the source's previous close is on the new basis already: 6% and 218%.
+        ("100", "106", 1, "ZZZD is up 6% today, at US$106.00."),
+    ],
+)
+async def test_a_days_move_on_a_split_day(
+    market: Market, prev: str, price: str, fired: int, sentence: str | None
+) -> None:
+    instrument_id = market.stock("ZZZD")
+    alert_id = moves_in_a_day(market, instrument_id)
+    market.provider.set_splits("ZZZD", [SPLIT_ON_THE_DAY])
+    # The day's sync has stored the split: the guard has nothing left to ask.
+    market.clock.moment = at("14:58")
+    with market.session_factory() as session:
+        ref = jobs.instrument_refs(session, [instrument_id])[instrument_id]
+    assert await market.guard.check(ref) == "checked"
+    asked = market.provider.asked_for_splits()
+
+    market.clock.moment = at("15:00")
+    market.price("ZZZD", price, prev=prev)
+    result = await market.check(guarded=True)
+
+    assert result == CheckResult(checked=1, fired=fired, failures=0)
+    assert market.provider.asked_for_splits() == asked
+    assert market.alert_row(alert_id).status == ("fired" if fired else "active")
+    # The percentage is no price: the split leaves it as it was typed.
+    assert market.alert_row(alert_id).threshold == Decimal(5)
+    if sentence is not None:
+        assert market.bodies()[0].startswith(sentence)
+
+
+@pytest.mark.parametrize("prev,price,fired", [("300", "104", 0), ("300", "106", 1)])
+async def test_a_days_move_on_a_split_not_yet_stored_waits_for_the_guard(
+    market: Market, prev: str, price: str, fired: int
+) -> None:
+    # Ruling 86. Nothing is stored of the split: 104 against 300 reads as down 65.33%.
+    alert_id = moves_in_a_day(market, market.stock("ZZZD"))
+    market.provider.set_splits("ZZZD", [SPLIT_ON_THE_DAY])
+    market.clock.moment = at("15:00")
+    market.price("ZZZD", price, prev=prev)
+
+    result = await market.check(guarded=True)
+
+    # The guard fetched and stored it, and the move was judged again with it.
+    assert market.provider.asked_for_splits() == 1
+    assert result == CheckResult(checked=1, fired=fired, failures=0)
+    assert market.alert_row(alert_id).status == ("fired" if fired else "active")
+    assert [body.split(",")[0] for body in market.bodies()] == ["ZZZD is up 6% today"] * fired
+
+
+async def test_a_days_move_is_held_while_the_splits_cannot_be_fetched(market: Market) -> None:
+    # As an alert on a price is: counted as not checked, and tried again by the next run.
+    alert_id = moves_in_a_day(market, market.stock("ZZZD"))
+    market.provider.splits_error = ProviderUnavailable("no answer")
+    market.clock.moment = at("15:00")
+    market.price("ZZZD", "104", prev="300")
+
+    held = await market.check(guarded=True)
+
+    assert held == CheckResult(checked=0, fired=0, failures=1)
+    assert market.alert_row(alert_id).status == "active"
+    assert market.phone.sent == []
+
+    # The source answers, and reports no split: the move is what it looks like.
+    market.provider.splits_error = None
+    assert await market.check(guarded=True) == CheckResult(checked=1, fired=1, failures=0)
+    assert market.bodies()[0].startswith("ZZZD is down 65.33% today, at US$104.00.")
+
+
+async def test_a_split_day_scales_the_target_before_it_is_judged(market: Market) -> None:
+    # G10: falls to 300, typed on 3 March; 3-for-1 on 4 March; previous close 330.
+    alert_id = market.alert(market.stock("ZZZS"), "300", direction="falls_to")
+    market.provider.set_splits("ZZZS", [SPLIT_ON_THE_DAY])
+
+    market.clock.moment = at("14:31")
+    market.price("ZZZS", "110", prev="330")
+    first = await market.check(guarded=True)
+    alert = market.alert_row(alert_id)
+    assert first == CheckResult(checked=1, fired=0, failures=0)
+    assert (alert.threshold, alert.original_threshold, alert.status) == (
+        Decimal("100"),
+        Decimal("300"),
+        "active",
+    )
+    assert market.phone.sent == []
+
+    market.clock.moment = at("14:33")
+    market.price("ZZZS", "99", prev="330")
+    second = await market.check(guarded=True)
+
+    assert second == CheckResult(checked=1, fired=1, failures=0)
+    # One firing, at 99, against 100. Not "opened at", though it is the session's first
+    # minutes: on the day of a split the previous close may be on the old basis.
+    assert market.causes()[-1] == "target_reached"
+    assert market.bodies() == [
+        "ZZZS fell to US$99.00, at or below your target of US$100.00. "
+        "Price from Fake at 4 Mar 2026, 14:33 UTC."
+    ]
+
+
+def follows_cost(market: Market, instrument_id: int, target: str, **fields: Any) -> int:
+    """An alert 20% above the cost of what is held, its target worked out as ``target``."""
+    return market.alert(instrument_id, target, kind="pct_cost", follow_pct=Decimal(20), **fields)
+
+
+async def test_a_followed_cost_fires_at_the_target_stored_for_it(market: Market) -> None:
+    # G15: 20% above a cost of 50.
+    alert_id = follows_cost(market, market.stock("ZZZE", mic="XETR", currency="EUR"), "60")
+
+    below = await market.check_at("15:00", "ZZZE", "59.99", prev="58", currency="EUR")
+    met = await market.check_at("15:02", "ZZZE", "60", prev="58", currency="EUR")
+
+    assert below == CheckResult(checked=1, fired=0, failures=0)
+    assert met == CheckResult(checked=1, fired=1, failures=0)
+    assert market.alert_row(alert_id).status == "fired"
+    assert market.bodies()[0].startswith(
+        "ZZZE rose to €60.00, at or above €60.00, which is 20% above your cost."
+    )
+
+
+async def test_nothing_held_is_waiting_not_failing(
+    market: Market, caplog: pytest.LogCaptureFixture
+) -> None:
+    # Review Focus 3: the old target of 60 is still stored, and 61 would meet it.
+    alert_id = follows_cost(
+        market, market.stock("ZZZE", mic="XETR", currency="EUR"), "60", target_known=False
+    )
+
+    with caplog.at_level(logging.DEBUG, logger="stocker.scheduler.jobs"):
+        result = await market.check_at("15:00", "ZZZE", "61", prev="58", currency="EUR")
+
+    assert result == CheckResult(checked=0, fired=0, failures=0, waiting=1)
+    assert market.alert_row(alert_id).status == "active"
+    assert market.phone.sent == [] and log_rows(market.session_factory) == []
+    assert job_messages(caplog, logging.WARNING) == []
 
 
 # --- the daily job: splits and dividends, then price history -------------------------------

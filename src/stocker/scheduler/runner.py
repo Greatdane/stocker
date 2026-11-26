@@ -135,13 +135,19 @@ def start_scheduler(
             clock,
             failure_log=failure_log,
             guard=data.split_guard,
+            calendars=data.calendars,
+            exchanges=data.exchanges,
             resolve=data.notifier_for,
         )
         logger.info(
-            "Alert check: %d checked, %d fired, %d could not be checked",
+            "Alert check: %d checked, %d fired, %d armed again, %d could not be checked, "
+            "%d with their exchange closed, %d with no cost to follow",
             result.checked,
             result.fired,
+            result.armed,
             result.failures,
+            result.closed,
+            result.waiting,
         )
 
     async def describe(provider_id: str, symbol: str) -> SymbolInfo:

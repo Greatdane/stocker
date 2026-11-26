@@ -36,6 +36,7 @@ from stocker.scheduler.runner import (
     start_scheduler,
     stop_scheduler,
 )
+from stocker.services.calendars import OVERRIDE_FILE
 from stocker.services.outbox import Due
 from stocker.services.splits import SPLIT_CAUSE
 
@@ -288,6 +289,64 @@ async def test_scheduled_job_fetches_a_stocks_splits_before_it_fires_an_alert_on
         assert [row.cause for row in session.scalars(select(NotificationLog))] == [SPLIT_CAUSE]
 
 
+async def test_scheduled_job_fires_nothing_on_a_price_from_a_closed_exchange(
+    settings: Settings, enabled: Settings, caplog: pytest.LogCaptureFixture
+) -> None:
+    # The job asks the layer's own calendars. New York is shut on every day this test
+    # can fall on, by the user's own file, and the source stamps its price "now".
+    now = datetime.now(UTC)
+    days = ", ".join(f'"{(now + timedelta(days=d)).date()}"' for d in (-1, 0, 1))
+    settings.data_dir.mkdir(parents=True, exist_ok=True)
+    (settings.data_dir / OVERRIDE_FILE).write_text(f"[XNYS]\nclosed = [{days}]\n", "utf-8")
+    app = create_app(settings)
+    async with app.router.lifespan_context(app):
+        with app.state.session_factory.begin() as session:
+            for ticker, mic in (("ZZZN", "XNYS"), ("ZZZX", None)):
+                instrument = Instrument(
+                    kind="share",
+                    mic=mic,
+                    ticker=ticker,
+                    name="Made-up plc",
+                    quote_currency="USD",
+                    quote_unit_scale=1,
+                    created_at=now,
+                )
+                session.add(instrument)
+                session.flush()
+                session.add(
+                    InstrumentSymbol(instrument_id=instrument.id, provider="fake", symbol=ticker)
+                )
+                session.add(
+                    Alert(
+                        user_id=1,
+                        instrument_id=instrument.id,
+                        direction="rises_to",
+                        threshold=Decimal("400"),
+                        original_threshold=Decimal("400"),
+                        created_at=now,
+                    )
+                )
+        for ticker in ("ZZZN", "ZZZX"):
+            app.state.provider.set_quote(ticker, Decimal("412"), "USD")
+        scheduler = start_scheduler(app.state, enabled, app.state.data, SystemClock())
+        try:
+            with caplog.at_level(logging.INFO, logger="stocker.scheduler.runner"):
+                await scheduler.get_job(ALERT_JOB_ID).func()
+        finally:
+            await stop_scheduler(app.state)
+
+        with app.state.session_factory() as session:
+            # The one with no exchange fired. The one in New York did not, and is no failure.
+            assert session.scalars(select(Alert.status).order_by(Alert.id)).all() == [
+                "active",
+                "fired",
+            ]
+    assert [r.getMessage() for r in caplog.records if r.name == "stocker.scheduler.runner"] == [
+        "Alert check: 1 checked, 1 fired, 0 armed again, 0 could not be checked, "
+        "1 with their exchange closed, 0 with no cost to follow"
+    ]
+
+
 async def test_app_runs_the_scheduler_while_it_is_up_and_releases_the_lock_after(
     enabled: Settings,
 ) -> None:
@@ -364,7 +423,14 @@ async def test_scheduled_job_logs_a_summary_and_each_lasting_failure_once(
         for r in caplog.records
         if r.levelno == logging.INFO and r.name == "stocker.scheduler.runner"
     ]
-    assert summaries == ["Alert check: 0 checked, 0 fired, 1 could not be checked"] * 3
+    assert (
+        summaries
+        == [
+            "Alert check: 0 checked, 0 fired, 0 armed again, 1 could not be checked, "
+            "0 with their exchange closed, 0 with no cost to follow"
+        ]
+        * 3
+    )
     warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
     assert len(warnings) == 1
     assert "GONE.L" in warnings[0] and "SymbolNotSupported" in warnings[0]
@@ -524,8 +590,10 @@ async def test_scheduled_check_survives_a_fault_in_a_provider(
 
     summaries = [r.getMessage() for r in caplog.records if r.name == "stocker.scheduler.runner"]
     assert summaries == [
-        "Alert check: 0 checked, 0 fired, 1 could not be checked",
-        "Alert check: 1 checked, 1 fired, 0 could not be checked",
+        "Alert check: 0 checked, 0 fired, 0 armed again, 1 could not be checked, "
+        "0 with their exchange closed, 0 with no cost to follow",
+        "Alert check: 1 checked, 1 fired, 0 armed again, 0 could not be checked, "
+        "0 with their exchange closed, 0 with no cost to follow",
     ]
     (warning,) = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
     assert "TypeError" in warning and "fault" not in warning

@@ -401,6 +401,18 @@ def test_the_day_is_the_exchanges_own() -> None:
     assert isinstance(evaluate(waiting, quote(100, prev=100, as_of=at), at, zone=tokyo), Rearm)
 
 
+def test_the_day_is_the_one_the_price_was_made_on_not_the_one_it_is_judged_on() -> None:
+    # A coin's price stamped ten seconds before midnight and judged ten seconds after it
+    # (ruling R-T3a): the source's previous close is still yesterday's, and so is the price.
+    fired = utc("2026-03-04 15:00")
+    waiting = moves(5, after_fire="keep", armed=False, last_fired_at=fired)
+    stamped = utc("2026-03-04 23:59:50")
+    judged = utc("2026-03-05 00:00:10")
+    assert evaluate(waiting, quote(110, prev=100, as_of=stamped), judged) is None
+    # The first price of the new day arms it.
+    assert isinstance(evaluate(waiting, quote(110, prev=100, as_of=judged), judged), Rearm)
+
+
 def test_a_days_move_never_fired_and_not_armed_is_armed_again() -> None:  # ruling 126(b)
     waiting = moves(5, after_fire="keep", armed=False)
     assert evaluate(waiting, quote(100, prev=100), NOW) == Rearm(

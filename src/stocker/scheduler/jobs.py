@@ -7,9 +7,11 @@ then bring the stored daily prices of each up to date.
 
 import asyncio
 import logging
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime, tzinfo
+from fractions import Fraction
+from zoneinfo import ZoneInfo
 
 import httpx
 from sqlalchemy import select
@@ -20,6 +22,7 @@ from stocker.config import Settings
 from stocker.db.models import Alert, Instrument, Setting
 from stocker.db.session import LOCAL_USER_ID, ensure_local_user
 from stocker.domain.errors import ProviderError, RateLimited, SymbolNotSupported
+from stocker.domain.exchanges import ExchangeTable
 from stocker.domain.types import Quote, QuoteBatch
 from stocker.providers.base import Notifier
 from stocker.providers.registry import Credit
@@ -28,9 +31,12 @@ from stocker.services.alert_dispatch import (
     AlreadyFired,
     Channel,
     StaleEvaluation,
+    rearm,
     record_fire,
 )
-from stocker.services.alert_eval import AlertView, Fire, Rearm, evaluate
+from stocker.services.alert_eval import MAX_QUOTE_AGE, AlertView, Fire, Rearm, evaluate
+from stocker.services.calendars import CalendarService, Trading
+from stocker.services.corporate_actions import applying_splits, exchange_day
 from stocker.services.dividends import DividendService
 from stocker.services.history import HistoryService, NotStorable
 from stocker.services.instruments import followed_instrument_ids, instrument_refs
@@ -55,6 +61,14 @@ class CheckResult:
     fired: int
     # Alerts that could not be checked: no usable quote was to be had, or checking failed.
     failures: int
+    # Alerts that had fired and waited, and that this run armed again. Counted in ``checked``.
+    armed: int = 0
+    # Alerts whose price was made while their exchange was closed. Not counted in
+    # ``checked`` or in ``failures``: nothing went wrong, and nothing was judged.
+    closed: int = 0
+    # Alerts that follow a cost when there is none to follow. Not counted in ``checked``
+    # or in ``failures`` either.
+    waiting: int = 0
 
 
 class FailureLog:
@@ -98,50 +112,141 @@ class _ActiveAlert:
     currency: str
 
 
+@dataclass(frozen=True)
+class _Loaded:
+    """What one run reads before it asks for a price."""
+
+    alerts: list[_ActiveAlert]
+    # Of every instrument an alert is on.
+    refs: Mapping[int, InstrumentRef]
+    # For each instrument a split takes effect on today: see ``_split_today``.
+    splits_today: Mapping[int, Fraction]
+
+
+@dataclass
+class _Sitting:
+    """What one run knows of an instrument that its alerts are judged with."""
+
+    quote: Quote
+    # Whether the exchange was trading when the price was made. None: there is no
+    # asking, or nobody was asked.
+    trading: Trading | None
+    # Where the instrument's day is counted.
+    zone: tzinfo
+    # What a price from before today's splits is multiplied by. None: no split today.
+    # Read again once the split guard has run.
+    split_today: Fraction | None
+
+
+def _load(
+    session_factory: sessionmaker[Session], now: datetime, exchanges: ExchangeTable | None
+) -> _Loaded:
+    """Every active alert, and what is stored about the instruments they are on.
+
+    Reads the database: for a worker thread.
+    """
+    with session_factory() as session:
+        alerts = _load_active_alerts(session)
+        refs = instrument_refs(session, {alert.instrument_id for alert in alerts})
+        splits_today = {
+            instrument_id: factor
+            for instrument_id, ref in refs.items()
+            if (factor := _split_today(session, ref, now, exchanges)) is not None
+        }
+    return _Loaded(alerts=alerts, refs=refs, splits_today=splits_today)
+
+
 def _load_active_alerts(session: Session) -> list[_ActiveAlert]:
     rows = session.execute(
         select(Alert, Instrument.quote_currency)
         .join(Instrument, Instrument.id == Alert.instrument_id)
-        # Only an alert on a typed price is judged: the number of any other kind is a
-        # percentage, and judged as a price it would fire on almost any quote.
-        .where(Alert.status == "active", Alert.kind == "price")
+        .where(Alert.status == "active")
         .order_by(Alert.id)
     ).all()
-    views = ((_view(alert), alert.instrument_id, currency) for alert, currency in rows)
     return [
-        _ActiveAlert(view=view, instrument_id=instrument_id, currency=currency)
-        for view, instrument_id, currency in views
-        if view is not None
+        _ActiveAlert(view=_view(alert), instrument_id=alert.instrument_id, currency=currency)
+        for alert, currency in rows
     ]
 
 
-def _view(alert: Alert) -> AlertView | None:
-    """What evaluation needs of an alert on a typed price. None for one of any other kind."""
-    if alert.kind != "price" or alert.direction == "moves":
-        return None
-    # ``armed``: an alert that keeps alerting has fired and waits, and is not judged
-    # as if it could fire again. Nothing arms it here yet.
+def _view(alert: Alert) -> AlertView:
+    """What evaluation needs of a stored alert, of whatever kind."""
     return AlertView(
         id=alert.id,
         direction=alert.direction,
         threshold=alert.threshold,
         status=alert.status,
+        kind=alert.kind,
+        after_fire=alert.after_fire,
         armed=alert.armed,
+        rearm_margin_pct=alert.rearm_margin_pct,
+        cooldown_minutes=alert.cooldown_minutes,
+        last_fired_at=alert.last_fired_at,
+        target_typed_at=alert.target_typed_at,
+        target_known=alert.target_known,
     )
 
 
-def _firing(result: Fire | Rearm | None) -> Fire | None:
-    """The firing in what evaluation decided. A view from ``_view`` is always armed, so
-    there is never an alert to arm again here."""
-    return result if isinstance(result, Fire) else None
+def _split_today(
+    session: Session, ref: InstrumentRef, now: datetime, exchanges: ExchangeTable | None
+) -> Fraction | None:
+    """What a price of ``ref`` from before today's splits is multiplied by: a third for a 3-for-1.
+
+    The stored splits that apply and take effect today, where the instrument trades,
+    as one number. None when there is none, and for what cannot split. Reads the
+    database on the calling thread.
+    """
+    if ref.kind not in SPLITTABLE:
+        return None
+    today = exchange_day(now, ref.mic, exchanges)
+    factor: Fraction | None = None
+    for split in applying_splits(session, ref.instrument_id, today):
+        if split.ex_date == today and split.ratio_from > 0 and split.ratio_to > 0:
+            factor = (factor or Fraction(1)) * Fraction(split.ratio_from, split.ratio_to)
+    return factor
 
 
-def _stored_view(session_factory: sessionmaker[Session], alert_id: int) -> AlertView | None:
-    """The alert as it is stored now. None if it is no longer there, or is no longer on
-    a typed price. Reads the database."""
+def _zone(ref: InstrumentRef, exchanges: ExchangeTable | None) -> tzinfo:
+    """Where the day of ``ref`` is counted: at its exchange.
+
+    UTC for a coin, whatever exchange it comes with, for no exchange, and for one that
+    is not known.
+    """
+    if ref.kind == "crypto" or ref.mic is None or exchanges is None:
+        return UTC
+    exchange = exchanges.get(ref.mic)
+    return UTC if exchange is None else ZoneInfo(exchange.timezone)
+
+
+def _read_again(
+    session_factory: sessionmaker[Session],
+    alert_id: int,
+    ref: InstrumentRef,
+    now: datetime,
+    exchanges: ExchangeTable | None,
+) -> tuple[AlertView | None, Fraction | None]:
+    """The alert as it is stored now, and today's splits of its instrument as stored now.
+
+    No alert if it is no longer there. Reads the database: for a worker thread.
+    """
     with session_factory() as session:
         alert = session.get(Alert, alert_id)
-        return None if alert is None else _view(alert)
+        view = None if alert is None else _view(alert)
+        return view, _split_today(session, ref, now, exchanges)
+
+
+def _arm_again(session_factory: sessionmaker[Session], waited: Rearm) -> bool:
+    """Arm the alert that ``waited``. For a worker thread.
+
+    False if it turned out not to be waiting any more, or was edited meanwhile.
+    """
+    with session_factory() as session:
+        return rearm(session, waited)
+
+
+def _hours_subject(symbol: str) -> str:
+    """What the log calls the trading hours of a stock, when they cannot be asked about."""
+    return f"Trading hours of {symbol}"
 
 
 def _splits_subject(symbol: str) -> str:
@@ -298,9 +403,26 @@ async def check_alerts_once(
     *,
     failure_log: FailureLog | None = None,
     guard: SplitGuard | None = None,
+    calendars: CalendarService | None = None,
+    exchanges: ExchangeTable | None = None,
     resolve: Resolve | None = None,
 ) -> CheckResult:
     """Check every active alert once, then send every notification that is due.
+
+    An alert is judged on a price only if the price is a session's: with ``calendars``,
+    the exchange is asked whether it was trading when the price was made, which is not
+    when it was fetched. A price from outside the session fires nothing and arms
+    nothing: the alert is counted as ``closed``, which is no failure and is not logged.
+    A coin, a fund, and anything with no exchange or with hours nobody knows are judged
+    on any fresh price. Without ``calendars`` nothing is asked, and everything is.
+    ``exchanges`` says where each instrument's day is counted; without them it is UTC.
+
+    An alert that follows a cost while there is none to follow is counted as
+    ``waiting``, and is not judged on the target it had before.
+
+    An alert that has fired and waits is armed again when the price says so, whatever
+    it does after firing, and counted in ``armed``. It is not judged again in the run
+    that arms it: the next run fires it, if it is due then.
 
     A firing is written with one row for each place it is to be sent, and nothing is
     sent while the alerts are checked. When all are checked, what is due is sent once
@@ -310,14 +432,15 @@ async def check_alerts_once(
     the saved notifiers, found through ``resolve``, or, without one, built here over a
     client of this run's own.
 
-    With a ``guard``, an alert whose target the price has met is not fired at once when
-    the guard wants the stock's splits fetched first: on the day a split takes effect
-    the price falls to a fraction, and the target has to be scaled before the two are
-    compared. Then the alert is read again and judged again on the same price, and
-    fires only if it is still due. If the splits cannot be fetched this time, the
-    alert is held back, counted as not checked, and the next run tries again. If no
-    provider in use has the stock's splits at all, the alert fires on the price alone,
-    and that is logged once for the stock. Without a guard, nothing asks about splits.
+    With a ``guard``, an alert of any kind that is due is not fired at once when the
+    guard wants the stock's splits fetched first: on the day a split takes effect the
+    price falls to a fraction, and the target has to be scaled before the two are
+    compared. Then the alert and today's splits are read again and the alert is judged
+    again on the same price, with what was known of the session, and fires only if it
+    is still due. If the splits cannot be fetched this time, the alert is held back,
+    counted as not checked, and the next run tries again. If no provider in use has
+    the stock's splits at all, the alert fires on the price alone, and that is logged
+    once for the stock. Without a guard, nothing asks about splits.
 
     Whatever cannot be checked is logged through ``failure_log``. Pass the same
     one to every run and a lasting failure is logged once; without one, each
@@ -326,13 +449,13 @@ async def check_alerts_once(
     alerts are counted as not checked, and the next run tries again.
 
     Safe to run while another run is in progress: ``record_fire`` lets only one
-    of them fire any given alert.
+    of them fire any given alert. Every read and write of the database is made in a
+    worker thread.
     """
     if failure_log is None:
         failure_log = FailureLog()
-    with session_factory() as session:
-        alerts = _load_active_alerts(session)
-        refs = instrument_refs(session, {alert.instrument_id for alert in alerts})
+    loaded = await asyncio.to_thread(_load, session_factory, clock.now(), exchanges)
+    alerts, refs = loaded.alerts, loaded.refs
 
     # One request per instrument, however many alerts watch it, in the order of the alerts.
     asked: dict[int, InstrumentRef] = {}
@@ -403,9 +526,42 @@ async def check_alerts_once(
             failure_log.failing(subject, "not available (the provider did not answer for it)")
 
     now = clock.now()
+    # Each instrument that has a price, with what its alerts are judged with. An
+    # instrument whose exchange could not be asked about has none.
+    sittings: dict[int, _Sitting] = {}
+    for instrument_id, ref in asked.items():
+        quote = batch.quotes.get(instrument_id)
+        if quote is None:
+            continue
+        trading: Trading | None = None
+        # Only for a price fresh enough to act on, and once however many alerts watch
+        # the instrument: an old price fires nothing whenever it was made, and a
+        # calendar cannot say what happened before the days it was read for.
+        if calendars is not None and now - quote.as_of <= MAX_QUOTE_AGE:
+            hours_subject = _hours_subject(symbols[instrument_id])
+            current.add(hours_subject)
+            try:
+                trading = await asyncio.to_thread(
+                    calendars.trading_of, ref.kind, ref.mic, quote.as_of
+                )
+            except Exception as exc:
+                # Only the class: the text of an error can repeat what it was working on.
+                failure_log.failing(
+                    hours_subject,
+                    f"could not be asked about, its alerts were not checked ({type(exc).__name__})",
+                )
+                continue
+            failure_log.working(hours_subject)
+        sittings[instrument_id] = _Sitting(
+            quote=quote,
+            trading=trading,
+            zone=_zone(ref, exchanges),
+            split_today=loaded.splits_today.get(instrument_id),
+        )
+
     channels = _given_channels(notifiers)
     split_checks = _SplitChecks(guard, failure_log)
-    checked = fired = failures = 0
+    checked = fired = failures = armed = closed = waiting = 0
     for alert in alerts:
         subject = f"Alert {alert.view.id}"
         current.add(subject)
@@ -415,11 +571,16 @@ async def check_alerts_once(
                 subject, "not checked, no provider in use has a symbol for its stock"
             )
             continue
-        quote = batch.quotes.get(alert.instrument_id)
-        if quote is None:
+        if alert.instrument_id not in batch.quotes:
             # Logged above, once for the symbol rather than once for each alert on it.
             failures += 1
             continue
+        sitting = sittings.get(alert.instrument_id)
+        if sitting is None:
+            # Its exchange could not be asked about. Logged above, once for the stock.
+            failures += 1
+            continue
+        quote = sitting.quote
         if quote.currency != alert.currency:
             # A target in one currency says nothing about a price in another.
             failures += 1
@@ -429,11 +590,25 @@ async def check_alerts_once(
                 f"{quote.currency} and the alert is in {alert.currency}",
             )
             continue
+        if not alert.view.target_known:
+            # There is no cost to follow: the target stored is the one it had before.
+            waiting += 1
+            failure_log.working(subject)
+            continue
+        if sitting.trading is not None and sitting.trading.state == "outside":
+            closed += 1
+            failure_log.working(subject)
+            continue
         try:
-            fire = _firing(evaluate(alert.view, quote, now))
-            if fire is not None:
+            ref = asked[alert.instrument_id]
+            result = _judge(alert.view, sitting, now)
+            if isinstance(result, Rearm):
+                if await asyncio.to_thread(_arm_again, session_factory, result):
+                    armed += 1
+            elif result is not None:
+                fire: Fire | None = result
                 symbol = symbols[alert.instrument_id]
-                splits = await split_checks.before_firing(asked[alert.instrument_id], quote, symbol)
+                splits = await split_checks.before_firing(ref, quote, symbol)
                 if splits == "try_later":
                     failures += 1
                     failure_log.failing(
@@ -441,23 +616,21 @@ async def check_alerts_once(
                     )
                     continue
                 if splits is not None:
-                    # The sync may have scaled the target, and took a while: the alert
-                    # is judged as it is stored now, on the price it was due on, and by
-                    # the time it is now, so a price that grew too old meanwhile fires nothing.
-                    view = await asyncio.to_thread(_stored_view, session_factory, alert.view.id)
-                    fire = None if view is None else _firing(evaluate(view, quote, clock.now()))
-            if fire is not None and await asyncio.to_thread(
-                _fire,
-                session_factory,
-                fire,
-                now,
-                settings,
-                quotes.source_name(quote.source),
-                # Whatever the spec of the provider that supplied this quote asks for.
-                quotes.price_credit(quote.source),
-                channels,
-            ):
-                fired += 1
+                    fire = await _judged_again(
+                        session_factory, alert.view.id, ref, sitting, clock, exchanges
+                    )
+                if fire is not None and await asyncio.to_thread(
+                    _fire,
+                    session_factory,
+                    fire,
+                    now,
+                    settings,
+                    quotes.source_name(quote.source),
+                    # Whatever the spec of the provider that supplied this quote asks for.
+                    quotes.price_credit(quote.source),
+                    channels,
+                ):
+                    fired += 1
         except Exception as exc:
             # Only the class: the text of an error can repeat what it was working on.
             failures += 1
@@ -468,7 +641,51 @@ async def check_alerts_once(
 
     failure_log.forget_all_but(current)
     await _send_what_is_due(session_factory, settings, clock, notifiers, resolve)
-    return CheckResult(checked=checked, fired=fired, failures=failures)
+    return CheckResult(
+        checked=checked,
+        fired=fired,
+        failures=failures,
+        armed=armed,
+        closed=closed,
+        waiting=waiting,
+    )
+
+
+def _judge(view: AlertView, sitting: _Sitting, now: datetime) -> Fire | Rearm | None:
+    """What the price of ``sitting`` does to ``view``. The one way the check judges."""
+    return evaluate(
+        view,
+        sitting.quote,
+        now,
+        trading=sitting.trading,
+        zone=sitting.zone,
+        split_today=sitting.split_today,
+    )
+
+
+async def _judged_again(
+    session_factory: sessionmaker[Session],
+    alert_id: int,
+    ref: InstrumentRef,
+    sitting: _Sitting,
+    clock: Clock,
+    exchanges: ExchangeTable | None,
+) -> Fire | None:
+    """The firing of an alert that was due, judged again once the split guard has run.
+
+    The sync may have stored a split and scaled the target, and took a while. So the
+    alert and today's splits are read as they are stored now, and the alert is judged
+    on the price it was due on, with what was known of the session, and by the time
+    it is now: a price that grew too old meanwhile fires nothing. Today's splits are
+    kept on ``sitting``, for the alerts of the instrument that are judged after this one.
+    """
+    view, sitting.split_today = await asyncio.to_thread(
+        _read_again, session_factory, alert_id, ref, clock.now(), exchanges
+    )
+    if view is None:
+        return None
+    result = _judge(view, sitting, clock.now())
+    return result if isinstance(result, Fire) else None
 
 
 # --- the daily job: splits and dividends, then price history -------------------------------

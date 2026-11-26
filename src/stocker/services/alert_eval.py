@@ -138,7 +138,7 @@ def evaluate(
     if trading is not None and trading.state == "outside":
         return None
     if not alert.armed:
-        return _rearm(alert, quote, now, zone)
+        return _rearm(alert, quote, zone)
     if (
         alert.after_fire == "keep"
         and alert.last_fired_at is not None
@@ -154,12 +154,15 @@ def evaluate(
     return _fire(alert, quote, "opened_past" if opened_past else "target_reached", None)
 
 
-def _rearm(alert: AlertView, quote: Quote, now: datetime, zone: tzinfo) -> Rearm | None:
+def _rearm(alert: AlertView, quote: Quote, zone: tzinfo) -> Rearm | None:
     """The ``Rearm`` for an alert that is waiting, if ``quote`` or the day arms it again."""
     if alert.kind == "pct_day":
         # Once a day at the exchange: the previous close it measures from changes then.
+        # The day is the one the price was made on, not the one it is judged on: a price
+        # from just before midnight, judged just after, still measures from the old close.
         fired = alert.last_fired_at
-        again = fired is None or now.astimezone(zone).date() > fired.astimezone(zone).date()
+        made = quote.as_of.astimezone(zone).date()
+        again = fired is None or made > fired.astimezone(zone).date()
     else:
         again = back_across(alert.direction, alert.threshold, alert.rearm_margin_pct, quote.price)
     if not again:
