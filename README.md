@@ -159,6 +159,18 @@ near its nearest alert is, in an order of your own or sorted.
 `/settings/notifications` is where you say how: the services a notification is
 sent to beside the app.
 
+Under "Add a place to send alerts" there is a short form for each of ntfy,
+email, Telegram and a webhook, and one that takes any other address in the
+form Apprise uses. For Telegram, give the token BotFather gave your bot and
+the ID of the chat it writes to: a number, or the name of a public channel
+starting with `@`. For a webhook, give the address stocker is to send to,
+starting with `http://` or `https://`; what it is sent is described under
+"Notifications for a script" below. Each saved place has "Send a test". A
+token or an address is a secret: once saved it is stored as
+`STOCKER_SECRET_KEY` below describes, and no page shows it again, only how it
+starts, such as `tgram://…` or `https://…`. To change one, delete the place
+and add it again.
+
 To try them without your own data or a real price source, start stocker with
 `STOCKER_PROVIDER=fake` (in `.env` beside `docker-compose.yml`, or with `-e` for
 plain Docker), search for `demo`, and open one of the three made-up stocks it
@@ -186,8 +198,12 @@ as UTC. It holds what was written into the app and nothing about where else a
 notification was sent. Anyone who can open stocker's pages can read it.
 
 A webhook is sent the same facts when an alert fires or a split is applied,
-as one JSON document in a `POST`. Any answer from 200 to 299 counts as
-delivered; anything else is tried again later. The fields of both:
+as one JSON document in a `POST`. Add one at `/settings/notifications`:
+choose "Webhook" under "Add a place to send alerts" and give its address.
+Any answer from 200 to 299 counts as delivered; anything else, a redirect
+included, is tried again later. "Send a test" posts
+`{"event": "test", "title": "Test from stocker", "body": "This is a test from stocker.", "link": null}`
+and nothing more. The fields of both:
 
 | Field | In `/api/v1/notifications` | In a webhook | What it is |
 | --- | --- | --- | --- |

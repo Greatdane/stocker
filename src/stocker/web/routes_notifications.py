@@ -1,11 +1,12 @@
 """Where notifications go (the notifier settings), where they show up in the app (the
 bell), and the log of every one of them."""
 
+import asyncio
 import re
 from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import Decimal
-from typing import Annotated
+from typing import Annotated, Any
 from urllib.parse import quote, urlsplit
 
 from fastapi import APIRouter, Form, HTTPException, Request
@@ -15,11 +16,12 @@ from sqlalchemy import delete, select, update
 from sqlalchemy.orm import Session, sessionmaker
 
 from stocker.config import Settings
-from stocker.db.models import NotificationLog, Notifier
+from stocker.db.models import NotificationLog, Notifier, NotifierKind
 from stocker.db.session import LOCAL_USER_ID
 from stocker.domain.errors import DeliveryError
 from stocker.i18n import _, format_number, ngettext
-from stocker.providers.notify.apprise_notifier import AppriseNotifier, valid_apprise_address
+from stocker.providers.notify.apprise_notifier import valid_apprise_address
+from stocker.providers.notify.webhook_notifier import valid_webhook_address
 from stocker.secrets import SecretError, mask, seal, unseal
 from stocker.services.alert_dispatch import IN_APP_CHANNEL, redact
 from stocker.web import notifications_view
@@ -42,6 +44,12 @@ LOG_ENTRIES = 200
 _NTFY_TOPIC = re.compile(r"[A-Za-z0-9_-]{1,64}")
 _HOST = re.compile(r"[A-Za-z0-9.-]{1,253}")
 _EMAIL = re.compile(r"[^@\s,;<>]+@[^@\s,;<>]+")
+# The token BotFather gives a bot, and the chat a bot writes to: its number, or the
+# public name of a channel. ``fullmatch`` only: neither may hold a "/" or a "?".
+_BOT_TOKEN = re.compile(r"[0-9]{6,12}:[A-Za-z0-9_-]{30,50}")
+_CHAT_ID = re.compile(r"-?[0-9]{1,20}|@[A-Za-z0-9_]{5,32}")
+# The kinds the form offers. A webhook is stored as one; every other is an Apprise address.
+_KINDS = ("ntfy", "email", "telegram", "webhook", "apprise")
 # An id, as it is sent: no longer than any that is one.
 _ID = re.compile(r"[0-9]{1,9}")
 
@@ -53,6 +61,7 @@ class NotifierRow:
     id: int
     name: str
     masked_address: str
+    kind: NotifierKind = "apprise"
     # Set after "Send a test": whether it arrived, and the message to show.
     test_delivered: bool | None = None
     test_message: str | None = None
@@ -70,6 +79,9 @@ class NotifierForm:
     smtp_user: str = ""
     email_from: str = ""
     email_to: str = ""
+    # A Telegram chat's ID. The bot's token is a secret, and so is a webhook's address:
+    # neither is here, so neither can be written into a page.
+    chat_id: str = ""
     # Message by field name.
     errors: dict[str, str] = field(default_factory=dict)
 
@@ -79,7 +91,9 @@ def _row(notifier: Notifier, settings: Settings) -> NotifierRow:
         masked = mask(unseal(notifier.address_sealed, settings))
     except SecretError:
         masked = mask("")
-    return NotifierRow(id=notifier.id, name=notifier.name, masked_address=masked)
+    return NotifierRow(
+        id=notifier.id, name=notifier.name, masked_address=masked, kind=notifier.kind
+    )
 
 
 def _load_rows(session_factory: sessionmaker[Session], settings: Settings) -> list[NotifierRow]:
@@ -148,18 +162,23 @@ def _email_address(
     )
 
 
+def _telegram_address(token: str, chat_id: str, errors: dict[str, str]) -> str | None:
+    if not _BOT_TOKEN.fullmatch(token):
+        errors["bot_token"] = _("Enter the bot token BotFather gave you.")
+    if not _CHAT_ID.fullmatch(chat_id):
+        errors["chat_id"] = _("Enter the chat's ID: a number, or a name starting with @.")
+    if "bot_token" in errors or "chat_id" in errors:
+        return None
+    return f"tgram://{token}/{chat_id}"
+
+
 def _save_notifier(
-    session_factory: sessionmaker[Session], settings: Settings, name: str, address: str
+    request: Request, settings: Settings, kind: NotifierKind, name: str, address: str
 ) -> None:
-    with session_factory.begin() as session:
-        session.add(
-            Notifier(
-                user_id=LOCAL_USER_ID,
-                kind="apprise",
-                name=name,
-                address_sealed=seal(address, settings),
-            )
-        )
+    """Store the notifier, its address sealed. For a plain ``def`` route."""
+    sealed = seal(address, settings)
+    with writing(request) as session:
+        session.add(Notifier(user_id=LOCAL_USER_ID, kind=kind, name=name, address_sealed=sealed))
 
 
 def _settings_page(
@@ -198,25 +217,39 @@ def create_notifier(
     smtp_password: Annotated[str, Form()] = "",
     email_from: Annotated[str, Form()] = "",
     email_to: Annotated[str, Form()] = "",
-    address: Annotated[str, Form()] = "",
+    bot_token: Annotated[str, Form()] = "",
+    chat_id: Annotated[str, Form()] = "",
+    address: Annotated[list[str] | None, Form()] = None,
 ) -> Response:
+    """Save a place to send alerts to. What is refused is said beside its field: 422.
+
+    The form has two fields named ``address``, a webhook's and an Apprise one's, and
+    a browser that runs no script sends both: the one that was filled in is taken.
+    Nothing typed that is a secret (a password, a bot's token, either address) is
+    written into the answer or into the log.
+    """
     state = request.app.state
     settings: Settings = state.settings
     name = name.strip()
+    filled = [one.strip() for one in address or () if one.strip()]
+    # Two that differ say nothing of which was meant: neither is taken.
+    typed_address = filled[0] if len(set(filled)) == 1 else ""
     errors: dict[str, str] = {}
     typed = NotifierForm(
         name=name,
-        kind=kind if kind in ("ntfy", "email", "apprise") else "ntfy",
+        kind=kind if kind in _KINDS else "ntfy",
         server=server.strip() or DEFAULT_NTFY_SERVER,
         smtp_host=smtp_host.strip(),
         smtp_port=smtp_port.strip(),
         smtp_user=smtp_user.strip(),
         email_from=email_from.strip(),
         email_to=email_to.strip(),
+        chat_id=chat_id.strip(),
         errors=errors,
     )
 
     built: str | None = None
+    stored_as: NotifierKind = "apprise"
     if kind == "ntfy":
         built = _ntfy_address(server.strip(), topic.strip(), errors)
     elif kind == "email":
@@ -229,11 +262,19 @@ def create_notifier(
             typed.email_to,
             errors,
         )
+    elif kind == "telegram":
+        built = _telegram_address(bot_token.strip(), typed.chat_id, errors)
+    elif kind == "webhook":
+        stored_as = "webhook"
+        if valid_webhook_address(typed_address):
+            built = typed_address
+        else:
+            errors["webhook"] = _("Enter a web address starting with http:// or https://.")
     elif kind == "apprise":
-        built = address.strip()
+        built = typed_address
     else:
-        errors["kind"] = _("Choose ntfy, email or another Apprise address.")
-    if built is not None and not valid_apprise_address(built):
+        errors["kind"] = _("Choose ntfy, email, Telegram, a webhook or another Apprise address.")
+    if stored_as == "apprise" and built is not None and not valid_apprise_address(built):
         built = None
         errors["address"] = _("Apprise doesn't know how to deliver to that address.")
     if not name or name == IN_APP_CHANNEL:
@@ -246,10 +287,17 @@ def create_notifier(
     if errors or built is None:
         return _settings_page(request, typed, 422)
 
-    _save_notifier(state.session_factory, settings, name, built)
+    _save_notifier(request, settings, stored_as, name, built)
     if not is_htmx(request):
         return see_other(SETTINGS_PATH)
     return _settings_page(request, NotifierForm())
+
+
+def _notifier_id(typed: str) -> int:
+    """The id in a path. A 404 for what is no id."""
+    if not _ID.fullmatch(typed):
+        raise HTTPException(status_code=404)
+    return int(typed)
 
 
 def _load_for_test(
@@ -268,10 +316,16 @@ def _load_for_test(
 
 
 @router.post(NOTIFIERS_PATH + "/{notifier_id}/test")
-async def send_test(request: Request, notifier_id: int) -> HTMLResponse:
+async def send_test(request: Request, notifier_id: str) -> HTMLResponse:
+    """Send a test to one saved place, and say beside it what came of it.
+
+    A test is not an alert: nothing is written to the log of notifications. Nothing
+    is logged at all, and what is said of a failure has the address taken out of it.
+    """
     state = request.app.state
+    settings: Settings = state.settings
     found = await run_in_threadpool(
-        _load_for_test, state.session_factory, state.settings, notifier_id
+        _load_for_test, state.session_factory, settings, _notifier_id(notifier_id)
     )
     if found is None:
         raise HTTPException(status_code=404)
@@ -281,13 +335,20 @@ async def send_test(request: Request, notifier_id: int) -> HTMLResponse:
     if address is None:
         message = _("The saved address can't be read with the secret key Stocker has now.")
     else:
+        title, body = _("Test from stocker"), _("This is a test from stocker.")
+        # A webhook is sent a document, as it is for an alert; a push is sent the words.
+        payload: dict[str, Any] | None = None
+        if row.kind == "webhook":
+            payload = {"event": "test", "title": title, "body": body, "link": None}
         try:
-            # A test is not an alert: it is sent, and nothing is written to the log.
-            await AppriseNotifier(row.name, address).send(
-                _("Test from stocker"), _("This is a test from stocker.")
+            notifier = state.data.build_notifier(row.kind, row.name, address)
+            await asyncio.wait_for(
+                notifier.send(title, body, payload=payload), settings.notify_timeout_seconds
             )
         except DeliveryError as error:
             message = redact(str(error), address)
+        except TimeoutError:
+            message = _("It did not answer in time.")
         else:
             delivered = True
             message = _("Delivered.")
@@ -296,6 +357,7 @@ async def send_test(request: Request, notifier_id: int) -> HTMLResponse:
         id=row.id,
         name=row.name,
         masked_address=row.masked_address,
+        kind=row.kind,
         test_delivered=delivered,
         test_message=message,
     )
@@ -305,9 +367,12 @@ async def send_test(request: Request, notifier_id: int) -> HTMLResponse:
 
 
 @router.delete(NOTIFIERS_PATH + "/{notifier_id}")
-def delete_notifier(request: Request, notifier_id: int) -> Response:
-    with request.app.state.session_factory.begin() as session:
-        notifier = session.get(Notifier, notifier_id)
+def delete_notifier(request: Request, notifier_id: str) -> Response:
+    """Delete one saved place. What the log says was sent to it stays; what was still
+    waiting to be sent to it is given up when its turn comes."""
+    found = _notifier_id(notifier_id)
+    with writing(request) as session:
+        notifier = session.get(Notifier, found)
         if notifier is None:
             raise HTTPException(status_code=404)
         session.delete(notifier)

@@ -23,6 +23,8 @@
           <div class="seg">
             <label><input type="radio" name="kind" value="ntfy" x-model="kind"{% if form.kind == "ntfy" %} checked{% endif %}><span>{{ _("ntfy") }}</span></label>
             <label><input type="radio" name="kind" value="email" x-model="kind"{% if form.kind == "email" %} checked{% endif %}><span>{{ _("Email") }}</span></label>
+            <label><input type="radio" name="kind" value="telegram" x-model="kind"{% if form.kind == "telegram" %} checked{% endif %}><span>{{ _("Telegram") }}</span></label>
+            <label><input type="radio" name="kind" value="webhook" x-model="kind"{% if form.kind == "webhook" %} checked{% endif %}><span>{{ _("Webhook") }}</span></label>
             <label><input type="radio" name="kind" value="apprise" x-model="kind"{% if form.kind == "apprise" %} checked{% endif %}><span>{{ _("Another service") }}</span></label>
           </div>
           {% if form.errors.kind %}<p class="error">{{ form.errors.kind }}</p>{% endif %}
@@ -83,10 +85,36 @@
           </div>
         </div>
 
+        <div class="fields" x-show="kind === 'telegram'">
+          <div class="field">
+            <label for="notifier-bot-token">{{ _("Bot token") }}</label>
+            <input class="input" id="notifier-bot-token" name="bot_token" type="password" autocomplete="off" spellcheck="false"
+                   {% if form.errors.bot_token %}aria-invalid="true" aria-describedby="notifier-bot-token-error"{% endif %}>
+            {% if form.errors.bot_token %}<p class="error" id="notifier-bot-token-error">{{ form.errors.bot_token }}</p>{% endif %}
+          </div>
+          <div class="field">
+            <label for="notifier-chat-id">{{ _("Chat ID") }}</label>
+            <input class="input" id="notifier-chat-id" name="chat_id" type="text" value="{{ form.chat_id }}" autocomplete="off" spellcheck="false" maxlength="33"
+                   {% if form.errors.chat_id %}aria-invalid="true" aria-describedby="notifier-chat-id-error"{% endif %}>
+            {% if form.errors.chat_id %}<p class="error" id="notifier-chat-id-error">{{ form.errors.chat_id }}</p>{% endif %}
+          </div>
+        </div>
+
+        {# Two fields are named "address". With scripts, only the one of the kind chosen is sent. #}
+        <div class="fields" x-show="kind === 'webhook'">
+          <div class="field">
+            <label for="notifier-webhook">{{ _("Address") }}</label>
+            <input class="input" id="notifier-webhook" name="address" type="url" autocomplete="off" spellcheck="false" x-bind:disabled="kind !== 'webhook'"
+                   aria-describedby="notifier-webhook-hint{% if form.errors.webhook %} notifier-webhook-error{% endif %}"{% if form.errors.webhook %} aria-invalid="true"{% endif %}>
+            <p class="hint" id="notifier-webhook-hint">{{ _("stocker sends a JSON message to this address when an alert fires. The address is stored as a secret.") }}</p>
+            {% if form.errors.webhook %}<p class="error" id="notifier-webhook-error">{{ form.errors.webhook }}</p>{% endif %}
+          </div>
+        </div>
+
         <div class="fields" x-show="kind === 'apprise'">
           <div class="field">
             <label for="notifier-address">{{ _("Apprise address") }}</label>
-            <input class="input" id="notifier-address" name="address" type="text" autocomplete="off" spellcheck="false"
+            <input class="input" id="notifier-address" name="address" type="text" autocomplete="off" spellcheck="false" x-bind:disabled="kind !== 'apprise'"
                    aria-describedby="notifier-address-hint">
             <p class="hint" id="notifier-address-hint">{{ _("An address in the form Apprise uses, like tgram://token/chat. Once saved it is never shown again.") }}</p>
           </div>
