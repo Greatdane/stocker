@@ -30,6 +30,7 @@ is cut short.
 import csv
 import io
 import re
+import unicodedata
 from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import date
@@ -110,6 +111,7 @@ _SIDE_BY_WORD: dict[str, Side] = {
     word: side for side, words in _SIDE_WORDS.items() for word in words
 }
 
+_PLAIN_NUMBER = re.compile(r"[0-9.,]+")
 _ISO = re.compile(r"([0-9]{4})-([0-9]{2})-([0-9]{2})")
 _BY_DAY_OR_MONTH = re.compile(r"([0-9]{1,2})([/.-])([0-9]{1,2})\2([0-9]{4})")
 
@@ -363,11 +365,24 @@ def _without_minus(cell: str) -> tuple[str, bool]:
 
 
 def _number(cell: str, sign: DecimalSign) -> Decimal | None:
-    """The number ``cell`` is when ``sign`` is the decimal sign, or None when it is none."""
+    """The number ``cell`` is when ``sign`` is the decimal sign, or None when it is none.
+
+    Less its currency signs and the space around it, a number is the digits 0 to 9, a
+    comma and a point, and nothing else. ``Decimal`` would take the digits of any
+    script and an underscore between them, and no check of where the signs stand is
+    made for those: a full-width ``1,234`` would be read as one and a bit, unasked.
+    """
+    bare = "".join(ch for ch in cell if unicodedata.category(ch) != "Sc").strip()
+    if _PLAIN_NUMBER.fullmatch(bare) is None:
+        return None
     try:
         return parse_amount(cell, _LOCALES[sign])
     except AmountError:
         return None
+
+
+def _is_a_column(table: Table, column: object) -> bool:
+    return type(column) is int and 0 <= column < len(table.header)
 
 
 def _cells(table: Table, column: int) -> Iterator[str]:
@@ -379,7 +394,7 @@ def _cells(table: Table, column: int) -> Iterator[str]:
 def _date_form(table: Table, column: int | None) -> DateForm | None:
     """The only form every date cell can be read by. A cell no form reads says nothing:
     its row is refused whichever is chosen."""
-    if column is None:
+    if column is None or not _is_a_column(table, column):
         return None
     forms: tuple[DateForm, ...] = get_args(DateForm)
     fitting = set(forms)
@@ -403,7 +418,11 @@ def _decimal_sign(table: Table, mapping: dict[Field, int]) -> DecimalSign | None
     that settles it there are two: the person is asked. With no sign in any cell it
     makes no difference, and it is the point.
     """
-    columns = [mapping[field] for field in NUMBER_FIELDS if field in mapping]
+    columns = [
+        mapping[field]
+        for field in NUMBER_FIELDS
+        if field in mapping and _is_a_column(table, mapping[field])
+    ]
     number_cells = [cell for column in columns for cell in _cells(table, column)]
     # stocker writes every number with a point and no grouping (ruling 177): 1.234 in
     # its own file is one and a bit, and is never asked about. A comma in one says a
@@ -430,14 +449,23 @@ def _decimal_sign(table: Table, mapping: dict[Field, int]) -> DecimalSign | None
     return "point"
 
 
-def guess(table: Table) -> Guess:
-    """Which column is which, by the words of the header, and how the days and the
-    numbers are written where the file allows one reading only.
+def guess(table: Table, mapping: dict[Field, int] | None = None) -> Guess:
+    """Which column is which, and how the days and the numbers are written where the
+    file allows one reading only.
 
-    Each field goes to the first column whose words name it, and no column to two
-    fields. A field with no such column is not in the mapping.
+    With no ``mapping`` the columns are matched by the words of the header: each field
+    goes to the first column whose words name it, and no column to two fields. A field
+    with no such column is not in the mapping.
+
+    With a ``mapping``, what a person chose, the columns are those and no other, and the
+    two readings are worked out from them: from every cell of the column the date is
+    read from, and of every column a number is read from. The readings belong to the
+    columns they were worked out from. When the columns change, ask again: a column
+    matched by hand may hold ``1,234`` where the ones matched by the header held no
+    sign at all. A column of ``mapping`` that the file does not have says nothing.
     """
-    mapping = _mapping(table.header)
+    if mapping is None:
+        mapping = _mapping(table.header)
     return Guess(
         mapping=mapping,
         date_form=_date_form(table, mapping.get("date")),

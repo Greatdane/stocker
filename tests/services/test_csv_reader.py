@@ -401,6 +401,86 @@ def test_the_decimal_sign_is_guessed_only_when_no_cell_is_in_doubt() -> None:
     assert guess(_table(noted)).decimal_sign == "point"
 
 
+def test_the_readings_are_of_the_columns_that_were_chosen() -> None:
+    # A column the header does not name, matched by hand, is read like any other.
+    table = _table('symbol,date,amount,price\nA,2026-03-04,"1,234",50\n')
+    found = guess(table)
+    assert found.mapping == {"symbol": 0, "date": 1, "price": 3}
+    # Of the columns the header names, no number has a sign in it.
+    assert found.decimal_sign == "point"
+    chosen: dict[Field, int] = {**found.mapping, "quantity": 2}
+    again = guess(table, chosen)
+    assert again.mapping == chosen
+    # 1,234 is 1234 or 1.234: asked, not chosen already.
+    assert again.decimal_sign is None
+    assert again.date_form == "iso"
+
+    # The date likewise: it is read from the column that was chosen.
+    table = _table("symbol,date,settled,quantity,price\nA,2026-03-04,04/03/2026,1,2\n")
+    assert guess(table).date_form == "iso"
+    moved: dict[Field, int] = {"symbol": 0, "date": 2, "quantity": 3, "price": 4}
+    assert guess(table, moved).date_form is None
+    table = _table("symbol,date,settled,quantity,price\nA,2026-03-04,13/03/2026,1,2\n")
+    assert guess(table, moved).date_form == "dmy"
+
+    # A column that is taken away again no longer says anything.
+    table = _table('symbol,date,quantity,price,total\nA,2026-03-04,1,2,"1,234"\n')
+    assert guess(table).decimal_sign is None
+    assert guess(table, {"symbol": 0, "date": 1, "quantity": 2, "price": 3}).decimal_sign == (
+        "point"
+    )
+    # Nothing chosen: nothing to read, and nothing raises for a column the file lacks.
+    assert guess(table, {}) == Guess(mapping={}, date_form=None, decimal_sign="point")
+    astray: dict[Field, int] = {"date": 9, "quantity": -1, "price": 4}
+    assert guess(table, astray) == Guess(mapping=astray, date_form=None, decimal_sign=None)
+
+    # stocker's own file is its own whatever was chosen (ruling 177).
+    own = _table(
+        ",".join(CSV_COLUMNS) + "\nISA,XLON:ZZZL,2026-01-05,buy,1.234,1.234,0,GBP,GBP,,,\n"
+    )
+    assert guess(own, {"symbol": 1, "date": 2, "quantity": 4, "price": 5}).decimal_sign == "point"
+
+
+FULL_WIDTH = "\uff11,\uff12\uff13\uff14"  # 1,234 in full-width digits
+FULL_WIDTH_POINT = FULL_WIDTH.replace(",", ".")
+ARABIC_INDIC = "\N{ARABIC-INDIC DIGIT ONE}\N{ARABIC-INDIC DIGIT TWO}\N{ARABIC-INDIC DIGIT THREE}"
+FULL_WIDTH_PLAIN = "\N{FULLWIDTH DIGIT ONE}\N{FULLWIDTH DIGIT TWO}"
+
+
+@pytest.mark.parametrize(
+    "cell",
+    [
+        FULL_WIDTH,
+        FULL_WIDTH_POINT,
+        ARABIC_INDIC,
+        FULL_WIDTH_PLAIN,
+        "1_5",
+        "1__0",
+        "1_000",
+        "1_000.5",
+    ],
+)
+def test_a_number_is_plain_digits_and_nothing_that_only_looks_like_them(cell: str) -> None:
+    # Digits of another script and an underscore are not read as a number, either way,
+    for sign in ("point", "comma"):
+        for head, cells in (
+            ("symbol,date,quantity,price", f'"{cell}",2'),
+            ("symbol,date,quantity,price", f'1,"{cell}"'),
+            ("symbol,date,quantity,price,fees", f'1,2,"{cell}"'),
+            ("symbol,date,quantity,price,total", f'1,2,"{cell}"'),
+            ("symbol,date,quantity,price,rate", f'1,2,"{cell}"'),
+        ):
+            refused = _refused(f"{head}\nZZZT,2026-01-05,{cells}\n", decimal_sign=sign)
+            assert refused.line == 2
+            assert refused.field in csv_reader.NUMBER_FIELDS
+    # and they settle nothing: a full-width 1,234 does not say the comma is the decimal
+    # sign, and the cell beside it that is in doubt is still asked about.
+    assert _sign(cell) == "point"
+    assert _sign(cell, "1,234") is None
+    assert _sign(cell, "12,5") == "comma"
+    assert _sign(cell, "12.5") == "point"
+
+
 def test_one_cell_two_numbers() -> None:
     text = 'symbol,date,quantity,price\nZZZT,2026-01-05,"1,234","1,234"\n'
     with_point = _one(text, decimal_sign="point")
