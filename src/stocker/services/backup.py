@@ -20,6 +20,8 @@ finished file is taken elsewhere.
 """
 
 import logging
+import os
+import re
 import secrets
 import shutil
 import sqlite3
@@ -31,7 +33,7 @@ from pathlib import Path
 
 from sqlalchemy import Engine
 
-from stocker.data_dir import PRIVATE_DIR_MODE, create_private_file
+from stocker.data_dir import PRIVATE_DIR_MODE, PRIVATE_FILE_MODE, create_private_file
 from stocker.db.models import (
     ApiToken,
     FundamentalsRow,
@@ -52,6 +54,9 @@ SCRATCH = "backups"
 _WAIT_SECONDS = 30
 # What SQLite may leave beside a database file.
 _BESIDE = ("-journal", "-wal", "-shm")
+# The names stocker itself gives a file in the scratch folder, and what SQLite may
+# leave beside one. Nothing with another name there is stocker's to remove.
+_OWN_NAME = re.compile(r"[0-9a-f]{32}\.db(-journal|-wal|-shm)?")
 
 # Emptied in every backup: sign-ins, and the two caches that are fetched again.
 _ALWAYS_EMPTIED = (SignIn.__tablename__, QuoteCache.__tablename__, FundamentalsRow.__tablename__)
@@ -108,6 +113,10 @@ def clear_scratch(data_dir: Path, *, older_than_seconds: float = 0) -> int:
     """Remove what was left in the scratch folder, by a crash or a download that was
     never finished. Returns how many files went. Never raises.
 
+    Only a file with a name stocker makes itself (``scratch_file``'s, and what SQLite
+    leaves beside one) is removed. Anything else there was put there by a person,
+    and is left.
+
     With ``older_than_seconds``, a file changed more recently than that is left: it
     may be a backup that is being made or sent right now.
     """
@@ -120,7 +129,9 @@ def clear_scratch(data_dir: Path, *, older_than_seconds: float = 0) -> int:
     newest = time.time() - older_than_seconds
     for one in found:
         try:
-            if not one.is_file() or (older_than_seconds and one.stat().st_mtime > newest):
+            if _OWN_NAME.fullmatch(one.name) is None or one.is_symlink() or not one.is_file():
+                continue
+            if older_than_seconds and one.stat().st_mtime > newest:
                 continue
             one.unlink()
             removed += 1
@@ -182,30 +193,59 @@ def save_backup(engine: Engine, data_dir: Path, dest: Path, *, with_secrets: boo
     The copy is made, stripped and vacuumed in ``data_dir``, and only the finished
     file is put at ``dest``: the journal that for a moment holds what was left out
     never touches the folder, or the disk, the backup is meant for. Blocking. Raises
-    ``BackupError``, with nothing left at ``dest`` or in the scratch folder.
+    ``BackupError``, with nothing of the backup left at ``dest`` or in the scratch
+    folder.
+
+    A file that is at ``dest`` already is never written over and never removed,
+    whenever it appeared: ``dest`` is created here, and only if nothing is there.
+    The scratch folder itself is refused as a place to keep one: stocker clears it.
     """
     if dest.exists() or dest.is_symlink():
-        raise BackupError(
-            _("There is already a file at {path}. Nothing was written.").format(path=dest)
-        )
+        raise BackupError(_already_there(dest))
     if not dest.parent.is_dir():
         raise BackupError(
             _("There is no folder {path}. Nothing was written.").format(path=dest.parent)
         )
+    scratch = scratch_dir(data_dir).resolve()
+    if dest.parent.resolve().is_relative_to(scratch):
+        raise BackupError(
+            _(
+                "{path} is the folder stocker makes its backups in, and stocker clears "
+                "that folder out. Choose another place for yours. Nothing was written."
+            ).format(path=dest.parent)
+        )
     made = write_backup(engine, scratch_file(data_dir), with_secrets=with_secrets)
     try:
-        create_private_file(dest)
-        shutil.copyfile(made.path, dest)
-    except OSError as error:
-        remove_backup(dest)
-        raise BackupError(
-            _("The backup could not be written to {path} ({error}).").format(
-                path=dest, error=type(error).__name__
-            )
-        ) from None
+        try:
+            # Exclusively: a file that appeared since it was looked for is someone
+            # else's, and is neither written over nor removed.
+            descriptor = os.open(dest, os.O_CREAT | os.O_EXCL | os.O_WRONLY, PRIVATE_FILE_MODE)
+        except FileExistsError:
+            raise BackupError(_already_there(dest)) from None
+        except OSError as error:
+            raise BackupError(_not_written(dest, error)) from None
+        # From here on the file at ``dest`` is this function's own.
+        try:
+            with os.fdopen(descriptor, "wb") as target, made.path.open("rb") as source:
+                shutil.copyfileobj(source, target)
+            size = dest.stat().st_size
+        except OSError as error:
+            remove_backup(dest)
+            raise BackupError(_not_written(dest, error)) from None
     finally:
         remove_backup(made.path)
-    return replace(made, path=dest, size=dest.stat().st_size)
+    return replace(made, path=dest, size=size)
+
+
+def _already_there(dest: Path) -> str:
+    return _("There is already a file at {path}. Nothing was written.").format(path=dest)
+
+
+def _not_written(dest: Path, error: OSError) -> str:
+    # Only the class of the error: the path is what the person typed.
+    return _("The backup could not be written to {path} ({error}).").format(
+        path=dest, error=type(error).__name__
+    )
 
 
 def _copy(database: Path, dest: Path) -> None:

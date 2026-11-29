@@ -22,6 +22,8 @@ from stocker.services.backup import BackupError
 
 BACKUP = "/settings/backup"
 NOW = datetime(2026, 3, 4, 14, 40, tzinfo=UTC)
+# A name as stocker gives a backup while it is made: 32 hex characters.
+LEFT = "0123456789abcdef" * 2 + ".db"
 # Made up, and plainly so.
 WEBHOOK = "https://hooks.example.net/T0ken"
 
@@ -143,22 +145,25 @@ async def test_a_backup_is_behind_the_password(settings: Settings) -> None:
 async def test_what_a_crash_left_is_removed_at_the_next_start(settings: Settings) -> None:
     ensure_data_dir(settings.data_dir)
     folder = backup.scratch_dir(settings.data_dir)
-    (folder / "left.db").write_bytes(b"left by a crash")
-    (folder / "left.db-journal").write_bytes(b"left by a crash")
+    (folder / LEFT).write_bytes(b"left by a crash")
+    (folder / (LEFT + "-journal")).write_bytes(b"left by a crash")
+    # Not a name stocker makes: someone put it there, and it is theirs.
+    (folder / "mine.db").write_bytes(b"kept by a person")
     started = create_app(settings)
     async with started.router.lifespan_context(started):
-        assert _scratch(settings) == []
+        assert _scratch(settings) == ["mine.db"]
+    assert (folder / "mine.db").read_bytes() == b"kept by a person"
 
 
 async def test_what_an_old_download_left_is_removed_before_the_next_backup(
     client: AsyncClient, settings: Settings, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     folder = backup.scratch_dir(settings.data_dir)
-    (folder / "left.db").write_bytes(b"left long ago")
+    (folder / LEFT).write_bytes(b"left long ago")
     # One just made may be on its way to a browser now: it is left.
     r = await client.post(BACKUP)
     assert r.status_code == 200
-    assert _scratch(settings) == ["left.db"]
+    assert _scratch(settings) == [LEFT]
     monkeypatch.setattr("stocker.web.routes_data.STALE_SECONDS", -1)
     r = await client.post(BACKUP)
     assert r.status_code == 200

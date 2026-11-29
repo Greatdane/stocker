@@ -822,3 +822,15 @@ def test_backup_needs_a_file(run: CliRunner) -> None:
     code, _out, err = run(["backup"])
     assert code == 2
     assert "FILE" in err
+
+
+def test_backup_into_the_folder_stocker_clears_is_refused(run: CliRunner, tmp_path: Path) -> None:
+    assert run(["providers"])[0] == 0
+    scratch = tmp_path / "data" / "backups"
+    scratch.mkdir()
+
+    code, out, err = run(["backup", str(scratch / "mine.db")])
+
+    assert code == 1 and out == ""
+    assert "stocker clears that folder out" in err and "Nothing was written." in err
+    assert list(scratch.iterdir()) == []

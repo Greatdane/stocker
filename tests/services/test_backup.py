@@ -456,3 +456,89 @@ def test_a_database_that_nobody_has_open_is_backed_up_too(
     # empty: nothing was written to the database, beside it or in it.
     wal = _live(settings).with_name(DATABASE_FILE + "-wal")
     assert not wal.exists() or wal.stat().st_size == 0
+
+
+def test_only_what_stocker_made_is_removed_from_the_scratch_folder(tmp_path: Path) -> None:
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    scratch = backup.scratch_dir(data_dir)
+    own = backup.scratch_file(data_dir)
+    stockers = [own.name, *(own.name + suffix for suffix in ("-journal", "-wal", "-shm"))]
+    # A person's own files, one of them named almost as stocker names its own.
+    theirs = [
+        "mine.db",
+        "stocker-backup-2026-03-04-1440.db",
+        "notes.txt",
+        "x" + own.name,
+        own.name + ".bak",
+        own.name[:-3] + "0.db",
+    ]
+    for name in (*stockers, *theirs):
+        (scratch / name).write_bytes(b"here")
+    (scratch / "kept").mkdir()
+
+    assert backup.clear_scratch(data_dir, older_than_seconds=-1) == 4
+    assert sorted(one.name for one in scratch.iterdir()) == sorted([*theirs, "kept"])
+    assert backup.clear_scratch(data_dir) == 0
+    for name in theirs:
+        assert (scratch / name).read_bytes() == b"here"
+
+
+def test_a_backup_is_not_saved_into_the_folder_stocker_clears(
+    filled: Engine, settings: Settings
+) -> None:
+    scratch = backup.scratch_dir(settings.data_dir)
+    (scratch / "deeper").mkdir()
+    for dest in (
+        scratch / "mine.db",
+        scratch / "deeper" / "mine.db",
+        settings.data_dir / "." / backup.SCRATCH / "mine.db",
+    ):
+        with pytest.raises(BackupError) as refused:
+            backup.save_backup(filled, settings.data_dir, dest, with_secrets=False)
+        assert "stocker clears that folder out" in refused.value.message
+        assert not dest.exists()
+    assert [one.name for one in scratch.iterdir()] == ["deeper"]
+    # Beside it is fine.
+    info = backup.save_backup(
+        filled, settings.data_dir, settings.data_dir / "mine.db", with_secrets=False
+    )
+    assert _count(info.path, "transactions") == 3
+    assert stat.S_IMODE(info.path.stat().st_mode) == 0o600
+    assert info.size == info.path.stat().st_size
+
+
+def test_a_file_that_appears_while_the_backup_is_made_is_left_untouched(
+    filled: Engine, settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dest = tmp_path / "mine.db"
+    make = backup.write_backup
+
+    def make_then_someone_writes(*args: Any, **kwargs: Any) -> backup.BackupInfo:
+        # After ``save_backup`` looked and found nothing there, before it writes.
+        info = make(*args, **kwargs)
+        dest.write_bytes(b"theirs")
+        return info
+
+    monkeypatch.setattr(backup, "write_backup", make_then_someone_writes)
+    with pytest.raises(BackupError) as refused:
+        backup.save_backup(filled, settings.data_dir, dest, with_secrets=False)
+    assert refused.value.message == f"There is already a file at {dest}. Nothing was written."
+    assert dest.read_bytes() == b"theirs"
+    assert list(backup.scratch_dir(settings.data_dir).iterdir()) == []
+
+
+def test_a_backup_that_cannot_be_copied_out_leaves_nothing(
+    filled: Engine, settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail(*args: Any, **kwargs: Any) -> None:
+        raise OSError("no room, and a path that is not repeated")
+
+    monkeypatch.setattr(backup.shutil, "copyfileobj", fail)
+    dest = tmp_path / "out" / "mine.db"
+    dest.parent.mkdir()
+    with pytest.raises(BackupError) as refused:
+        backup.save_backup(filled, settings.data_dir, dest, with_secrets=False)
+    assert "no room" not in refused.value.message and "OSError" in refused.value.message
+    assert list(dest.parent.iterdir()) == []
+    assert list(backup.scratch_dir(settings.data_dir).iterdir()) == []
