@@ -15,7 +15,7 @@ from fastapi.responses import HTMLResponse, Response
 from stocker.db.models import AfterFire
 from stocker.domain.minor_units import major_currency_or_none
 from stocker.i18n import _
-from stocker.services import alerts, user_settings
+from stocker.services import alerts, export, user_settings
 from stocker.services.user_settings import AlertDefaults, DashboardSection, Theme
 from stocker.web import (
     alert_form,
@@ -98,6 +98,11 @@ def _read(request: Request, given: dict[str, Any]) -> dict[str, Any]:
     context.setdefault("made", None)
     # Why the backup just asked for could not be made, when it could not.
     context.setdefault("data_error", None)
+    if "left_out" not in context:
+        with state.session_factory() as session:
+            context["left_out"] = settings_view.left_out_of_an_export(
+                export.unreadable(session, state.settings), locale_of(request)
+            )
     context.setdefault("install", settings_view.install(state.settings, state.password_set))
     context.setdefault(
         "dashboard_sections", {one.name: one.label for one in routes_dashboard.section_choices()}
@@ -109,7 +114,7 @@ def settings_page(request: Request, status_code: int = 200, **parts: Any) -> HTM
     """The whole page. A part given replaces what its section would read: ``look``
     and ``look_errors``, ``shows``, ``new_alerts`` and ``new_alerts_errors``, ``notifiers``
     and ``form``, ``sources`` and ``source_notes``, ``access``, ``token_form``
-    and ``made``, ``data_error``, ``install``.
+    and ``made``, ``data_error`` and ``left_out``, ``install``.
 
     It reads the database: for a plain ``def`` route, or a worker thread.
     """

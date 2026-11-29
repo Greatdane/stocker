@@ -1526,9 +1526,14 @@
     overflow-wrap: anywhere;
   }
   /* Your data: what a backup is, the one box that puts the secrets in it, and the
-     command that restores one. */
+     command that restores one. Then, under a rule, the same of an export. */
   .your-data > .lede {
     margin-block-end: 0.5rem;
+  }
+  .your-data > .lede.next {
+    margin-block-start: 1.25rem;
+    padding-block-start: 1rem;
+    border-block-start: 1px solid var(--color-rule);
   }
   .your-data .form {
     margin-block: 0.875rem;

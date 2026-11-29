@@ -1,7 +1,9 @@
 {#
-  Your data: a backup of the database, downloaded. A plain form, sent as a POST: the
-  browser saves the file that comes back, no link can start one, and whether the
-  secrets are in it is in no address. Restoring is a command, and is only described.
+  Your data: a backup of the database, downloaded, then what you made taken out as a
+  JSON file, and the trades as CSV. Each of the first two is a plain form, sent as a
+  POST: the browser saves the file that comes back, no link can start one, and whether
+  the secrets are in it is in no address. Restoring is a command, and is only
+  described. The CSV holds no secret, and is a link.
 #}
 <div id="settings-data" class="settings-part your-data">
   <p class="lede">{{ _("A backup is one file with everything stocker has stored: your portfolios and trades, dividends, watchlists, alerts, settings and the price history. Stocker goes on running while it is made.") }}</p>
@@ -16,4 +18,16 @@
   </form>
   <p class="hint">{{ _("To restore a backup, use the command line, not a page. Stop stocker first, every one that uses this data folder, then run this command with the name of the file, and start stocker again:") }}</p>
   <p><code>{{ _("stocker restore FILE") }}</code></p>
+
+  <p class="lede next">{{ _("An export is one file, written as JSON, with what you made and set: your portfolios and trades, the dividends you added, confirmed or ignored, the splits of your stocks, your watchlists, pinned stocks, alerts and settings. It holds no prices, no history and no exchange rates, so it is small and can be read with any text editor.") }}</p>
+  <p class="lede">{{ _("The addresses of your saved places for notifications and the saved keys of your data sources are left out unless you tick the box. Access tokens, sign-ins and the password are never in an export, and neither is a key that is set where stocker is started.") }}</p>
+  <form class="form" method="post" action="/settings/export">
+    <div class="field">
+      <label class="check"><input type="checkbox" name="secrets" value="1" aria-describedby="export-secrets-hint"> {{ _("Include the addresses of saved places and the saved keys") }}</label>
+      <p class="hint" id="export-secrets-hint">{{ _("They are written in the file as you typed them, whether or not STOCKER_SECRET_KEY is set. Anyone who has an export with these in it can read and use them. Keep that file where only you can read it.") }}</p>
+    </div>
+    <button class="btn">{{ _("Download an export") }}</button>
+    {% for sentence in left_out %}<p class="hint" role="note">{{ sentence }}</p>{% endfor %}
+  </form>
+  <p class="hint">{{ _("Your trades alone, as a table a spreadsheet opens, with a row for each trade:") }} <a class="act" href="/holdings/trades.csv">{{ _("Export trades as CSV") }}</a></p>
 </div>

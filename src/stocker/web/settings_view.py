@@ -27,6 +27,7 @@ from stocker.providers.health import Health
 from stocker.providers.registry import Credit, ProviderSpec, UnknownProvider
 from stocker.services import access as access_service
 from stocker.services import provider_config, user_settings
+from stocker.services.export import Unreadable
 from stocker.services.user_settings import (
     MAX_COOLDOWN_MINUTES,
     MAX_REARM_MARGIN_PCT,
@@ -447,6 +448,35 @@ def install(settings: Settings, password_set: bool) -> Install:
             (_("The version of stocker"), "", metadata.version("stocker")),
         ]
     )
+
+
+def left_out_of_an_export(unreadable: Unreadable, locale: str) -> list[str]:
+    """What is said of the saved places and keys that cannot be unsealed, and so are
+    in no export, ticked or not: a sentence for each kind there is, and none for none."""
+    said: list[str] = []
+    if unreadable.places:
+        pattern = ngettext(
+            "{count} saved place for notifications was saved under another "
+            "STOCKER_SECRET_KEY than this stocker was started with. It cannot be read, "
+            "so its address is left out of an export.",
+            "{count} saved places for notifications were saved under another "
+            "STOCKER_SECRET_KEY than this stocker was started with. They cannot be read, "
+            "so their addresses are left out of an export.",
+            unreadable.places,
+        )
+        said.append(pattern.format(count=format_number(Decimal(unreadable.places), locale, 0)))
+    if unreadable.keys:
+        pattern = ngettext(
+            "{count} key of a data source was saved under another STOCKER_SECRET_KEY "
+            "than this stocker was started with. It cannot be read, so it is left out "
+            "of an export.",
+            "{count} keys of data sources were saved under another STOCKER_SECRET_KEY "
+            "than this stocker was started with. They cannot be read, so they are left "
+            "out of an export.",
+            unreadable.keys,
+        )
+        said.append(pattern.format(count=format_number(Decimal(unreadable.keys), locale, 0)))
+    return said
 
 
 def _span(seconds: int, locale: str) -> tuple[bool, int, str]:

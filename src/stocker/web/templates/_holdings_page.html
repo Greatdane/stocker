@@ -23,7 +23,8 @@
       {% endfor %}
     </nav>
     {# In a stock that is not held yet: it is searched for, then the form opens for it. #}
-    <p class="more"><a class="act add" href="/trades/new{% if portfolio_id is not none %}?portfolio={{ portfolio_id }}{% endif %}">{{ _("Add a trade") }}</a></p>
+    {# The second is the trades of the portfolio that is shown, or of all: a file the browser saves. #}
+    <p class="more"><a class="act add" href="/trades/new{% if portfolio_id is not none %}?portfolio={{ portfolio_id }}{% endif %}">{{ _("Add a trade") }}</a><a class="act" href="/holdings/trades.csv{% if portfolio_id is not none %}?portfolio={{ portfolio_id }}{% endif %}">{{ _("Export trades as CSV") }}</a></p>
     {% endif %}
   </div>
   {% if empty %}{{ m.empty(empty) }}{% endif %}
