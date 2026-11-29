@@ -195,3 +195,24 @@ def test_a_source_resting_says_until_when_in_the_zone_asked_for(data_layer: Data
 def test_a_source_that_needs_no_key_is_never_said_to_need_one(data_layer: DataLayer) -> None:
     free = spec("quote", needs_key=False)
     assert key_check.state_words(data_layer, free, True, None, None, NOW) == "ok"
+
+
+def test_a_key_found_able_to_do_nothing_says_so_whatever_the_health(data_layer: DataLayer) -> None:
+    nothing: frozenset[Capability] = frozenset()
+    keyed = spec("quote")
+    said = "can do nothing with this key"
+    assert key_check.state_words(data_layer, keyed, True, "k", None, NOW, able=nothing) == said
+    failing = health("failing")
+    assert key_check.state_words(data_layer, keyed, True, "k", failing, NOW, able=nothing) == said
+    # Off, or with no key, is said first; a key never tried, or able to do something, is not this.
+    assert key_check.state_words(data_layer, keyed, False, "k", None, NOW, able=nothing) == (
+        "switched off"
+    )
+    assert key_check.state_words(data_layer, keyed, True, None, None, NOW, able=nothing) == (
+        "needs a key"
+    )
+    assert key_check.state_words(data_layer, keyed, True, "k", None, NOW, able=None) == "ok"
+    some: frozenset[Capability] = frozenset({"quote"})
+    assert key_check.state_words(data_layer, keyed, True, "k", None, NOW, able=some) == "ok"
+    free = spec("quote", needs_key=False)
+    assert key_check.state_words(data_layer, free, True, None, None, NOW, able=nothing) == "ok"

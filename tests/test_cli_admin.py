@@ -150,6 +150,18 @@ def test_a_key_the_service_refuses_is_reported_and_no_key_is_shown(real: CliRunn
     assert code == 1 and "refused" in err and FINNHUB_KEY not in out + err
 
 
+def test_providers_says_a_refused_key_can_do_nothing(real: CliRunner) -> None:
+    real(["providers", "key", "finnhub"], stdin=FINNHUB_KEY + "\n")
+    _code, out, _err = real(["providers"])
+    assert "  ok  " in line_of(out, "finnhub")
+    real.respond = lambda _request: httpx.Response(401, json={"error": "Invalid API key"})
+    code, _out, _err = real(["providers", "key", "finnhub"], stdin=FINNHUB_KEY + "\n")
+    assert code == 1
+    _code, out, _err = real(["providers"])
+    line = line_of(out, "finnhub")
+    assert "  can do nothing with this key  " in line and "  ok  " not in line
+
+
 def test_key_refuses_no_key_an_unknown_provider_and_one_that_needs_none(real: CliRunner) -> None:
     code, _out, err = real(["providers", "key", "finnhub"], stdin="\n")
     assert code == 1 and "standard input" in err

@@ -185,8 +185,10 @@ async def _trial(request: Request, spec: ProviderSpec, key: str, *, saved: bool)
     confirmed = key_check.with_outcome(check, "confirmed")
     unchecked = key_check.with_outcome(check, "unchecked")
     refused = key_check.with_outcome(check, "refused")
-    if hasattr(provider, "check"):
+    if hasattr(provider, "check") and (check.key_refused or confirmed or refused):
         # What could not be checked is not held against the key: only a refusal is.
+        # A try that learnt nothing at all stores nothing: what an earlier one found
+        # of this key, a refusal included, stands.
         await asyncio.to_thread(_remember, request, spec, key, frozenset(confirmed + unchecked))
         await data.reload()
     if check.key_refused:

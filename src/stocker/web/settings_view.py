@@ -232,7 +232,7 @@ def source_line(
     key = provider_config.api_key(session, settings, spec.id) if spec.requires_api_key else None
     able = provider_config.probed(session, spec.id)
     found = health.get(spec.id)
-    state = key_check.state_words(data, spec, enabled, key, found, now, zone=zone)
+    state = key_check.state_words(data, spec, enabled, key, found, now, able=able, zone=zone)
     resting = found is not None and (
         found.state == "failing"
         or (

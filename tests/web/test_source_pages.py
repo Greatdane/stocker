@@ -338,6 +338,41 @@ async def test_a_key_the_source_refuses_is_kept_and_said_to_be_refused(
     assert TYPED not in answer
     saved = stored(db, keyed)
     assert saved is not None and saved.api_key_sealed is not None
+    # And the row goes on saying so, in the answer and on the page afterwards: never "ok".
+    for html in (answer, row((await client.get("/settings")).text, keyed)):
+        (state,) = re.findall(r'<span class="status">([^<]*)</span>', html)
+        assert state == "can do nothing with this key"
+
+
+async def test_a_try_that_learns_nothing_keeps_what_an_earlier_one_found(
+    client: AsyncClient,
+    data: DataLayer,
+    db: sessionmaker[Session],
+    keyed: ProviderSpec,
+    tried: Callable[..., Trials],
+) -> None:
+    with db.begin() as session:
+        provider_config.save_chain(session, data.registry, "history_daily", [keyed.id])
+    tried({"quote": "confirmed", "history_daily": "refused"})
+    await save(client, keyed)
+    found = frozenset({"quote"})
+    with db() as session:
+        assert provider_config.probed(session, keyed.id) == found
+    # The source is down, or resting: every try comes back unchecked.
+    made = tried(dict.fromkeys(keyed.capabilities, "unchecked"))
+    r = await client.post(f"{SOURCES}/{keyed.id}/try", headers=HX)
+    assert r.status_code == 200 and made == [keyed.id]
+    said = text_of(r.text)
+    assert "Nothing could be checked just now. Try it again later." in said
+    with db() as session:
+        assert provider_config.probed(session, keyed.id) == found
+    assert key_check.capability_words("history_daily") not in said
+    assert data.router.usable("history_daily") == ()
+    # A try that learns something does replace it.
+    tried({"quote": "unchecked", "history_daily": "confirmed"})
+    await client.post(f"{SOURCES}/{keyed.id}/try", headers=HX)
+    with db() as session:
+        assert provider_config.probed(session, keyed.id) == frozenset({"quote", "history_daily"})
 
 
 @pytest.mark.parametrize(

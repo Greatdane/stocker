@@ -62,16 +62,22 @@ def state_words(
     health: Health | None,
     now: datetime,
     *,
+    able: frozenset[Capability] | None = None,
     zone: str = _ZONE,
 ) -> str:
     """How the provider stands, in a word or two: off, wanting a key, well or not.
 
-    ``zone`` is the time zone a rest is said to last until.
+    ``able`` is what its key was found able to do, None if it was never tried: a key
+    found able to do nothing, as one the provider refused is, is said before any
+    health is, since the provider is then asked for nothing. ``zone`` is the time
+    zone a rest is said to last until.
     """
     if not enabled:
         return _("switched off")
     if spec.requires_api_key and key is None:
         return _("needs a key")
+    if spec.requires_api_key and able is not None and not able:
+        return _("can do nothing with this key")
     if health is None or health.state == "ok":
         return _("ok")
     if health.state == "failing":

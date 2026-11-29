@@ -119,7 +119,9 @@ async def run_providers(data: DataLayer, args: argparse.Namespace, out: TextIO) 
                 _("{id}  {name}  {state}  key {key}  {capabilities}").format(
                     id=spec.id,
                     name=spec.display_name,
-                    state=key_check.state_words(data, spec, enabled, key, health.get(spec.id), now),
+                    state=key_check.state_words(
+                        data, spec, enabled, key, health.get(spec.id), now, able=able
+                    ),
                     key=shown_key,
                     capabilities=_names(spec.capabilities if able is None else able),
                 ),
