@@ -64,6 +64,11 @@ from stocker.services.splits import SplitGuard, SplitsService
 
 logger = logging.getLogger(__name__)
 
+# How long closing the layer waits for what was begun in the background before it
+# stops it. Long enough for what is nearly done, short enough that stopping stocker
+# is never held up by a long row of exchange rates.
+BACKGROUND_GRACE_SECONDS = 5
+
 
 @dataclass(frozen=True)
 class _Wiring:
@@ -236,13 +241,47 @@ class DataLayer:
         """Begin ``coroutine`` on the running event loop, and do not wait for it.
 
         For what follows something that is saved already and need not keep its page
-        waiting: what follows an import. It is kept until it has finished, and
-        ``aclose`` waits for it. If it fails, that is logged, by the class of the error
-        alone, and nothing else is told: whoever began it has gone.
+        waiting: what follows an import. It is kept until it has finished. ``aclose``
+        waits ``BACKGROUND_GRACE_SECONDS`` for it and then stops it, so only what is
+        safe to stop half done belongs here. If it fails, that is logged, by the class
+        of the error alone, and nothing else is told: whoever began it has gone.
+
+        Raises ``RuntimeError`` where no event loop is running, with nothing begun.
         """
-        task = asyncio.get_running_loop().create_task(coroutine)
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            # Closed, so that it is not left as one that was never awaited.
+            coroutine.close()
+            raise
+        task = loop.create_task(coroutine)
         self._background.add(task)
         task.add_done_callback(self._finished)
+
+    async def _settle_background(self) -> None:
+        """Wait ``BACKGROUND_GRACE_SECONDS`` for what is in the background, then stop
+        what is left, and say how many were stopped."""
+        loop = asyncio.get_running_loop()
+        until = loop.time() + BACKGROUND_GRACE_SECONDS
+        # Again and again: one of them may begin another.
+        while self._background and (left := until - loop.time()) > 0:
+            await asyncio.wait(set(self._background), timeout=left)
+            # A finished one is taken off the list by something else that has to run.
+            await asyncio.sleep(0)
+        stopped = 0
+        while self._background:
+            tasks = set(self._background)
+            for task in tasks:
+                task.cancel()
+            stopped += len(tasks)
+            await asyncio.gather(*tasks, return_exceptions=True)
+            await asyncio.sleep(0)
+        if stopped:
+            logger.info(
+                "Stopped %d things begun in the background that had not finished: what "
+                "they had not done is done when it is next needed",
+                stopped,
+            )
 
     def _finished(self, task: asyncio.Task[object]) -> None:
         self._background.discard(task)
@@ -256,13 +295,11 @@ class DataLayer:
             )
 
     async def aclose(self) -> None:
-        """Let what was begun in the background, the fetches begun for a page and the
-        health writes under way finish, and close what the layer opened."""
-        # What is in the background first: it fetches, and may begin more of itself.
-        while self._background:
-            await asyncio.gather(*self._background, return_exceptions=True)
-            # A finished one is taken off the list by something else that has to run.
-            await asyncio.sleep(0)
+        """Let what was begun in the background finish if it soon does, and stop it if
+        not; let the fetches begun for a page and the health writes under way finish;
+        and close what the layer opened."""
+        # What is in the background first: it fetches.
+        await self._settle_background()
         # The fetches before the writes: one that fails changes a provider's health.
         await self.fundamentals.settle()
         await self._recorder.settle()

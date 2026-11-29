@@ -9,6 +9,7 @@ import logging
 import sys
 import threading
 import types
+import warnings
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -357,6 +358,75 @@ async def test_what_is_begun_in_the_background_is_finished_before_the_layer_clos
     assert warning.levelno == logging.WARNING
     assert warning.getMessage() == "Something begun in the background did not finish (RuntimeError)"
     assert "made-up words" not in caplog.text
+
+
+async def test_closing_the_layer_stops_what_is_slow_in_the_background(
+    settings: Settings,
+    session_factory: sessionmaker[Session],
+    clock: FixedClock,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # Ruling 184: stopping stocker is not held up by a long row of exchange rates.
+    monkeypatch.setattr(datalayer, "BACKGROUND_GRACE_SECONDS", 0.05)
+    data = build_data_layer(settings, clock, session_factory)
+    done: list[str] = []
+    stopped: list[str] = []
+
+    async def slow(name: str) -> None:
+        try:
+            await asyncio.sleep(3600)
+        except asyncio.CancelledError:
+            stopped.append(name)
+            raise
+        done.append(name)
+
+    async def quick() -> None:
+        await asyncio.sleep(0.001)
+        done.append("quick")
+
+    with caplog.at_level(logging.INFO, logger="stocker.datalayer"):
+        data.in_background(slow("one"))
+        data.in_background(slow("two"))
+        data.in_background(quick())
+        began = asyncio.get_running_loop().time()
+        await data.aclose()
+        took = asyncio.get_running_loop().time() - began
+
+    assert took < 2
+    assert done == ["quick"] and sorted(stopped) == ["one", "two"]
+    # Said once, as news and not as an error, with no trace of where it was stopped.
+    (said,) = caplog.records
+    assert said.levelno == logging.INFO and said.exc_info is None
+    assert said.getMessage().startswith("Stopped 2 things begun in the background")
+    assert "Traceback" not in caplog.text
+
+
+def test_the_grace_for_the_background_is_five_seconds() -> None:
+    assert datalayer.BACKGROUND_GRACE_SECONDS == 5
+
+
+def test_nothing_is_begun_in_the_background_where_no_loop_runs(
+    settings: Settings, session_factory: sessionmaker[Session], clock: FixedClock
+) -> None:
+    data = build_data_layer(settings, clock, session_factory)
+    ran: list[str] = []
+
+    async def never() -> None:
+        ran.append("ran")
+
+    coroutine = never()
+    with warnings.catch_warnings():
+        # One left un-awaited warns when it is collected: that would fail here.
+        warnings.simplefilter("error")
+        with pytest.raises(RuntimeError):
+            data.in_background(coroutine)
+        # Closed: it cannot be run any more, and it never was.
+        assert coroutine.cr_frame is None
+        del coroutine
+        gc.collect()
+    assert ran == []
+    asyncio.run(data.aclose())
 
 
 async def test_a_layer_with_nothing_in_the_background_closes(

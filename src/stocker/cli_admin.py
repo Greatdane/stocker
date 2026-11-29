@@ -742,4 +742,10 @@ async def run_import(data: DataLayer, args: argparse.Namespace, out: TextIO) -> 
         ),
         file=out,
     )
+    # Waited for, and not begun in the background: closing the layer stops what is
+    # there after a few seconds, and a command ends as soon as it has said its piece.
+    # So the dividends are in line and the past exchange rates are stored before this
+    # one ends. Never raises: a rate that could not be had is asked for again by the
+    # page that needs it.
+    await after_trade.after_import(data, imported.instrument_ids)
     return OK

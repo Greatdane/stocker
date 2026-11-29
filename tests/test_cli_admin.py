@@ -7,7 +7,8 @@ import re
 import sqlite3
 import stat
 import sys
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 
 import httpx
@@ -1085,6 +1086,29 @@ def test_import_brings_a_file_in_and_says_what_came_in(run: CliRunner, tmp_path:
     assert code == 1 and out == ""
     assert "This stocker already has a portfolio, ISA." in err
     assert _count(database, "transactions") == 3
+
+
+def test_import_has_the_past_rates_before_the_command_ends(run: CliRunner, tmp_path: Path) -> None:
+    # Ruling 184: a command waits for what follows an import. Begun in the background
+    # it would be stopped as the command ends.
+    data = _an_export(with_an_alert=False)
+    data["settings"]["display_currency"] = "GBP"  # type: ignore[index]
+    built: list[DataLayer] = []
+
+    def rates(layer: DataLayer) -> None:
+        assert layer.fake is not None
+        for day in (date(2026, 1, 5), date(2026, 2, 2), date(2026, 3, 2)):
+            layer.fake.set_historical_rate("EUR", "GBP", day, Decimal("0.86"))
+        built.append(layer)
+
+    run.on_build.append(rates)
+    code, out, err = run(["import", str(_written(tmp_path, data))])
+    assert code == 0 and err == "" and "3 trades came in." in out
+    (layer,) = built
+    assert layer.fake is not None
+    asked = [args for method, args in layer.fake.calls if method == "get_historical"]
+    assert len(asked) == 3
+    assert _count(tmp_path / "data" / "stocker.db", "fx_rates") == 3
 
 
 def test_import_of_a_file_that_is_wrong_says_where_and_brings_in_nothing(

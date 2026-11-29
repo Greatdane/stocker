@@ -117,6 +117,10 @@ async def after_import(
     Never raises: the trades are stored already, and nobody may be waiting. What fails
     is logged, by the class of its error, and left out of the count. The next check of
     the alerts puts a target right, and the page that needs a rate asks for it again.
+
+    It may be stopped half done, as closing the data layer stops it when it was begun
+    in the background: each step stores what it did by itself, and what was not done
+    is done the same way later. A command, which ends when it has spoken, waits for it.
     """
     ids = sorted(set(instrument_ids))
     dividends = targets = 0
