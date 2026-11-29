@@ -1,0 +1,25 @@
+{#
+  Data sources: a row for each source there is, with its switch and, for one that
+  needs a key, the key's field. Then the order they are asked in, which is shown here
+  and changed on the command line. No source is named here: each comes from the registry.
+#}
+<p class="lede">{{ _("Where prices, history and exchange rates come from. A source that is switched off, or that needs a key and has none, is never asked.") }}</p>
+<ul class="rows sources">
+  {% for line in sources.lines %}
+  {% set note = source_notes.get(line.id) %}
+  {% include "_source_row.html" %}
+  {% endfor %}
+</ul>
+<div class="order">
+  <h3>{{ _("The order they are asked in") }}</h3>
+  <p class="hint">{{ _("For each thing, the first source in its line is asked first, and the next only when that one cannot answer. A source that is not in use is passed over.") }}</p>
+  {% for order in sources.orders %}
+  {% if order.heading %}<h4>{{ order.heading }}</h4>{% endif %}
+  <ul class="order-lines">
+    {% for what, names in order.lines %}
+    <li><span class="what">{{ what }}</span>{% if names %}<ol>{% for name in names %}<li>{{ name }}</li>{% endfor %}</ol>{% else %}<span>{{ _("Nobody") }}</span>{% endif %}</li>
+    {% endfor %}
+  </ul>
+  {% endfor %}
+  <p class="hint">{{ _("Change it with “stocker providers chain”.") }}</p>
+</div>

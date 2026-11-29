@@ -162,6 +162,11 @@ class ProviderRouter:
         """
         return self._registry.get(provider_id).display_name
 
+    @property
+    def chains(self) -> Chains:
+        """The chains in force: who is asked for what, in which order."""
+        return self._config.chains
+
     def provider(self, provider_id: str) -> Provider | None:
         """The provider with that id if it is in use: switched on, and holding a key if
         it needs one. None otherwise."""

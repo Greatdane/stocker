@@ -39,6 +39,7 @@ TEMPLATES: dict[str, str] = {
     "shows": "_settings_shows.html",
     "alerts": "_settings_alerts.html",
     "notifications": "_settings_notifications.html",
+    "sources": "_settings_sources.html",
     "access": "_settings_access.html",
     "install": "_settings_install.html",
 }
@@ -84,6 +85,13 @@ def _read(request: Request, given: dict[str, Any]) -> dict[str, Any]:
             context["access"] = settings_view.access(
                 session, state.password_set, state.settings.locale
             )
+    if "sources" not in context:
+        with state.session_factory() as session:
+            context["sources"] = settings_view.sources(
+                session, state.data, state.data.health.snapshot(), state.clock.now()
+            )
+    # What a source's row says about the change just asked of it, by the source's id.
+    context.setdefault("source_notes", {})
     context.setdefault("token_form", settings_view.TokenForm())
     # A token just made is in the answer to the request that made it, and in no other.
     context.setdefault("made", None)
@@ -97,7 +105,7 @@ def _read(request: Request, given: dict[str, Any]) -> dict[str, Any]:
 def settings_page(request: Request, status_code: int = 200, **parts: Any) -> HTMLResponse:
     """The whole page. A part given replaces what its section would read: ``look``
     and ``look_errors``, ``shows``, ``new_alerts`` and ``new_alerts_errors``, ``notifiers``
-    and ``form``, ``access``, ``token_form``
+    and ``form``, ``sources`` and ``source_notes``, ``access``, ``token_form``
     and ``made``, ``install``.
 
     It reads the database: for a plain ``def`` route, or a worker thread.

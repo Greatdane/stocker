@@ -31,6 +31,7 @@ from stocker.web import (
     routes_notifications,
     routes_search,
     routes_settings,
+    routes_sources,
     routes_stock,
     routes_trades,
     routes_watchlists,
@@ -212,6 +213,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(routes_holdings.router)
     app.include_router(routes_search.router)
     app.include_router(routes_settings.router)
+    app.include_router(routes_sources.router)
     app.include_router(routes_stock.router)
     app.include_router(routes_trades.router)
     app.include_router(routes_watchlists.router)

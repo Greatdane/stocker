@@ -175,6 +175,9 @@ class DataLayer:
     # False when the caller gave the client, and so closes it.
     _owns_http: bool = field(repr=False)
     _recorder: _HealthRecorder = field(repr=False)
+    # One reload at a time, each reading what is saved when its turn comes: one that
+    # read earlier can then never be put in force after one that read later.
+    _reloading: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
 
     @property
     def settings(self) -> Settings:
@@ -207,21 +210,24 @@ class DataLayer:
         """Rebuild the providers and the chains from what is saved now.
 
         For after a change of settings: a key, a switch, a limit or a chain. Requests
-        under way finish with the providers they started with.
+        under way finish with the providers they started with, the alert check's
+        included. Two reloads asked for at once run one after the other, so what is in
+        force in the end is what was saved last.
         """
-        wiring = await asyncio.to_thread(
-            _wire,
-            self._settings,
-            self._clock,
-            self._session_factory,
-            self.registry,
-            self.exchanges,
-            self.limiter,
-            self._http,
-            self.fake,
-        )
-        _apply_limits(self.limiter, wiring)
-        self.router.reconfigure(wiring.providers, wiring.chains, wiring.probed)
+        async with self._reloading:
+            wiring = await asyncio.to_thread(
+                _wire,
+                self._settings,
+                self._clock,
+                self._session_factory,
+                self.registry,
+                self.exchanges,
+                self.limiter,
+                self._http,
+                self.fake,
+            )
+            _apply_limits(self.limiter, wiring)
+            self.router.reconfigure(wiring.providers, wiring.chains, wiring.probed)
 
     async def aclose(self) -> None:
         """Let the fetches begun for a page and the health writes under way finish, and

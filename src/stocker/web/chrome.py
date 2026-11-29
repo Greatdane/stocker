@@ -172,7 +172,7 @@ def banners(
         (names(provider_id), state) for provider_id, state in health.items() if state.state != "ok"
     )
     said = [
-        Banner(kind="health", sentence=_health_sentence(name, state, zone, locale), stock_url=None)
+        Banner(kind="health", sentence=health_sentence(name, state, zone, locale), stock_url=None)
         for name, state in unwell
     ]
     # The row does not say which stock it is about, so there is no page to link to.
@@ -200,7 +200,8 @@ def mark_splits_seen(session: Session, now: datetime) -> None:
     session.execute(update(NotificationLog).where(*_UNSEEN_SPLITS).values(read_at=now))
 
 
-def _health_sentence(source: str, health: Health, zone: str, locale: str) -> str:
+def health_sentence(source: str, health: Health, zone: str, locale: str) -> str:
+    """What is said of a source that is not answering as it should, wherever it is said."""
     if health.state == "failing":
         return _("{source} is not answering, so prices may be old.").format(source=source)
     if health.blocked_until is None:

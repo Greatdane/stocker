@@ -1,12 +1,14 @@
 """What the Settings page shows: its sections, the settings that are stored as the
-forms of two of them print them, the access tokens, and what this install was started
-with.
+forms of two of them print them, the data sources, the access tokens, and what this
+install was started with.
 
 Nothing here writes. The functions that take a session read the database on the
 calling thread.
 """
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
+from datetime import datetime
 from decimal import Decimal
 from importlib import metadata
 from typing import get_args
@@ -14,12 +16,17 @@ from zoneinfo import available_timezones
 
 from sqlalchemy.orm import Session
 
+from stocker import key_check
 from stocker.config import Settings
+from stocker.datalayer import DataLayer
 from stocker.db.models import AfterFire
 from stocker.domain.exchanges import ExchangeTable
+from stocker.domain.types import Capability
 from stocker.i18n import _, format_number, format_typed, format_when, ngettext
+from stocker.providers.health import Health
+from stocker.providers.registry import Credit, ProviderSpec, UnknownProvider
 from stocker.services import access as access_service
-from stocker.services import user_settings
+from stocker.services import provider_config, user_settings
 from stocker.services.user_settings import (
     MAX_COOLDOWN_MINUTES,
     MAX_REARM_MARGIN_PCT,
@@ -150,6 +157,177 @@ class MadeToken:
     def header(self) -> str:
         """The header a script sends it in, as it is written. No language's words."""
         return f"Authorization: Bearer {self.token}"
+
+
+@dataclass(frozen=True)
+class SourceLine:
+    """One data source as its row shows it. Of its key, where it comes from and, for
+    a saved one, its last four characters: the key itself is never in here."""
+
+    id: str
+    name: str
+    # What it supplies, a phrase for each thing.
+    supplies: list[str]
+    enabled: bool
+    # How it stands, in the command line's words: off, wanting a key, well or not.
+    state: str
+    # What the banner says of it while it is not answering as it should, else nothing.
+    unwell: str
+    needs_key: bool
+    # A sentence about its key, for a source that needs one.
+    key_said: str
+    # Whether a key can be saved here, forgotten here, and tried.
+    can_save: bool
+    can_forget: bool
+    can_try: bool
+    # The credit its terms ask for on this page, while it is in use.
+    credit: Credit | None
+
+
+@dataclass(frozen=True)
+class SourceNote:
+    """What a row says about the change just asked of it."""
+
+    # Why the key typed was refused. Never the key.
+    key_error: str = ""
+    # What was done, then how it went, each a sentence.
+    said: tuple[str, ...] = ()
+    # Whether that is bad news: a refusal, said as an error is.
+    refused: bool = False
+    # What a try of the key showed: a sentence, then the things it is about.
+    found: tuple[tuple[str, tuple[str, ...]], ...] = ()
+
+
+@dataclass(frozen=True)
+class Order:
+    """The order sources are asked in, for everything or for one exchange or kind."""
+
+    # Empty for the order that holds wherever no other does.
+    heading: str
+    # For each thing asked for, the names of the sources, first asked first.
+    lines: list[tuple[str, list[str]]]
+
+
+@dataclass(frozen=True)
+class Sources:
+    lines: list[SourceLine]
+    orders: list[Order]
+
+
+def source_line(
+    session: Session,
+    data: DataLayer,
+    spec: ProviderSpec,
+    health: Mapping[str, Health],
+    now: datetime,
+) -> SourceLine:
+    """One source's row, read now. ``health`` is the health board's, by provider id."""
+    settings, locale = data.settings, data.settings.locale
+    zone = user_settings.time_zone(session)
+    enabled = provider_config.is_enabled(session, data.registry, spec.id)
+    in_use = data.router.provider(spec.id) is not None
+    origin = (
+        provider_config.key_origin(session, settings, spec.id) if spec.requires_api_key else None
+    )
+    key = provider_config.api_key(session, settings, spec.id) if spec.requires_api_key else None
+    able = provider_config.probed(session, spec.id)
+    found = health.get(spec.id)
+    state = key_check.state_words(data, spec, enabled, key, found, now, zone=zone)
+    resting = found is not None and (
+        found.state == "failing"
+        or (
+            found.state == "backing_off"
+            and (found.blocked_until is None or found.blocked_until > now)
+        )
+    )
+    unwell = ""
+    if in_use and found is not None and resting:
+        unwell = chrome.health_sentence(spec.display_name, found, zone, locale)
+    credit = spec.credit
+    return SourceLine(
+        id=spec.id,
+        name=spec.display_name,
+        supplies=[
+            key_check.capability_words(capability)
+            for capability in _in_order(spec.capabilities if able is None else able)
+        ],
+        enabled=enabled,
+        state=state,
+        unwell=unwell,
+        needs_key=spec.requires_api_key,
+        key_said=_key_said(spec, origin, key),
+        can_save=spec.requires_api_key and origin != "environment",
+        can_forget=origin in ("saved", "unreadable"),
+        can_try=key is not None,
+        credit=credit if credit is not None and credit.where == "settings" and in_use else None,
+    )
+
+
+def _key_said(spec: ProviderSpec, origin: provider_config.KeyOrigin | None, key: str | None) -> str:
+    """Where the key comes from. Of a saved one, what ``masked_key`` lets be shown."""
+    if not spec.requires_api_key:
+        return ""
+    if origin == "unreadable":
+        return _(
+            "A key is saved, but it cannot be read. Save it again, or set "
+            "STOCKER_SECRET_KEY to the passphrase it was saved with."
+        )
+    if origin == "environment":
+        return _("A key from the environment ({variable})").format(
+            variable=provider_config.api_key_variable(spec.id)
+        )
+    if origin is None or key is None:
+        return _("No key")
+    shown = provider_config.masked_key(key)
+    if len(shown) < 2:
+        # Too short a key for any of it to be shown.
+        return _("A saved key")
+    return _("A saved key ending {shown}").format(shown=shown)
+
+
+def _in_order(capabilities: frozenset[Capability]) -> list[Capability]:
+    """Capabilities in the one order they are listed in everywhere on the page."""
+    return [capability for capability in get_args(Capability) if capability in capabilities]
+
+
+def sources(
+    session: Session, data: DataLayer, health: Mapping[str, Health], now: datetime
+) -> Sources:
+    """Every source of the registry, in its order, and the order they are asked in."""
+    chains = data.router.chains
+
+    def names(ids: tuple[str, ...]) -> list[str]:
+        found = []
+        for provider_id in ids:
+            try:
+                found.append(data.registry.get(provider_id).display_name)
+            except UnknownProvider:
+                continue
+        return found
+
+    def order(heading: str, by: Mapping[Capability, tuple[str, ...]], *, whole: bool) -> Order:
+        return Order(
+            heading=heading,
+            lines=[
+                (key_check.capability_words(capability), names(by.get(capability, ())))
+                for capability in get_args(Capability)
+                if whole or capability in by
+            ],
+        )
+
+    orders = [order("", chains.default, whole=True)]
+    orders.extend(
+        order(_("On {exchange}").format(exchange=mic), chains.per_exchange[mic], whole=False)
+        for mic in sorted(chains.per_exchange)
+    )
+    orders.extend(
+        order(_("For {kind}").format(kind=kind), chains.per_kind[kind], whole=False)
+        for kind in sorted(chains.per_kind)
+    )
+    return Sources(
+        lines=[source_line(session, data, spec, health, now) for spec in data.registry.all()],
+        orders=orders,
+    )
 
 
 def access(session: Session, password_set: bool, locale: str) -> Access:

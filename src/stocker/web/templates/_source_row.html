@@ -1,0 +1,58 @@
+{#
+  One data source: its name, how it stands, what it supplies, its switch, and, for one
+  that needs a key, where the key comes from and the field to save one. The field is
+  never filled in: a key is not sent back, saved or refused. `note` is what there is
+  to say about the change just asked of this row.
+#}
+{% set one = "/settings/sources/" ~ line.id %}
+<li class="row source-row" id="source-{{ line.id }}">
+  <span class="who">{{ line.name }}</span>
+  <span class="status">{{ line.state }}</span>
+  <span class="note supplies">{% for what in line.supplies %}<span>{{ what }}</span>{% endfor %}</span>
+  <span class="acts">
+    <form method="post" action="{{ one }}/enabled" hx-post="{{ one }}/enabled" hx-target="closest li" hx-swap="outerHTML">
+      <input type="hidden" name="on" value="{{ '0' if line.enabled else '1' }}">
+      <button class="act">{% if line.enabled %}{{ _("Switch off") }}{% else %}{{ _("Switch on") }}{% endif %}</button>
+    </form>
+    {% if line.can_try %}
+    <form method="post" action="{{ one }}/try" hx-post="{{ one }}/try" hx-target="closest li" hx-swap="outerHTML" hx-disabled-elt="find button">
+      <button class="act">{{ _("Try it") }}</button>
+    </form>
+    {% endif %}
+    {% if line.can_forget %}
+    <button type="button" class="act" hx-delete="{{ one }}/key" hx-target="closest li" hx-swap="outerHTML" hx-confirm="{{ _('Forget this key? The source is not asked again until it has one.') }}">{{ _("Forget the key") }}</button>
+    {% endif %}
+  </span>
+  {% if line.unwell %}<p class="below unwell">{{ line.unwell }}</p>{% endif %}
+  {% if line.needs_key %}
+  <div class="below key">
+    <p class="key-said">{{ line.key_said }}</p>
+    {% if line.can_save %}
+    <form class="form" method="post" action="{{ one }}/key" hx-post="{{ one }}/key" hx-target="closest li" hx-swap="outerHTML" hx-disabled-elt="find button" novalidate>
+      <div class="field">
+        <label for="source-{{ line.id }}-key">{% if line.can_forget %}{{ _("A new key") }}{% else %}{{ _("Key") }}{% endif %}</label>
+        <input class="input" id="source-{{ line.id }}-key" name="key" type="password" autocomplete="off" spellcheck="false" maxlength="512"
+               aria-describedby="source-{{ line.id }}-key-hint{% if note and note.key_error %} source-{{ line.id }}-key-error{% endif %}"{% if note and note.key_error %} aria-invalid="true"{% endif %}>
+        <p class="hint" id="source-{{ line.id }}-key-hint">{{ _("It is tried as soon as it is saved, and is never shown again: only its last four characters.") }}</p>
+        {% if note and note.key_error %}<p class="error" id="source-{{ line.id }}-key-error" role="alert">{{ note.key_error }}</p>{% endif %}
+      </div>
+      <button class="btn">{{ _("Save the key") }}</button>
+    </form>
+    {% endif %}
+  </div>
+  {% endif %}
+  {% if note and (note.said or note.found) %}
+  <div class="below told" role="{{ 'alert' if note.refused else 'status' }}">
+    {% for sentence in note.said %}
+    <p class="{{ 'error' if note.refused and loop.last else 'said' }}">{{ sentence }}</p>
+    {% endfor %}
+    {% for sentence, things in note.found %}
+    <p class="found">{{ sentence }}</p>
+    <ul class="supplies">{% for what in things %}<li>{{ what }}</li>{% endfor %}</ul>
+    {% endfor %}
+  </div>
+  {% endif %}
+  {% if line.credit %}
+  <p class="below credit"><a href="{{ line.credit.url }}" rel="noopener noreferrer">{{ line.credit.text }}</a></p>
+  {% endif %}
+</li>

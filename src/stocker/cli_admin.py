@@ -17,22 +17,20 @@ import argparse
 import asyncio
 import getpass
 import sys
-from collections.abc import Awaitable, Callable, Iterable
-from datetime import datetime
+from collections.abc import Iterable
 from decimal import Decimal
 from typing import TextIO
 
 from sqlalchemy.orm import Session, sessionmaker
 
+from stocker import key_check
 from stocker.cli_data import FAILED, OK, USAGE, fail, problem
 from stocker.clock import Clock
 from stocker.config import Settings
 from stocker.datalayer import DataLayer, build_data_layer
-from stocker.domain.errors import AuthError, CapabilityNotSupported, ProviderError
+from stocker.domain.errors import ProviderError
 from stocker.domain.types import Capability, SymbolInfo
 from stocker.i18n import _, format_number, format_when
-from stocker.providers.base import KeyCheck, ProbeOutcome, Provider
-from stocker.providers.health import Health
 from stocker.providers.registry import ProviderSpec, UnknownProvider
 from stocker.services import access
 from stocker.services.calendars import ExchangeStatus
@@ -59,8 +57,6 @@ from stocker.services.provider_config import (
     set_probed,
 )
 
-# The zone the times in ``stocker providers`` are shown in.
-_ZONE = "UTC"
 _LIST = ", "
 
 
@@ -97,38 +93,6 @@ def _spec(data: DataLayer, provider_id: str, *, echo: bool = True) -> ProviderSp
     return None
 
 
-async def _try_key(provider: Provider, spec: ProviderSpec) -> KeyCheck | None:
-    """What trying the provider's key shows, or None if there is nothing to try it on.
-
-    A provider that can check its own key does. One that names a ``probe_symbol`` is
-    asked to describe it, once, which says something about ``describe`` and about the
-    key itself and nothing about the rest.
-    """
-    check: Callable[[], Awaitable[KeyCheck]] | None = getattr(provider, "check", None)
-    if check is not None:
-        return await check()
-    symbol: str | None = getattr(provider, "probe_symbol", None)
-    describe: Callable[[str], Awaitable[SymbolInfo]] | None = getattr(provider, "describe", None)
-    if symbol is None or describe is None:
-        return None
-    outcomes: dict[Capability, ProbeOutcome] = dict.fromkeys(spec.capabilities, "unchecked")
-    try:
-        await describe(symbol)
-    except AuthError:
-        return KeyCheck(key_refused=True, outcomes=dict.fromkeys(spec.capabilities, "refused"))
-    except CapabilityNotSupported:
-        outcomes["describe"] = "refused"
-    except ProviderError:
-        pass
-    else:
-        outcomes["describe"] = "confirmed"
-    return KeyCheck(key_refused=False, outcomes=outcomes)
-
-
-def _with(check: KeyCheck, outcome: ProbeOutcome) -> list[Capability]:
-    return sorted(c for c, found in check.outcomes.items() if found == outcome)
-
-
 def _names(capabilities: Iterable[Capability]) -> str:
     """Capabilities as they are typed on the command line, in a fixed order."""
     return _LIST.join(sorted(capabilities))
@@ -155,7 +119,7 @@ async def run_providers(data: DataLayer, args: argparse.Namespace, out: TextIO) 
                 _("{id}  {name}  {state}  key {key}  {capabilities}").format(
                     id=spec.id,
                     name=spec.display_name,
-                    state=_state(data, spec, enabled, key, health.get(spec.id), now),
+                    state=key_check.state_words(data, spec, enabled, key, health.get(spec.id), now),
                     key=shown_key,
                     capabilities=_names(spec.capabilities if able is None else able),
                 ),
@@ -169,32 +133,6 @@ async def run_providers(data: DataLayer, args: argparse.Namespace, out: TextIO) 
                     file=out,
                 )
     return OK
-
-
-def _state(
-    data: DataLayer,
-    spec: ProviderSpec,
-    enabled: bool,
-    key: str | None,
-    health: Health | None,
-    now: datetime,
-) -> str:
-    if not enabled:
-        return _("switched off")
-    if spec.requires_api_key and key is None:
-        return _("needs a key")
-    if health is None or health.state == "ok":
-        return _("ok")
-    if health.state == "failing":
-        return _("failing")
-    # The stored state outlives the block it records: only the time says if it still runs.
-    if health.blocked_until is None:
-        return _("resting after a refusal")
-    if health.blocked_until <= now:
-        return _("ok")
-    return _("resting until {time}").format(
-        time=format_when(health.blocked_until, data.settings.locale, _ZONE)
-    )
 
 
 def _read_key(name: str) -> str:
@@ -236,7 +174,7 @@ async def run_providers_key(data: DataLayer, args: argparse.Namespace, out: Text
             file=out,
         )
         return OK
-    check = await _try_key(provider, spec)
+    check = await key_check.try_key(provider, spec)
     if check is None:
         print(
             _("Saved the key for {name}. It was not tried: there is nothing to try it on.").format(
@@ -245,7 +183,10 @@ async def run_providers_key(data: DataLayer, args: argparse.Namespace, out: Text
             file=out,
         )
         return OK
-    confirmed, unchecked = _with(check, "confirmed"), _with(check, "unchecked")
+    confirmed, unchecked = (
+        key_check.with_outcome(check, "confirmed"),
+        key_check.with_outcome(check, "unchecked"),
+    )
     if hasattr(provider, "check"):
         # What could not be checked is not held against the key: only a refusal is.
         with data.session_factory.begin() as session:
@@ -258,7 +199,7 @@ async def run_providers_key(data: DataLayer, args: argparse.Namespace, out: Text
             ).format(name=name)
         )
         return FAILED
-    refused = _with(check, "refused")
+    refused = key_check.with_outcome(check, "refused")
     if confirmed:
         print(
             _("Saved the key for {name}. It can do: {capabilities}.").format(
@@ -389,7 +330,7 @@ async def run_providers_test(data: DataLayer, args: argparse.Namespace, out: Tex
         return FAILED
 
     if hasattr(provider, "check"):
-        check = await _try_key(provider, spec)
+        check = await key_check.try_key(provider, spec)
         assert check is not None
         if check.key_refused:
             fail(_("{name} refused the key.").format(name=name))
@@ -404,7 +345,7 @@ async def run_providers_test(data: DataLayer, args: argparse.Namespace, out: Tex
                 line = _("{capability}: could not be checked just now")
             print(line.format(capability=capability), file=out)
         # A try that confirmed nothing has shown nothing to be working.
-        return OK if _with(check, "confirmed") else FAILED
+        return OK if key_check.with_outcome(check, "confirmed") else FAILED
 
     if "describe" not in spec.capabilities:
         fail(_("{name} cannot be tried this way: it describes no symbols.").format(name=name))

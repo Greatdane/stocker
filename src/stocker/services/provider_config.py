@@ -14,7 +14,7 @@ import os
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, cast, get_args
+from typing import Any, Literal, cast, get_args
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -69,6 +69,10 @@ _MASK_FROM_LENGTH = 8
 
 # Providers already warned about a saved key that cannot be read, so the log says it once.
 _unreadable_key_reported: set[str] = set()
+
+# Where a provider's key comes from: saved in the database, given in the environment,
+# or saved in a form that cannot be read.
+KeyOrigin = Literal["saved", "environment", "unreadable"]
 
 _ChainsByCapability = Mapping[Capability, tuple[str, ...]]
 
@@ -330,6 +334,26 @@ def api_key(session: Session, settings: Settings, provider_id: str) -> str | Non
         if saved:
             return saved
     return os.environ.get(api_key_variable(provider_id), "").strip() or None
+
+
+def key_origin(session: Session, settings: Settings, provider_id: str) -> KeyOrigin | None:
+    """Where the provider's key comes from, or None if it has none: as ``api_key``
+    decides, without the key.
+
+    ``unreadable`` is a saved key that cannot be unsealed. It is no key at all, and the
+    environment does not step in for it, but it is there to be replaced or forgotten.
+    """
+    row = session.get(ProviderSetting, provider_id)
+    if row is not None and row.api_key_sealed is not None:
+        try:
+            saved = unseal(row.api_key_sealed, settings)
+        except SecretError:
+            return "unreadable"
+        if saved:
+            return "saved"
+    if os.environ.get(api_key_variable(provider_id), "").strip():
+        return "environment"
+    return None
 
 
 def masked_key(key: str) -> str:
