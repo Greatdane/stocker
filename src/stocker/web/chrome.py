@@ -53,8 +53,8 @@ class Banner:
 # --- the markets row -----------------------------------------------------------------------
 
 
-def followed_mics(session: Session) -> list[str]:
-    """The exchanges of what is held, watched or pinned, less the hidden ones, by MIC.
+def exchanges_followed(session: Session) -> list[str]:
+    """The exchanges of what is held, watched or pinned, the hidden ones included, by MIC.
 
     A coin trades on no exchange, whatever it was stored with, and is never counted.
     """
@@ -63,7 +63,13 @@ def followed_mics(session: Session) -> list[str]:
         | watched_instrument_ids(session)
         | pinned_instrument_ids(session)
     )
-    return sorted(exchanges_of(session, followed) - user_settings.hidden_exchanges(session))
+    return sorted(exchanges_of(session, followed))
+
+
+def followed_mics(session: Session) -> list[str]:
+    """The exchanges of what is held, watched or pinned, less the hidden ones, by MIC."""
+    hidden = user_settings.hidden_exchanges(session)
+    return [mic for mic in exchanges_followed(session) if mic not in hidden]
 
 
 def markets(

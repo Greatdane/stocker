@@ -1,0 +1,25 @@
+{#
+  Settings: one page of sections, with a list of them at its top. Each section is its
+  own form, in its own template (routes_settings.TEMPLATES), under its own anchor.
+#}
+{% extends "base.html" %}
+{% set section = "settings" %}
+{% block title %}{{ _("Settings") }}{% endblock %}
+{% block content %}
+<div class="sheet settings">
+  <div class="head">
+    <h1>{{ _("Settings") }}</h1>
+    <nav class="jump" aria-label="{{ _('Sections of this page') }}">
+      {% for part in sections %}
+      <a href="#{{ part.id }}">{{ part.title }}</a>
+      {% endfor %}
+    </nav>
+  </div>
+  {% for part in sections %}
+  <section id="{{ part.id }}" aria-labelledby="{{ part.id }}-title">
+    <div class="title"><h2 id="{{ part.id }}-title">{{ part.title }}</h2></div>
+    {% include part.template %}
+  </section>
+  {% endfor %}
+</div>
+{% endblock %}

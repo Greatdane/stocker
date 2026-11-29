@@ -159,7 +159,7 @@ NAV = [
     ("/watchlists", "Watchlists"),
     ("/holdings", "Holdings"),
     ("/alerts", "Alerts"),
-    ("/settings/notifications", "Settings"),
+    ("/settings", "Settings"),
 ]
 
 
@@ -168,7 +168,7 @@ NAV = [
     [
         ("/", "Dashboard"),
         ("/alerts", "Alerts"),
-        ("/settings/notifications", "Settings"),
+        ("/settings", "Settings"),
         ("/holdings", "Holdings"),
     ],
 )

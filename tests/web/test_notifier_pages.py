@@ -45,7 +45,7 @@ def stored_addresses(db: sessionmaker[Session], settings: Settings) -> list[str]
 
 
 async def test_page_lists_the_three_kinds(client: AsyncClient) -> None:
-    r = await client.get("/settings/notifications")
+    r = await client.get("/settings")
     assert r.status_code == 200
     for value in ('value="ntfy"', 'value="email"', 'value="apprise"', "https://ntfy.sh"):
         assert value in r.text
@@ -56,8 +56,8 @@ async def test_notifier_address_is_never_shown_again(
 ) -> None:
     r = await client.post("/settings/notifiers", data=NTFY)
     assert r.status_code == 303
-    assert r.headers["location"] == "/settings/notifications"
-    page = (await client.get("/settings/notifications")).text
+    assert r.headers["location"] == "/settings#notifications"
+    page = (await client.get("/settings")).text
     assert "Kitchen tablet" in page and "my-secret-topic" not in page and "ntfys://…" in page
 
     (row,) = stored_notifiers(db)
@@ -125,7 +125,7 @@ async def test_email_becomes_an_address_apprise_reads_back(
         },
     )
     assert r.status_code == 303
-    page = (await client.get("/settings/notifications")).text
+    page = (await client.get("/settings")).text
     assert "mailtos://…" in page
     for secret in ("p@ss", "owner@example.org", "smtp.example.org"):
         assert secret not in page
@@ -266,13 +266,13 @@ async def test_delete_notifier_sticks(client: AsyncClient, db: sessionmaker[Sess
     r = await client.delete(f"/settings/notifiers/{row.id}")
     assert r.status_code == 200
     assert r.text == ""
-    assert "Kitchen tablet" not in (await client.get("/settings/notifications")).text
+    assert "Kitchen tablet" not in (await client.get("/settings")).text
     assert stored_notifiers(db) == []
 
 
 async def test_notifier_name_is_escaped(client: AsyncClient) -> None:
     await client.post("/settings/notifiers", data={**NTFY, "name": "<i>Phone</i>"})
-    page = (await client.get("/settings/notifications")).text
+    page = (await client.get("/settings")).text
     assert "<i>Phone</i>" not in page
     assert "&lt;i&gt;Phone&lt;/i&gt;" in page
 
@@ -299,7 +299,7 @@ def recording(data: DataLayer, monkeypatch: pytest.MonkeyPatch, handler: Handler
 
 
 async def test_page_lists_telegram_and_the_webhook(client: AsyncClient) -> None:
-    page = unescape((await client.get("/settings/notifications")).text)
+    page = unescape((await client.get("/settings")).text)
     for value in ('value="telegram"', 'value="webhook"', 'name="bot_token" type="password"'):
         assert value in page
     assert "Bot token" in page and "Chat ID" in page
@@ -325,7 +325,7 @@ async def test_a_telegram_form_builds_the_address_and_never_shows_the_token_agai
     )
     assert "A" * 35 not in r.text and "tgram://…" in r.text
     assert "1001234567890" not in r.text
-    page = (await client.get("/settings/notifications")).text
+    page = (await client.get("/settings")).text
     assert "A" * 35 not in page and "1001234567890" not in page and "tgram://…" in page
     assert "A" * 35 not in caplog.text
 
@@ -350,7 +350,7 @@ async def test_a_webhook_is_stored_as_a_webhook(
     (row,) = stored_notifiers(db)
     assert (row.kind, row.name, row.enabled) == ("webhook", "House", True)
     assert stored_addresses(db, settings) == [HOOK]
-    page = (await client.get("/settings/notifications")).text
+    page = (await client.get("/settings")).text
     for text in (r.text, page):
         assert "https://…" in text
         for part in HOOK_PARTS:
@@ -657,7 +657,7 @@ async def test_a_webhook_that_fails_leaves_no_part_of_its_address_anywhere(
     assert errors == ["DeliveryError: The webhook answered 500."]
     seen = [
         (await client.get(path)).text
-        for path in ("/notifications/log", "/api/v1/notifications", "/settings/notifications")
+        for path in ("/notifications/log", "/api/v1/notifications", "/settings")
     ]
     assert "The webhook answered 500." in unescape(seen[0])
     for part in HOOK_PARTS:

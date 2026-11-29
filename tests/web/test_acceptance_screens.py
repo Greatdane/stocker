@@ -379,7 +379,7 @@ async def gone_everywhere(client: AsyncClient, zzzu: int) -> None:
 
 # --- every page, and the figures that cannot be worked out ---------------------------------
 
-PAGES = ("/", "/holdings", "/watchlists", "/alerts", "/settings/notifications", "/search?q=made")
+PAGES = ("/", "/holdings", "/watchlists", "/alerts", "/settings", "/search?q=made")
 
 
 def golden(db: sessionmaker[Session], fake: FakeProvider) -> tuple[int, int, int]:

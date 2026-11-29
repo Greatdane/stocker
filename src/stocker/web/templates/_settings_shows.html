@@ -1,0 +1,34 @@
+{#
+  What the pages show: whether dividends count in gains, two lines of the Holdings
+  page, the dashboard's sections, and which exchanges are in the markets row. One
+  form of boxes: a box that is not ticked is sent as nothing, and stored as off.
+#}
+<div id="settings-shows" class="settings-part">
+  <form class="form" method="post" action="/settings/shows" hx-post="/settings/shows" hx-target="#settings-shows" hx-swap="outerHTML">
+    <div class="field">
+      <label class="check"><input type="checkbox" name="count_dividends" value="1"{% if shows.count_dividends %} checked{% endif %} aria-describedby="settings-dividends-hint"> {{ _("Count dividends in gains") }}</label>
+      <p class="hint" id="settings-dividends-hint">{{ _("Off: dividends are listed on their own line. On: they are part of every gain.") }}</p>
+    </div>
+    <label class="check"><input type="checkbox" name="sold_line" value="1"{% if shows.sold_line %} checked{% endif %}> {{ _("Show the line for shares you sold") }}</label>
+    <label class="check"><input type="checkbox" name="paid_gain" value="1"{% if shows.paid_gain %} checked{% endif %}> {{ _("Show each holding's gain in the currency you paid in") }}</label>
+
+    <fieldset class="field">
+      <legend>{{ _("On the dashboard") }}</legend>
+      {% for name, shown in shows.sections.items() %}
+      <label class="check"><input type="checkbox" name="section" value="{{ name }}"{% if shown %} checked{% endif %}> {% trans section=dashboard_sections[name] %}Show “{{ section }}”{% endtrans %}</label>
+      {% endfor %}
+    </fieldset>
+
+    <fieldset class="field">
+      <legend>{{ _("Show in the markets row") }}</legend>
+      {% for mic, name, shown in shows.exchanges %}
+      <label class="check"><input type="checkbox" name="exchange" value="{{ mic }}"{% if shown %} checked{% endif %}> {{ name }}</label>
+      <input type="hidden" name="listed" value="{{ mic }}">
+      {% endfor %}
+      {% if not shows.exchanges %}<p class="hint">{{ _("Nothing is held, watched or pinned yet, so there is no exchange to show.") }}</p>{% endif %}
+    </fieldset>
+
+    <button class="btn">{{ _("Save") }}</button>
+    {% if saved == "shows" %}<p class="said" role="status">{{ _("Saved.") }}</p>{% endif %}
+  </form>
+</div>

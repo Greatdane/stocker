@@ -21,7 +21,7 @@
       <a href="/watchlists"{% if section == "watchlists" %} class="here" aria-current="page"{% endif %}>{{ _("Watchlists") }}</a>
       <a href="/holdings"{% if section == "holdings" %} class="here" aria-current="page"{% endif %}>{{ _("Holdings") }}</a>
       <a href="/alerts"{% if section == "alerts" %} class="here" aria-current="page"{% endif %}>{{ _("Alerts") }}</a>
-      <a href="/settings/notifications"{% if section == "settings" %} class="here" aria-current="page"{% endif %}>{{ _("Settings") }}</a>
+      <a href="/settings"{% if section == "settings" %} class="here" aria-current="page"{% endif %}>{{ _("Settings") }}</a>
     </nav>
     <form class="find" action="/search" method="get" role="search">
       <label class="sr-only" for="find">{{ _("Find a stock by name or ticker") }}</label>

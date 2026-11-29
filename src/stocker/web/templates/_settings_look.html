@@ -1,0 +1,48 @@
+{#
+  Look and times: the theme, the colours of a rise and a fall, the time zone, and the
+  currency totals are shown in. One form; answered with this part, or, when the whole
+  page changes, by the page being loaded again.
+#}
+<div id="settings-look" class="settings-part">
+  <form class="form" method="post" action="/settings/look" hx-post="/settings/look" hx-target="#settings-look" hx-swap="outerHTML" novalidate>
+    <fieldset class="field">
+      <legend>{{ _("Theme") }}</legend>
+      <div class="seg">
+        <label><input type="radio" name="theme" value="light"{% if look.theme == "light" %} checked{% endif %}><span>{{ _("Light") }}</span></label>
+        <label><input type="radio" name="theme" value="dark"{% if look.theme == "dark" %} checked{% endif %}><span>{{ _("Dark") }}</span></label>
+        <label><input type="radio" name="theme" value="system"{% if look.theme == "system" %} checked{% endif %}><span>{{ _("As this device has it") }}</span></label>
+      </div>
+      {% if look_errors.theme %}<p class="error" role="alert">{{ look_errors.theme }}</p>{% endif %}
+    </fieldset>
+
+    <label class="check"><input type="checkbox" name="up_is_red" value="1"{% if look.up_is_red %} checked{% endif %}> {{ _("Show a rise in red and a fall in green") }}</label>
+
+    <div class="field">
+      <label for="settings-time-zone">{{ _("Time zone") }}</label>
+      <input class="input" id="settings-time-zone" name="time_zone" type="text" value="{{ look.time_zone }}" list="settings-time-zones" maxlength="64" autocomplete="off" autocapitalize="off" spellcheck="false"
+             aria-describedby="settings-time-zone-hint{% if look_errors.time_zone %} settings-time-zone-error{% endif %}"{% if look_errors.time_zone %} aria-invalid="true"{% endif %}>
+      <p class="hint" id="settings-time-zone-hint">{{ _("Times are shown in this time zone. Write its name, like Europe/London.") }}</p>
+      {% if look_errors.time_zone %}<p class="error" id="settings-time-zone-error" role="alert">{{ look_errors.time_zone }}</p>{% endif %}
+    </div>
+    <datalist id="settings-time-zones">
+      {% for zone in look.zones %}
+      <option value="{{ zone }}">
+      {% endfor %}
+    </datalist>
+
+    <div class="field">
+      <label for="settings-display">{{ _("The currency totals are shown in") }}</label>
+      <select class="input" id="settings-display" name="display"
+              aria-describedby="settings-display-hint{% if look_errors.display %} settings-display-error{% endif %}"{% if look_errors.display %} aria-invalid="true"{% endif %}>
+        {% for code in look.currencies %}
+        <option value="{{ code }}"{% if code == look.display %} selected{% endif %}>{{ code }}</option>
+        {% endfor %}
+      </select>
+      <p class="hint" id="settings-display-hint">{{ _("For a currency that is not listed, use the switch at the top of the page.") }}</p>
+      {% if look_errors.display %}<p class="error" id="settings-display-error" role="alert">{{ look_errors.display }}</p>{% endif %}
+    </div>
+
+    <button class="btn">{{ _("Save") }}</button>
+    {% if saved == "look" %}<p class="said" role="status">{{ _("Saved.") }}</p>{% endif %}
+  </form>
+</div>

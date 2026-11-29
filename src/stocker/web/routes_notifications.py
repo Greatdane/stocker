@@ -11,7 +11,7 @@ from urllib.parse import quote, urlsplit
 
 from fastapi import APIRouter, Form, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import HTMLResponse, Response
+from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from sqlalchemy import delete, select, update
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -24,12 +24,15 @@ from stocker.providers.notify.apprise_notifier import valid_apprise_address
 from stocker.providers.notify.webhook_notifier import valid_webhook_address
 from stocker.secrets import SecretError, mask, seal, unseal
 from stocker.services.alert_dispatch import IN_APP_CHANNEL, redact
-from stocker.web import notifications_view
+from stocker.web import notifications_view, routes_settings
 from stocker.web.pages import is_htmx, locale_of, render, see_other, stock_url, writing
 
 router = APIRouter()
 
+# Where the list and the form used to have a page of their own. They are a section of
+# the Settings page now, and this address leads there.
 SETTINGS_PATH = "/settings/notifications"
+SECTION_PATH = "/settings#notifications"
 NOTIFIERS_PATH = "/settings/notifiers"
 DEFAULT_NTFY_SERVER = "https://ntfy.sh"
 MAX_NAME_LENGTH = 60
@@ -98,7 +101,7 @@ def _row(notifier: Notifier, settings: Settings) -> NotifierRow:
     )
 
 
-def _load_rows(session_factory: sessionmaker[Session], settings: Settings) -> list[NotifierRow]:
+def load_rows(session_factory: sessionmaker[Session], settings: Settings) -> list[NotifierRow]:
     with session_factory() as session:
         notifiers = session.scalars(select(Notifier).order_by(Notifier.id)).all()
         return [_row(notifier, settings) for notifier in notifiers]
@@ -189,21 +192,24 @@ def _settings_page(
     status_code: int = 200,
     tested: NotifierRow | None = None,
 ) -> HTMLResponse:
-    """The list and the form: in their panel for HTMX, in the whole page otherwise.
+    """The list and the form: in their panel for HTMX, in the whole Settings page otherwise.
 
-    ``tested`` replaces its row to show a test's result.
+    ``tested`` replaces its row to show a test's result. It reads the database: for a
+    plain ``def`` route, or a worker thread.
     """
     state = request.app.state
-    rows = _load_rows(state.session_factory, state.settings)
+    rows = load_rows(state.session_factory, state.settings)
     if tested is not None:
         rows = [tested if row.id == tested.id else row for row in rows]
-    template = "_notifiers_panel.html" if is_htmx(request) else "notifications.html"
-    return render(request, template, status_code, notifiers=rows, form=form)
+    if is_htmx(request):
+        return render(request, "_notifiers_panel.html", status_code, notifiers=rows, form=form)
+    return routes_settings.settings_page(request, status_code, notifiers=rows, form=form)
 
 
 @router.get(SETTINGS_PATH)
-def notification_settings(request: Request) -> HTMLResponse:
-    return _settings_page(request, NotifierForm())
+def notification_settings() -> RedirectResponse:
+    """The old address of the list: for good, it is a section of the Settings page."""
+    return RedirectResponse(SECTION_PATH, status_code=308)
 
 
 @router.post(NOTIFIERS_PATH)
@@ -304,7 +310,7 @@ def create_notifier(
 
     _save_notifier(request, settings, stored_as, name, built)
     if not is_htmx(request):
-        return see_other(SETTINGS_PATH)
+        return see_other(SECTION_PATH)
     return _settings_page(request, NotifierForm())
 
 

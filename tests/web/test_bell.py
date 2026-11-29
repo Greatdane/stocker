@@ -21,7 +21,7 @@ HTMX = {"HX-Request": "true"}
 
 
 async def test_every_page_asks_for_the_bell(client: AsyncClient) -> None:
-    for path in ("/alerts", "/settings/notifications"):
+    for path in ("/alerts", "/settings"):
         page = (await client.get(path)).text
         assert 'hx-get="/notifications/bell"' in page
         # It asks again by itself, and at once when a page says the count has changed.

@@ -1,0 +1,14 @@
+{#
+  This install: what stocker was started with. Read only: each is an environment
+  variable, named beside it. Of a secret, only whether it is set.
+#}
+<p class="lede">{{ _("These are set where stocker is started, each by the environment variable named beside it. They are shown here and cannot be changed here.") }}</p>
+<ul class="rows install">
+  {% for what, variable, value in install.rows %}
+  <li class="row">
+    <span class="who">{{ what }}</span>
+    <span class="note">{{ value }}</span>
+    {% if variable %}<code>{{ variable }}</code>{% endif %}
+  </li>
+  {% endfor %}
+</ul>

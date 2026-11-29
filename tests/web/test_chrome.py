@@ -311,7 +311,7 @@ async def test_nothing_followed_gives_an_empty_row(client: AsyncClient) -> None:
 
 
 async def test_every_page_asks_for_its_furniture(client: AsyncClient) -> None:
-    for path in ("/alerts", "/settings/notifications"):
+    for path in ("/alerts", "/settings"):
         page = (await client.get(path)).text
         assert (
             '<div class="markets" id="markets" hx-get="/chrome/markets" '

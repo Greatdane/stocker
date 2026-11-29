@@ -212,7 +212,7 @@ async def _dashboard(request: Request, *, part: bool = False) -> HTMLResponse:
         "movers": moved,
         "mover_credits": credits_of(getattr(row.price, "credit", None) for row in moved),
         "lists": asked.lists,
-        "sections": _sections(),
+        "sections": section_choices(),
     }
     return render(request, "_dashboard.html" if part else "dashboard.html", **page)
 
@@ -235,7 +235,7 @@ class SectionChoice:
     label: str
 
 
-def _sections() -> tuple[SectionChoice, ...]:
+def section_choices() -> tuple[SectionChoice, ...]:
     """The five sections in the dashboard's order, which cannot be changed."""
     return (
         SectionChoice("totals", _("What your holdings come to")),
