@@ -494,8 +494,10 @@ class _Writer:
     ) -> list[PlannedSplit]:
         """The splits of the file that this stocker does not have yet (ruling 180).
 
-        One it has, on the same day and of the same ratio, is the same split, and the
-        stored one stays as it is. One on the same day of another ratio refuses the
+        One it has, on the same day and of the same ratio, is the same split when both
+        apply or both are ignored, and the stored one stays as it is. With one ignored
+        and the other applied the file is refused (ruling 182). One on the same day of
+        another ratio refuses the
         file, and so does one of the same ratio within a few days of a stored one when
         both apply: two sources can give one split two days, and stored twice it would
         be applied twice. A stored split the file lacks stays, and every sell of the
@@ -572,6 +574,22 @@ class _Writer:
                             "already, of another ratio. A file comes in only when the "
                             "two agree: correct the split on the stock's page first, or "
                             "bring the file into a stocker that has not stored this stock."
+                        ),
+                        split.where,
+                    )
+                # One split only when both apply or neither does (ruling 182). The
+                # statuses "applied" and "manual" both apply; "ignored" does not. With
+                # one ignored and the other not, either way of settling it would change
+                # what is held without a word.
+                if (row.status == "ignored") != (split.status == "ignored"):
+                    raise ImportRefused(
+                        _(
+                            "This stocker has stored this split of this stock already, "
+                            "and one of the two is ignored while the other is applied: "
+                            "what is held would not be what the file says. Set the split "
+                            "the same way here first, by ignoring or restoring it on the "
+                            "stock's page, and bring the file in again. Or bring it into "
+                            "a stocker that has stored nothing yet."
                         ),
                         split.where,
                     )

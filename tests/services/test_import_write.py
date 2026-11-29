@@ -804,6 +804,72 @@ def test_a_split_stored_here_and_in_the_file_is_one_split(
     assert (stored[1].id, stored[1].announced_at) == (kept.id, None)
 
 
+@pytest.mark.parametrize(
+    ("here", "in_file"),
+    [
+        # A sync stored here what was ignored where the file was written.
+        ("applied", "ignored"),
+        ("manual", "ignored"),
+        # Ignored here, and kept where the file was written.
+        ("ignored", "applied"),
+        ("ignored", "manual"),
+    ],
+)
+def test_a_split_ignored_on_one_side_and_applied_on_the_other_refuses_the_file(
+    other: Session, settings: Settings, here: str, in_file: str
+) -> None:
+    # Ruling 182. Buys only: nothing is oversold either way, so only this check can speak.
+    stock = instrument(other, currency="EUR", ticker="ZZZE", mic="XETR")
+    kept = stored_split(other, stock, date(2026, 2, 16), 1, 3, status=here)
+    other.commit()
+    data = _h12_file(other, settings)
+    del data["portfolios"][0]["trades"][2]
+    data["splits"] = [_a_split("2025-03-03", 1, 5), _a_split("2026-02-16", 1, 3, in_file)]
+    before = _rows(other)
+    refused = _refused(other, settings, data)
+    assert refused.where == "splits[1]"
+    assert refused.message == (
+        "This stocker has stored this split of this stock already, and one of the two "
+        "is ignored while the other is applied: what is held would not be what the file "
+        "says. Set the split the same way here first, by ignoring or restoring it on the "
+        "stock's page, and bring the file in again. Or bring it into a stocker that has "
+        "stored nothing yet."
+    )
+    assert _rows(other) == before
+    assert other.get_one(CorporateAction, kept.id).status == here
+
+    # Set the same way here, as the sentence says, the file comes in.
+    kept.status = in_file
+    other.commit()
+    assert _in(other, settings, data).splits == 1
+
+
+@pytest.mark.parametrize(
+    ("here", "in_file"),
+    [
+        ("applied", "applied"),
+        ("ignored", "ignored"),
+        # Typed or corrected by hand on one side: it applies, as one a source reported does.
+        ("manual", "applied"),
+        ("applied", "manual"),
+        ("manual", "manual"),
+    ],
+)
+def test_a_split_that_applies_or_is_ignored_on_both_sides_is_one_split(
+    other: Session, settings: Settings, here: str, in_file: str
+) -> None:
+    stock = instrument(other, currency="EUR", ticker="ZZZE", mic="XETR")
+    kept = stored_split(other, stock, date(2026, 2, 16), 1, 3, status=here)
+    other.commit()
+    data = _h12_file(other, settings)
+    data["splits"] = [_a_split("2026-02-16", 1, 3, in_file)]
+    imported = _in(other, settings, data)
+    assert (imported.splits, imported.trades) == (0, 3)
+    stored = other.scalars(select(CorporateAction)).one()
+    # The stored one stays as it was.
+    assert (stored.id, stored.status) == (kept.id, here)
+
+
 def test_a_split_stored_here_of_another_ratio_refuses_the_file(
     other: Session, settings: Settings
 ) -> None:
