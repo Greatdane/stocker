@@ -234,6 +234,45 @@ class Setting(Base):
     value: Mapped[Any] = mapped_column(JSON(none_as_null=True), nullable=False)
 
 
+class SignIn(Base):
+    """One browser signed in with the password, until it signs out or the sign-in runs out.
+
+    The cookie holds a random value; only its SHA-256 is kept, so nobody who reads this
+    table can sign in with what is in it.
+    """
+
+    __tablename__ = "sessions"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
+    # 64 hex characters.
+    token_hash: Mapped[str] = mapped_column(String, unique=True)
+    created_at: Mapped[datetime] = mapped_column(UtcDateTime)
+    # From this moment on it is good no longer.
+    expires_at: Mapped[datetime] = mapped_column(UtcDateTime)
+
+
+class ApiToken(Base):
+    """An access token for the API, named by whoever made it.
+
+    The token is shown once, when it is made; only its SHA-256 and its last four
+    characters are kept.
+    """
+
+    __tablename__ = "api_tokens"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
+    name: Mapped[str] = mapped_column(String)
+    # 64 hex characters.
+    token_hash: Mapped[str] = mapped_column(String, unique=True)
+    # The token's last four characters, to tell one from another by.
+    hint: Mapped[str] = mapped_column(String)
+    created_at: Mapped[datetime] = mapped_column(UtcDateTime)
+    # Stamped at most once a minute; empty until the token is first used.
+    last_used_at: Mapped[datetime | None] = mapped_column(UtcDateTime)
+
+
 class PriceSeries(Base):
     """What is known about one instrument's stored bars at one interval.
 

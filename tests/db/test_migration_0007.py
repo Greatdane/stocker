@@ -7,8 +7,6 @@ value is made up.
 from typing import Any
 
 import pytest
-from alembic.autogenerate import compare_metadata
-from alembic.migration import MigrationContext
 from sqlalchemy import Engine, inspect, text
 from sqlalchemy.exc import IntegrityError
 from test_migration_0002 import (
@@ -31,7 +29,6 @@ from test_migration_0006 import NEW_TABLES as TABLES_OF_0006
 from test_migration_0006 import OLD_TABLES as TABLES_BEFORE_0006
 from test_models import _schema as schema
 
-from stocker.db.base import Base
 from stocker.db.session import run_migrations
 
 REVISION = "0007"
@@ -536,19 +533,7 @@ def test_deleting_a_portfolio_deletes_the_alerts_that_follow_it(at_0006: Engine)
 
 # --- the revision as a whole ---------------------------------------------------------------
 
-
-def test_models_and_migrations_agree(engine: Engine) -> None:
-    run_migrations(engine)
-
-    assert version(engine) == REVISION
-    with engine.connect() as connection:
-        context = MigrationContext.configure(
-            connection, opts={"compare_type": True, "compare_server_default": True}
-        )
-        assert compare_metadata(context, Base.metadata) == []
-    for table, names in (("alerts", ALERT_COLUMNS), ("notification_log", LOG_COLUMNS)):
-        assert [c.name for c in Base.metadata.tables[table].columns][-len(names) :] == names
-    assert [c.name for c in Base.metadata.tables["corporate_actions"].columns][-1] == "announced_at"
+# That the models and the newest revision agree is tested beside the newest revision.
 
 
 @pytest.mark.parametrize("start", ["0001", "0002", "0003", "0004", "0005", "0006"])

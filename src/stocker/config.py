@@ -83,6 +83,15 @@ class Settings(BaseSettings):
     # slash at the end. It is what a link in a notification starts with. Unset, a
     # webhook's link is a path and a push has no link.
     public_url: str | None = None
+    # The one password that guards the pages, or what `stocker password hash` printed for
+    # it: one or the other, never both. Neither set, or set to nothing but spaces: no
+    # password, and no login. What is wrong with either is said when stocker starts, by
+    # ``stocker.services.access.configured_hash``, and never by a validator here: a
+    # validator's error repeats what it was given.
+    password: str | None = Field(default=None, repr=False)
+    password_hash: str | None = Field(default=None, repr=False)
+    # How many days a browser stays signed in.
+    session_days: int = Field(default=30, ge=1, le=365)
 
     @field_validator("allowed_hosts", mode="before")
     @classmethod

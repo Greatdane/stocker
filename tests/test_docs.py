@@ -64,6 +64,9 @@ NOT_POLLING = {
     "port",
     "notify_timeout_seconds",
     "public_url",
+    "password",
+    "password_hash",
+    "session_days",
 }
 
 # The defaults the polling document's advice starts from.

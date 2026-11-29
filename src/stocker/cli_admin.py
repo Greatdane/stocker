@@ -7,6 +7,10 @@ An API key is read from standard input only. It is never printed, by any command
 all that is ever shown of one is ``masked_key``'s ellipsis and last four characters.
 
 A change made here is read by a running ``stocker serve`` when it next starts.
+
+``stocker password hash`` is here too. It takes no data layer and stores nothing: it
+reads a password from standard input and prints the hash ``STOCKER_PASSWORD_HASH``
+takes. The password is never printed, and never taken from the command line.
 """
 
 import argparse
@@ -30,6 +34,7 @@ from stocker.i18n import _, format_number, format_when
 from stocker.providers.base import KeyCheck, ProbeOutcome, Provider
 from stocker.providers.health import Health
 from stocker.providers.registry import ProviderSpec, UnknownProvider
+from stocker.services import access
 from stocker.services.calendars import ExchangeStatus
 from stocker.services.instruments import (
     find_instrument,
@@ -567,3 +572,58 @@ def _exchange_state(status: ExchangeStatus, locale: str, zone: str) -> str:
         "closed": _("closed until {time}"),
         "holiday": _("closed for a holiday until {time}"),
     }[status.state].format(time=time)
+
+
+def _read_password() -> str | None:
+    """The password from standard input, or None when the two typed were not the same.
+
+    At a terminal it is typed unseen, twice, since nobody can see a slip. Otherwise it
+    is the first line, without the end of the line and with every space it has. One
+    that is nothing, or too short, is not asked for a second time.
+    """
+    if not sys.stdin.isatty():
+        return sys.stdin.readline().removesuffix("\n").removesuffix("\r")
+    try:
+        first = getpass.getpass(_("Password: "))
+        if not first.strip() or len(first) < access.MIN_PASSWORD_LENGTH:
+            return first
+        second = getpass.getpass(_("The same password again: "))
+    except EOFError:
+        return ""
+    return first if first == second else None
+
+
+def run_password_hash(args: argparse.Namespace, out: TextIO) -> int:
+    """Print the hash of a password read from standard input, and which variable takes it.
+
+    Nothing is stored and nothing is opened: the hash is for whoever sets up stocker to
+    put where its environment is kept.
+    """
+    password = _read_password()
+    if password is None:
+        fail(_("The two were not the same. Nothing was made: run the command again."))
+        return FAILED
+    if not password.strip():
+        fail(
+            _(
+                "No password was given. Give it on standard input: "
+                "type it when asked, or pipe it in."
+            )
+        )
+        return FAILED
+    if len(password) < access.MIN_PASSWORD_LENGTH:
+        fail(
+            _("That password is too short. It needs at least {least} characters.").format(
+                least=access.MIN_PASSWORD_LENGTH
+            )
+        )
+        return FAILED
+    print(access.hash_password(password), file=out)
+    print(
+        _(
+            "The line above is the hash of that password. Set STOCKER_PASSWORD_HASH to it, "
+            "leave STOCKER_PASSWORD unset, and start stocker again."
+        ),
+        file=out,
+    )
+    return OK

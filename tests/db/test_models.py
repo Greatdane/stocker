@@ -121,6 +121,8 @@ def test_migration_creates_all_tables(engine: Engine) -> None:
         "watchlist_items",
         "dashboard_pins",
         "fundamentals",
+        "sessions",
+        "api_tokens",
     } <= set(inspect(engine).get_table_names())
 
 
@@ -129,7 +131,7 @@ def test_running_migrations_twice_is_harmless(engine: Engine) -> None:
     run_migrations(engine)
     with engine.connect() as connection:
         assert connection.execute(text("SELECT version_num FROM alembic_version")).all() == [
-            ("0007",)
+            ("0008",)
         ]
 
 

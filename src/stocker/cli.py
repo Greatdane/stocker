@@ -4,7 +4,8 @@
 does one thing with the data layer and exits: those of ``stocker.cli_data`` show
 market data, those of ``stocker.cli_admin`` show and change settings, and those of
 ``stocker.cli_portfolio`` keep the portfolios and their trades and show what they
-come to, and keep the watchlists.
+come to, and keep the watchlists. ``stocker password hash`` alone needs no data: it
+is run without the settings being read or the database opened.
 """
 
 import argparse
@@ -41,6 +42,9 @@ STYLESHEET = STATIC_DIR / "css" / "app.css"
 # What a command is: it is given the data layer, its arguments and where to print, and
 # returns the exit code.
 Command = Callable[[DataLayer, argparse.Namespace, TextIO], Awaitable[int]]
+# A command that needs no data layer, and so no settings and no database: it is given
+# its arguments and where to print.
+AloneCommand = Callable[[argparse.Namespace, TextIO], int]
 
 DEFAULT_HISTORY_DAYS = 30
 # A number as the command line takes it: digits, and a full stop before any decimals.
@@ -158,9 +162,9 @@ def _ratio(text: str) -> tuple[int, int]:
 class _Parser(argparse.ArgumentParser):
     """A parser that can be told never to repeat what was typed when it refuses it.
 
-    ``silent`` is set for ``stocker providers`` and everything under it: anything typed
-    there by mistake may be an API key, and the parser's own complaints quote what they
-    complain about.
+    ``silent`` is set for ``stocker providers`` and ``stocker password`` and everything
+    under them: anything typed there by mistake may be an API key or a password, and the
+    parser's own complaints quote what they complain about.
     """
 
     silent = False
@@ -171,7 +175,7 @@ class _Parser(argparse.ArgumentParser):
         self.refuse(
             _(
                 "That is not how this command is written. What was typed is not repeated "
-                "here, in case it is a key: see `{command} --help`."
+                "here, in case it is a key or a password: see `{command} --help`."
             ).format(command=self.prog)
         )
 
@@ -265,7 +269,14 @@ def _parser() -> _Parser:
     key.add_argument("--clear", action="store_true", help=_("Forget the saved key."))
     # Taken in so that it can be refused without being repeated on the screen.
     key.add_argument("on_the_command_line", nargs="*", help=argparse.SUPPRESS)
-    key.set_defaults(run=cli_admin.run_providers_key, refuse_arguments=key)
+    key.set_defaults(
+        run=cli_admin.run_providers_key,
+        refuse_arguments=key,
+        refusal=_(
+            "A key is never given on the command line, where others could read it. "
+            "Give it on standard input: type it when asked, or pipe it in."
+        ),
+    )
 
     for word, enabled, text in (
         ("enable", True, _("Switch a provider on.")),
@@ -313,6 +324,29 @@ def _parser() -> _Parser:
     test.set_defaults(run=cli_admin.run_providers_test)
 
     for silent in (providers, *actions.choices.values()):
+        assert isinstance(silent, _Parser)
+        silent.silent = True
+
+    password = commands.add_parser(
+        "password", help=_("Make what STOCKER_PASSWORD_HASH takes from a password.")
+    )
+    password.set_defaults(silent=password)
+    password_actions = password.add_subparsers(dest="action", required=True)
+    password_hash = password_actions.add_parser(
+        "hash", help=_("Print the hash of a password read from standard input.")
+    )
+    # Taken in so that it can be refused without being repeated on the screen.
+    password_hash.add_argument("on_the_command_line", nargs="*", help=argparse.SUPPRESS)
+    password_hash.set_defaults(
+        run_alone=cli_admin.run_password_hash,
+        refuse_arguments=password_hash,
+        refusal=_(
+            "A password is never given on the command line, where others could read it. "
+            "Give it on standard input: type it when asked, or pipe it in."
+        ),
+    )
+    # Anything typed here by mistake may be a password.
+    for silent in (password, password_hash):
         assert isinstance(silent, _Parser)
         silent.silent = True
 
@@ -916,6 +950,20 @@ def _run(command: Command, args: argparse.Namespace) -> int:
         return cli_data.FAILED
 
 
+def _run_alone(command: AloneCommand, args: argparse.Namespace) -> int:
+    """Run one command that needs no data: no settings are read, no database is opened."""
+    try:
+        return command(args, sys.stdout)
+    except Exception as error:
+        # Only the class, as in ``_run``: the text of an error may repeat what was typed.
+        cli_data.fail(
+            _("stocker could not do that: something went wrong ({error}).").format(
+                error=type(error).__name__
+            )
+        )
+        return cli_data.FAILED
+
+
 def main(argv: Sequence[str] | None = None) -> None:
     """Run the command ``argv`` names. Every command but ``serve`` and ``dev`` ends by
     exiting with its code: 0, 1 if something could not be had, 2 if it was mistyped."""
@@ -924,19 +972,17 @@ def main(argv: Sequence[str] | None = None) -> None:
     # them, and one of them may be a key.
     args, unknown = parser.parse_known_args(argv)
     silent: _Parser | None = getattr(args, "silent", None)
-    key_parser: _Parser | None = getattr(args, "refuse_arguments", None)
-    if key_parser is not None and (unknown or args.on_the_command_line):
-        key_parser.refuse(
-            _(
-                "A key is never given on the command line, where others could read it. "
-                "Give it on standard input: type it when asked, or pipe it in."
-            )
-        )
+    secret_parser: _Parser | None = getattr(args, "refuse_arguments", None)
+    if secret_parser is not None and (unknown or args.on_the_command_line):
+        secret_parser.refuse(args.refusal)
     if unknown and silent is not None:
         silent.error("")
     if unknown:
         parser.error(_("unrecognized arguments: {arguments}").format(arguments=" ".join(unknown)))
 
+    alone: AloneCommand | None = getattr(args, "run_alone", None)
+    if alone is not None:
+        sys.exit(_run_alone(alone, args))
     if args.command not in ("serve", "dev"):
         sys.exit(_run(args.run, args))
 

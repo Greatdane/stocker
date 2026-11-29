@@ -264,3 +264,50 @@ def test_the_public_address_is_a_scheme_and_a_host(
 def test_a_public_address_that_is_anything_else_is_refused(written: str) -> None:
     with pytest.raises(ValidationError):
         Settings(public_url=written)
+
+
+def test_no_password_and_thirty_days_until_told_otherwise(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in ("PASSWORD", "PASSWORD_HASH", "SESSION_DAYS"):
+        monkeypatch.delenv(f"STOCKER_{name}", raising=False)
+    s = Settings()
+    assert s.password is None
+    assert s.password_hash is None
+    assert s.session_days == 30
+
+
+def test_the_password_settings_from_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("STOCKER_PASSWORD", " hunter22 with spaces ")
+    monkeypatch.setenv("STOCKER_PASSWORD_HASH", "scrypt:16384:8:1:bWFkZS11cA==:bWFkZS11cA==")
+    monkeypatch.setenv("STOCKER_SESSION_DAYS", "7")
+    s = Settings()
+    # Each exactly as it was set. Whether the two may stand together, and whether either
+    # is any good, is judged when stocker starts, where the refusal can keep them unsaid.
+    assert s.password == " hunter22 with spaces "
+    assert s.password_hash == "scrypt:16384:8:1:bWFkZS11cA==:bWFkZS11cA=="
+    assert s.session_days == 7
+
+
+@pytest.mark.parametrize("days", [0, -1, 366])
+def test_a_sign_in_lasts_from_one_day_to_a_year(days: int) -> None:
+    with pytest.raises(ValidationError):
+        Settings(session_days=days)
+
+
+@pytest.mark.parametrize("days", [1, 30, 365])
+def test_a_sign_in_of_one_day_or_a_year_is_accepted(days: int) -> None:
+    assert Settings(session_days=days).session_days == days
+
+
+def test_a_password_is_never_in_what_the_settings_print_of_themselves() -> None:
+    s = Settings(password="hunter22", password_hash="scrypt:16384:8:1:bWFkZS11cA==:bWFkZS1=")
+    for printed in (repr(s), str(s), f"{s}", f"{s!r}"):
+        assert "hunter22" not in printed
+        assert "bWFkZS11cA" not in printed and "password" not in printed
+        assert "session_days=30" in printed
+
+
+def test_a_setting_refused_beside_a_password_does_not_repeat_the_password() -> None:
+    with pytest.raises(ValidationError) as refused:
+        Settings(password="hunter22", password_hash="made-up-hash", session_days=0)
+    for printed in (str(refused.value), repr(refused.value), repr(refused.value.errors())):
+        assert "hunter22" not in printed and "made-up-hash" not in printed

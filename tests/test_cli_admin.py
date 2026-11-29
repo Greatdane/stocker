@@ -1,5 +1,8 @@
 """The commands that change settings: providers, instruments, exchanges."""
 
+import argparse
+import io
+import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -9,6 +12,7 @@ import time_machine
 from sqlalchemy import select
 
 from cli_runner import CliRunner
+from stocker import cli_admin
 from stocker.config import Settings
 from stocker.datalayer import DataLayer
 from stocker.db.models import InstrumentSymbol, ProviderSetting
@@ -17,6 +21,7 @@ from stocker.domain.errors import RateLimited
 from stocker.domain.exchanges import load_exchange_table
 from stocker.domain.types import SymbolInfo
 from stocker.providers.health import Health
+from stocker.services import access
 from stocker.services.calendars import ExchangeStatus
 from stocker.services.instruments import ensure_instrument
 from stocker.services.provider_config import write_health
@@ -517,3 +522,171 @@ def test_exchanges_says_when_the_calendar_has_run_out(run: CliRunner) -> None:
     assert state_of(out, "XNYS") == (
         "opening hours unknown (the calendar of this exchange ends before now)"
     )
+
+
+# --- stocker password hash ------------------------------------------------------------------
+
+# Made up, and plainly so.
+PASSWORD = "hunter22 made-up"
+
+
+def test_password_hash_from_a_pipe_prints_a_hash_that_matches(
+    run: CliRunner, tmp_path: Path
+) -> None:
+    code, out, err = run(["password", "hash"], stdin=PASSWORD + "\n")
+
+    assert code == 0 and err == ""
+    hashed, says = out.splitlines()
+    assert access.is_readable_hash(hashed)
+    assert access.password_matches(PASSWORD, hashed)
+    assert not access.password_matches(PASSWORD + "\n", hashed)
+    # One line saying which variable takes it.
+    assert "STOCKER_PASSWORD_HASH" in says
+    # The password is printed nowhere, nor any part of it.
+    assert PASSWORD not in out + err and "hunter22" not in out + err
+    # What stocker would store for it from the environment is this very hash.
+    assert access.configured_hash(Settings(password_hash=hashed)) == hashed
+    # Nothing was opened or made for it: no data folder, no database.
+    assert not (tmp_path / "data").exists()
+
+    # Asked again, the salt is another one.
+    _code, again, _err = run(["password", "hash"], stdin=PASSWORD + "\n")
+    assert again.splitlines()[0] != hashed
+    assert access.password_matches(PASSWORD, again.splitlines()[0])
+
+
+@pytest.mark.parametrize("ending", ["", "\n", "\r\n", "\nsomething on a second line\n"])
+def test_password_hash_takes_the_first_line_exactly_spaces_and_all(
+    run: CliRunner, ending: str
+) -> None:
+    code, out, _err = run(["password", "hash"], stdin="  two spaces before, one after " + ending)
+
+    assert code == 0
+    hashed = out.splitlines()[0]
+    assert access.password_matches("  two spaces before, one after ", hashed)
+    assert not access.password_matches("two spaces before, one after", hashed)
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["password", "hash", PASSWORD],
+        ["password", "hash", "--password", PASSWORD],
+        ["password", "hash", f"--password={PASSWORD}"],
+        ["password", "hash", "-p", PASSWORD],
+        ["password", "hash", "hunter22", "made-up"],
+    ],
+)
+def test_a_password_given_as_an_argument_is_refused_and_not_repeated(
+    run: CliRunner, argv: list[str]
+) -> None:
+    code, out, err = run(argv, stdin=PASSWORD + "\n")
+
+    assert code == 2 and out == ""
+    assert "A password is never given on the command line" in err and "standard input" in err
+    assert PASSWORD not in err and "hunter22" not in err and "made-up" not in err
+    assert "scrypt" not in out + err
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["password"],
+        ["password", PASSWORD],
+        ["password", "hunter22"],
+        ["password", f"--password={PASSWORD}"],
+        ["password", "--password", PASSWORD],
+        ["password", "hash", "--help-me", PASSWORD],
+    ],
+)
+def test_nothing_typed_by_mistake_under_password_is_ever_repeated(
+    run: CliRunner, argv: list[str]
+) -> None:
+    code, out, err = run(argv, stdin="\n")
+
+    assert code == 2 and out == ""
+    assert PASSWORD not in err and "hunter22" not in err and "made-up" not in err
+    assert err.strip()
+
+
+@pytest.mark.parametrize("typed", ["", "\n", "   \n", "\t\n"])
+def test_password_hash_refuses_no_password(run: CliRunner, typed: str) -> None:
+    code, out, err = run(["password", "hash"], stdin=typed)
+
+    assert code == 1 and out == ""
+    assert "standard input" in err
+
+
+def test_password_hash_refuses_a_password_stocker_would_not_start_with(run: CliRunner) -> None:
+    code, out, err = run(["password", "hash"], stdin="seven77\n")
+
+    assert code == 1 and out == ""
+    assert "8" in err and "seven77" not in err
+
+    code, out, err = run(["password", "hash"], stdin="eight888\n")
+    assert code == 0 and access.password_matches("eight888", out.splitlines()[0])
+
+
+def test_password_hash_needs_nothing_of_the_environment_to_be_right(
+    run: CliRunner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A stocker that would not start as it is set up can still make a hash.
+    monkeypatch.setenv("STOCKER_PASSWORD", "x")
+    monkeypatch.setenv("STOCKER_PASSWORD_HASH", "not a hash")
+    monkeypatch.setenv("STOCKER_PORT", "not a port")
+
+    code, out, _err = run(["password", "hash"], stdin=PASSWORD + "\n")
+
+    assert code == 0 and access.password_matches(PASSWORD, out.splitlines()[0])
+
+
+class _Terminal(io.StringIO):
+    def isatty(self) -> bool:
+        return True
+
+
+def at_a_terminal(
+    monkeypatch: pytest.MonkeyPatch, typed: list[str]
+) -> tuple[list[str], io.StringIO]:
+    """Run the command as at a terminal where ``typed`` is typed, unseen, in turn."""
+    asked: list[str] = []
+
+    def unseen(prompt: str = "") -> str:
+        asked.append(prompt)
+        return typed.pop(0)
+
+    monkeypatch.setattr(sys, "stdin", _Terminal("never read\n"))
+    monkeypatch.setattr(cli_admin.getpass, "getpass", unseen)
+    return asked, io.StringIO()
+
+
+def test_password_hash_at_a_terminal_asks_twice_unseen(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    asked, out = at_a_terminal(monkeypatch, [PASSWORD, PASSWORD])
+
+    assert cli_admin.run_password_hash(argparse.Namespace(), out) == 0
+
+    assert len(asked) == 2 and asked[0] != asked[1]
+    hashed = out.getvalue().splitlines()[0]
+    assert access.password_matches(PASSWORD, hashed)
+    printed = capsys.readouterr()
+    assert PASSWORD not in out.getvalue() + printed.out + printed.err + "".join(asked)
+
+
+def test_password_hash_at_a_terminal_refuses_two_that_differ(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    asked, out = at_a_terminal(monkeypatch, [PASSWORD, PASSWORD + "x"])
+
+    assert cli_admin.run_password_hash(argparse.Namespace(), out) == 1
+
+    assert len(asked) == 2 and out.getvalue() == ""
+    printed = capsys.readouterr()
+    assert printed.err.strip() and PASSWORD not in printed.out + printed.err
+
+    # One too short is refused before it is asked for again.
+    asked, out = at_a_terminal(monkeypatch, ["seven77"])
+    assert cli_admin.run_password_hash(argparse.Namespace(), out) == 1
+    assert len(asked) == 1 and out.getvalue() == ""
+    assert "seven77" not in capsys.readouterr().err
