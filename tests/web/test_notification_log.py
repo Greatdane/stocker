@@ -636,6 +636,7 @@ OFF = "The place this was to be sent to is switched off."
 IN_TIME = "It did not answer in time."
 NOT_REACHED = "It could not be reached."
 NOT_SENT = "It could not be sent."
+APPRISE_DID_NOT = "Apprise could not deliver the message."
 KEY_SENTENCE = "Its saved address could not be read. Check STOCKER_SECRET_KEY."
 
 
@@ -686,6 +687,19 @@ def test_an_error_is_shown_in_words_never_as_a_class() -> None:
             "DeliveryError: The webhook could not be reached (RemoteProtocolError).",
             "The webhook could not be reached.",
         ),
+        # Apprise's own sentence names a class with no brackets: a class that says what
+        # happened is read; of any other, the sentence that the message did not go.
+        ("DeliveryError: Apprise failed with ConnectionError.", NOT_REACHED),
+        ("DeliveryError: Apprise failed with ConnectError.", NOT_REACHED),
+        ("DeliveryError: Apprise failed with ReadTimeout.", IN_TIME),
+        ("DeliveryError: Apprise failed with TimeoutError.", IN_TIME),
+        ("DeliveryError: Apprise failed with requests.exceptions.ConnectTimeout.", IN_TIME),
+        ("DeliveryError: Apprise failed with RuntimeError.", APPRISE_DID_NOT),
+        ("DeliveryError: Apprise failed with KeyError.", APPRISE_DID_NOT),
+        ("DeliveryError: Apprise failed with gaierror.", APPRISE_DID_NOT),
+        # Only that sentence is read so: one that merely ends in a word is as it is.
+        ("DeliveryError: Apprise could not deliver the message.", APPRISE_DID_NOT),
+        ("DeliveryError: Apprise failed with two words.", "Apprise failed with two words."),
         # A whole sentence is shown as it is.
         (GONE, GONE),
         (OFF, OFF),
@@ -755,3 +769,36 @@ async def test_what_the_outbox_stores_is_shown_in_words(
     assert f"Not delivered after 1 try: {GONE}" in said["Gone"]
     for name in ("TimeoutError", "ConnectionRefusedError", "SecretError", "SwitchedOff", "Errno"):
         assert name not in page
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["ConnectionError", "ReadTimeout", "RuntimeError", "SSLError", "gaierror", "a.b.Odd_Name9"],
+)
+def test_apprises_sentence_is_never_shown_with_its_class_and_never_dropped(name: str) -> None:
+    shown = notifications_view.error_in_words(f"DeliveryError: Apprise failed with {name}.")
+    # Something is always said, a whole sentence, and the class is no part of it.
+    assert shown and shown.endswith(".") and len(shown.split()) >= 4
+    assert name not in shown and "DeliveryError" not in shown and "failed with" not in shown
+
+
+async def test_a_failed_apprise_send_reads_in_words_in_the_log(
+    client: AsyncClient, add_row: AddRow
+) -> None:
+    add_row(
+        channel="Phone",
+        delivered=False,
+        attempts=6,
+        error="DeliveryError: Apprise failed with RuntimeError.",
+    )
+    add_row(
+        channel="Mail",
+        delivered=False,
+        attempts=6,
+        error="DeliveryError: Apprise failed with ConnectionError.",
+    )
+    mail, phone = _rows((await client.get(LOG)).text)
+    assert f"Not delivered after 6 tries: {APPRISE_DID_NOT}" in phone
+    assert f"Not delivered after 6 tries: {NOT_REACHED}" in mail
+    for row in (mail, phone):
+        assert "Error" not in row

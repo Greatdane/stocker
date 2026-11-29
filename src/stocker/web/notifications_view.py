@@ -167,8 +167,9 @@ def error_in_words(stored: str | None) -> str | None:
     error said after a colon, are told by their shape: a name with no space in it.
     Of those, a class that says what happened has its sentence here; of any other,
     what the error said is shown without its class, or that it could not be sent when
-    it said nothing. Where what it said ends with a class in brackets, that class is
-    read the same way and is not shown.
+    it said nothing. Where what it said ends with a class in brackets, or is the
+    Apprise notifier's sentence naming one, that class is read the same way and is
+    not shown.
     """
     if stored is None:
         return None
@@ -185,7 +186,24 @@ def error_in_words(stored: str | None) -> str | None:
         if known is not None:
             return known
         said = said[: inner.start()].rstrip() + inner["stop"]
+    named = _apprise_class(said)
+    if named is not None:
+        # The sentence is all about the class, which is not shown: of a class that
+        # says nothing here, what is left to say is that the message did not go.
+        return _by_class(named) or _("Apprise could not deliver the message.")
     return said or _("It could not be sent.")
+
+
+def _apprise_class(said: str) -> str | None:
+    """The class ``said`` names when it is the Apprise notifier's sentence about what
+    stopped it ("Apprise failed with ConnectError."). None for any other text.
+
+    The sentence is told by its words around the class, as this locale writes them:
+    it was stored translated (``apprise_notifier``).
+    """
+    before, _marker, after = _("Apprise failed with {error}.").partition("{error}")
+    found = re.fullmatch(re.escape(before) + r"(?P<name>[A-Za-z_][\w.]*)" + re.escape(after), said)
+    return None if found is None else found["name"]
 
 
 def _retry_time(at: datetime, now: datetime, locale: str, zone: str) -> str:
