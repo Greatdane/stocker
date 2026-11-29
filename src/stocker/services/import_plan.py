@@ -1048,9 +1048,16 @@ def _refuse_unless_in_file(ref: int, where: str, refs: Collection[int]) -> None:
         raise ImportRefused(_("No stock in this file has that number."), _at(where, "instrument"))
 
 
-def _refuse_if_oversold(portfolio: PlannedPortfolio, splits: Sequence[PlannedSplit]) -> None:
+def refuse_if_oversold(
+    portfolio: PlannedPortfolio, splits: Sequence[PlannedSplit], *, stored_too: bool = False
+) -> None:
     """Refuse a sell for more than the portfolio holds when it is applied, by the
-    trades and the splits of the file.
+    trades of the file and ``splits``.
+
+    ``splits`` are those of the file. With ``stored_too`` they are those that will be
+    stored once the file is in: the file's and the ones the stocker it is brought into
+    has already, for what writes a plan to judge the sells again with. The sentence
+    then says so.
 
     A quantity that is not above zero is left to the service the trade is written
     through, which says what is wrong with it: no position can be built with one.
@@ -1097,6 +1104,12 @@ def _refuse_if_oversold(portfolio: PlannedPortfolio, splits: Sequence[PlannedSpl
             raise ImportRefused(
                 _(
                     "This sells more than the portfolio holds of the stock on that day, "
+                    "by the trades of this file and the splits of the stock: those of "
+                    "this file, and those this stocker has stored for it already."
+                )
+                if stored_too
+                else _(
+                    "This sells more than the portfolio holds of the stock on that day, "
                     "by the trades and the splits of this file."
                 ),
                 _at(trades[oversold.trade_id].where, "quantity"),
@@ -1139,7 +1152,7 @@ def _check_portfolios(
                     "This portfolio has two dividends of this stock on this day. It can have one."
                 ),
             )
-        _refuse_if_oversold(portfolio, splits)
+        refuse_if_oversold(portfolio, splits)
     return names
 
 

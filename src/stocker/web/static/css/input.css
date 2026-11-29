@@ -1542,6 +1542,19 @@
     font-size: var(--text-row);
     overflow-wrap: anywhere;
   }
+  /* What came in with a file, a line for each thing: the first says that it did. */
+  .your-data .came-in {
+    display: grid;
+    gap: 0.25rem;
+    inline-size: 100%;
+  }
+  .your-data .came-in > li:first-child {
+    font-weight: 500;
+  }
+  /* The place in a file is one long word. */
+  .your-data .form > .error {
+    overflow-wrap: anywhere;
+  }
 
   /* ---- The Holdings page: what it all comes to, a row for each holding, the spread ---- */
   /* All of the page that a change to a portfolio is answered with: spaced as the page is. */

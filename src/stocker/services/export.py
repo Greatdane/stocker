@@ -92,9 +92,24 @@ def _alert_defaults(session: Session) -> dict[str, str | int]:
 
 
 def _chains(session: Session) -> dict[str, Any] | None:
-    """The order sources are asked in, as it is stored, or None when none was saved."""
+    """The order sources are asked in, as it is stored, or None when none is saved.
+
+    A part of what is stored that holds nothing is not written: an order that was
+    saved and then forgotten leaves an empty part behind, which says what no part
+    says. With no part left, none is saved. So a file is the same file after it was
+    brought in and written again.
+    """
     row = session.get(Setting, (LOCAL_USER_ID, CHAINS_KEY))
-    return row.value if row is not None and isinstance(row.value, dict) else None
+    if row is None or not isinstance(row.value, dict):
+        return None
+    written: dict[str, Any] = {}
+    for part, chains in row.value.items():
+        if part != "default" and isinstance(chains, dict):
+            # By exchange, or by kind: one of them with no order left is not written.
+            chains = {name: saved for name, saved in chains.items() if saved != {}}
+        if chains != {}:
+            written[part] = chains
+    return written or None
 
 
 # Every ``settings`` row that is exported, by its key, and how it is read. Each is read

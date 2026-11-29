@@ -384,6 +384,20 @@ def _parser() -> _Parser:
     restore.add_argument("file", metavar="FILE", help=_("The backup to restore."))
     restore.set_defaults(run_alone=cli_admin.run_restore)
 
+    bring_in = commands.add_parser(
+        "import",
+        help=_("Bring a JSON export into a stocker that has nothing in it."),
+        description=_(
+            "Brings FILE, an export that stocker wrote, into this stocker: whole or not "
+            "at all. This stocker has to have nothing in it yet: no portfolio, trade, "
+            "watchlist, pinned stock or alert. The settings in the file take the place "
+            "of the ones here. Every alert comes in paused. No data source is asked "
+            "for anything."
+        ),
+    )
+    bring_in.add_argument("file", metavar="FILE.json", help=_("The export to bring in."))
+    bring_in.set_defaults(run=cli_admin.run_import)
+
     instruments = commands.add_parser("instruments", help=_("Look after the stored instruments."))
     jobs = instruments.add_subparsers(dest="action", required=True)
     repair = jobs.add_parser(

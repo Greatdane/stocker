@@ -270,6 +270,79 @@ def follow_cost(session: Session, worked: Followed, target: Decimal | None) -> b
     return True
 
 
+def restore_firing(
+    session: Session, alert_id: int, *, armed: bool, last_fired_at: datetime | None
+) -> Alert:
+    """Give an alert that was just made from a file what the file says of its firing.
+
+    An alert that fired and waits for the price to move back, ``armed`` False, still
+    waits: made armed, it would fire a second time on the crossing it has fired on
+    already. So this can take the arming away and can never give it: with ``armed``
+    True, whether the alert is armed is not written at all. When it last fired is
+    written as given, None for never. Its status is not written.
+
+    Raises ``LookupError`` when the alert is gone, and ``ValueError`` for a moment
+    that says no offset from UTC.
+    """
+    if last_fired_at is not None and last_fired_at.tzinfo is None:
+        raise ValueError("when an alert last fired is a moment with its offset from UTC")
+    alert = session.get(Alert, alert_id)
+    if alert is None:
+        raise LookupError(f"alert {alert_id} is not stored")
+    if not armed:
+        alert.armed = False
+    alert.last_fired_at = last_fired_at
+    session.flush()
+    return alert
+
+
+def restore_target(
+    session: Session, alert_id: int, *, original_threshold: Decimal, target_typed_at: datetime
+) -> Alert:
+    """Give an alert that was just made from a file the target that was typed, and when.
+
+    The two go together, as everywhere here: with them a split that was worked into
+    the target can be taken out of it again, and one whose ex-date is before the day
+    the target was typed is never worked into it. The target in use is not written,
+    nor whether the alert is armed: ``splits.rescale_alerts`` works the target in use
+    out again from these two and the stored splits, and its caller asks it to.
+
+    Only a price that was typed has a target a split moves. For any other kind the
+    target that was typed is the target in use, and another one is refused.
+
+    Raises ``LookupError`` when the alert is gone, ``AlertError`` (``original_threshold``)
+    for a target that cannot be one, and ``ValueError`` for a moment that says no
+    offset from UTC.
+    """
+    if target_typed_at.tzinfo is None:
+        raise ValueError("when a target was typed is a moment with its offset from UTC")
+    alert = session.get(Alert, alert_id)
+    if alert is None:
+        raise LookupError(f"alert {alert_id} is not stored")
+    if (
+        not original_threshold.is_finite()
+        or original_threshold <= 0
+        or places(original_threshold) > MAX_PLACES
+    ):
+        raise AlertError(
+            "original_threshold",
+            _("The target as it was typed is above 0, with 18 decimal places at most."),
+        )
+    if alert.kind != "price" and original_threshold != alert.threshold:
+        raise AlertError(
+            "original_threshold",
+            _(
+                "Only a price that was typed can differ from the target in use: no "
+                "split moves a percent, or a target that follows a cost."
+            ),
+        )
+    alert.original_threshold = original_threshold
+    alert.target_typed_at = target_typed_at
+    alert.split_adjusted_through = None
+    session.flush()
+    return alert
+
+
 def delete_alerts(session: Session, alert_ids: Collection[int]) -> int:
     """Delete these alerts, and return how many there were to delete.
 

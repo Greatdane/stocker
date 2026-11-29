@@ -18,6 +18,10 @@ takes. The password is never printed, and never taken from the command line.
 ``stocker restore`` puts a backup in the place of the database. It takes no data
 layer either: the database must not be opened, or brought up to date, before it is
 replaced.
+
+``stocker import`` brings a JSON export into a stocker with nothing in it, whole or
+not at all, beside a running ``stocker serve`` or without one. What it prints never
+holds anything the file says.
 """
 
 import argparse
@@ -29,9 +33,10 @@ from decimal import Decimal
 from pathlib import Path
 from typing import TextIO
 
+from sqlalchemy import text
 from sqlalchemy.orm import Session, sessionmaker
 
-from stocker import key_check
+from stocker import after_trade, key_check
 from stocker.cli_data import FAILED, OK, USAGE, fail, problem
 from stocker.clock import Clock, SystemClock
 from stocker.config import Settings
@@ -40,8 +45,10 @@ from stocker.domain.errors import ProviderError
 from stocker.domain.types import Capability, SymbolInfo
 from stocker.i18n import _, format_number, format_when, ngettext
 from stocker.providers.registry import ProviderSpec, UnknownProvider
-from stocker.services import access, backup
+from stocker.services import access, backup, import_write
 from stocker.services.calendars import ExchangeStatus
+from stocker.services.import_plan import ImportRefused, plan_from_file
+from stocker.services.import_write import Imported
 from stocker.services.instruments import (
     find_instrument,
     link_symbol,
@@ -64,6 +71,7 @@ from stocker.services.provider_config import (
     set_limits,
     set_probed,
 )
+from stocker.web.uploads import MAX_JSON_BYTES
 
 _LIST = ", "
 
@@ -671,4 +679,67 @@ async def run_backup(data: DataLayer, args: argparse.Namespace, out: TextIO) -> 
         print(sentence, file=out)
     if said:
         print(_("To have them in a backup, add --with-secrets."), file=out)
+    return OK
+
+
+def _bring_in(data: DataLayer, raw: bytes) -> Imported:
+    """Read the file into a plan, then write the plan under the write lock. For a
+    worker thread."""
+    plan = plan_from_file(raw)
+    with data.session_factory() as session:
+        # From the start, so that the stocker found empty is still empty when written to.
+        session.execute(text("BEGIN IMMEDIATE"))
+        imported = import_write.import_data(
+            session,
+            data.settings,
+            plan,
+            registry=data.registry,
+            exchanges=data.exchanges,
+            now=data.clock.now(),
+            locale=data.settings.locale,
+        )
+        session.commit()
+        return imported
+
+
+async def run_import(data: DataLayer, args: argparse.Namespace, out: TextIO) -> int:
+    """Bring the JSON export named into this stocker, whole or not at all, and say what
+    came in.
+
+    A file that is refused is said why, with its place in the file, and nothing is
+    stored. Nothing the file says is printed: it may hold addresses and keys.
+    """
+    source = Path(args.file).expanduser()
+    try:
+        # One byte more than may be taken, to tell a file of the limit from a longer one.
+        with source.open("rb") as file:
+            raw = file.read(MAX_JSON_BYTES + 1)
+    except OSError:
+        fail(_("The file {path} could not be read. Nothing was brought in.").format(path=source))
+        return FAILED
+    if len(raw) > MAX_JSON_BYTES:
+        fail(
+            _(
+                "That file is too large: an export can be {most} MB at most. Nothing "
+                "was brought in."
+            ).format(most=MAX_JSON_BYTES // 1_048_576)
+        )
+        return FAILED
+    try:
+        imported = await asyncio.to_thread(_bring_in, data, raw)
+    except ImportRefused as refused:
+        for sentence in import_write.refusal_said(refused):
+            fail(sentence)
+        return FAILED
+    # Never raises: what it follows is stored already.
+    await after_trade.all_alerts_follow(data)
+    for sentence in import_write.said_of(imported, data.settings.locale):
+        print(sentence, file=out)
+    print(
+        _(
+            "A stocker that is running reads the keys and the order of the data sources "
+            "when it is next started."
+        ),
+        file=out,
+    )
     return OK

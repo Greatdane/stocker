@@ -4,7 +4,9 @@ person made taken out as JSON and CSV."""
 import json
 import logging
 import sqlite3
+from collections.abc import AsyncIterator
 from datetime import UTC, date, datetime
+from decimal import Decimal
 from pathlib import Path
 
 import money_data
@@ -18,11 +20,13 @@ from test_settings_pages import section, text_of
 
 from stocker.config import Settings
 from stocker.data_dir import ensure_data_dir
-from stocker.db.models import Notifier, Setting
+from stocker.db.models import Alert, Notifier, Setting, Transaction
 from stocker.main import create_app
-from stocker.secrets import seal
-from stocker.services import access, backup, provider_config
+from stocker.secrets import seal, unseal
+from stocker.services import access, alerts, backup, provider_config, user_settings
+from stocker.services.alerts import NewAlert
 from stocker.services.backup import BackupError
+from stocker.web import uploads
 
 BACKUP = "/settings/backup"
 NOW = datetime(2026, 3, 4, 14, 40, tzinfo=UTC)
@@ -457,3 +461,333 @@ async def test_the_section_says_how_many_secrets_cannot_be_read(
     assert [set(one) for one in r.json()["notifiers"]] == [{"kind", "name", "enabled"}] * 2
     assert r.json()["provider_keys"] == {}
     assert b"fernet" not in r.content
+
+
+# --- an export brought in ------------------------------------------------------------------
+
+IMPORT = "/settings/import"
+EXPORT_PATH = "/settings/export"
+
+
+@pytest.fixture
+async def other(settings: Settings, tmp_path: Path) -> AsyncIterator[FastAPI]:
+    """Another stocker, started, in a data folder of its own, with nothing in it."""
+    empty = create_app(settings.model_copy(update={"data_dir": tmp_path / "other"}))
+    async with empty.router.lifespan_context(empty):
+        empty.state.clock = At(NOW)
+        yield empty
+
+
+async def _a_file(client: AsyncClient, db: sessionmaker[Session], settings: Settings) -> bytes:
+    """What a stocker with H12, a followed alert and a saved place exports, with its secrets."""
+    with db.begin() as session:
+        isa = money_data.portfolio(session, "ISA")
+        zzze = money_data.instrument(session, currency="EUR", ticker="ZZZE", mic="XETR")
+        money_data.trade(session, isa, zzze, "buy", date(2026, 1, 5), 20, 50)
+        money_data.trade(session, isa, zzze, "buy", date(2026, 2, 2), 20, 70)
+        money_data.trade(session, isa, zzze, "sell", date(2026, 3, 2), 10, 80)
+        # H13: 20% above the cost. Stored with a target that is not the one.
+        alerts.create_alert(
+            session, NewAlert(zzze.id, "pct_cost", "rises_to", Decimal(1), Decimal(20)), NOW
+        )
+        user_settings.set_display_currency(session, "EUR")
+        session.add(
+            Notifier(user_id=1, kind="webhook", name="Home", address_sealed=seal(WEBHOOK, settings))
+        )
+    r = await client.post(EXPORT_PATH, data={"secrets": "1"})
+    assert r.status_code == 200
+    return r.content
+
+
+def _sent(body: bytes, name: str = "stocker-export.json") -> dict[str, tuple[str, bytes, str]]:
+    return {"file": (name, body, "application/json")}
+
+
+def _stored(app: FastAPI) -> dict[str, int]:
+    with app.state.session_factory() as session:
+        return {
+            name: session.execute(text(f"SELECT count(*) FROM {name}")).scalar_one()
+            for name in (
+                "portfolios",
+                "transactions",
+                "alerts",
+                "notifiers",
+                "settings",
+                "instruments",
+                "notification_log",
+            )
+        }
+
+
+async def test_an_export_is_brought_in_and_the_page_says_what_came_in(
+    client: AsyncClient, db: sessionmaker[Session], settings: Settings, other: FastAPI
+) -> None:
+    file = await _a_file(client, db, settings)
+    reloads: list[int] = []
+    reload = other.state.data.reload
+
+    async def counted() -> None:
+        reloads.append(1)
+        await reload()
+
+    other.state.data.reload = counted
+    async with browser(other) as c:
+        r = await c.post(IMPORT, files=_sent(file))
+    assert r.status_code == 200
+    said = text_of(section(r.text, "data"))
+    for sentence in (
+        "The file was brought in. Your settings are now the ones in it.",
+        "1 portfolio came in.",
+        "3 trades came in.",
+        "1 alert came in.",
+        "Your alerts came in paused. Switch on the ones you still want.",
+        "1 saved place for notifications came in.",
+    ):
+        assert sentence in said, sentence
+    assert "Nothing was brought in" not in said
+    assert _stored(other) | {"settings": 0} == {
+        "portfolios": 1,
+        "transactions": 3,
+        "alerts": 1,
+        "notifiers": 1,
+        "settings": 0,
+        "instruments": 1,
+        "notification_log": 0,
+    }
+    with other.state.session_factory() as session:
+        assert user_settings.display_currency(session) == "EUR"
+        alert = session.query(Alert).one()
+        # Paused, never armed by coming in, and H13's target worked out from the trades
+        # once the file was in: 1,900 for 30 shares, and 20% above that.
+        assert (alert.status, alert.armed) == ("paused", True)
+        assert (alert.threshold, alert.target_known) == (Decimal(76), True)
+        place = session.query(Notifier).one()
+        assert unseal(place.address_sealed, settings) == WEBHOOK
+    # What came in with the sources is put in force, once.
+    assert reloads == [1]
+    # The address of the place is in the file, and nowhere in the answer.
+    assert WEBHOOK not in r.text and "hooks.example.net" not in r.text
+
+
+async def test_a_file_that_is_refused_is_said_with_its_place_and_brings_in_nothing(
+    client: AsyncClient, db: sessionmaker[Session], settings: Settings, other: FastAPI
+) -> None:
+    data = json.loads(await _a_file(client, db, settings))
+    data["portfolios"][0]["trades"][2]["quantity"] = "41"
+    before = _stored(other)
+    async with browser(other) as c:
+        r = await c.post(IMPORT, files=_sent(json.dumps(data).encode()))
+        assert r.status_code == 422
+        said = text_of(section(r.text, "data"))
+        assert "Nothing was brought in." in said
+        assert "This sells more than the portfolio holds of the stock on that day" in said
+        assert "Where in the file: portfolios[0].trades[2].quantity." in said
+        assert "came in." not in said
+        assert _stored(other) == before
+        assert WEBHOOK not in r.text
+
+        # A float, which the reader never takes.
+        data["portfolios"][0]["trades"][2]["quantity"] = 0.1
+        r = await c.post(IMPORT, files=_sent(json.dumps(data).encode()))
+        assert r.status_code == 422
+        assert "portfolios[0].trades[2].quantity" in text_of(r.text)
+
+        for body in (
+            b"portfolio,symbol\r\nISA,XETR:ZZZE\r\n",
+            b"\xff\xfe\x00",
+            b"[]",
+            b"{" * 200_000,
+        ):
+            r = await c.post(IMPORT, files=_sent(body))
+            assert r.status_code == 422
+            assert "Nothing was brought in." in text_of(section(r.text, "data"))
+        assert _stored(other) == before
+
+
+async def test_a_file_is_refused_by_a_stocker_that_has_something_in_it(
+    client: AsyncClient, db: sessionmaker[Session], settings: Settings, app: FastAPI
+) -> None:
+    file = await _a_file(client, db, settings)
+    before = _stored(app)
+    r = await client.post(IMPORT, files=_sent(file))
+    assert r.status_code == 422
+    said = text_of(section(r.text, "data"))
+    assert (
+        "This stocker already has a portfolio, ISA. A file comes only into a stocker "
+        "with nothing in it: delete ISA on Holdings first."
+    ) in said
+    assert "Where in the file" not in said
+    assert _stored(app) == before
+    with db() as session:
+        assert session.query(Transaction).count() == 3
+
+
+async def test_a_secret_in_a_file_that_is_refused_is_not_sent_back(
+    client: AsyncClient, db: sessionmaker[Session], settings: Settings, other: FastAPI
+) -> None:
+    data = json.loads(await _a_file(client, db, settings))
+    data["notifiers"][0]["address"] = "ftp://user:madeuppass@hooks.example.net/made-up"
+    data["provider_keys"] = {"fake": SOURCE_VALUE}
+    async with browser(other) as c:
+        r = await c.post(IMPORT, files=_sent(json.dumps(data).encode()))
+    assert r.status_code == 422
+    assert "Where in the file: notifiers[0].address." in text_of(section(r.text, "data"))
+    for secret in ("madeuppass", "hooks.example.net", SOURCE_VALUE):
+        assert secret not in r.text
+    assert _stored(other)["notifiers"] == 0
+
+
+async def test_no_file_and_a_file_sent_as_text_are_said_and_not_echoed(
+    client: AsyncClient,
+) -> None:
+    # The form with no file chosen, as a browser sends it.
+    r = await client.post(IMPORT, files={"file": ("", b"", "application/octet-stream")})
+    assert r.status_code == 422
+    assert "Choose a file first: an export that stocker wrote." in text_of(section(r.text, "data"))
+    # Ruling 170: what was sent where a file belongs is never repeated.
+    r = await client.post(
+        IMPORT, files={"other": ("x.json", b"{}", "application/json")}, data={"file": SOURCE_VALUE}
+    )
+    assert r.status_code == 422
+    assert SOURCE_VALUE not in r.text
+    r = await client.post(IMPORT, json={"file": SOURCE_VALUE})
+    assert r.status_code in (400, 422)
+    assert SOURCE_VALUE not in r.text
+
+
+async def test_a_file_over_the_limit_is_refused_and_one_of_the_limit_is_read(
+    client: AsyncClient, app: FastAPI
+) -> None:
+    # H8 and decision 15: 20 MB.
+    assert uploads.MAX_JSON_BYTES == 20_971_520
+    before = _stored(app)
+    r = await client.post(IMPORT, files=_sent(b" " * uploads.MAX_JSON_BYTES))
+    # Read, and then refused for what it is: no export.
+    assert r.status_code == 422
+    r = await client.post(IMPORT, files=_sent(b" " * (uploads.MAX_JSON_BYTES + 1)))
+    assert r.status_code == 413
+    said = text_of(section(r.text, "data"))
+    assert "That file is too large: an export can be 20 MB at most. Nothing was brought in." in said
+    assert _stored(app) == before
+
+
+async def test_an_upload_is_judged_by_its_length_before_it_is_read(app: FastAPI) -> None:
+    async def status(headers: dict[str, str]) -> int:
+        sent: list[dict[str, object]] = []
+
+        async def receive() -> dict[str, object]:
+            raise AssertionError("the body was read")
+
+        async def send(message: dict[str, object]) -> None:
+            sent.append(message)
+
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": IMPORT,
+            "raw_path": IMPORT.encode(),
+            "query_string": b"",
+            "root_path": "",
+            "headers": [(name.lower().encode(), value.encode()) for name, value in headers.items()],
+            "client": ("127.0.0.1", 50000),
+            "server": ("localhost", 80),
+        }
+        await app(scope, receive, send)  # type: ignore[arg-type]
+        start = next(one for one in sent if one["type"] == "http.response.start")
+        assert isinstance(start["status"], int)
+        return start["status"]
+
+    same_site = {
+        "Host": "localhost",
+        "Origin": "http://localhost",
+        "Content-Type": "multipart/form-data; boundary=made-up",
+    }
+    assert await status(same_site) == 411
+    over = uploads.MAX_JSON_BYTES + uploads.FORM_ROOM + 1
+    assert await status(same_site | {"Content-Length": str(over)}) == 413
+
+
+async def test_a_file_cannot_be_brought_in_by_a_link_or_from_another_site(
+    client: AsyncClient, db: sessionmaker[Session], settings: Settings, other: FastAPI
+) -> None:
+    file = await _a_file(client, db, settings)
+    before = _stored(other)
+    async with browser(other) as c:
+        r = await c.get(IMPORT)
+        assert (r.status_code, r.headers["location"]) == (303, "/settings#data")
+        r = await c.post(IMPORT, files=_sent(file), headers={"Origin": "http://evil.example"})
+        assert r.status_code == 403
+    assert _stored(other) == before
+
+
+async def test_bringing_a_file_in_is_behind_the_password(
+    client: AsyncClient, db: sessionmaker[Session], settings: Settings, tmp_path: Path
+) -> None:
+    file = await _a_file(client, db, settings)
+    locked = create_app(
+        settings.model_copy(update={"password": "correct horse", "data_dir": tmp_path / "locked"})
+    )
+    async with locked.router.lifespan_context(locked), browser(locked) as c:
+        r = await c.post(IMPORT, files=_sent(file))
+        assert r.status_code == 401
+        assert _stored(locked)["portfolios"] == 0
+        r = await c.post(IMPORT, files=_sent(file), headers=sign_in(locked))
+        assert r.status_code == 200
+        assert _stored(locked)["portfolios"] == 1
+
+
+async def test_a_refresh_that_fails_does_not_fail_what_was_brought_in(
+    client: AsyncClient,
+    db: sessionmaker[Session],
+    settings: Settings,
+    other: FastAPI,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # R-T5b.
+    file = await _a_file(client, db, settings)
+
+    async def broken(_instrument_id: int | None = None) -> int:
+        raise RuntimeError("made-up failure")
+
+    monkeypatch.setattr(other.state.data.follow_targets, "refresh", broken)
+    async with browser(other) as c:
+        r = await c.post(IMPORT, files=_sent(file))
+    assert r.status_code == 200
+    assert "3 trades came in." in text_of(section(r.text, "data"))
+    assert _stored(other)["transactions"] == 3
+
+
+async def test_bringing_a_file_in_asks_no_source_for_anything(
+    client: AsyncClient, db: sessionmaker[Session], settings: Settings, other: FastAPI
+) -> None:
+    file = await _a_file(client, db, settings)
+    fake = other.state.provider
+    asked = len(fake.calls)
+    async with browser(other) as c:
+        assert (await c.post(IMPORT, files=_sent(file))).status_code == 200
+    assert len(fake.calls) == asked
+
+
+async def test_the_section_says_how_a_file_is_brought_in(client: AsyncClient) -> None:
+    r = await client.get("/settings")
+    part = section(r.text, "data")
+    assert '<form class="form" id="bring-in" method="post" action="/settings/import#data"' in part
+    assert 'enctype="multipart/form-data"' in part
+    assert '<input class="input" id="import-file" type="file" name="file"' in part
+    said = text_of(part)
+    for sentence in (
+        "An export can be brought into a stocker that has nothing in it yet: no "
+        "portfolio, trade, watchlist, pinned stock or alert.",
+        "It comes in whole or not at all",
+        "No data source is asked for anything.",
+        "Every alert comes in paused, for you to switch on the ones you still want.",
+        "Your own table of exchanges (exchanges.toml) and what stocker is started with "
+        "are not part of an export, and do not come in with it.",
+        "A file of 20 MB at most.",
+    ):
+        assert sentence in said, sentence
+    # Nothing is said of a file until one is sent.
+    assert "came in." not in said and "Nothing was brought in" not in said

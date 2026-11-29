@@ -28,6 +28,11 @@ from stocker.services.instruments import display_symbol
 logger = logging.getLogger(__name__)
 
 IN_APP_CHANNEL = "in_app"
+# The longest name a saved place can have, and the longest address of one that is
+# typed whole (a webhook's, an Apprise one) and stored: for the page that saves a
+# place, and for a file a place is brought in from.
+MAX_PLACE_NAME_LENGTH = 60
+MAX_PLACE_ADDRESS_LENGTH = 2048
 WEBHOOK_KIND: NotifierKind = "webhook"
 
 

@@ -2,6 +2,7 @@
 
 import argparse
 import io
+import json
 import re
 import sqlite3
 import stat
@@ -944,3 +945,187 @@ def test_restore_while_stocker_runs_is_refused(run: CliRunner, tmp_path: Path) -
 def test_restore_needs_a_file(run: CliRunner) -> None:
     code, _out, err = run(["restore"])
     assert code == 2 and "FILE" in err
+
+
+# --- stocker import --------------------------------------------------------------------------
+
+
+def _an_export(with_an_alert: bool = True) -> dict[str, object]:
+    """A file as stocker writes one: H12 in a portfolio called ISA, and an alert that
+    follows its cost (H13)."""
+    trades = [
+        {
+            "instrument": 1,
+            "side": side,
+            "trade_date": day,
+            "quantity": quantity,
+            "price": price,
+            "fees": "0",
+            "fee_currency": "EUR",
+            "paid_currency": "EUR",
+            "paid_total": None,
+            "fx_rate": None,
+            "note": "",
+        }
+        for side, day, quantity, price in (
+            ("buy", "2026-01-05", "20", "50"),
+            ("buy", "2026-02-02", "20", "70"),
+            ("sell", "2026-03-02", "10", "80"),
+        )
+    ]
+    alert = {
+        "instrument": 1,
+        "kind": "pct_cost",
+        "direction": "rises_to",
+        "threshold": "1",
+        "original_threshold": "1",
+        "target_typed_at": "2026-03-03T10:00:00+00:00",
+        "follow_pct": "20",
+        "portfolio": None,
+        "after_fire": "spend",
+        "rearm_margin_pct": "2",
+        "cooldown_minutes": 60,
+        "note": "",
+        "status": "active",
+        "armed": True,
+        "last_fired_at": None,
+    }
+    return {
+        "stocker_export": 1,
+        "exported_at": "2026-03-04T14:40:00+00:00",
+        "revision": "0008",
+        "settings": {
+            "display_currency": "EUR",
+            "count_dividends_in_gains": False,
+            "theme": "dark",
+            "up_is_red": False,
+            "time_zone": "Europe/Berlin",
+            "hidden_exchanges": [],
+            "hide_sold_line": False,
+            "hidden_sections": [],
+            "show_paid_gain": False,
+            "alert_defaults": {
+                "after_fire": "spend",
+                "rearm_margin_pct": "2",
+                "cooldown_minutes": 60,
+            },
+            "provider_chains": None,
+            "provider_switches": {},
+        },
+        "instruments": [
+            {
+                "ref": 1,
+                "canonical_id": "XETR:ZZZE",
+                "kind": "share",
+                "mic": "XETR",
+                "ticker": "ZZZE",
+                "name": "Made-up plc",
+                "quote_currency": "EUR",
+                "quote_unit_scale": 1,
+                "base_asset": None,
+                "symbols": {"fake": {"symbol": "ZZZE", "exchange_code": None}},
+            }
+        ],
+        "portfolios": [
+            {
+                "name": "ISA",
+                "cost_method": "fifo",
+                "note": "",
+                "sort_order": 0,
+                "trades": trades,
+                "dividends": [],
+            }
+        ],
+        "splits": [],
+        "watchlists": [],
+        "pins": [],
+        "alerts": [alert] if with_an_alert else [],
+        "notifiers": [{"kind": "webhook", "name": "Home", "enabled": True, "address": PLACE}],
+        "provider_keys": {},
+    }
+
+
+def _written(tmp_path: Path, data: object, name: str = "mine.json") -> Path:
+    path = tmp_path / name
+    path.write_text(json.dumps(data), encoding="utf-8")
+    return path
+
+
+def test_import_brings_a_file_in_and_says_what_came_in(run: CliRunner, tmp_path: Path) -> None:
+    file = _written(tmp_path, _an_export())
+    code, out, err = run(["import", str(file)])
+    assert code == 0 and err == ""
+    for sentence in (
+        "The file was brought in. Your settings are now the ones in it.",
+        "1 portfolio came in.",
+        "3 trades came in.",
+        "1 alert came in.",
+        "Your alerts came in paused. Switch on the ones you still want.",
+        "1 saved place for notifications came in.",
+    ):
+        assert sentence in out, sentence
+    # The address of the place is in the file, and is never printed.
+    assert PLACE not in out
+    database = tmp_path / "data" / "stocker.db"
+    assert _count(database, "transactions") == 3
+    connection = sqlite3.connect(database)
+    try:
+        # Paused, and H13's target worked out from the trades once the file was in.
+        assert connection.execute("SELECT status, threshold, armed FROM alerts").fetchall() == [
+            ("paused", "76", 1)
+        ]
+        assert connection.execute(
+            "SELECT value FROM settings WHERE key = 'display_currency'"
+        ).fetchall() == [('"EUR"',)]
+    finally:
+        connection.close()
+
+    # A second time it is refused: the stocker has something in it now.
+    code, out, err = run(["import", str(file)])
+    assert code == 1 and out == ""
+    assert "This stocker already has a portfolio, ISA." in err
+    assert _count(database, "transactions") == 3
+
+
+def test_import_of_a_file_that_is_wrong_says_where_and_brings_in_nothing(
+    run: CliRunner, tmp_path: Path
+) -> None:
+    data = _an_export()
+    data["portfolios"][0]["trades"][2]["quantity"] = "41"  # type: ignore[index]
+    code, out, err = run(["import", str(_written(tmp_path, data))])
+    assert code == 1 and out == ""
+    assert "Nothing was brought in." in err
+    assert "Where in the file: portfolios[0].trades[2].quantity." in err
+    assert PLACE not in err
+    database = tmp_path / "data" / "stocker.db"
+    for table in ("portfolios", "transactions", "instruments", "alerts", "notifiers", "settings"):
+        assert _count(database, table) == 0, table
+
+    # Refused by a service part of the way in: nothing of what was written stays.
+    data = _an_export()
+    data["alerts"][0]["note"] = "n" * 201  # type: ignore[index]
+    code, out, err = run(["import", str(_written(tmp_path, data))])
+    assert code == 1 and "Where in the file: alerts[0].note." in err
+    for table in ("portfolios", "transactions", "instruments", "alerts", "notifiers", "settings"):
+        assert _count(database, table) == 0, table
+
+
+def test_import_of_what_is_no_export_or_no_file_is_refused(run: CliRunner, tmp_path: Path) -> None:
+    code, out, err = run(["import", str(tmp_path / "not-there.json")])
+    assert code == 1 and out == ""
+    assert "could not be read. Nothing was brought in." in err
+
+    not_json = tmp_path / "trades.csv"
+    not_json.write_bytes(b"portfolio,symbol\r\n")
+    code, out, err = run(["import", str(not_json)])
+    assert code == 1 and out == ""
+    assert "This file is not JSON, so it is not an export from stocker." in err
+
+    too_large = tmp_path / "large.json"
+    too_large.write_bytes(b" " * 20_971_521)
+    code, out, err = run(["import", str(too_large)])
+    assert code == 1 and out == ""
+    assert "That file is too large: an export can be 20 MB at most." in err
+
+    code, _out, err = run(["import"])
+    assert code == 2 and "FILE.json" in err

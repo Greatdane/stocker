@@ -3,7 +3,9 @@
   JSON file, and the trades as CSV. Each of the first two is a plain form, sent as a
   POST: the browser saves the file that comes back, no link can start one, and whether
   the secrets are in it is in no address. Restoring is a command, and is only
-  described. The CSV holds no secret, and is a link.
+  described. The CSV holds no secret, and is a link. Last, an export is brought in:
+  a plain form that sends the file, answered with this page and what came in, or why
+  nothing did. Its address ends in the section's anchor, so the answer is shown here.
 #}
 <div id="settings-data" class="settings-part your-data">
   <p class="lede">{{ _("A backup is one file with everything stocker has stored: your portfolios and trades, dividends, watchlists, alerts, settings and the price history. Stocker goes on running while it is made.") }}</p>
@@ -30,4 +32,21 @@
     {% for sentence in left_out %}<p class="hint" role="note">{{ sentence }}</p>{% endfor %}
   </form>
   <p class="hint">{{ _("Your trades alone, as a table a spreadsheet opens, with a row for each trade:") }} <a class="act" href="/holdings/trades.csv">{{ _("Export trades as CSV") }}</a></p>
+
+  <p class="lede next">{{ _("An export can be brought into a stocker that has nothing in it yet: no portfolio, trade, watchlist, pinned stock or alert. It comes in whole or not at all, and its settings take the place of the ones here. No data source is asked for anything.") }}</p>
+  <p class="lede">{{ _("Every alert comes in paused, for you to switch on the ones you still want. Your own table of exchanges (exchanges.toml) and what stocker is started with are not part of an export, and do not come in with it.") }}</p>
+  <form class="form" id="bring-in" method="post" action="/settings/import#data" enctype="multipart/form-data">
+    <div class="field">
+      <label for="import-file">{{ _("An export that stocker wrote") }}</label>
+      <input class="input" id="import-file" type="file" name="file" accept=".json,application/json" required aria-describedby="import-file-hint">
+      <p class="hint" id="import-file-hint">{{ _("A file of 20 MB at most. If it was made with addresses and keys in it, they are saved here as if you had typed them.") }}</p>
+    </div>
+    <button class="btn">{{ _("Bring in an export") }}</button>
+    {% for sentence in import_refused %}<p class="error"{% if loop.first %} role="alert"{% endif %}>{{ sentence }}</p>{% endfor %}
+    {% if imported %}
+    <ul class="came-in" role="status">
+      {% for sentence in imported %}<li>{{ sentence }}</li>{% endfor %}
+    </ul>
+    {% endif %}
+  </form>
 </div>

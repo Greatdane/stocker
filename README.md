@@ -436,6 +436,7 @@ exactly as one provider writes it goes under that provider's name in capitals:
 | `stocker watchlist show [NAME]` | What is on one watchlist, or on any of them (each instrument once), each with its price now | `stocker watchlist show Tech` |
 | `stocker backup FILE [--with-secrets]` | Write a backup of the database to a file, while stocker runs or not. Saved places for notifications, keys of data sources and access tokens are left out unless `--with-secrets` is given; sign-ins and the password are never in it | `stocker backup ~/stocker-backup.db` |
 | `stocker restore FILE` | Put a backup in the place of the database. **Stop every stocker that uses this data folder first**, one run with `STOCKER_SCHEDULER_ENABLED=false` included; it refuses while one runs. The database that was there is kept beside the new one as `stocker.db.before-restore-<date>-<time>` | `stocker restore ~/stocker-backup.db` |
+| `stocker import FILE.json` | Bring a JSON export that stocker wrote into a stocker with nothing in it yet (no portfolio, trade, watchlist, pinned stock or alert): whole or not at all. Its settings take the place of the ones here, every alert comes in paused, and no data source is asked for anything. A file of 20 MB at most | `stocker import ~/stocker-export.json` |
 
 ### Portfolios and trades
 

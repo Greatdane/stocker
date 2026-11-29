@@ -9,26 +9,45 @@ database cannot be swapped under a stocker that is running.
 An export is asked for with a POST for the same two reasons. It is small, is written
 in memory and is never a file on this machine. The CSV of trades holds no secret and
 is a link.
+
+An export is brought in by sending the file. Its size is judged before it is read,
+it is read into a checked plan before the database is touched, and it is written
+whole or not at all, into a stocker with nothing in it. The file may hold secrets:
+nothing of it is written into the answer or the log.
 """
 
 import asyncio
 import json
+import logging
+from decimal import Decimal
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Form, HTTPException, Request
 from fastapi.responses import FileResponse, Response
 from starlette.background import BackgroundTask
+from starlette.exceptions import HTTPException as RefusedUnread
 
+from stocker import after_trade
 from stocker.db.models import Portfolio
-from stocker.services import backup, export
+from stocker.i18n import _, format_number
+from stocker.services import backup, export, import_write
 from stocker.services.backup import BackupError, BackupInfo
-from stocker.web import routes_settings
+from stocker.services.import_plan import ImportRefused, plan_from_file
+from stocker.services.import_write import Imported
+from stocker.web import routes_settings, uploads
+from stocker.web.pages import locale_of, see_other, writing
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
 BACKUP_PATH = "/settings/backup"
 EXPORT_PATH = "/settings/export"
 TRADES_CSV_PATH = "/holdings/trades.csv"
+IMPORT_PATH = "/settings/import"
+# The field of the form the file is sent in.
+IMPORT_FIELD = "file"
+_MEGABYTE = 1_048_576
 # What a ticked box sends. Anything else is not asking for the secrets.
 ASKED = "1"
 # A file in the scratch folder this old was left by a download that never finished.
@@ -114,3 +133,89 @@ def download_trades(request: Request, portfolio: int | None = None) -> Response:
         # With a byte-order mark, so that a spreadsheet reads the accents in it.
         body = export.trades_file(session, portfolio)
     return _download(body, "text/csv; charset=utf-8", export.trades_name(state.clock.now()))
+
+
+# --- an export brought in -----------------------------------------------------------------
+
+
+def _bring_in(request: Request, raw: bytes) -> Imported:
+    """Read the file into a plan, then write the plan. For a worker thread.
+
+    The file is read and checked before the write lock is taken: a long file holds up
+    no other writer while it is only being read.
+    """
+    plan = plan_from_file(raw)
+    state = request.app.state
+    with writing(request) as session:
+        return import_write.import_data(
+            session,
+            state.settings,
+            plan,
+            registry=state.data.registry,
+            exchanges=state.exchanges,
+            now=state.clock.now(),
+            locale=locale_of(request),
+        )
+
+
+async def _not_brought_in(request: Request, status_code: int, said: list[str]) -> Response:
+    return await asyncio.to_thread(
+        routes_settings.settings_page, request, status_code, import_refused=said
+    )
+
+
+@router.get(IMPORT_PATH)
+def import_section() -> Response:
+    """Where a file is brought in from: the address a file is sent to shows nothing."""
+    return see_other(routes_settings.section_path("data"))
+
+
+@router.post(IMPORT_PATH)
+async def bring_in_export(request: Request) -> Response:
+    """Bring a JSON export into this stocker, whole or not at all, and say what came in.
+
+    No ``File()`` and no ``Form()`` parameter: the size is judged before the body is
+    read (411 with no length, 413 over the limit). What refuses the file is said
+    under the form, with its place in the file: 422. Nothing of the file is in the
+    answer. A source is asked for nothing; the targets that follow a cost are worked
+    out again once the file is in, and a failure of that undoes nothing.
+    """
+    state = request.app.state
+    try:
+        taken, _form = await uploads.read_upload(
+            request, field=IMPORT_FIELD, limit=uploads.MAX_JSON_BYTES
+        )
+    except RefusedUnread as refused:
+        if refused.status_code != 413:
+            raise
+        most = format_number(Decimal(uploads.MAX_JSON_BYTES // _MEGABYTE), locale_of(request), 0)
+        too_large = _(
+            "That file is too large: an export can be {most} MB at most. Nothing was brought in."
+        ).format(most=most)
+        return await _not_brought_in(request, 413, [too_large])
+    if not taken:
+        return await _not_brought_in(
+            request, 422, [_("Choose a file first: an export that stocker wrote.")]
+        )
+    try:
+        imported = await asyncio.to_thread(_bring_in, request, taken)
+    except ImportRefused as refused:
+        return await _not_brought_in(request, 422, import_write.refusal_said(refused))
+    # Only counts: what came in may hold addresses and keys.
+    logger.info(
+        "An export was brought in: %d portfolios, %d trades, %d alerts",
+        imported.portfolios,
+        imported.trades,
+        imported.alerts,
+    )
+    # The keys, switches and orders of the sources that came in are put in force. No
+    # source is asked for anything by that.
+    await state.data.reload()
+    # Never raises: what it follows is stored already. ``imported.instrument_ids`` are
+    # the stocks whatever else follows an import is for.
+    await after_trade.all_alerts_follow(state.data)
+    return await asyncio.to_thread(
+        routes_settings.settings_page,
+        request,
+        imported=import_write.said_of(imported, locale_of(request)),
+    )

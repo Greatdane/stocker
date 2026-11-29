@@ -26,6 +26,8 @@ from stocker.services.alerts import (
     delete_alerts,
     edit_alert,
     follow_cost,
+    restore_firing,
+    restore_target,
     set_status,
 )
 from stocker.services.splits import rescale_alerts
@@ -636,3 +638,85 @@ def test_a_followed_target_that_is_no_price_is_refused(session: Session, share: 
         with pytest.raises(ValueError):
             follow_cost(session, worked, wrong)
     assert alert.threshold == D("60")
+
+
+# --- an alert brought in from a file (rulings 136, 176) ----------------------------------
+
+FIRED = utc("2026-03-04 09:30")
+
+
+def test_restoring_the_firing_keeps_a_waiting_alert_waiting(
+    session: Session, share: Instrument
+) -> None:
+    made = create_alert(session, replace(rises_to(share), after_fire="keep"), TYPED)
+    alert = restore_firing(session, made.id, armed=False, last_fired_at=FIRED)
+    assert (alert.armed, alert.last_fired_at, alert.status) == (False, FIRED, "active")
+    # Paused and switched back on, it still waits: only the price arms it again.
+    set_status(session, made.id, "pause")
+    set_status(session, made.id, "resume")
+    assert (alert.armed, alert.status) == (False, "active")
+
+
+def test_restoring_the_firing_never_arms(session: Session, share: Instrument) -> None:
+    made = create_alert(session, replace(rises_to(share), after_fire="keep"), TYPED)
+    made.armed = False
+    alert = restore_firing(session, made.id, armed=True, last_fired_at=None)
+    assert (alert.armed, alert.last_fired_at) == (False, None)
+    assert session.query(NotificationLog).count() == 0
+
+
+def test_restoring_the_firing_of_no_alert_or_at_no_moment_is_refused(
+    session: Session, share: Instrument
+) -> None:
+    with pytest.raises(LookupError):
+        restore_firing(session, 99, armed=False, last_fired_at=None)
+    made = create_alert(session, rises_to(share), TYPED)
+    with pytest.raises(ValueError, match="offset"):
+        restore_firing(session, made.id, armed=False, last_fired_at=FIRED.replace(tzinfo=None))
+
+
+def test_a_restored_target_can_have_its_split_taken_out_again(
+    session: Session, share: Instrument
+) -> None:
+    # In the stocker the file came from: 300 typed on 3 March, a 3-for-1 on 5 March.
+    made = create_alert(session, rises_to(share, "100"), EDITED)
+    made.armed = False
+    alert = restore_target(session, made.id, original_threshold=D("300"), target_typed_at=TYPED)
+    assert (alert.original_threshold, alert.target_typed_at) == (D("300"), TYPED)
+    # Neither the target in use nor the arming is written.
+    assert (alert.threshold, alert.armed, alert.split_adjusted_through) == (D("100"), False, None)
+    split = three_for_one(date(2026, 3, 5))
+    assert rescale_alerts(session, share.id, [split], XNYS_ZONE, date(2026, 3, 6)) == 0
+    assert (alert.threshold, alert.split_adjusted_through) == (D("100"), date(2026, 3, 5))
+    # The split is ignored after all: the target is what was typed again.
+    assert rescale_alerts(session, share.id, [], XNYS_ZONE, date(2026, 3, 6)) == 1
+    assert (alert.threshold, alert.split_adjusted_through) == (D("300"), None)
+    assert alert.armed is False
+
+
+@pytest.mark.parametrize("typed", ["0", "-1", "NaN", "Infinity", "0." + "0" * 18 + "1"])
+def test_a_restored_target_that_cannot_be_one_is_refused(
+    session: Session, share: Instrument, typed: str
+) -> None:
+    made = create_alert(session, rises_to(share), TYPED)
+    with pytest.raises(AlertError) as refused:
+        restore_target(session, made.id, original_threshold=D(typed), target_typed_at=TYPED)
+    assert refused.value.field == "original_threshold"
+    assert made.original_threshold == made.threshold
+
+
+def test_only_a_typed_price_has_another_target_than_the_one_in_use(
+    session: Session, share: Instrument
+) -> None:
+    moves = create_alert(session, NewAlert(share.id, "pct_day", "moves", D("5")), TYPED)
+    with pytest.raises(AlertError) as refused:
+        restore_target(session, moves.id, original_threshold=D("6"), target_typed_at=TYPED)
+    assert refused.value.field == "original_threshold"
+    alert = restore_target(session, moves.id, original_threshold=D("5"), target_typed_at=EDITED)
+    assert alert.target_typed_at == EDITED
+    with pytest.raises(LookupError):
+        restore_target(session, 99, original_threshold=D("5"), target_typed_at=TYPED)
+    with pytest.raises(ValueError, match="offset"):
+        restore_target(
+            session, moves.id, original_threshold=D("5"), target_typed_at=TYPED.replace(tzinfo=None)
+        )

@@ -24,7 +24,12 @@ from stocker.providers.notify.apprise_notifier import valid_apprise_address
 from stocker.providers.notify.webhook_notifier import valid_webhook_address
 from stocker.secrets import SecretError, mask, seal, unseal
 from stocker.services import user_settings
-from stocker.services.alert_dispatch import IN_APP_CHANNEL, redact
+from stocker.services.alert_dispatch import (
+    IN_APP_CHANNEL,
+    MAX_PLACE_ADDRESS_LENGTH,
+    MAX_PLACE_NAME_LENGTH,
+    redact,
+)
 from stocker.web import notifications_view, routes_settings
 from stocker.web.pages import is_htmx, locale_of, render, see_other, stock_url, writing
 
@@ -36,9 +41,9 @@ SETTINGS_PATH = "/settings/notifications"
 SECTION_PATH = "/settings#notifications"
 NOTIFIERS_PATH = "/settings/notifiers"
 DEFAULT_NTFY_SERVER = "https://ntfy.sh"
-MAX_NAME_LENGTH = 60
-# The longest address that is typed whole (a webhook's, an Apprise one) and stored.
-MAX_ADDRESS_LENGTH = 2048
+# As a file a place is brought in from is held to as well.
+MAX_NAME_LENGTH = MAX_PLACE_NAME_LENGTH
+MAX_ADDRESS_LENGTH = MAX_PLACE_ADDRESS_LENGTH
 BELL_ENTRIES = 20
 LOG_PATH = "/notifications/log"
 # The event a response names when the count of unread notifications has changed. The

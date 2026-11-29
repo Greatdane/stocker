@@ -98,6 +98,9 @@ def _read(request: Request, given: dict[str, Any]) -> dict[str, Any]:
     context.setdefault("made", None)
     # Why the backup just asked for could not be made, when it could not.
     context.setdefault("data_error", None)
+    # What is said of the file just sent: what came in, or why nothing did.
+    context.setdefault("imported", [])
+    context.setdefault("import_refused", [])
     if "left_out" not in context:
         with state.session_factory() as session:
             context["left_out"] = settings_view.left_out_of_an_export(
@@ -114,7 +117,8 @@ def settings_page(request: Request, status_code: int = 200, **parts: Any) -> HTM
     """The whole page. A part given replaces what its section would read: ``look``
     and ``look_errors``, ``shows``, ``new_alerts`` and ``new_alerts_errors``, ``notifiers``
     and ``form``, ``sources`` and ``source_notes``, ``access``, ``token_form``
-    and ``made``, ``data_error`` and ``left_out``, ``install``.
+    and ``made``, ``data_error``, ``left_out``, ``imported`` and ``import_refused``,
+    ``install``.
 
     It reads the database: for a plain ``def`` route, or a worker thread.
     """
