@@ -242,7 +242,29 @@ curl "http://localhost:8080/api/v1/notifications?since=2026-03-04T14:40:00Z"
 The answer is a list, the newest first, of at most a hundred. With `since`,
 only what came later than that moment; a time written without a zone is read
 as UTC. It holds what was written into the app and nothing about where else a
-notification was sent. Anyone who can open stocker's pages can read it.
+notification was sent.
+
+With no password set, the address answers anyone who can reach stocker, as the
+pages do. Once a password is set (`STOCKER_PASSWORD` below), it asks for an
+access token, and answers `401` without one:
+
+```
+curl -H "Authorization: Bearer stk_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" \
+  http://localhost:8080/api/v1/notifications
+```
+
+That token is made up (a real one is `stk_` and 43 letters, digits, `-` and
+`_`). Make your own at `/settings`, under "Access": give it a name and choose
+"Make a token". The token is shown once, when it is made, so copy it then.
+Afterwards the page lists only its name, its last four characters, when it
+was made and when it was last used. "Delete" there ends it at once: the next
+request that shows it is refused. A token made before a password is set is
+ready for when one is. There can be twenty.
+
+A token is sent in the `Authorization` header and nowhere else: one in the
+address (`?token=…`) is not read, because addresses end up in logs. It reads
+the API and opens no page. A browser that is signed in can read the address
+without one.
 
 A webhook is sent the same facts when an alert fires or a split is applied,
 as one JSON document in a `POST`. Add one at `/settings/notifications`:

@@ -1,11 +1,12 @@
 """What the Settings page shows: its sections, the settings that are stored as the
-forms of two of them print them, and what this install was started with.
+forms of two of them print them, the access tokens, and what this install was started
+with.
 
 Nothing here writes. The functions that take a session read the database on the
 calling thread.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import Decimal
 from importlib import metadata
 from typing import get_args
@@ -15,7 +16,8 @@ from sqlalchemy.orm import Session
 
 from stocker.config import Settings
 from stocker.domain.exchanges import ExchangeTable
-from stocker.i18n import _, format_number, ngettext
+from stocker.i18n import _, format_number, format_when, ngettext
+from stocker.services import access as access_service
 from stocker.services import user_settings
 from stocker.services.user_settings import DashboardSection, Theme
 from stocker.web import chrome
@@ -83,6 +85,73 @@ class Install:
     variable that sets it, and its value in words. No row carries a secret."""
 
     rows: list[tuple[str, str, str]]
+
+
+@dataclass(frozen=True)
+class TokenLine:
+    """An access token as the list shows it. Of the token itself, its last four
+    characters and no more: nothing else of it is kept to show."""
+
+    id: int
+    name: str
+    hint: str
+    # When it was made, and when it was last used, each a sentence.
+    made: str
+    last_used: str
+
+
+@dataclass(frozen=True)
+class Access:
+    """Who may come in: whether a password is set, and the access tokens there are."""
+
+    password_set: bool
+    tokens: list[TokenLine]
+
+
+@dataclass(frozen=True)
+class TokenForm:
+    """The form that makes a token: the name as it was typed, and why it was refused."""
+
+    name: str = ""
+    error: str = ""
+
+
+@dataclass(frozen=True)
+class MadeToken:
+    """A token just made, for the one answer that shows it.
+
+    Never printed: not in a log line, nor in what a failed test says.
+    """
+
+    name: str
+    token: str = field(repr=False)
+
+    @property
+    def header(self) -> str:
+        """The header a script sends it in, as it is written. No language's words."""
+        return f"Authorization: Bearer {self.token}"
+
+
+def access(session: Session, password_set: bool, locale: str) -> Access:
+    """The access tokens, oldest first, their times in the time zone of Settings."""
+    zone = user_settings.time_zone(session)
+    return Access(
+        password_set=password_set,
+        tokens=[
+            TokenLine(
+                id=token.id,
+                name=token.name,
+                hint=token.hint,
+                made=_("Made {when}").format(when=format_when(token.created_at, locale, zone)),
+                last_used=_("Never used")
+                if token.last_used_at is None
+                else _("Last used {when}").format(
+                    when=format_when(token.last_used_at, locale, zone)
+                ),
+            )
+            for token in access_service.tokens(session)
+        ],
+    )
 
 
 def look(session: Session) -> Look:

@@ -1,0 +1,53 @@
+{#
+  Access: whether a password is set and how one is, and the access tokens a script
+  shows to read the API. A token just made is shown here whole, in the answer to the
+  request that made it and in no other; of the rest, a name and four characters.
+#}
+<div id="access-panel" class="access">
+  {% if access.password_set %}
+  <p class="lede">{{ _("A password is set. Every page asks for it, and the API asks for an access token or a browser that is signed in.") }}</p>
+  <p class="lede">{{ _("The password is set where stocker is started, and cannot be changed here. To change it, set STOCKER_PASSWORD to the new one, or set STOCKER_PASSWORD_HASH to what the command “stocker password hash” prints for it, then start stocker again.") }}</p>
+  {% else %}
+  <p class="lede">{{ _("No password is set. The address answers anyone on your network until a password is set. A token made now is ready for then.") }}</p>
+  <p class="lede">{{ _("A password is set where stocker is started, not here. Set STOCKER_PASSWORD to it, or set STOCKER_PASSWORD_HASH to what the command “stocker password hash” prints for it, then start stocker again.") }}</p>
+  {% endif %}
+
+  {% if made %}
+  <div class="made" role="status">
+    <p class="said">{{ _("The token “%(name)s” was made. This is it:", name=made.name) }}</p>
+    <p><code>{{ made.token }}</code></p>
+    <p class="keep">{{ _("Copy it now. It is not shown again.") }}</p>
+    <p class="hint">{{ _("A script sends it with every request to the API, as this header:") }}</p>
+    <p><code>{{ made.header }}</code></p>
+  </div>
+  {% endif %}
+
+  <ul class="rows tokens">
+    {% for token in access.tokens %}
+    <li class="row">
+      <span class="who">{{ token.name }}</span>
+      <span class="note"><code>…{{ token.hint }}</code></span>
+      <span class="note">{{ token.made }}</span>
+      <span class="note">{{ token.last_used }}</span>
+      <span class="acts">
+        {% set one = "/settings/tokens/%d"|format(token.id) %}
+        <button type="button" class="act" hx-delete="{{ one }}" hx-target="#access-panel" hx-swap="outerHTML" hx-confirm="{{ _('Delete this token? Whatever uses it is refused from then on.') }}">{{ _("Delete") }}</button>
+      </span>
+    </li>
+    {% endfor %}
+  </ul>
+  {% if not access.tokens %}<p class="empty">{{ _("No tokens yet.") }}</p>{% endif %}
+
+  <div class="adder">
+    <form class="form" method="post" action="/settings/tokens" hx-post="/settings/tokens" hx-target="#access-panel" hx-swap="outerHTML" novalidate>
+      <div class="field">
+        <label for="token-name">{{ _("Name of a new token") }}</label>
+        <input class="input" id="token-name" name="name" type="text" value="{{ token_form.name }}" maxlength="60" autocomplete="off"
+               aria-describedby="token-name-hint{% if token_form.error %} token-name-error{% endif %}"{% if token_form.error %} aria-invalid="true"{% endif %}>
+        <p class="hint" id="token-name-hint">{{ _("What will use it, like Home script. A token reads the API and opens no page.") }}</p>
+        {% if token_form.error %}<p class="error" id="token-name-error" role="alert">{{ token_form.error }}</p>{% endif %}
+      </div>
+      <button class="btn">{{ _("Make a token") }}</button>
+    </form>
+  </div>
+</div>

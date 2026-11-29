@@ -25,6 +25,7 @@ What passes is marked in its ASGI scope, under ``ACCESS_KEY``, with how it came 
 
 import asyncio
 import logging
+import re
 import threading
 from datetime import datetime, timedelta
 from urllib.parse import quote
@@ -66,6 +67,11 @@ MAX_TRIES = 5
 TRIES_WINDOW = timedelta(minutes=5)
 
 _BEARER = "bearer"
+# What a header has for space (RFC 9110's whitespace), and what one token is written
+# in: the characters that are seen, with no break of any kind among them.
+_SPACE_AND_TAB = " \t"
+_HEADER_SPACE = re.compile(r"[ \t]+")
+_ONE_TOKEN = re.compile(r"[\x21-\x7e]+")
 # Policy violation, and try again later (RFC 6455, section 7.4.1; RFC 6455's registry).
 _WS_REFUSED, _WS_STARTING = 1008, 1013
 
@@ -149,16 +155,23 @@ def _is_open(path: str) -> bool:
 def _bearer(connection: HTTPConnection) -> str | None:
     """The token of ``Authorization: Bearer …``, or None. Never read from the address.
 
+    The header is split once, at its first run of spaces: the scheme, ``bearer`` in any
+    case, then one token, with the space around it dropped. Space here is what a header
+    has for one, the space and the tab, and nothing else that only looks like one.
+    Anything other than the scheme and one token is no token: the scheme alone, the
+    scheme run into what follows, two tokens, a token with a break in it.
+
     None too when the header is sent twice: neither copy is taken, so that nothing can
     be passed on one and used from the other.
     """
     values = connection.headers.getlist("authorization")
     if len(values) != 1:
         return None
-    scheme, _separator, presented = values[0].partition(" ")
-    if scheme.lower() != _BEARER:
+    parts = _HEADER_SPACE.split(values[0].strip(_SPACE_AND_TAB), maxsplit=1)
+    if len(parts) != 2 or parts[0].lower() != _BEARER:
         return None
-    return presented.strip() or None
+    presented = parts[1]
+    return presented if _ONE_TOKEN.fullmatch(presented) else None
 
 
 def _sign_in_address(scope: Scope) -> str:

@@ -1,18 +1,29 @@
 import re
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
+from typing import Any
 
 import fastapi.routing
-from fastapi import FastAPI, HTTPException
+import pytest
+from fastapi import FastAPI, HTTPException, Request
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy.orm import Session, sessionmaker
+from starlette.applications import Starlette
+from starlette.datastructures import Headers
+from starlette.requests import HTTPConnection
+from starlette.responses import JSONResponse
+from starlette.routing import Route
+from test_access_gate import NEVER_MADE, PLAIN, bearer, browser, make_token, sign_in
 
+from stocker.config import Settings
 from stocker.db.models import Alert, Instrument, InstrumentSymbol, NotificationLog
+from stocker.main import create_app
 from stocker.services.alert_dispatch import record_fire
 from stocker.services.alert_eval import Fire
 from stocker.web import notifications_view, routes_api
+from stocker.web.access import ACCESS_KEY, _bearer
 
 NOW = datetime(2026, 1, 2, 15, 0, tzinfo=UTC)
 # Wednesday 4 March 2026, ten minutes into New York's session (the golden table).
@@ -476,7 +487,7 @@ async def test_every_route_of_the_api_goes_through_the_access_check(
     ]
     assert ("GET", "/api/v1/notifications") in served
 
-    # Today the check lets everyone in.
+    # With no password set the check lets everyone in.
     assert (await client.get("/api/v1/notifications")).status_code == 200
     app.dependency_overrides[routes_api.api_access] = refuse
     try:
@@ -486,3 +497,305 @@ async def test_every_route_of_the_api_goes_through_the_access_check(
         assert (await client.get("/notifications/bell")).status_code == 200
     finally:
         del app.dependency_overrides[routes_api.api_access]
+
+
+# --- the API behind an access token, once a password is set ---------------------------------
+
+API = "/api/v1/notifications"
+
+
+@pytest.fixture
+async def locked_app(settings: Settings) -> AsyncIterator[FastAPI]:
+    """The application with a password set, started."""
+    app = create_app(settings.model_copy(update={"password": PLAIN}))
+    async with app.router.lifespan_context(app):
+        yield app
+
+
+@pytest.fixture
+async def locked(locked_app: FastAPI) -> AsyncIterator[AsyncClient]:
+    async with browser(locked_app) as c:
+        yield c
+
+
+def entered(app: FastAPI, sent_at: datetime, title: str) -> int:
+    """Write one notification into ``app``'s own database, as the bell lists them."""
+    with app.state.session_factory.begin() as session:
+        entry = NotificationLog(
+            sent_at=sent_at, cause="split_applied", channel="in_app", title=title, body="",
+            delivered=True,
+        )  # fmt: skip
+        session.add(entry)
+        session.flush()
+        return entry.id
+
+
+async def test_a_token_opens_the_notifications_address(
+    locked: AsyncClient, locked_app: FastAPI
+) -> None:
+    first = entered(locked_app, NOW, "The first")
+    second = entered(locked_app, NOW + timedelta(hours=1), "The second")
+    _, token = make_token(locked_app)
+
+    r = await locked.get(API, headers=bearer(token))
+    assert r.status_code == 200
+    assert [entry["id"] for entry in r.json()] == [second, first]
+    # The same entries as a browser that is signed in reads.
+    by_session = await locked.get(API, headers=sign_in(locked_app))
+    assert by_session.status_code == 200 and by_session.json() == r.json()
+    # And ``since`` is read as for anyone.
+    r = await locked.get(API, params={"since": NOW.isoformat()}, headers=bearer(token))
+    assert [entry["id"] for entry in r.json()] == [second]
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        "",
+        "Bearer",
+        "Bearer ",
+        "Bearer stk_wrong",
+        f"Bearer {NEVER_MADE}",
+        "Basic c3RrXw==",
+        f"bearer  {NEVER_MADE}  ",
+        f"Bearer\t{NEVER_MADE}",
+        f"Token {NEVER_MADE}",
+        NEVER_MADE,
+    ],
+)
+async def test_what_is_no_token_is_refused(
+    locked: AsyncClient, locked_app: FastAPI, header: str
+) -> None:
+    make_token(locked_app)
+    r = await locked.get(API, headers={"Authorization": header})
+    assert r.status_code == 401
+    assert r.headers["WWW-Authenticate"] == "Bearer"
+    assert "detail" in r.json()
+    # Nothing of what was sent is in the refusal.
+    assert NEVER_MADE not in r.text and "stk_" not in r.text and "c3Rr" not in r.text
+
+
+async def test_a_right_token_is_taken_however_the_scheme_is_written(
+    locked: AsyncClient, locked_app: FastAPI
+) -> None:
+    """Ruling 159: ``bearer`` in any case, then one token, the space around it dropped."""
+    _, token = make_token(locked_app)
+    taken = [
+        f"Bearer {token}",
+        f"bearer {token}",
+        f"BEARER {token}",
+        f"bEaReR {token}",
+        f"bearer   {token}",
+        f"bearer   {token}  ",
+        f"Bearer\t{token}",
+        f"Bearer \t {token}\t",
+    ]
+    for header in taken:
+        r = await locked.get(API, headers={"Authorization": header})
+        assert r.status_code == 200, taken.index(header)
+    refused = [
+        # Not one token: two, the token and more, the token in pieces.
+        f"Bearer {token} {token}",
+        f"Bearer {token} x",
+        f"Bearer {token[:20]} {token[20:]}",
+        f"Bearer {token},",
+        # Not the scheme, or the scheme with no space after it.
+        f"Bearer{token}",
+        f"Bearer:{token}",
+        f"Bearers {token}",
+        f"Basic {token}",
+        token,
+        # A break that is none of a header's own: only a space and a tab are.
+        f"Bearer\x0b{token}",
+        f"Bearer\x0c{token}",
+        f"Bearer\xa0{token}",
+        f"Bearer {token}\xa0",
+        f"Bearer {token}\x0b",
+    ]
+    for header in refused:
+        r = await locked.get(API, headers={"Authorization": header.encode("latin-1")})
+        assert r.status_code == 401, refused.index(header)
+
+
+@pytest.mark.parametrize(
+    ("header", "token"),
+    [
+        ("Bearer abc", "abc"),
+        ("bearer abc", "abc"),
+        ("BEARER   abc  ", "abc"),
+        ("Bearer\tabc", "abc"),
+        ("  Bearer abc", "abc"),
+        ("Bearer", None),
+        ("Bearer ", None),
+        ("Bearer \t ", None),
+        ("", None),
+        ("abc", None),
+        ("Bearerabc", None),
+        ("Basic abc", None),
+        ("Bearer abc def", None),
+        ("Bearer abc\tdef", None),
+        ("Bearer\x0babc", None),
+        ("Bearer\xa0abc", None),
+        ("Bearer abc\xa0", None),
+        ("Bearer abc\x0c", None),
+        ("Bearer\u2003abc", None),
+    ],
+)
+def test_how_the_header_is_read(header: str, token: str | None) -> None:
+    def read(*values: str) -> str | None:
+        raw = [(b"authorization", value.encode("utf-8")) for value in values]
+        scope = {"type": "http", "headers": raw}
+        # As the server gives a header: its bytes read one for one.
+        assert Headers(scope=scope).getlist("authorization") == [
+            value.encode("utf-8").decode("latin-1") for value in values
+        ]
+        return _bearer(HTTPConnection(scope))
+
+    assert read(header) == token
+    # Sent twice, neither is taken.
+    assert read(header, header) is None
+    assert read() is None
+
+
+async def test_a_token_in_the_address_is_not_read(locked: AsyncClient, locked_app: FastAPI) -> None:
+    _, token = make_token(locked_app)
+    for name in ("token", "access_token", "authorization", "Authorization", "bearer"):
+        for value in (token, f"Bearer {token}"):
+            r = await locked.get(API, params={name: value})
+            assert r.status_code == 401, name
+            assert token not in r.text
+    # Nor from a form, nor from a cookie.
+    r = await locked.request("GET", API, data={"token": token})
+    assert r.status_code == 401
+    r = await locked.get(API, headers={"Cookie": f"token={token}; stocker_session={token}"})
+    assert r.status_code == 401
+
+
+async def test_a_token_opens_nothing_but_the_api(locked: AsyncClient, locked_app: FastAPI) -> None:
+    _, token = make_token(locked_app)
+    assert (await locked.get(API, headers=bearer(token))).status_code == 200
+    r = await locked.get("/holdings", headers=bearer(token))
+    assert r.status_code == 303 and r.headers["location"] == "/login?next=%2Fholdings"
+    for path in ("/", "/settings", "/notifications/bell", "/alerts"):
+        r = await locked.get(path, headers=bearer(token))
+        assert r.status_code == 303 and r.headers["location"].startswith("/login"), path
+    r = await locked.post("/notifications/read", headers=bearer(token))
+    assert r.status_code == 401
+
+
+async def test_a_deleted_token_is_refused_at_once(locked: AsyncClient, locked_app: FastAPI) -> None:
+    token_id, token = make_token(locked_app)
+    _, other = make_token(locked_app, "Another")
+    assert (await locked.get(API, headers=bearer(token))).status_code == 200
+
+    signed_in = sign_in(locked_app)
+    r = await locked.delete(
+        f"/settings/tokens/{token_id}", headers={"HX-Request": "true", **signed_in}
+    )
+    assert r.status_code == 200
+    # The very next request, with no restart and no wait.
+    assert (await locked.get(API, headers=bearer(token))).status_code == 401
+    assert (await locked.get(API, headers=bearer(other))).status_code == 200
+
+
+async def test_with_no_password_the_api_answers_without_one(
+    client: AsyncClient, app: FastAPI
+) -> None:
+    assert app.state.password_set is False
+    assert (await client.get(API)).status_code == 200
+    # A token is not asked for, and one that is wrong or right changes nothing.
+    _, token = make_token(app)
+    for headers in (bearer(token), bearer(NEVER_MADE), {"Authorization": "Basic c3RrXw=="}):
+        assert (await client.get(API, headers=headers)).status_code == 200
+
+
+def _asked(app: Starlette, **scope: Any) -> Request:
+    return Request({"type": "http", "app": app, "headers": [], **scope})
+
+
+async def test_the_access_check_refuses_a_request_the_gate_never_saw(
+    app: FastAPI, locked_app: FastAPI
+) -> None:
+    """The check does not decide who may pass: it refuses whatever the gate did not."""
+    # A password set, and no mark: the gate was not passed.
+    for scope in ({}, {ACCESS_KEY: ""}, {ACCESS_KEY: "anything else"}, {ACCESS_KEY: None}):
+        with pytest.raises(HTTPException) as refused:
+            routes_api.api_access(_asked(locked_app, **scope))
+        assert refused.value.status_code == 401
+        assert refused.value.headers == {"WWW-Authenticate": "Bearer"}
+    # Each of the gate's three marks passes.
+    for mark in ("open", "session", "token"):
+        routes_api.api_access(_asked(locked_app, **{ACCESS_KEY: mark}))
+    # Before stocker has started, nothing is known and nobody passes.
+    with pytest.raises(HTTPException):
+        routes_api.api_access(_asked(Starlette()))
+    # With no password set, everyone passes, marked or not.
+    routes_api.api_access(_asked(app))
+
+
+async def test_the_api_reached_around_the_gate_is_refused_by_the_check(
+    locked_app: FastAPI, app: FastAPI
+) -> None:
+    """The API's routes with no gate in front of them: what a mistake in how the
+    application is put together would leave."""
+
+    def ungated(started: FastAPI) -> AsyncClient:
+        bare = FastAPI()
+        for name in ("password_set", "session_factory", "settings", "clock"):
+            setattr(bare.state, name, getattr(started.state, name))
+        bare.include_router(routes_api.router)
+        return AsyncClient(transport=ASGITransport(app=bare), base_url="http://localhost")
+
+    _, token = make_token(locked_app)
+    async with ungated(locked_app) as c:
+        # Whatever it shows: nothing here looked at it, so nothing vouches for it.
+        for headers in ({}, bearer(token), sign_in(locked_app)):
+            r = await c.get(API, headers=headers)
+            assert r.status_code == 401 and r.headers["WWW-Authenticate"] == "Bearer"
+            assert "detail" in r.json()
+    # With no password it lets everyone by, as the gate would.
+    async with ungated(app) as c:
+        assert (await c.get(API)).status_code == 200
+
+
+async def test_a_sub_app_under_the_api_is_behind_the_gate_though_not_the_check(
+    settings: Settings,
+) -> None:
+    """T16-m2. An application mounted under ``/api/v1`` never runs the router's check,
+    so the check cannot be what guards it: the gate is, and with no password it is open
+    as the rest is."""
+    checked: list[str] = []
+
+    async def ping(request: Request) -> JSONResponse:
+        return JSONResponse({"mark": str(request.scope.get(ACCESS_KEY))})
+
+    def build(password: str | None) -> FastAPI:
+        built = create_app(settings.model_copy(update={"password": password}))
+        built.mount("/api/v1/extra", Starlette(routes=[Route("/ping", ping)]))
+        built.dependency_overrides[routes_api.api_access] = lambda: checked.append("asked")
+        return built
+
+    locked_app = build(PLAIN)
+    async with locked_app.router.lifespan_context(locked_app), browser(locked_app) as c:
+        r = await c.get("/api/v1/extra/ping")
+        assert r.status_code == 401 and r.headers["WWW-Authenticate"] == "Bearer"
+        for header in (f"Bearer {NEVER_MADE}", "Basic c3RrXw==", "Bearer"):
+            r = await c.get("/api/v1/extra/ping", headers={"Authorization": header})
+            assert r.status_code == 401, header
+        _, token = make_token(locked_app)
+        assert (await c.get("/api/v1/extra/ping", params={"token": token})).status_code == 401
+        r = await c.get("/api/v1/extra/ping", headers=bearer(token))
+        assert r.status_code == 200 and r.json() == {"mark": "token"}
+        r = await c.get("/api/v1/extra/ping", headers=sign_in(locked_app))
+        assert r.status_code == 200 and r.json() == {"mark": "session"}
+        # The router's check was never asked: it is not what stood in the way.
+        assert checked == []
+        assert (await c.get(API, headers=bearer(token))).status_code == 200
+        assert checked == ["asked"]
+
+    checked.clear()
+    open_app = build(None)
+    async with open_app.router.lifespan_context(open_app), browser(open_app) as c:
+        r = await c.get("/api/v1/extra/ping")
+        assert r.status_code == 200 and r.json() == {"mark": "open"}
+        assert checked == []

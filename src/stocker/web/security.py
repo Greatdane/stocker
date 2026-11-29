@@ -8,14 +8,19 @@ to change it. A password takes neither check away: both run first, before the ga
 The Host check stops the first, the Origin check the second. The headers keep
 other sites from showing Stocker's pages in a frame, and browsers from
 guessing content types or telling other sites where a link was followed from.
+
+``refused_unread`` is the answer to a request FastAPI could not read, which repeats
+nothing of what was sent.
 """
 
 import re
 from ipaddress import IPv4Address, IPv4Network, IPv6Address, IPv6Network, ip_address
 from typing import NamedTuple
 
+from fastapi.exceptions import RequestValidationError
 from starlette.datastructures import MutableHeaders
-from starlette.responses import PlainTextResponse
+from starlette.requests import Request
+from starlette.responses import JSONResponse, PlainTextResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from stocker.i18n import _
@@ -220,3 +225,25 @@ class HostOriginMiddleware:
         fetch_site = _header(scope, b"sec-fetch-site")
         # Neither header: not a browser, so no other website is behind the request.
         return fetch_site is None or fetch_site in _SAME_SITE_FETCHES
+
+
+async def refused_unread(_request: Request, error: Exception) -> JSONResponse:
+    """What FastAPI could not read of a request, said without repeating any of it.
+
+    FastAPI's own answer lists, for each thing it could not read, what was sent for
+    it (``input``) and what it was measured against (``ctx``): a whole JSON body, a
+    file's name and headers. Whatever was sent may be a secret, so neither is in this
+    answer: only where the mistake is, its kind, and the sentence about it.
+
+    A route that refuses a form itself, with its own page, never comes here.
+    """
+    assert isinstance(error, RequestValidationError)
+    detail = [
+        {
+            "type": str(one.get("type", "")),
+            "loc": [part if isinstance(part, int) else str(part) for part in one.get("loc", ())],
+            "msg": str(one.get("msg", "")),
+        }
+        for one in error.errors()
+    ]
+    return JSONResponse({"detail": detail}, status_code=422)

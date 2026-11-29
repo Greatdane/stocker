@@ -1,22 +1,41 @@
-"""The JSON API. For now: the in-app notifications, for a script or another app to read."""
+"""The JSON API. For now: the in-app notifications, for a script or another app to read.
+
+With a password set it is read with an access token, made on the Settings page, or by
+a browser that is signed in. With none it answers anyone who can reach stocker."""
 
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 
+from stocker.i18n import _
 from stocker.services.alert_dispatch import stock_link
 from stocker.web import notifications_view
+from stocker.web.access import OPEN, SESSION, TOKEN, how
 
 
 def api_access(request: Request) -> None:
-    """Whether ``request`` may read the API. Today every request may.
+    """Refuse (401) a request that the gate did not let through.
 
-    This is the one place that decides it: every route under ``/api/v1`` goes through
-    it, by being on the router below. Plan 6 makes it ask for an access token when a
-    password is set, and refuse (401) a request that carries none that is known.
+    Who may read the API is the gate's to decide (``stocker.web.access``): with a
+    password set, whoever shows an access token or is signed in; with none, anyone.
+    It marks what it lets through, and this asks for the mark. So a request that
+    reached a route here without passing the gate, by whatever mistake in how the
+    application is put together, is refused, not served.
+
+    Every route under ``/api/v1`` goes through this, by being on the router below.
+    An application mounted under that address does not: the gate alone guards it.
     """
+    if how(request) not in (OPEN, SESSION, TOKEN):
+        raise HTTPException(
+            status_code=401,
+            detail=_(
+                "This needs an access token. Send one in the Authorization header, "
+                "after the word Bearer."
+            ),
+            headers={"WWW-Authenticate": "Bearer"},
+        )
 
 
 router = APIRouter(prefix="/api/v1", dependencies=[Depends(api_access)])

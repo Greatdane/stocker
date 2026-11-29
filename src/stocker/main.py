@@ -7,6 +7,7 @@ from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime
 
 from fastapi import FastAPI
+from fastapi.exceptions import RequestValidationError
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import text
 from sqlalchemy.orm import Session, sessionmaker
@@ -36,7 +37,7 @@ from stocker.web import (
 )
 from stocker.web.access import AccessMiddleware, Tries
 from stocker.web.pages import STATIC_DIR
-from stocker.web.security import HostOriginMiddleware
+from stocker.web.security import HostOriginMiddleware, refused_unread
 
 logger = logging.getLogger(__name__)
 
@@ -191,6 +192,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.jinja = make_jinja_env(settings)
     # The wrong passwords lately typed, by address. Kept while this process runs.
     app.state.tries = Tries()
+    # A request FastAPI cannot read is answered without what it sent: its own answer
+    # would repeat a body or a file's name, and either may be a secret.
+    app.add_exception_handler(RequestValidationError, refused_unread)
     # Starlette puts each middleware it is given outside those before it, so the last
     # added runs first: the host and origin checks, then the gate. A request the gate
     # refuses has passed both, and leaves with the security headers.
