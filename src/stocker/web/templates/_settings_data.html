@@ -1,0 +1,19 @@
+{#
+  Your data: a backup of the database, downloaded. A plain form, sent as a POST: the
+  browser saves the file that comes back, no link can start one, and whether the
+  secrets are in it is in no address. Restoring is a command, and is only described.
+#}
+<div id="settings-data" class="settings-part your-data">
+  <p class="lede">{{ _("A backup is one file with everything stocker has stored: your portfolios and trades, dividends, watchlists, alerts, settings and the price history. Stocker goes on running while it is made.") }}</p>
+  <p class="lede">{{ _("Your saved places for notifications, the keys of your data sources and your access tokens are left out unless you tick the box. Sign-ins and the password are never in a backup.") }}</p>
+  <form class="form" method="post" action="/settings/backup">
+    <div class="field">
+      <label class="check"><input type="checkbox" name="secrets" value="1" aria-describedby="backup-secrets-hint"> {{ _("Include saved places, keys and access tokens") }}</label>
+      <p class="hint" id="backup-secrets-hint">{{ _("Anyone who has a backup with these in it can use them. Keep that file where only you can read it. When STOCKER_SECRET_KEY is set, the saved places and keys in a backup can only be read by a stocker started with the same STOCKER_SECRET_KEY.") }}</p>
+    </div>
+    <button class="btn">{{ _("Download a backup") }}</button>
+    {% if data_error %}<p class="error" role="alert">{{ data_error }}</p>{% endif %}
+  </form>
+  <p class="hint">{{ _("To restore a backup, use the command line, not a page. Stop stocker first, every one that uses this data folder, then run this command with the name of the file, and start stocker again:") }}</p>
+  <p><code>{{ _("stocker restore FILE") }}</code></p>
+</div>

@@ -350,6 +350,25 @@ def _parser() -> _Parser:
         assert isinstance(silent, _Parser)
         silent.silent = True
 
+    backup = commands.add_parser(
+        "backup",
+        help=_("Write a backup of the database to a file."),
+        description=_(
+            "Writes everything stocker has stored to one file, while stocker runs or "
+            "not. Sign-ins and the password are never in it. Saved places for "
+            "notifications, the keys of data sources and access tokens are left out "
+            "unless --with-secrets is given. A file that is already there is never "
+            "written over."
+        ),
+    )
+    backup.add_argument("file", metavar="FILE", help=_("Where to write it."))
+    backup.add_argument(
+        "--with-secrets",
+        action="store_true",
+        help=_("Keep the saved places, keys and access tokens in it."),
+    )
+    backup.set_defaults(run=cli_admin.run_backup)
+
     instruments = commands.add_parser("instruments", help=_("Look after the stored instruments."))
     jobs = instruments.add_subparsers(dest="action", required=True)
     repair = jobs.add_parser(

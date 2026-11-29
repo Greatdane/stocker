@@ -11,6 +11,9 @@ A change made here is read by a running ``stocker serve`` when it next starts.
 ``stocker password hash`` is here too. It takes no data layer and stores nothing: it
 reads a password from standard input and prints the hash ``STOCKER_PASSWORD_HASH``
 takes. The password is never printed, and never taken from the command line.
+
+``stocker backup`` writes a backup of the database to a file, beside a running
+``stocker serve`` or without one. What it prints never holds a secret.
 """
 
 import argparse
@@ -19,6 +22,7 @@ import getpass
 import sys
 from collections.abc import Iterable
 from decimal import Decimal
+from pathlib import Path
 from typing import TextIO
 
 from sqlalchemy.orm import Session, sessionmaker
@@ -30,9 +34,9 @@ from stocker.config import Settings
 from stocker.datalayer import DataLayer, build_data_layer
 from stocker.domain.errors import ProviderError
 from stocker.domain.types import Capability, SymbolInfo
-from stocker.i18n import _, format_number, format_when
+from stocker.i18n import _, format_number, format_when, ngettext
 from stocker.providers.registry import ProviderSpec, UnknownProvider
-from stocker.services import access
+from stocker.services import access, backup
 from stocker.services.calendars import ExchangeStatus
 from stocker.services.instruments import (
     find_instrument,
@@ -569,4 +573,65 @@ def run_password_hash(args: argparse.Namespace, out: TextIO) -> int:
         ),
         file=out,
     )
+    return OK
+
+
+async def run_backup(data: DataLayer, args: argparse.Namespace, out: TextIO) -> int:
+    """Write a backup of the database to the file named, without its secrets unless
+    they were asked for, and say what was left out.
+
+    A file that is there already is never written over. A running stocker goes on
+    running: the database is only read.
+    """
+    dest = Path(args.file).expanduser()
+    engine = data.session_factory.kw["bind"]
+    try:
+        info = await asyncio.to_thread(
+            backup.save_backup,
+            engine,
+            data.settings.data_dir,
+            dest,
+            with_secrets=args.with_secrets,
+        )
+    except backup.BackupError as error:
+        fail(error.message)
+        return FAILED
+    print(_("A backup was written to {path}.").format(path=info.path), file=out)
+    if info.with_secrets:
+        print(
+            _(
+                "It holds your saved places for notifications, the keys of your data "
+                "sources and your access tokens. Keep it where only you can read it."
+            ),
+            file=out,
+        )
+        return OK
+    left_out = [
+        ngettext(
+            "{count} saved place was left out.",
+            "{count} saved places were left out.",
+            info.places_left_out,
+        ).format(count=info.places_left_out)
+        if info.places_left_out
+        else "",
+        ngettext(
+            "{count} key of a data source was left out.",
+            "{count} keys of data sources were left out.",
+            info.keys_left_out,
+        ).format(count=info.keys_left_out)
+        if info.keys_left_out
+        else "",
+        ngettext(
+            "{count} access token was left out.",
+            "{count} access tokens were left out.",
+            info.tokens_left_out,
+        ).format(count=info.tokens_left_out)
+        if info.tokens_left_out
+        else "",
+    ]
+    said = [sentence for sentence in left_out if sentence]
+    for sentence in said:
+        print(sentence, file=out)
+    if said:
+        print(_("To have them in a backup, add --with-secrets."), file=out)
     return OK

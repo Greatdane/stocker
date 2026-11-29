@@ -19,7 +19,7 @@ from stocker.db.session import ensure_local_user, make_engine, make_session_fact
 from stocker.i18n import make_jinja_env
 from stocker.scheduler.jobs import daily_runs
 from stocker.scheduler.runner import AlreadyRunning, start_scheduler, stop_scheduler
-from stocker.services import access
+from stocker.services import access, backup
 from stocker.services.instruments import exchanges_of, followed_instrument_ids
 from stocker.web import (
     routes_access,
@@ -27,6 +27,7 @@ from stocker.web import (
     routes_api,
     routes_chrome,
     routes_dashboard,
+    routes_data,
     routes_holdings,
     routes_notifications,
     routes_search,
@@ -141,6 +142,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 app.state.engine = engine
                 app.state.session_factory = session_factory
                 app.state.scheduler = None
+                # A backup that was being made or sent when stocker last stopped: what
+                # is left of it may hold secrets, and nobody is waiting for it.
+                await asyncio.to_thread(backup.clear_scratch, settings.data_dir)
                 # One clock and one data layer, shared by the pages and the alert check.
                 clock = SystemClock()
                 app.state.clock = clock
@@ -211,6 +215,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(routes_api.router)
     app.include_router(routes_chrome.router)
     app.include_router(routes_dashboard.router)
+    app.include_router(routes_data.router)
     app.include_router(routes_holdings.router)
     app.include_router(routes_search.router)
     app.include_router(routes_settings.router)

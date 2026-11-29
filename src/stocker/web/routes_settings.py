@@ -41,6 +41,7 @@ TEMPLATES: dict[str, str] = {
     "notifications": "_settings_notifications.html",
     "sources": "_settings_sources.html",
     "access": "_settings_access.html",
+    "data": "_settings_data.html",
     "install": "_settings_install.html",
 }
 
@@ -95,6 +96,8 @@ def _read(request: Request, given: dict[str, Any]) -> dict[str, Any]:
     context.setdefault("token_form", settings_view.TokenForm())
     # A token just made is in the answer to the request that made it, and in no other.
     context.setdefault("made", None)
+    # Why the backup just asked for could not be made, when it could not.
+    context.setdefault("data_error", None)
     context.setdefault("install", settings_view.install(state.settings, state.password_set))
     context.setdefault(
         "dashboard_sections", {one.name: one.label for one in routes_dashboard.section_choices()}
@@ -106,7 +109,7 @@ def settings_page(request: Request, status_code: int = 200, **parts: Any) -> HTM
     """The whole page. A part given replaces what its section would read: ``look``
     and ``look_errors``, ``shows``, ``new_alerts`` and ``new_alerts_errors``, ``notifiers``
     and ``form``, ``sources`` and ``source_notes``, ``access``, ``token_form``
-    and ``made``, ``install``.
+    and ``made``, ``data_error``, ``install``.
 
     It reads the database: for a plain ``def`` route, or a worker thread.
     """

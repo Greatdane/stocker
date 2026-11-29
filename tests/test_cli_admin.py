@@ -2,6 +2,8 @@
 
 import argparse
 import io
+import sqlite3
+import stat
 import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -15,12 +17,13 @@ from cli_runner import CliRunner
 from stocker import cli_admin
 from stocker.config import Settings
 from stocker.datalayer import DataLayer
-from stocker.db.models import InstrumentSymbol, ProviderSetting
-from stocker.db.session import make_engine, make_session_factory
+from stocker.db.models import InstrumentSymbol, Notifier, ProviderSetting
+from stocker.db.session import ensure_local_user, make_engine, make_session_factory
 from stocker.domain.errors import RateLimited
 from stocker.domain.exchanges import load_exchange_table
 from stocker.domain.types import SymbolInfo
 from stocker.providers.health import Health
+from stocker.secrets import seal
 from stocker.services import access
 from stocker.services.calendars import ExchangeStatus
 from stocker.services.instruments import ensure_instrument
@@ -702,3 +705,120 @@ def test_password_hash_at_a_terminal_refuses_two_that_differ(
     assert cli_admin.run_password_hash(argparse.Namespace(), out) == 1
     assert len(asked) == 1 and out.getvalue() == ""
     assert "seven77" not in capsys.readouterr().err
+
+
+# --- stocker backup --------------------------------------------------------------------------
+
+# Made up, and plainly so.
+PLACE = "https://hooks.example.net/T0ken"
+
+
+def _with_a_place_and_a_key(run: CliRunner, tmp_path: Path) -> None:
+    """Store a saved place, a provider's key and a token in the command line's database."""
+    assert run(["providers"])[0] == 0
+    settings = Settings(data_dir=tmp_path / "data")
+    engine = make_engine(settings)
+    try:
+        with make_session_factory(engine).begin() as session:
+            ensure_local_user(session)
+            session.add(
+                Notifier(
+                    user_id=1, kind="webhook", name="Home", address_sealed=seal(PLACE, settings)
+                )
+            )
+            session.add(
+                ProviderSetting(
+                    provider="made_up",
+                    api_key_sealed=seal(FINNHUB_KEY, settings),
+                    updated_at=datetime(2026, 3, 4, tzinfo=UTC),
+                )
+            )
+            access.create_token(session, "Home script", datetime(2026, 3, 4, tzinfo=UTC))
+    finally:
+        engine.dispose()
+
+
+def _count(path: Path, table: str) -> int:
+    connection = sqlite3.connect(path)
+    try:
+        count: int = connection.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
+        return count
+    finally:
+        connection.close()
+
+
+def test_backup_writes_a_file_without_the_secrets(run: CliRunner, tmp_path: Path) -> None:
+    _with_a_place_and_a_key(run, tmp_path)
+    out_dir = tmp_path / "usb"
+    out_dir.mkdir()
+    dest = out_dir / "mine.db"
+
+    code, out, err = run(["backup", str(dest)])
+
+    assert code == 0 and err == ""
+    assert f"A backup was written to {dest}." in out
+    assert "1 saved place was left out." in out
+    assert "1 key of a data source was left out." in out
+    assert "1 access token was left out." in out
+    assert "--with-secrets" in out
+    assert stat.S_IMODE(dest.stat().st_mode) == 0o600
+    assert _count(dest, "notifiers") == 0 and _count(dest, "api_tokens") == 0
+    assert b"hooks.example.net/T0ken" not in dest.read_bytes()
+    assert FINNHUB_KEY.encode() not in dest.read_bytes()
+    # Alone where it was asked for: the journal that held what was left out was never there.
+    assert [one.name for one in out_dir.iterdir()] == ["mine.db"]
+    # And nothing is left where it was made.
+    assert list((tmp_path / "data" / "backups").iterdir()) == []
+    assert PLACE not in out + err and FINNHUB_KEY not in out + err
+
+
+def test_backup_with_secrets_keeps_them_and_says_so(run: CliRunner, tmp_path: Path) -> None:
+    _with_a_place_and_a_key(run, tmp_path)
+    dest = tmp_path / "mine.db"
+
+    code, out, err = run(["backup", str(dest), "--with-secrets"])
+
+    assert code == 0 and err == ""
+    assert f"A backup was written to {dest}." in out
+    assert "left out" not in out
+    assert "Keep it where only you can read it." in out
+    assert _count(dest, "notifiers") == 1 and _count(dest, "api_tokens") == 1
+    assert stat.S_IMODE(dest.stat().st_mode) == 0o600
+    assert PLACE not in out + err and FINNHUB_KEY not in out + err
+
+
+def test_backup_of_a_stocker_with_no_secrets_says_nothing_was_left_out(
+    run: CliRunner, tmp_path: Path
+) -> None:
+    code, out, err = run(["backup", str(tmp_path / "mine.db")])
+    assert code == 0 and err == ""
+    assert "left out" not in out
+    assert _count(tmp_path / "mine.db", "alembic_version") == 1
+
+
+def test_backup_never_writes_over_a_file(run: CliRunner, tmp_path: Path) -> None:
+    dest = tmp_path / "mine.db"
+    dest.write_bytes(b"mine")
+
+    code, out, err = run(["backup", str(dest)])
+
+    assert code == 1 and out == ""
+    assert f"There is already a file at {dest}. Nothing was written." in err
+    assert dest.read_bytes() == b"mine"
+    assert not (tmp_path / "data" / "backups").exists()
+
+
+def test_backup_into_a_folder_that_is_not_there_is_refused(run: CliRunner, tmp_path: Path) -> None:
+    dest = tmp_path / "nowhere" / "mine.db"
+
+    code, out, err = run(["backup", str(dest)])
+
+    assert code == 1 and out == ""
+    assert f"There is no folder {dest.parent}. Nothing was written." in err
+    assert not dest.parent.exists()
+
+
+def test_backup_needs_a_file(run: CliRunner) -> None:
+    code, _out, err = run(["backup"])
+    assert code == 2
+    assert "FILE" in err
