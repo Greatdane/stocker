@@ -333,7 +333,7 @@ async def test_an_export_and_the_trades_are_behind_the_password(settings: Settin
         assert r.json()["stocker_export"] == 1
         r = await c.get(TRADES_CSV, headers=sign_in(locked))
         assert r.status_code == 200
-        assert r.content.startswith(b"portfolio,symbol")
+        assert r.content.startswith(b"\xef\xbb\xbfportfolio,symbol")
 
 
 async def test_an_export_writes_nothing(client: AsyncClient, db: sessionmaker[Session]) -> None:
@@ -365,7 +365,9 @@ async def test_the_trades_come_as_a_csv_file(
     assert r.headers["cache-control"] == "no-store"
     assert r.headers["x-content-type-options"] == "nosniff"
     assert r.headers["content-type"] == "text/csv; charset=utf-8"
-    assert r.text.splitlines() == [
+    # Ruling 176: the file begins with a mark, so that a spreadsheet reads it as UTF-8.
+    assert r.content.startswith(b"\xef\xbb\xbf")
+    assert r.content.decode("utf-8-sig").splitlines() == [
         "portfolio,symbol,date,side,quantity,price,fees,fee_currency,paid_currency,paid_total,fx_rate,note",
         "ISA,XETR:ZZZE,2026-01-05,buy,20,50,0,EUR,EUR,,,",
         # Review Focus 4: a note a spreadsheet would run is written as text.
@@ -375,7 +377,9 @@ async def test_the_trades_come_as_a_csv_file(
     ]
     # Of one portfolio.
     r = await client.get(TRADES_CSV, params={"portfolio": "2"})
-    assert r.text.splitlines()[1:] == ["Broker B,XETR:ZZZE,2026-01-07,buy,1,55,0,EUR,EUR,,,'=1+1"]
+    assert r.content.decode("utf-8-sig").splitlines()[1:] == [
+        "Broker B,XETR:ZZZE,2026-01-07,buy,1,55,0,EUR,EUR,,,'=1+1"
+    ]
     # One that is not there is no file at all, and what is no number is refused.
     r = await client.get(TRADES_CSV, params={"portfolio": "99"})
     assert r.status_code == 404
@@ -388,7 +392,7 @@ async def test_the_trades_come_as_a_csv_file(
 async def test_a_stocker_with_no_trade_exports_a_header_alone(client: AsyncClient) -> None:
     r = await client.get(TRADES_CSV)
     assert r.status_code == 200
-    assert r.text.splitlines() == [
+    assert r.content.decode("utf-8-sig").splitlines() == [
         "portfolio,symbol,date,side,quantity,price,fees,fee_currency,paid_currency,paid_total,fx_rate,note"
     ]
 

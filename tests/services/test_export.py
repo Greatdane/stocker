@@ -272,6 +272,8 @@ def test_the_shape_of_an_export(session: Session, settings: Settings) -> None:
                 "kind": "price",
                 "direction": "rises_to",
                 "threshold": "76.00",
+                "original_threshold": "76.00",
+                "target_typed_at": "2026-03-12T12:00:00+00:00",
                 "follow_pct": None,
                 "portfolio": None,
                 "after_fire": "keep",
@@ -658,7 +660,13 @@ def test_an_alert_is_exported_with_its_present_target_and_its_portfolio_by_name(
     assert first["last_fired_at"] is None
     assert first["armed"] is True
     assert (second["kind"], second["follow_pct"], second["portfolio"]) == ("pct_cost", "20", "ISA")
-    assert "original_threshold" not in first
+    # Ruling 176: what was typed and when, so that a split worked into the target can
+    # be taken out again by the stocker the file is brought into.
+    assert (first["original_threshold"], first["target_typed_at"]) == (
+        "40",
+        "2026-03-12T12:00:00+00:00",
+    )
+    assert second["original_threshold"] == "76.00"
 
 
 def test_trades_are_listed_by_day_with_a_days_sells_last(
@@ -833,6 +841,21 @@ def test_a_comma_a_quote_and_a_new_line_in_a_note_survive(session: Session) -> N
     assert row[0] == 'Mine, "the" ISA'
     assert row[-1] == note
     assert len(row) == len(CSV_COLUMNS)
+
+
+def test_the_csv_begins_with_a_mark_when_it_is_made_into_a_file(session: Session) -> None:
+    # Ruling 176: a spreadsheet reads a file with no mark in the encoding of its own
+    # country, and an é in a note comes out as two wrong letters.
+    isa = portfolio(session, "ISA")
+    trade(session, isa, _zzze(session), "buy", date(2026, 1, 5), 1, 50, note="café")
+    written = export.trades_file(session)
+    assert written.startswith(b"\xef\xbb\xbf")
+    assert written.count(b"\xef\xbb\xbf") == 1
+    assert written.decode("utf-8-sig") == trades_csv(session)
+    assert "café" in written.decode("utf-8-sig")
+    # Read as a spreadsheet does, the first column is still named as it is.
+    header = next(csv.reader(io.StringIO(written.decode("utf-8-sig"))))
+    assert tuple(header) == CSV_COLUMNS
 
 
 def test_the_names_of_the_files(session: Session) -> None:

@@ -73,10 +73,10 @@ async def download_backup(
     )
 
 
-def _download(body: str, media_type: str, filename: str) -> Response:
+def _download(body: bytes, media_type: str, filename: str) -> Response:
     """``body`` as a file for the browser to save, which no cache keeps a copy of."""
     return Response(
-        body.encode(),
+        body,
         media_type=media_type,
         headers={
             "Content-Disposition": f'attachment; filename="{filename}"',
@@ -100,7 +100,7 @@ def download_export(
         data = export.export_data(session, state.settings, with_secrets=asked == ASKED, now=now)
     # No ``default``: a number that is not a string yet is refused, never rounded.
     body = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
-    return _download(body, "application/json", export.export_name(now))
+    return _download(body.encode(), "application/json", export.export_name(now))
 
 
 @router.get(TRADES_CSV_PATH)
@@ -111,5 +111,6 @@ def download_trades(request: Request, portfolio: int | None = None) -> Response:
     with state.session_factory() as session:
         if portfolio is not None and session.get(Portfolio, portfolio) is None:
             raise HTTPException(status_code=404)
-        body = export.trades_csv(session, portfolio)
+        # With a byte-order mark, so that a spreadsheet reads the accents in it.
+        body = export.trades_file(session, portfolio)
     return _download(body, "text/csv; charset=utf-8", export.trades_name(state.clock.now()))

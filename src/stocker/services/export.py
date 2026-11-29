@@ -16,6 +16,8 @@ sources are in it only when asked for, and then as they were typed, not sealed: 
 file is read by a stocker that may have another ``STOCKER_SECRET_KEY``. A key given in
 the environment is deployment, is not in the database, and is never in it.
 
+``import_plan`` reads the JSON file back: a key added to it here is added there.
+
 Each function takes a session and reads on the calling thread. Nothing here writes.
 """
 
@@ -69,6 +71,11 @@ CSV_COLUMNS = (
     "fx_rate",
     "note",
 )
+
+# What the CSV is written in when it is made into a file: UTF-8 that begins with a
+# byte-order mark. Without the mark a spreadsheet reads the file in the encoding of
+# its own country, and an accent in a note comes out as two wrong letters.
+CSV_ENCODING = "utf-8-sig"
 
 # What a spreadsheet takes a cell that begins with it to be: a formula, or with ' a
 # cell whose first character is not shown.
@@ -270,6 +277,10 @@ def _alert(row: Alert, refs: dict[int, int], names: dict[int, str]) -> dict[str,
         "direction": row.direction,
         # The target of today: after every split worked into it.
         "threshold": _digits(row.threshold),
+        # What was typed, and when: with these a stocker the file is brought into can
+        # take a split out of the target again, as this one can.
+        "original_threshold": _digits(row.original_threshold),
+        "target_typed_at": _moment(row.target_typed_at),
         "follow_pct": _digits_or_none(row.follow_pct),
         "portfolio": None if row.portfolio_id is None else names[row.portfolio_id],
         "after_fire": row.after_fire,
@@ -501,3 +512,8 @@ def trades_csv(session: Session, portfolio_id: int | None = None) -> str:
             )
         )
     return out.getvalue()
+
+
+def trades_file(session: Session, portfolio_id: int | None = None) -> bytes:
+    """``trades_csv`` as the bytes of a file: UTF-8, beginning with a byte-order mark."""
+    return trades_csv(session, portfolio_id).encode(CSV_ENCODING)
