@@ -66,6 +66,7 @@ from stocker.db.models import (
 )
 from stocker.db.session import LOCAL_USER_ID
 from stocker.domain.dividend_maths import UnitCheck
+from stocker.domain.exact import MAX_PLACES, places
 from stocker.domain.lots import CostMethod, Oversold, Side, Trade, build_position
 from stocker.domain.minor_units import major_currency_or_none
 from stocker.domain.types import Capability, InstrumentKind, Split
@@ -73,6 +74,7 @@ from stocker.i18n import _
 from stocker.services import export, user_settings
 from stocker.services.alerts import AlertError, check_firing_again
 from stocker.services.provider_config import CHAINS_KEY
+from stocker.services.trades import MAX_WHOLE_DIGITS
 from stocker.services.user_settings import AlertDefaults, DashboardSection, Theme
 
 # The longest an amount can be written and still be read: far more digits than any
@@ -516,8 +518,14 @@ def _int(value: object, where: str, *, least: int | None = None) -> int:
     return value
 
 
-def _amount(value: object, where: str) -> Decimal:
-    """An amount, read from its digits: a string, never a JSON number."""
+def _amount(value: object, where: str, *, of_a_trade: bool = False) -> Decimal:
+    """An amount, read from its digits: a string, never a JSON number.
+
+    ``of_a_trade``: no longer than ``add_trade`` stores one, ``MAX_WHOLE_DIGITS`` before
+    the point and ``MAX_PLACES`` after, measured as it measures them. Every stored trade
+    is within that. Other amounts are not all: what a dividend came to is a product,
+    and can have more places.
+    """
     _refuse_unreadable(value, where)
     if isinstance(value, bool) or not isinstance(value, str):
         raise ImportRefused(
@@ -535,11 +543,20 @@ def _amount(value: object, where: str) -> Decimal:
             ),
             where,
         )
-    return Decimal(value)
+    read = Decimal(value)
+    if of_a_trade and (read.adjusted() >= MAX_WHOLE_DIGITS or places(read) > MAX_PLACES):
+        raise ImportRefused(
+            _(
+                "A number of a trade can have {whole} digits before the decimal point "
+                "and {places} after it at most."
+            ).format(whole=MAX_WHOLE_DIGITS, places=MAX_PLACES),
+            where,
+        )
+    return read
 
 
-def _amount_or_none(value: object, where: str) -> Decimal | None:
-    return None if value is None else _amount(value, where)
+def _amount_or_none(value: object, where: str, *, of_a_trade: bool = False) -> Decimal | None:
+    return None if value is None else _amount(value, where, of_a_trade=of_a_trade)
 
 
 def _day(value: object, where: str) -> date:
@@ -850,13 +867,13 @@ def _trade(value: object, where: str) -> PlannedTrade:
         instrument=_int(given["instrument"], _at(where, "instrument")),
         side=_one_of(given["side"], _at(where, "side"), Side),
         trade_date=_day(given["trade_date"], _at(where, "trade_date")),
-        quantity=_amount(given["quantity"], _at(where, "quantity")),
-        price=_amount(given["price"], _at(where, "price")),
-        fees=_amount(given["fees"], _at(where, "fees")),
+        quantity=_amount(given["quantity"], _at(where, "quantity"), of_a_trade=True),
+        price=_amount(given["price"], _at(where, "price"), of_a_trade=True),
+        fees=_amount(given["fees"], _at(where, "fees"), of_a_trade=True),
         fee_currency=_currency(given["fee_currency"], _at(where, "fee_currency")),
         paid_currency=_currency(given["paid_currency"], _at(where, "paid_currency")),
-        paid_total=_amount_or_none(given["paid_total"], _at(where, "paid_total")),
-        fx_rate=_amount_or_none(given["fx_rate"], _at(where, "fx_rate")),
+        paid_total=_amount_or_none(given["paid_total"], _at(where, "paid_total"), of_a_trade=True),
+        fx_rate=_amount_or_none(given["fx_rate"], _at(where, "fx_rate"), of_a_trade=True),
         note=_text(given["note"], _at(where, "note")),
         where=where,
     )
@@ -1083,6 +1100,16 @@ def _refuse_if_oversold(portfolio: PlannedPortfolio, splits: Sequence[PlannedSpl
                     "by the trades and the splits of this file."
                 ),
                 _at(trades[oversold.trade_id].where, "quantity"),
+            ) from None
+        except (ArithmeticError, ValueError):
+            # Splits multiply a quantity, and enough of them make a count of shares
+            # longer than any sum here is done with. Which trade it was is not known.
+            raise ImportRefused(
+                _(
+                    "What this portfolio holds of a stock cannot be worked out: the "
+                    "trades and the splits of this file make a number too long to count with."
+                ),
+                _at(portfolio.where, "trades"),
             ) from None
 
 

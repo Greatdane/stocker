@@ -375,6 +375,84 @@ def test_a_sell_covered_only_by_a_split_in_the_file_is_planned(
     assert _refusal(data).where == "portfolios[0].trades[1].quantity"
 
 
+def _split(day: str, ratio_from: int, ratio_to: int) -> dict[str, Any]:
+    return {
+        "instrument": 1,
+        "ex_date": day,
+        "ratio_from": ratio_from,
+        "ratio_to": ratio_to,
+        "source": MAIN,
+        "status": "applied",
+    }
+
+
+def test_a_quantity_too_long_to_count_with_is_refused_and_nothing_is_raised(
+    session: Session, settings: Settings
+) -> None:
+    """Review I-1: each of these raised ``decimal.InvalidOperation`` out of the reader."""
+    data = _file(session, settings)
+    data["splits"] = []
+    # A lone sell of 79 digits.
+    _two_trades(data, ("sell", "2026-01-06", "9" * 79))
+    assert _refusal(data).where == "portfolios[0].trades[0].quantity"
+    # A buy of 1, then a sell of 79 digits.
+    _two_trades(data, ("buy", "2026-01-05", "1"), ("sell", "2026-01-06", "9" * 79))
+    assert _refusal(data).where == "portfolios[0].trades[1].quantity"
+    # A sell of 60 digits, with a split of 10^17 new shares for each old one.
+    _two_trades(data, ("sell", "2026-01-06", "9" * 60))
+    data["splits"] = [_split("2026-02-02", 1, 10**17)]
+    refused = _refusal(data)
+    assert refused.where == "portfolios[0].trades[0].quantity"
+    assert "9999" not in refused.message
+
+
+def test_splits_that_make_a_count_too_long_are_refused_and_nothing_is_raised(
+    session: Session, settings: Settings
+) -> None:
+    """A quantity as long as a trade may have, multiplied by the file's splits until no
+    sum can hold it: refused at the portfolio's trades, since no one trade is at fault."""
+    data = _file(session, settings)
+    most = "9" * 18
+    data["splits"] = [_split(f"2026-02-0{day}", 1, 10**17) for day in range(1, 6)]
+    for trades in (
+        [("sell", "2026-01-06", most)],
+        [("buy", "2026-01-05", "1"), ("sell", "2026-01-06", most)],
+        [("buy", "2026-01-05", most), ("sell", "2026-01-06", most), ("sell", "2026-01-07", "1")],
+    ):
+        _two_trades(data, *trades)
+        refused = _refusal(data)
+        assert refused.where in (
+            "portfolios[0].trades",
+            f"portfolios[0].trades[{len(trades) - 1}].quantity",
+        )
+        assert "9999" not in refused.message
+    # With one such split the same sell is short, and is refused as a sell that is.
+    data["splits"] = data["splits"][:1]
+    _two_trades(data, ("sell", "2026-01-06", most))
+    assert _refusal(data).where == "portfolios[0].trades[0].quantity"
+
+
+def test_a_trades_numbers_are_as_long_as_a_stored_trades_can_be(
+    session: Session, settings: Settings
+) -> None:
+    data = _file(session, settings)
+    longest = "9" * 18 + "." + "9" * 18
+    for key in ("quantity", "price", "fees"):
+        data["portfolios"][0]["trades"][0][key] = longest
+    assert _read(data).portfolios[0].trades[0].price == Decimal(longest)
+    # Zeros after the last digit are no places, as the service counts them.
+    data["portfolios"][0]["trades"][0]["price"] = "50." + "0" * 30
+    assert _read(data)
+    # What a dividend came to is a product, and may be longer than a trade's number.
+    data["portfolios"][0]["dividends"][0]["gross_total"] = "10." + "1" * 30
+    assert _read(data)
+    for key in ("quantity", "price", "fees", "paid_total", "fx_rate"):
+        for too_long in ("1" + "0" * 18, "0." + "0" * 18 + "1"):
+            broken = copy.deepcopy(data)
+            broken["portfolios"][0]["trades"][0][key] = too_long
+            assert _refusal(broken).where == f"{TRADE}.{key}"
+
+
 def test_a_quantity_only_the_service_can_judge_is_left_to_it(
     session: Session, settings: Settings
 ) -> None:
