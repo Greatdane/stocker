@@ -3,6 +3,8 @@
 The providers that stand in for real ones here are ``FakeProvider``s in made-up modules.
 """
 
+import asyncio
+import gc
 import logging
 import sys
 import threading
@@ -313,6 +315,62 @@ async def test_closing_the_layer_lets_a_fetch_begun_for_a_page_finish(
     assert not data.fundamentals.pending(ref.instrument_id)
     assert data.fake.calls == [("get_fundamentals", ("DEMO.A",))]
     assert data.fundamentals.stored(ref.instrument_id) is not None
+
+
+async def test_what_is_begun_in_the_background_is_finished_before_the_layer_closes(
+    settings: Settings,
+    session_factory: sessionmaker[Session],
+    clock: FixedClock,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # Ruling 146c.
+    data = build_data_layer(settings, clock, session_factory)
+    done: list[str] = []
+    go_on = asyncio.Event()
+
+    async def slow() -> None:
+        await go_on.wait()
+        await asyncio.to_thread(done.append, "slow")
+
+    async def begins_another() -> None:
+        await go_on.wait()
+        data.in_background(slow())
+
+    async def fails() -> None:
+        await go_on.wait()
+        raise RuntimeError("made-up words that must not be logged")
+
+    with caplog.at_level(logging.INFO, logger="stocker.datalayer"):
+        data.in_background(slow())
+        data.in_background(fails())
+        data.in_background(begins_another())
+        # Nothing was waited for, and nothing is dropped while it waits.
+        gc.collect()
+        await asyncio.sleep(0)
+        assert done == [] and caplog.records == []
+
+        go_on.set()
+        await data.aclose()
+
+    assert done == ["slow", "slow"]
+    (warning,) = caplog.records
+    assert warning.levelno == logging.WARNING
+    assert warning.getMessage() == "Something begun in the background did not finish (RuntimeError)"
+    assert "made-up words" not in caplog.text
+
+
+async def test_a_layer_with_nothing_in_the_background_closes(
+    settings: Settings, session_factory: sessionmaker[Session], clock: FixedClock
+) -> None:
+    data = build_data_layer(settings, clock, session_factory)
+
+    async def quick() -> None:
+        return None
+
+    data.in_background(quick())
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    await data.aclose()
 
 
 async def test_real_setting_builds_the_registered_providers(

@@ -3,6 +3,9 @@
 Every symbol, price, split and name is made up.
 """
 
+import contextlib
+import random
+import time
 from dataclasses import replace
 from datetime import date, timedelta
 from decimal import Decimal
@@ -17,15 +20,18 @@ from stocker.db.models import Instrument, Portfolio, Transaction, User
 from stocker.db.session import LOCAL_USER_ID
 from stocker.domain import gains
 from stocker.domain.exact import MAX_PLACES
-from stocker.domain.lots import Trade
+from stocker.domain.lots import Trade, build_position
 from stocker.domain.types import InstrumentKind
 from stocker.services.corporate_actions import applying_splits
 from stocker.services.trades import (
     HOLDABLE,
     MAX_WHOLE_DIGITS,
+    NewTrade,
     TradeError,
     add_trade,
+    add_trades,
     as_trade,
+    check_trades,
     delete_trade,
     edit_trade,
     held_instrument_ids,
@@ -661,3 +667,290 @@ def test_an_instrument_sold_out_of_is_still_one_there_are_trades_in(
     money_data.trade(session, p, share, "buy", DAY, 1, 20)
     money_data.trade(session, p, share, "sell", DAY, 1, 25)
     assert held_instrument_ids(session) == {share.id}
+
+
+# --- many at once ------------------------------------------------------------------------
+
+
+def said(refusals: list[TradeError | None]) -> list[tuple[str, str] | None]:
+    return [None if one is None else (one.field, one.message) for one in refusals]
+
+
+def one_at_a_time(session: Session, news: list[NewTrade]) -> list[tuple[str, str] | None]:
+    """What ``add_trade`` says of each, added in the order a position is built in.
+
+    The trades it stores are left in the session, not committed.
+    """
+    answers: list[tuple[str, str] | None] = [None] * len(news)
+    order = sorted(range(len(news)), key=lambda i: (news[i].trade_date, news[i].side == "sell", i))
+    for index in order:
+        try:
+            add_trade(session, news[index], now=NOW, locale=LOCALE)
+        except TradeError as error:
+            answers[index] = (error.field, error.message)
+    return answers
+
+
+def made_up_trade(
+    pick: random.Random, p: Portfolio, share: Instrument, days: list[date]
+) -> NewTrade:
+    side = pick.choice(["buy", "buy", "sell", "sell", "received"])
+    new = new_trade(
+        p,
+        share,
+        side,  # type: ignore[arg-type]
+        pick.choice(days),
+        D(pick.choice(["1", "2", "5", "10", "0.5", "7.25"])),
+        D(pick.choice(["3", "20.5"])),
+    )
+    wrong = pick.randrange(14)
+    if wrong == 0:
+        return replace(new, quantity=D(0))
+    if wrong == 1:
+        return replace(new, fee_currency="GBp", fees=D(1))
+    if wrong == 2:
+        return replace(new, trade_date=TODAY + timedelta(days=3))
+    if wrong == 3:
+        return replace(new, portfolio_id=p.id + 1000)
+    return new
+
+
+def test_many_at_once_are_judged_as_one_at_a_time_would_be(session: Session) -> None:
+    pick = random.Random(13)
+    refused = accepted = left_short = 0
+    for number in range(200):
+        p = money_data.portfolio(session, f"Broker {number}")
+        share = money_data.instrument(session, ticker=f"ZZ{number}")
+        other = money_data.instrument(session, ticker=f"ZY{number}")
+        days = [DAY + timedelta(days=pick.randrange(6)) for _ in range(4)]
+        if pick.randrange(3) == 0:
+            money_data.stored_split(
+                session, share, DAY + timedelta(days=pick.choice([1, 3, 5])), 1, 2
+            )
+        if pick.randrange(5) == 0:
+            money_data.stored_split(
+                session, share, DAY + timedelta(days=pick.choice([2, 4])), 10, 1
+            )
+        if pick.randrange(8) == 0:
+            # Not begun yet: it multiplies every count alike.
+            money_data.stored_split(session, share, TODAY + timedelta(days=30), 1, 3)
+        for _ in range(pick.randrange(7)):
+            with contextlib.suppress(TradeError):
+                add_trade(session, made_up_trade(pick, p, share, days), now=NOW, locale=LOCALE)
+        short_as_stored = pick.randrange(4) == 0
+        if short_as_stored:
+            # A sell that is short as it is stored, as a split set aside since leaves one.
+            session.add(
+                Transaction(
+                    user_id=LOCAL_USER_ID,
+                    portfolio_id=p.id,
+                    instrument_id=share.id,
+                    side="sell",
+                    trade_date=pick.choice(days),
+                    quantity=D(1000),
+                    price=D(3),
+                    fees=D(0),
+                    fee_currency="USD",
+                    paid_currency="USD",
+                    created_at=NOW,
+                )
+            )
+            session.flush()
+        session.commit()
+        news = [
+            made_up_trade(pick, p, pick.choice([share, share, share, other]), days)
+            for _ in range(pick.randrange(1, 14))
+        ]
+        if short_as_stored and pick.randrange(2) == 0:
+            # A buy that covers it, after which the others are judged as ever.
+            news.append(new_trade(p, share, "buy", min(days), 2000, 3))
+
+        stored_before = [as_trade(row) for row in trades_of(session)]
+        at_once = said(check_trades(session, news, now=NOW, locale=LOCALE))
+        assert not session.new and not session.dirty
+        assert [as_trade(row) for row in trades_of(session)] == stored_before
+        assert at_once == one_at_a_time(session, news), (number, news)
+        session.rollback()
+
+        refused += sum(one is not None for one in at_once)
+        accepted += sum(one is None for one in at_once)
+        left_short += sum(one is not None and "would leave trade" in one[1] for one in at_once)
+    # The made-up sequences reach each answer there is, many times.
+    assert refused > 200 and accepted > 200 and left_short > 20
+
+
+def test_a_refused_one_does_not_cover_a_later_sell(
+    session: Session, p: Portfolio, share: Instrument
+) -> None:
+    news = [
+        # In the future, so refused: the sell after it has nothing to sell.
+        new_trade(p, share, "buy", TODAY + timedelta(days=3), 10, 20),
+        new_trade(p, share, "buy", DAY, 4, 20),
+        new_trade(p, share, "sell", DAY + timedelta(days=1), 6, 25),
+        new_trade(p, share, "sell", DAY + timedelta(days=2), 4, 25),
+    ]
+    first, second, third, fourth = check_trades(session, news, now=NOW, locale=LOCALE)
+    assert first is not None and first.field == "trade_date"
+    assert second is None and fourth is None
+    assert third is not None and third.field == "quantity"
+    assert third.message == (
+        "That sells more than there is: this portfolio holds 4 of them on that date, "
+        "counted in the shares of that day."
+    )
+
+
+def test_many_at_once_are_held_to_the_rules_of_one(
+    session: Session, p: Portfolio, share: Instrument
+) -> None:
+    good = new_trade(p, share, "buy", DAY, 4, 20)
+    news = [
+        replace(good, fees=D(1), fee_currency="GBp"),
+        replace(good, paid_currency="usd", paid_total=D(80)),
+        replace(good, quantity=D(10) ** MAX_WHOLE_DIGITS),
+        replace(good, price=D(1).scaleb(-MAX_PLACES - 1)),
+        replace(good, price=D("NaN")),
+        replace(good, instrument_id=share.id + 1),
+        good,
+    ]
+    refusals = check_trades(session, news, now=NOW, locale=LOCALE)
+    assert [None if one is None else one.field for one in refusals] == [
+        "fee_currency",
+        "paid_currency",
+        "quantity",
+        "price",
+        "price",
+        "instrument_id",
+        None,
+    ]
+    assert refusals[0] is not None and refusals[0].message == (
+        "GBp is a smaller unit of GBP, 100 to one. Write the amount in GBP."
+    )
+    with pytest.raises(TradeError) as error:
+        add_trades(session, news, now=NOW, locale=LOCALE)
+    assert error.value.field == "fee_currency"
+
+
+def test_add_trades_writes_all_or_none(session: Session, p: Portfolio, share: Instrument) -> None:
+    news = [
+        new_trade(p, share, "buy", DAY, 4, 20, note="one"),
+        new_trade(p, share, "sell", DAY + timedelta(days=1), 6, 25),
+        new_trade(p, share, "buy", DAY + timedelta(days=2), 4, 20, fees=D("1.5")),
+    ]
+    with pytest.raises(TradeError) as error:
+        add_trades(session, news, now=NOW, locale=LOCALE)
+    assert error.value.field == "quantity" and "holds 4 of them" in error.value.message
+    assert not session.new
+    session.commit()
+    assert trades_of(session) == []
+
+    rows = add_trades(session, [news[0], news[2]], now=NOW, locale=LOCALE)
+    session.commit()
+    assert rows == trades_of(session)
+    assert [(row.note, row.fees, row.fee_currency, row.paid_currency) for row in rows] == [
+        ("one", D(0), "USD", "USD"),
+        ("", D("1.5"), "USD", "USD"),
+    ]
+    assert all(row.created_at == NOW and row.user_id == LOCAL_USER_ID for row in rows)
+    assert add_trades(session, [], now=NOW, locale=LOCALE) == []
+
+
+def test_many_at_once_start_without_a_user_stored(session: Session) -> None:
+    share = money_data.instrument(session)
+    session.add(User(id=LOCAL_USER_ID, name="local"))
+    session.flush()
+    p = Portfolio(user_id=LOCAL_USER_ID, name="Broker A", created_at=NOW)
+    session.add(p)
+    session.flush()
+    (row,) = add_trades(session, [new_trade(p, share, "buy", DAY, 1, 1)], now=NOW, locale=LOCALE)
+    assert row.user_id == LOCAL_USER_ID
+
+
+def test_two_thousand_trades_of_one_stock_are_judged_in_one_call(
+    session: Session, p: Portfolio, share: Instrument
+) -> None:
+    # Ruling 131. Two thousand stored, and two thousand more judged against them.
+    money_data.stored_split(session, share, date(2023, 1, 2), 1, 2)
+    start = date(2020, 1, 1)
+    stored = [
+        new_trade(p, share, "sell" if n % 4 == 3 else "buy", start + timedelta(days=n), 3, 20)
+        for n in range(2000)
+    ]
+    began = time.monotonic()
+    add_trades(session, stored, now=NOW, locale=LOCALE)
+    session.commit()
+    storing = time.monotonic() - began
+
+    news = [
+        new_trade(
+            p,
+            share,
+            "buy" if n % 4 == 0 else "sell",
+            start + timedelta(days=(n * 7) % 2000),
+            4 if n % 4 else 5,
+            20,
+        )
+        for n in range(2000)
+    ]
+    began = time.monotonic()
+    refusals = check_trades(session, news, now=NOW, locale=LOCALE)
+    judging = time.monotonic() - began
+    print(f"2,000 stored in {storing:.2f} s; 2,000 more judged in {judging:.2f} s")
+    assert 0 < sum(one is not None for one in refusals) < 2000
+    assert storing < 5 and judging < 5
+
+
+def test_a_sell_listed_before_its_buy_on_the_same_day_comes_in(
+    session: Session, p: Portfolio, share: Instrument
+) -> None:
+    # Ruling 132.
+    news = [
+        new_trade(p, share, "sell", DAY, 10, 25),
+        new_trade(p, share, "buy", DAY, 10, 20),
+    ]
+    assert check_trades(session, news, now=NOW, locale=LOCALE) == [None, None]
+    sell, buy = add_trades(session, news, now=NOW, locale=LOCALE)
+    session.commit()
+    assert (sell.side, buy.side) == ("sell", "buy")
+    assert buy.id < sell.id
+
+
+def test_two_buys_of_one_day_are_stored_in_the_order_given(
+    session: Session, p: Portfolio, share: Instrument
+) -> None:
+    later = DAY + timedelta(days=1)
+    news = [
+        new_trade(p, share, "sell", later, 10, 30),
+        new_trade(p, share, "buy", later, 5, 99),
+        new_trade(p, share, "buy", DAY, 10, 20, note="the first"),
+        new_trade(p, share, "buy", DAY, 10, 22, note="the second"),
+    ]
+    sell, late, first, second = add_trades(session, news, now=NOW, locale=LOCALE)
+    session.commit()
+    assert first.id < second.id < late.id < sell.id
+    # The ids settle which lot of a day a sell takes first by FIFO: the one given first.
+    position = build_position([as_trade(row) for row in trades_of(session)], [], "fifo")
+    (disposal,) = position.disposals
+    assert [(taken.trade.id, taken.units) for taken in disposal.matched] == [(first.id, 10)]
+
+
+def test_a_sell_that_a_stored_later_sell_needs_is_refused_with_its_number(
+    session: Session, p: Portfolio, share: Instrument
+) -> None:
+    money_data.trade(session, p, share, "buy", DAY, 10, 20)
+    later = money_data.trade(session, p, share, "sell", DAY + timedelta(days=5), 8, 25)
+    session.commit()
+    news = [
+        new_trade(p, share, "sell", DAY + timedelta(days=1), 3, 25),
+        new_trade(p, share, "buy", DAY + timedelta(days=2), 1, 25),
+        new_trade(p, share, "sell", DAY + timedelta(days=3), 3, 25),
+        new_trade(p, share, "sell", DAY + timedelta(days=6), 2, 25),
+    ]
+    first, second, third, fourth = check_trades(session, news, now=NOW, locale=LOCALE)
+    assert first is not None and first.message == (
+        f"That would leave trade {later.id}, a sell, with more to sell than there is: "
+        "this portfolio would hold 7 of them on its date, counted in the shares of that day."
+    )
+    # With the buy of 1 taken, 11 less 3 leaves the 8 that the stored sell needs.
+    assert second is None and third is None
+    # And nothing after it.
+    assert fourth is not None and "holds 0 of them" in fourth.message

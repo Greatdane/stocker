@@ -15,10 +15,16 @@ The last check is that no sell asks for more than is held when it is applied: of
 new trade, and of every sell that is already stored, since a back-dated sell or a buy
 that is deleted or made smaller can leave a later sell short.
 
+Many trades at once, from a file, are held to every one of these rules:
+``check_trades`` judges them as ``add_trade`` would judge each in turn, and
+``add_trades`` stores them all or none. Neither builds the position again for each
+trade, so that a long file does not hold the write lock for minutes.
+
 Each function takes a session and reads or writes on the calling thread; the caller
 commits.
 """
 
+from bisect import bisect_right
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
@@ -122,6 +128,56 @@ def add_trade(session: Session, new: NewTrade, *, now: datetime, locale: str) ->
     session.add(row)
     session.flush()
     return row
+
+
+def check_trades(
+    session: Session, news: Sequence[NewTrade], *, now: datetime, locale: str
+) -> list[TradeError | None]:
+    """What ``add_trade`` would say of each of ``news``, were they added one after another.
+
+    The refusal of each, or None for one that would be stored, in the order given.
+    They are judged in the order a position is built in: by day, a day's sells last,
+    then as given. So a sell may come before the buy that covers it, on the same day
+    too. Each is judged against the stored trades and those judged before it that
+    passed: one that is refused covers no later sell.
+
+    Writes nothing. Reads the stored trades once for each portfolio and instrument,
+    and goes through them once, however many of ``news`` there are.
+    """
+    return [one.refused for one in _judged(session, news, now, locale)]
+
+
+def add_trades(
+    session: Session, news: Sequence[NewTrade], *, now: datetime, locale: str
+) -> list[Transaction]:
+    """Store all of ``news`` as ``add_trade`` would store each, or none of them.
+
+    Raises the first refusal ``check_trades`` has for them, first in the order given,
+    having written nothing. Otherwise they are stored in the order they were judged
+    in (by day, a day's sells last, then as given), so their ids follow it: of two buys
+    of one day, the one given first is the one sold first. Answers the stored rows in
+    the order given.
+    """
+    ensure_local_user(session)
+    judged = _judged(session, news, now, locale)
+    for one in judged:
+        if one.refused is not None:
+            raise one.refused
+    rows = [
+        Transaction(
+            user_id=LOCAL_USER_ID,
+            portfolio_id=new.portfolio_id,
+            instrument_id=new.instrument_id,
+            created_at=now,
+            **_values(new, one.fee_currency, one.paid_currency),
+        )
+        for new, one in zip(news, judged, strict=True)
+    ]
+    # A session stores rows in the order they were added to it.
+    for index in _in_order(news):
+        session.add(rows[index])
+    session.flush()
+    return rows
 
 
 def edit_trade(
@@ -475,23 +531,34 @@ def _refuse_if_uncovered(
         build_position(trades, splits, portfolio.cost_method)
     except Oversold as oversold:
         short = next(trade for trade in trades if trade.id == oversold.trade_id)
-        held = _number(_held_before(trades, splits, short), locale)
+        held = _held_before(trades, splits, short)
         if short.id == subject_id:
-            raise TradeError(
-                "quantity",
-                _(
-                    "That sells more than there is: this portfolio holds {held} of them "
-                    "on that date, counted in the shares of that day."
-                ).format(held=held),
-            ) from None
-        raise TradeError(
-            "quantity",
-            _(
-                "That would leave trade {id}, a sell, with more to sell than there is: "
-                "this portfolio would hold {held} of them on its date, counted in the "
-                "shares of that day."
-            ).format(id=short.id, held=held),
-        ) from None
+            raise _sells_too_many(held, locale) from None
+        raise _leaves_short(short.id, held, locale) from None
+
+
+def _sells_too_many(held: Decimal, locale: str) -> TradeError:
+    """The refusal of a sell for more than the ``held``, counted in the shares of its day."""
+    return TradeError(
+        "quantity",
+        _(
+            "That sells more than there is: this portfolio holds {held} of them "
+            "on that date, counted in the shares of that day."
+        ).format(held=_number(held, locale)),
+    )
+
+
+def _leaves_short(trade_id: int, held: Decimal, locale: str) -> TradeError:
+    """The refusal of a trade that would leave the stored sell ``trade_id`` with only
+    ``held`` to sell, counted in the shares of that sell's day."""
+    return TradeError(
+        "quantity",
+        _(
+            "That would leave trade {id}, a sell, with more to sell than there is: "
+            "this portfolio would hold {held} of them on its date, counted in the "
+            "shares of that day."
+        ).format(id=trade_id, held=_number(held, locale)),
+    )
 
 
 def _held_before(trades: Sequence[Trade], splits: Sequence[Split], sell: Trade) -> Decimal:
@@ -518,3 +585,197 @@ def _number(value: Decimal, locale: str) -> str:
     with maths():
         cut = value.quantize(_SMALLEST_PLACE, rounding=ROUND_DOWN).normalize()
     return format_number(cut, locale, MAX_PLACES)
+
+
+# --- many at once -----------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class _Judged:
+    """What was made of one trade of many: its refusal, or the currencies it is stored with."""
+
+    refused: TradeError | None = None
+    fee_currency: str = ""
+    paid_currency: str = ""
+
+
+def _in_order(news: Sequence[NewTrade]) -> list[int]:
+    """Where each of ``news`` is in the sequence, in the order ``build_position``
+    applies trades: by day, a day's sells last, then as given."""
+    return sorted(
+        range(len(news)),
+        key=lambda index: (news[index].trade_date, news[index].side == "sell", index),
+    )
+
+
+def _judged(
+    session: Session, news: Sequence[NewTrade], now: datetime, locale: str
+) -> list[_Judged]:
+    """Each of ``news`` judged as ``add_trade`` judges, in the order given."""
+    judged: list[_Judged | None] = [None] * len(news)
+    # Those that make sense in themselves, by portfolio and instrument, in the order
+    # they are applied in.
+    sensible: dict[tuple[int, int], list[int]] = {}
+    for index in _in_order(news):
+        new = news[index]
+        try:
+            _portfolio, instrument = _where(session, new)
+            fee_currency, paid_currency = _checked(new, instrument, now)
+        except TradeError as refused:
+            judged[index] = _Judged(refused)
+            continue
+        judged[index] = _Judged(None, fee_currency, paid_currency)
+        sensible.setdefault((new.portfolio_id, new.instrument_id), []).append(index)
+    for (portfolio_id, instrument_id), indexes in sensible.items():
+        refusals = _uncovered(
+            session, portfolio_id, instrument_id, [news[index] for index in indexes], locale
+        )
+        for index, refusal in zip(indexes, refusals, strict=True):
+            if refusal is not None:
+                judged[index] = _Judged(refusal)
+    return [one for one in judged if one is not None]
+
+
+def _uncovered(
+    session: Session, portfolio_id: int, instrument_id: int, news: Sequence[NewTrade], locale: str
+) -> list[TradeError | None]:
+    """The refusal of each of ``news`` that a sell is not covered with, None for the rest.
+
+    ``news`` are of one portfolio and one instrument, in the order they are applied
+    in. Each is judged with the stored trades and those of ``news`` before it that
+    were not refused, as ``_refuse_if_uncovered`` would judge it with them.
+
+    One pass. Every count is in today's shares, so that it can be added up across
+    the splits. What is held after each stored trade is added up once, of the stored
+    trades alone. Each of ``news`` comes after every trade of ``news`` taken before
+    it, so what those changed is one number to add to what is held from there on. A
+    sell is refused when less is held before it than it sells, or when taking it away
+    leaves a stored sell after it short: the first place after it where what is held
+    would fall below zero.
+    """
+    # Every stored split, as ``_refuse_if_uncovered`` takes them.
+    splits = applying_splits(session, instrument_id, date.max)
+    with maths():
+        # Every split is looked at, as ``build_position`` does: one without a ratio
+        # is an error in what is stored, not a refusal.
+        split_factor(splits, date.min)
+        factors: dict[date, Fraction] = {}
+
+        def factor(day: date) -> Fraction:
+            if day not in factors:
+                factors[day] = split_factor(splits, day)
+            return factors[day]
+
+        def units(trade: Trade | NewTrade) -> Fraction:
+            return Fraction(trade.quantity) * factor(trade.trade_date)
+
+        stored = sorted(
+            _trades(session, portfolio_id, instrument_id),
+            key=lambda trade: (trade.trade_date, trade.side == "sell", trade.id),
+        )
+        places = [(trade.trade_date, trade.side == "sell") for trade in stored]
+        # What the stored trades alone leave held after each of them.
+        after: list[Fraction] = []
+        held = Fraction(0)
+        for trade in stored:
+            held += -units(trade) if trade.side == "sell" else units(trade)
+            after.append(held)
+        lowest = _Lowest(after)
+
+        def before(place: int) -> Fraction:
+            return after[place - 1] if place else Fraction(0)
+
+        # The first stored sell that is short as things are stored, if one is: a split
+        # that was set aside or taken back since can leave one. Until a trade of
+        # ``news`` covers it, every trade is refused for it, as ``add_trade`` refuses.
+        short_already = lowest.first_below(0, Fraction(0))
+        # What the trades of ``news`` taken so far add to what is held after them.
+        taken = Fraction(0)
+        refusals: list[TradeError | None] = []
+        for new in news:
+            sells = new.side == "sell"
+            # A new trade has the highest id: it comes after every stored trade of
+            # its day that is a sell as it is, or is not.
+            place = bisect_right(places, (new.trade_date, sells))
+            if short_already is not None and short_already < place:
+                short = stored[short_already]
+                refusals.append(
+                    _leaves_short(
+                        short.id,
+                        from_fraction(before(short_already) / factor(short.trade_date)),
+                        locale,
+                    )
+                )
+                continue
+            held = before(place) + taken
+            if sells and units(new) > held:
+                refusals.append(
+                    _sells_too_many(from_fraction(held / factor(new.trade_date)), locale)
+                )
+                continue
+            change = -units(new) if sells else units(new)
+            # Only a sell can leave a later one short, unless one is short already.
+            left_short = (
+                lowest.first_below(place, -(taken + change))
+                if sells or short_already is not None
+                else None
+            )
+            if left_short is not None:
+                short = stored[left_short]
+                refusals.append(
+                    _leaves_short(
+                        short.id,
+                        from_fraction(
+                            (before(left_short) + taken + change) / factor(short.trade_date)
+                        ),
+                        locale,
+                    )
+                )
+                continue
+            taken += change
+            short_already = None
+            refusals.append(None)
+        return refusals
+
+
+class _Lowest:
+    """Finds the first of a row of numbers, from a place on, that is below a limit.
+
+    A tree of the lowest number of each half, and of each half of that: a search goes
+    down it and not along the row, so it takes about as many steps as the row's length
+    has binary digits.
+    """
+
+    def __init__(self, numbers: Sequence[Fraction]) -> None:
+        self._count = len(numbers)
+        size = 1
+        while size < self._count:
+            size *= 2
+        self._size = size
+        # None: no number is there.
+        self._tree: list[Fraction | None] = [None] * (2 * size)
+        self._tree[size : size + self._count] = numbers
+        for node in range(size - 1, 0, -1):
+            left, right = self._tree[2 * node], self._tree[2 * node + 1]
+            self._tree[node] = (
+                left if right is None or (left is not None and left <= right) else right
+            )
+
+    def first_below(self, start: int, limit: Fraction) -> int | None:
+        """The place of the first number at ``start`` or after it that is less than
+        ``limit``, None if none is."""
+        if start >= self._count:
+            return None
+        return self._search(1, 0, self._size, start, limit)
+
+    def _search(self, node: int, low: int, high: int, start: int, limit: Fraction) -> int | None:
+        lowest = self._tree[node]
+        if high <= start or lowest is None or not lowest < limit:
+            return None
+        if high - low == 1:
+            return low
+        middle = (low + high) // 2
+        found = self._search(2 * node, low, middle, start, limit)
+        if found is not None:
+            return found
+        return self._search(2 * node + 1, middle, high, start, limit)

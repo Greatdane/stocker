@@ -16,10 +16,10 @@ HTTP client.
 import asyncio
 import logging
 import threading
-from collections.abc import Mapping, Sequence
+from collections.abc import Coroutine, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import timedelta
-from typing import get_args
+from typing import Any, get_args
 
 import httpx
 from sqlalchemy.orm import Session, sessionmaker
@@ -178,6 +178,9 @@ class DataLayer:
     # One reload at a time, each reading what is saved when its turn comes: one that
     # read earlier can then never be put in force after one that read later.
     _reloading: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
+    # What was begun with ``in_background`` and has not finished. A task that nothing
+    # else holds can be dropped half done: these are held here until they are.
+    _background: set[asyncio.Task[object]] = field(default_factory=set, repr=False)
 
     @property
     def settings(self) -> Settings:
@@ -229,10 +232,38 @@ class DataLayer:
             _apply_limits(self.limiter, wiring)
             self.router.reconfigure(wiring.providers, wiring.chains, wiring.probed)
 
+    def in_background(self, coroutine: Coroutine[Any, Any, object]) -> None:
+        """Begin ``coroutine`` on the running event loop, and do not wait for it.
+
+        For what follows something that is saved already and need not keep its page
+        waiting: what follows an import. It is kept until it has finished, and
+        ``aclose`` waits for it. If it fails, that is logged, by the class of the error
+        alone, and nothing else is told: whoever began it has gone.
+        """
+        task = asyncio.get_running_loop().create_task(coroutine)
+        self._background.add(task)
+        task.add_done_callback(self._finished)
+
+    def _finished(self, task: asyncio.Task[object]) -> None:
+        self._background.discard(task)
+        if task.cancelled():
+            return
+        error = task.exception()
+        if error is not None:
+            # Only the class: the text of an error can repeat what it was given.
+            logger.warning(
+                "Something begun in the background did not finish (%s)", type(error).__name__
+            )
+
     async def aclose(self) -> None:
-        """Let the fetches begun for a page and the health writes under way finish, and
-        close what the layer opened."""
-        # The fetches first: one that fails changes a provider's health.
+        """Let what was begun in the background, the fetches begun for a page and the
+        health writes under way finish, and close what the layer opened."""
+        # What is in the background first: it fetches, and may begin more of itself.
+        while self._background:
+            await asyncio.gather(*self._background, return_exceptions=True)
+            # A finished one is taken off the list by something else that has to run.
+            await asyncio.sleep(0)
+        # The fetches before the writes: one that fails changes a provider's health.
         await self.fundamentals.settle()
         await self._recorder.settle()
         if self._owns_http:

@@ -8,6 +8,7 @@ import copy
 import dataclasses
 import json
 import logging
+import time
 from collections.abc import AsyncIterator, Callable, Iterator
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
@@ -735,6 +736,68 @@ def test_a_sell_listed_before_its_buy_on_the_same_day_comes_in(
         ("sell", ""),
     ]
     assert {row.created_at for row in stored} == {LATER}
+
+
+def test_two_thousand_trades_of_one_stock_come_in_within_seconds(
+    other: Session, settings: Settings
+) -> None:
+    # Ruling 181: the write lock is held meanwhile. One at a time this took minutes.
+    first = date(2020, 1, 1)
+    data = _bare(other, settings)
+    data["instruments"] = [_stock()]
+    data["splits"] = [_a_split("2022-06-01", 1, 2)]
+    data["portfolios"] = [
+        _a_portfolio(
+            "ISA",
+            "fifo",
+            *(
+                _a_trade(
+                    "sell" if n % 4 == 3 else "buy",
+                    (first + timedelta(days=n)).isoformat(),
+                    "2" if n % 4 == 3 else "3",
+                    "70",
+                )
+                for n in range(2000)
+            ),
+        )
+    ]
+    began = time.monotonic()
+    plan = plan_from_file(_as_file(data))
+    read = time.monotonic() - began
+    began = time.monotonic()
+    imported = import_data(
+        other, settings, plan, registry=REGISTRY, exchanges=EXCHANGES, now=LATER, locale=LOCALE
+    )
+    other.commit()
+    written = time.monotonic() - began
+    print(f"2,000 trades of one stock: read in {read:.2f} s, written in {written:.2f} s")
+    assert imported.trades == 2000
+    stored = list(other.scalars(select(Transaction).order_by(Transaction.id)))
+    assert len(stored) == 2000
+    assert [row.trade_date for row in stored] == sorted(row.trade_date for row in stored)
+    # Generous, and far below what judging each against all before it comes to.
+    assert written < 10
+
+
+def test_the_first_trade_refused_is_named_by_its_place_in_the_file(
+    other: Session, settings: Settings
+) -> None:
+    data = _bare(other, settings)
+    data["instruments"] = [_stock()]
+    data["portfolios"] = [
+        _a_portfolio("ISA", "fifo", _a_trade("buy", "2026-03-02", "5", "70")),
+        _a_portfolio(
+            "SIPP",
+            "fifo",
+            _a_trade("buy", "2026-03-02", "5", "70"),
+            _a_trade("buy", "2026-03-03", "5", "70", fee_currency="GBP", fees="1"),
+            _a_trade("buy", "2026-03-04", "5", "70", fee_currency="CHF", fees="1"),
+        ),
+    ]
+    refused = _refused(other, settings, data)
+    assert refused.where == "portfolios[1].trades[1].fee_currency"
+    assert "GBP" in refused.message
+    assert _rows(other)["transactions"] == 0
 
 
 def test_a_split_in_the_file_is_announced_by_no_sync(other: Session, settings: Settings) -> None:

@@ -8,10 +8,11 @@ with everything written until then rolled back.
 
 Each thing is written through the service that owns it, so that every rule of a
 typed trade, dividend, name or alert holds for one from a file: trades through
-``trades.add_trade``, dividends through ``dividends.add_manual``, alerts through
-``services.alerts`` alone. What has no service that takes a session is written here
-as rows: the stocks, as the file describes them, their splits, and the places alerts
-are sent to, each after the checks its own page makes.
+``trades.add_trades``, a portfolio's at once, dividends through
+``dividends.add_manual``, alerts through ``services.alerts`` alone. What has no
+service that takes a session is written here as rows: the stocks, as the file
+describes them, their splits, and the places alerts are sent to, each after the
+checks its own page makes.
 
 Alerts come in paused, every one, whatever the file says of it. None is armed here:
 one that had fired and waits for the price to move back still waits. Nothing is
@@ -97,7 +98,13 @@ from stocker.services.instruments import find_instrument, instrument_for_symbol
 from stocker.services.pins import PinError
 from stocker.services.portfolios import PortfolioError, create_portfolio
 from stocker.services.splits import SPLITTABLE, rescale_alerts
-from stocker.services.trades import HOLDABLE, MAX_WHOLE_DIGITS, NewTrade, TradeError, add_trade
+from stocker.services.trades import (
+    HOLDABLE,
+    MAX_WHOLE_DIGITS,
+    NewTrade,
+    add_trades,
+    check_trades,
+)
 from stocker.services.user_settings import DashboardSection
 from stocker.services.watchlists import WatchlistError
 
@@ -258,8 +265,7 @@ class _Writer:
             self._write_split(split)
         portfolio_ids = [self._write_portfolio(one) for one in plan.portfolios]
         for planned, portfolio_id in zip(plan.portfolios, portfolio_ids, strict=True):
-            for trade in planned.trades:
-                self._write_trade(trade, portfolio_id)
+            self._write_trades(planned.trades, portfolio_id)
         for planned, portfolio_id in zip(plan.portfolios, portfolio_ids, strict=True):
             for dividend in planned.dividends:
                 self._write_dividend(dividend, portfolio_id)
@@ -715,29 +721,36 @@ class _Writer:
         self._session.flush()
         return portfolio.id
 
-    def _write_trade(self, trade: PlannedTrade, portfolio_id: int) -> None:
-        try:
-            add_trade(
-                self._session,
-                NewTrade(
-                    portfolio_id=portfolio_id,
-                    instrument_id=self._plan_id(trade.instrument),
-                    side=trade.side,
-                    trade_date=trade.trade_date,
-                    quantity=trade.quantity,
-                    price=trade.price,
-                    fees=trade.fees,
-                    fee_currency=trade.fee_currency,
-                    paid_currency=trade.paid_currency,
-                    paid_total=trade.paid_total,
-                    fx_rate=trade.fx_rate,
-                    note=trade.note,
-                ),
-                now=self._now,
-                locale=self._locale,
+    def _write_trades(self, planned: Sequence[PlannedTrade], portfolio_id: int) -> None:
+        """All the trades of a portfolio at once, under every rule of a typed one.
+
+        The plan has them in the order they are judged and stored in. At once, since
+        one at a time each is judged against all those before it, and a long history
+        would hold the write lock for minutes (ruling 181).
+        """
+        news = [
+            NewTrade(
+                portfolio_id=portfolio_id,
+                instrument_id=self._plan_id(trade.instrument),
+                side=trade.side,
+                trade_date=trade.trade_date,
+                quantity=trade.quantity,
+                price=trade.price,
+                fees=trade.fees,
+                fee_currency=trade.fee_currency,
+                paid_currency=trade.paid_currency,
+                paid_total=trade.paid_total,
+                fx_rate=trade.fx_rate,
+                note=trade.note,
             )
-        except TradeError as refused:
-            raise ImportRefused(refused.message, _in_file(trade.where, refused.field)) from None
+            for trade in planned
+        ]
+        # Judged first, to say where in the file the first one refused is.
+        refusals = check_trades(self._session, news, now=self._now, locale=self._locale)
+        for trade, refused in zip(planned, refusals, strict=True):
+            if refused is not None:
+                raise ImportRefused(refused.message, _in_file(trade.where, refused.field))
+        add_trades(self._session, news, now=self._now, locale=self._locale)
 
     def _write_dividend(self, dividend: PlannedDividend, portfolio_id: int) -> None:
         """Through ``add_manual``, with its checks, then what the entry was (ruling 137b)."""
