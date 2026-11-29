@@ -1,0 +1,32 @@
+{#
+  The first steps of a new stocker: one of four short pages. Its form is in
+  _setup_step.html; under it, the way past this step and the way past all of them.
+  Going past a step is a link to the next, and stores nothing.
+#}
+{% extends "base.html" %}
+{% set section = "setup" %}
+{% block title %}{{ _("First steps") }}{% endblock %}
+{% block content %}
+<div class="sheet setup">
+  <div class="head">
+    <p class="count">{{ _("Step %(step)s of %(steps)s", step=step, steps=steps) }}</p>
+    <h1 id="setup-title">
+      {%- if step == 1 %}{{ _("The currency totals are shown in") }}
+      {%- elif step == 2 %}{{ _("Your time zone") }}
+      {%- elif step == 3 %}{{ _("Light or dark, and your first portfolio") }}
+      {%- else %}{{ _("Optional: where alerts are sent, and keys") }}
+      {%- endif -%}
+    </h1>
+    <p class="lede">{{ _("Each step can be skipped, and everything can be changed later in Settings.") }}</p>
+  </div>
+  {% include "_setup_step.html" %}
+  {% if next_path %}
+  <div class="skips">
+    <a class="act" href="{{ next_path }}">{{ _("Skip this step") }}</a>
+    <form method="post" action="/setup/skip">
+      <button class="act">{{ _("Skip the rest") }}</button>
+    </form>
+  </div>
+  {% endif %}
+</div>
+{% endblock %}

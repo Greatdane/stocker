@@ -1,0 +1,103 @@
+{#
+  What one of the first steps asks for. Steps 1 to 3 are each one form, sent whole
+  and answered with the next step, or with this one saying what was refused. Step 4
+  has no form of its own but the one that finishes: its list of places and its rows
+  of sources are the Settings page's, answered by the routes that answer them there.
+  No source is named here: each comes from the registry.
+#}
+{% if step == 1 %}
+<form class="form" method="post" action="/setup/1" novalidate>
+  <div class="field" role="radiogroup" aria-labelledby="setup-title"{% if errors.display %} aria-describedby="setup-display-error"{% endif %}>
+    <div class="seg">
+      {% for code in currencies %}
+      <label><input type="radio" name="display" value="{{ code }}"{% if code == display %} checked{% endif %}><span>{{ code }}</span></label>
+      {% endfor %}
+    </div>
+    {% if errors.display %}<p class="error" id="setup-display-error" role="alert">{{ errors.display }}</p>{% endif %}
+  </div>
+  <div class="field">
+    <label for="setup-other">{{ _("Another currency") }}</label>
+    <input class="input" id="setup-other" name="other" type="text" value="{{ other }}" maxlength="3" autocomplete="off" autocapitalize="characters" spellcheck="false"
+           aria-describedby="setup-other-hint{% if errors.other %} setup-other-error{% endif %}"{% if errors.other %} aria-invalid="true"{% endif %}>
+    <p class="hint" id="setup-other-hint">{{ _("Its code in capital letters, like CHF. Leave this empty to use the one chosen above.") }}</p>
+    {% if errors.other %}<p class="error" id="setup-other-error" role="alert">{{ errors.other }}</p>{% endif %}
+  </div>
+  <button class="btn">{{ _("Save and go on") }}</button>
+</form>
+
+{% elif step == 2 %}
+<form class="form" method="post" action="/setup/2" novalidate>
+  <div class="field">
+    <label for="setup-time-zone">{{ _("Time zone") }}</label>
+    {# Filled with what the browser reports, while no zone was chosen; else it stays as the server wrote it. #}
+    <input class="input" id="setup-time-zone" name="time_zone" type="text" value="{{ time_zone }}" list="setup-time-zones" maxlength="64" autocomplete="off" autocapitalize="off" spellcheck="false"{% if detect %} x-data x-init="$el.value = Intl.DateTimeFormat().resolvedOptions().timeZone || $el.value"{% endif %}
+           aria-describedby="setup-time-zone-hint{% if errors.time_zone %} setup-time-zone-error{% endif %}"{% if errors.time_zone %} aria-invalid="true"{% endif %}>
+    <p class="hint" id="setup-time-zone-hint">{% if detect %}{{ _("This is the one this device is set to, if it said. When an alert fired, and when a notification was sent, are shown in this time zone. Write the zone's name, like Europe/London.") }}{% else %}{{ _("When an alert fired, and when a notification was sent, are shown in this time zone. Write the zone's name, like Europe/London.") }}{% endif %}</p>
+    {% if errors.time_zone %}<p class="error" id="setup-time-zone-error" role="alert">{{ errors.time_zone }}</p>{% endif %}
+  </div>
+  <datalist id="setup-time-zones">
+    {% for zone in zones %}
+    <option value="{{ zone }}">
+    {% endfor %}
+  </datalist>
+  <button class="btn">{{ _("Save and go on") }}</button>
+</form>
+
+{% elif step == 3 %}
+<form class="form" method="post" action="/setup/3" novalidate>
+  <fieldset class="field">
+    <legend>{{ _("Theme") }}</legend>
+    <div class="seg">
+      <label><input type="radio" name="theme" value="light"{% if theme == "light" %} checked{% endif %}><span>{{ _("Light") }}</span></label>
+      <label><input type="radio" name="theme" value="dark"{% if theme == "dark" %} checked{% endif %}><span>{{ _("Dark") }}</span></label>
+      <label><input type="radio" name="theme" value="system"{% if theme == "system" %} checked{% endif %}><span>{{ _("As this device has it") }}</span></label>
+    </div>
+    {% if errors.theme %}<p class="error" role="alert">{{ errors.theme }}</p>{% endif %}
+  </fieldset>
+
+  <div class="field">
+    <label for="setup-name">{{ _("Your first portfolio") }}</label>
+    <input class="input" id="setup-name" name="name" type="text" value="{{ name }}" maxlength="80" autocomplete="off"
+           aria-describedby="setup-name-hint setup-name-import{% if errors.name %} setup-name-error{% endif %}"{% if errors.name %} aria-invalid="true"{% endif %}>
+    <p class="hint" id="setup-name-hint">{{ _("One portfolio for each account you trade in. With no name here, none is made.") }}</p>
+    <p class="hint" id="setup-name-import">{{ _("Bringing in a stocker export? Leave the name empty.") }}</p>
+    {% if errors.name %}<p class="error" id="setup-name-error" role="alert">{{ errors.name }}</p>{% endif %}
+  </div>
+
+  <fieldset class="field">
+    <legend>{{ _("How cost is worked out") }}</legend>
+    <div class="seg">
+      <label><input type="radio" name="cost_method" value="fifo"{% if cost_method == "fifo" %} checked{% endif %}><span>{{ _("First in, first out") }}</span></label>
+      <label><input type="radio" name="cost_method" value="average"{% if cost_method == "average" %} checked{% endif %}><span>{{ _("Average cost") }}</span></label>
+    </div>
+    <p class="hint">{{ _("First in, first out: the shares you bought first count as the first you sold.") }}</p>
+    <p class="hint">{{ _("Average cost: every share you hold counts as bought at the average of what you paid.") }}</p>
+    {% if errors.cost_method %}<p class="error" role="alert">{{ errors.cost_method }}</p>{% endif %}
+  </fieldset>
+  <button class="btn">{{ _("Save and go on") }}</button>
+</form>
+
+{% else %}
+<section class="part" aria-labelledby="setup-places">
+  <div class="title"><h2 id="setup-places">{{ _("Where alerts are sent") }}</h2></div>
+  {% include "_settings_notifications.html" %}
+</section>
+{% if lines %}
+<section class="part" aria-labelledby="setup-keys">
+  <div class="title"><h2 id="setup-keys">{{ _("Keys for data sources") }}</h2></div>
+  <p class="lede">{{ _("These sources are asked only once they have a key. Everything else works without one.") }}</p>
+  <ul class="rows sources">
+    {% for line in lines %}
+    {% set note = none %}
+    {% include "_source_row.html" %}
+    {% endfor %}
+  </ul>
+</section>
+{% endif %}
+<div class="finish">
+  <p class="hint"><a href="/settings#access">{{ _("To ask for a password before these pages open, see Access in Settings.") }}</a></p>
+  <form method="post" action="/setup/4">
+    <button class="btn">{{ _("Finish") }}</button>
+  </form>
+</div>
+{% endif %}

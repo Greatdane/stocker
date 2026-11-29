@@ -2,6 +2,7 @@
 what the screens read."""
 
 from collections.abc import Callable
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from typing import Any
 
@@ -9,14 +10,28 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from stocker.db.models import Setting, User
+from stocker.db.models import (
+    Alert,
+    DashboardPin,
+    Instrument,
+    Notifier,
+    Portfolio,
+    ProviderHealth,
+    ProviderSetting,
+    Setting,
+    Transaction,
+    User,
+    Watchlist,
+)
 from stocker.db.session import LOCAL_USER_ID, ensure_local_user
-from stocker.services import user_settings
+from stocker.scheduler import jobs
+from stocker.services import access, provider_config, user_settings
 from stocker.services.user_settings import (
     ALERT_DEFAULTS_KEY,
     COUNT_DIVIDENDS_KEY,
     DEFAULT_DISPLAY_CURRENCY,
     DISPLAY_CURRENCY_KEY,
+    SETUP_DONE_KEY,
     AlertDefaults,
     alert_defaults,
     count_dividends_in_gains,
@@ -30,10 +45,12 @@ from stocker.services.user_settings import (
     set_hidden_exchanges,
     set_hide_sold_line,
     set_section_shown,
+    set_setup_done,
     set_show_paid_gain,
     set_theme,
     set_time_zone,
     set_up_is_red,
+    setup_wanted,
     show_paid_gain,
     theme,
     time_zone,
@@ -362,3 +379,158 @@ def test_stored_alert_defaults_of_the_wrong_shape_read_as_the_defaults(
 
     set_alert_defaults(session, AlertDefaults("keep", Decimal("4"), 15))
     assert alert_defaults(session) == AlertDefaults("keep", Decimal("4"), 15)
+
+
+# --- is this stocker new? (H21, ruling 127) ---------------------------------------------------
+
+_WHEN = datetime(2026, 3, 4, 14, 40, tzinfo=UTC)
+
+
+def _a_stock(session: Session) -> int:
+    ensure_local_user(session)
+    instrument = Instrument(
+        kind="share",
+        ticker="ZZZE",
+        name="Made-up",
+        quote_currency="EUR",
+        quote_unit_scale=1,
+        created_at=_WHEN,
+    )
+    session.add(instrument)
+    session.flush()
+    return instrument.id
+
+
+def _a_portfolio(session: Session) -> int:
+    ensure_local_user(session)
+    portfolio = Portfolio(user_id=LOCAL_USER_ID, name="ISA", created_at=_WHEN)
+    session.add(portfolio)
+    session.flush()
+    return portfolio.id
+
+
+def _make(session: Session, made: str) -> None:
+    """Store one thing of the kind ``made``: something a person made or set."""
+    ensure_local_user(session)
+    if made == "portfolio":
+        _a_portfolio(session)
+    elif made == "trade":
+        session.add(
+            Transaction(
+                user_id=LOCAL_USER_ID,
+                portfolio_id=_a_portfolio(session),
+                instrument_id=_a_stock(session),
+                side="buy",
+                trade_date=date(2026, 1, 5),
+                quantity=Decimal(20),
+                price=Decimal(50),
+                fee_currency="EUR",
+                paid_currency="EUR",
+                created_at=_WHEN,
+            )
+        )
+    elif made == "watchlist":
+        session.add(Watchlist(user_id=LOCAL_USER_ID, name="Watching", created_at=_WHEN))
+    elif made == "pin":
+        session.add(DashboardPin(user_id=LOCAL_USER_ID, instrument_id=_a_stock(session)))
+    elif made == "alert":
+        session.add(
+            Alert(
+                user_id=LOCAL_USER_ID,
+                instrument_id=_a_stock(session),
+                direction="rises_to",
+                threshold=Decimal(76),
+                original_threshold=Decimal(76),
+                created_at=_WHEN,
+            )
+        )
+    elif made == "notifier":
+        session.add(
+            Notifier(user_id=LOCAL_USER_ID, kind="apprise", name="Phone", address_sealed="sealed")
+        )
+    elif made == "provider_key":
+        session.add(ProviderSetting(provider="made-up", api_key_sealed="sealed", updated_at=_WHEN))
+    elif made == "setting":
+        set_hide_sold_line(session, False)
+    elif made == "setup_done":
+        set_setup_done(session)
+    else:
+        raise AssertionError(made)
+    session.flush()
+
+
+def test_an_empty_stocker_wants_setting_up(session: Session) -> None:
+    assert SETUP_DONE_KEY == "setup_done"
+    assert setup_wanted(session) is True
+    # Asking stores nothing.
+    assert session.scalars(select(Setting)).all() == []
+    assert session.get(User, LOCAL_USER_ID) is None
+
+
+@pytest.mark.parametrize(
+    "made",
+    [
+        "portfolio",
+        "trade",
+        "watchlist",
+        "pin",
+        "alert",
+        "notifier",
+        "provider_key",
+        "setting",
+        "setup_done",
+    ],
+)
+def test_one_thing_made_and_it_is_wanted_no_longer(session: Session, made: str) -> None:
+    _make(session, made)
+    session.commit()
+    assert setup_wanted(session) is False
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        DISPLAY_CURRENCY_KEY,
+        COUNT_DIVIDENDS_KEY,
+        user_settings.THEME_KEY,
+        user_settings.UP_IS_RED_KEY,
+        user_settings.TIME_ZONE_KEY,
+        user_settings.HIDDEN_EXCHANGES_KEY,
+        user_settings.HIDE_SOLD_LINE_KEY,
+        user_settings.HIDDEN_SECTIONS_KEY,
+        user_settings.SHOW_PAID_GAIN_KEY,
+        ALERT_DEFAULTS_KEY,
+        provider_config.CHAINS_KEY,
+    ],
+)
+def test_every_setting_a_person_sets_counts(session: Session, key: str) -> None:
+    ensure_local_user(session)
+    # Whatever is stored under it, even what reads as the default: a person stored it.
+    session.add(Setting(user_id=LOCAL_USER_ID, key=key, value=False))
+    session.commit()
+    assert setup_wanted(session) is False
+
+
+def test_what_stocker_stores_by_itself_does_not_stop_the_wizard(session: Session) -> None:
+    ensure_local_user(session)
+    stamp = _WHEN.isoformat()
+    # What the scheduler writes soon after every start, and the hash a password is kept as.
+    for key in (jobs.DAILY_STARTED_KEY, jobs.DAILY_COMPLETED_KEY):
+        session.add(Setting(user_id=LOCAL_USER_ID, key=key, value=stamp))
+    session.add(Setting(user_id=LOCAL_USER_ID, key=access.HASH_KEY, value="scrypt:made-up"))
+    # How a source has been answering.
+    session.add(ProviderHealth(provider="made-up", state="ok", consecutive_failures=0))
+    # A source switched off or on, with no key saved for it.
+    session.add(ProviderSetting(provider="made-up", enabled=False, updated_at=_WHEN))
+    # A stock that was only looked at, and what was fetched for it.
+    _a_stock(session)
+    session.commit()
+    assert setup_wanted(session) is True
+
+
+def test_marking_it_done_twice_is_marking_it_done(session: Session) -> None:
+    set_setup_done(session)
+    set_setup_done(session)
+    session.commit()
+    assert [row.key for row in session.scalars(select(Setting))] == [SETUP_DONE_KEY]
+    assert setup_wanted(session) is False

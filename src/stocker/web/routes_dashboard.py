@@ -72,6 +72,8 @@ from stocker.web.routes_search import Results
 
 router = APIRouter()
 
+# Where the first steps of a new stocker are (web/routes_setup.py).
+SETUP_PATH = "/setup"
 # The ``id`` of the page's own part, which asks for itself again.
 PAGE_ID = "dashboard"
 # The states of an exchange in which a price of it can still change today, or may.
@@ -149,12 +151,25 @@ def _may_change(data: DataLayer, instrument_ids: Collection[int]) -> bool:
     return False
 
 
+def _setup_wanted(request: Request) -> bool:
+    """Whether this stocker is new. For a worker thread: it reads the database."""
+    with request.app.state.session_factory() as session:
+        # Asked by its name, where a test of another page can answer for it.
+        return user_settings.setup_wanted(session)
+
+
 @router.get("/")
-async def dashboard(request: Request) -> HTMLResponse:
-    """The dashboard: each section the settings do not hide, in the design's order."""
+async def dashboard(request: Request) -> Response:
+    """The dashboard: each section the settings do not hide, in the design's order.
+
+    A new stocker, with nothing in it that a person made or set, is sent to its first
+    steps instead. Only from here: no other page sends anyone there.
+    """
     if is_htmx(request) and request.headers.get("HX-Target") == PAGE_ID:
         # The page asked for itself again: its own part alone.
         return await _dashboard(request, part=True)
+    if await asyncio.to_thread(_setup_wanted, request):
+        return see_other(SETUP_PATH)
     return await _dashboard(request)
 
 

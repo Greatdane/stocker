@@ -177,3 +177,15 @@ def add_entry(db: sessionmaker[Session]) -> AddEntry:
             return entry.id
 
     return add
+
+
+@pytest.fixture(autouse=True)
+def stocker_is_set_up(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No test of a page is sent to the first steps for starting on an empty database.
+
+    The dashboard asks ``user_settings.setup_wanted`` by that name, so this answers for
+    every application, one a test builds itself included. It writes nothing and starts
+    none. The tests of the first steps themselves replace it with a fixture of the same
+    name that does nothing.
+    """
+    monkeypatch.setattr("stocker.services.user_settings.setup_wanted", lambda session: False)

@@ -1347,6 +1347,57 @@
     color: var(--color-ink);
     font-size: var(--text-row);
   }
+  /* ---- The first steps of a new stocker: one narrow sheet, a step to a page ---- */
+  .setup {
+    /* As wide as it may be, whatever the step holds: it does not change from step to step. */
+    inline-size: 100%;
+    max-inline-size: 44rem;
+    margin-inline: auto;
+  }
+  .setup .count {
+    margin-block-end: 0.25rem;
+    color: var(--color-soft);
+    font-size: var(--text-small);
+    font-weight: 500;
+  }
+  /* A step's form is the sheet's own, as the form that signs in is: no wash. */
+  .setup > .form {
+    max-inline-size: none;
+    margin: 0;
+    padding: 0 var(--spacing-pad) 1.25rem;
+    background: none;
+  }
+  .setup > .form > .field > .input {
+    max-inline-size: 26rem;
+  }
+  /* The way past this step, and past all of them, under a hairline. */
+  .skips {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 0.5rem 1.5rem;
+    padding: 0.875rem var(--spacing-pad) 1rem;
+    border-block-start: 1px solid var(--color-rule);
+  }
+  /* The last step: the list of places and the rows of sources, as on Settings. */
+  .setup > .part {
+    border-block-start: 1px solid var(--color-rule);
+  }
+  .setup > .part > .lede {
+    margin-block-end: 0.875rem;
+    padding-inline: var(--spacing-pad);
+  }
+  .finish {
+    display: grid;
+    gap: 0.75rem;
+    justify-items: start;
+    padding: 1rem var(--spacing-pad) 1.25rem;
+    border-block-start: 1px solid var(--color-rule);
+  }
+  .finish a {
+    text-decoration: underline;
+    text-underline-offset: 3px;
+  }
   /* A token just made: shown whole, this once, in a box of its own to copy from. */
   .made {
     display: grid;

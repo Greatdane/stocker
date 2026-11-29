@@ -122,6 +122,33 @@ def settings(request: Request) -> HTMLResponse:
 # --- look and times --------------------------------------------------------------------------
 
 
+def known_theme(typed: str) -> Theme | None:
+    """What was sent as one of the three themes, or None when it is none of them."""
+    return next((known for known in get_args(Theme) if known == typed), None)
+
+
+def theme_refusal() -> str:
+    """What is said of a theme that is none of the three."""
+    return _("Choose light, dark, or as this device has it.")
+
+
+def time_zone_refusal(zone: str) -> str | None:
+    """Why ``zone`` cannot be the time zone times are shown in, or None when it can."""
+    if user_settings.is_time_zone(zone):
+        return None
+    return _("Enter a time zone this stocker knows, like Europe/London.")
+
+
+def currency_refusal(code: str) -> str | None:
+    """Why totals cannot be shown in ``code``, or None when they can. It is never
+    made a currency by changing its capitals: GBp is pence, and no total is in pence."""
+    if not code:
+        return _("Choose the currency totals are shown in.")
+    if major_currency_or_none(code) is None:
+        return _("{code} is not a currency totals can be shown in.").format(code=code)
+    return None
+
+
 def _look_part(
     request: Request,
     status_code: int = 200,
@@ -160,18 +187,16 @@ def save_look(
     """
     zone = time_zone.strip()
     red = up_is_red == "1"
-    chosen: Theme | None = next((known for known in get_args(Theme) if known == theme), None)
+    chosen = known_theme(theme)
     errors: dict[str, str] = {}
     if chosen is None:
-        errors["theme"] = _("Choose light, dark, or as this device has it.")
-    if not user_settings.is_time_zone(zone):
-        errors["time_zone"] = _("Enter a time zone this stocker knows, like Europe/London.")
-    if not display:
-        errors["display"] = _("Choose the currency totals are shown in.")
-    elif major_currency_or_none(display) is None:
-        errors["display"] = _("{code} is not a currency totals can be shown in.").format(
-            code=display
-        )
+        errors["theme"] = theme_refusal()
+    for name, refusal in (
+        ("time_zone", time_zone_refusal(zone)),
+        ("display", currency_refusal(display)),
+    ):
+        if refusal is not None:
+            errors[name] = refusal
     if chosen is None or errors:
         with request.app.state.session_factory() as session:
             stored = settings_view.look(session)

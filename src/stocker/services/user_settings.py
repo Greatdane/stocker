@@ -1,5 +1,6 @@
 """The user's own settings: the currency figures are shown in, whether dividends count in
-gains, how the screens look and what they show, and what a new alert starts with.
+gains, how the screens look and what they show, and what a new alert starts with. And
+whether this stocker is new: nothing in it that a person made or set.
 
 Each is one row of ``settings`` for the one user there is. A setting that was never
 set reads as its default, and reading stores nothing. Reading never raises: a stored
@@ -15,11 +16,23 @@ from decimal import Decimal, InvalidOperation
 from typing import Any, Literal, cast, get_args
 from zoneinfo import ZoneInfo
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from stocker.db.models import AfterFire, Setting
+from stocker.db.models import (
+    AfterFire,
+    Alert,
+    DashboardPin,
+    Notifier,
+    Portfolio,
+    ProviderSetting,
+    Setting,
+    Transaction,
+    Watchlist,
+)
 from stocker.db.session import LOCAL_USER_ID, ensure_local_user
 from stocker.domain.minor_units import major_currency_or_none
+from stocker.services.provider_config import CHAINS_KEY
 
 DISPLAY_CURRENCY_KEY = "display_currency"
 COUNT_DIVIDENDS_KEY = "count_dividends_in_gains"
@@ -33,6 +46,24 @@ HIDE_SOLD_LINE_KEY = "hide_sold_line"
 HIDDEN_SECTIONS_KEY = "hidden_sections"
 SHOW_PAID_GAIN_KEY = "show_paid_gain"
 ALERT_DEFAULTS_KEY = "alert_defaults"
+# Set once the first steps were finished or skipped: they are not offered again.
+SETUP_DONE_KEY = "setup_done"
+# Every ``settings`` row a person sets. What stocker stores by itself is not here: when
+# the daily job ran, and the hash a password is kept as.
+_SET_BY_A_PERSON = (
+    DISPLAY_CURRENCY_KEY,
+    COUNT_DIVIDENDS_KEY,
+    THEME_KEY,
+    UP_IS_RED_KEY,
+    TIME_ZONE_KEY,
+    HIDDEN_EXCHANGES_KEY,
+    HIDE_SOLD_LINE_KEY,
+    HIDDEN_SECTIONS_KEY,
+    SHOW_PAID_GAIN_KEY,
+    ALERT_DEFAULTS_KEY,
+    # The order sources are asked in, as saved.
+    CHAINS_KEY,
+)
 
 # The most an alert that keeps alerting can ask the price to move back, in percent,
 # and the longest it can wait before it fires again: a week of minutes.
@@ -272,6 +303,37 @@ def set_alert_defaults(session: Session, defaults: AlertDefaults) -> None:
             "cooldown_minutes": checked.cooldown_minutes,
         },
     )
+
+
+def setup_wanted(session: Session) -> bool:
+    """Whether this stocker is new, so that its first steps are offered.
+
+    True while nothing is stored that a person made or set: no portfolio, trade,
+    watchlist, pinned stock, alert, place to send alerts or saved key, and no setting
+    of theirs, and the steps were neither finished nor skipped. What stocker stores by
+    itself does not count: when the daily job ran, the hash a password is kept as, how
+    a source has been answering, and a source switched on or off with no key saved.
+
+    Reading stores nothing.
+    """
+    if session.get(Setting, (LOCAL_USER_ID, SETUP_DONE_KEY)) is not None:
+        return False
+    made = (
+        select(Setting.key).where(Setting.key.in_(_SET_BY_A_PERSON)),
+        select(Portfolio.id),
+        select(Transaction.id),
+        select(Watchlist.id),
+        select(DashboardPin.instrument_id),
+        select(Alert.id),
+        select(Notifier.id),
+        select(ProviderSetting.provider).where(ProviderSetting.api_key_sealed.is_not(None)),
+    )
+    return all(session.scalars(one.limit(1)).first() is None for one in made)
+
+
+def set_setup_done(session: Session) -> None:
+    """The first steps were finished or skipped: do not offer them again."""
+    _store(session, SETUP_DONE_KEY, True)
 
 
 def _stored(session: Session, key: str) -> Any:
