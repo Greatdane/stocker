@@ -133,3 +133,69 @@ def test_an_argument_no_command_takes_is_a_usage_error(
     assert exit_.value.code == 2
     assert "--loudly" in capsys.readouterr().err
     assert uvicorn_calls == []
+
+
+# What the environment gives as the password. None is one anybody uses.
+SHORT = "seven77"
+LONG_ENOUGH = "correct horse"
+
+
+@pytest.fixture
+def no_password_in_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("STOCKER_PASSWORD", raising=False)
+    monkeypatch.delenv("STOCKER_PASSWORD_HASH", raising=False)
+
+
+@pytest.mark.usefixtures("no_password_in_the_environment")
+@pytest.mark.parametrize("command", ["serve", "dev"])
+@pytest.mark.parametrize(
+    ("variables", "said"),
+    [
+        ({"STOCKER_PASSWORD": SHORT}, "too short"),
+        ({"STOCKER_PASSWORD_HASH": "scrypt:1:2:3"}, "not a hash stocker can read"),
+        (
+            {"STOCKER_PASSWORD": LONG_ENOUGH, "STOCKER_PASSWORD_HASH": "scrypt:1:2:3"},
+            "Both STOCKER_PASSWORD and STOCKER_PASSWORD_HASH are set",
+        ),
+    ],
+)
+def test_a_password_that_is_refused_is_said_in_a_sentence_and_nothing_starts(
+    uvicorn_calls: list[tuple[tuple[Any, ...], dict[str, Any]]],
+    tailwind_calls: list[list[str]],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    empty_checkout: Path,
+    command: str,
+    variables: dict[str, str],
+    said: str,
+) -> None:
+    (empty_checkout / "bin").mkdir()
+    (empty_checkout / "bin" / "tailwindcss").touch()
+    for name, value in variables.items():
+        monkeypatch.setenv(name, value)
+    with pytest.raises(SystemExit) as exit_:
+        cli.main([command])
+    assert exit_.value.code == 1
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert said in err and len(err.splitlines()) == 1
+    assert "Traceback" not in err
+    for value in variables.values():
+        assert value not in err
+    assert uvicorn_calls == [] and tailwind_calls == []
+
+
+@pytest.mark.usefixtures("no_password_in_the_environment")
+@pytest.mark.parametrize("command", ["serve", "dev"])
+@pytest.mark.parametrize("password", [LONG_ENOUGH, "", "   "])
+def test_a_password_that_is_taken_or_blank_starts_stocker(
+    uvicorn_calls: list[tuple[tuple[Any, ...], dict[str, Any]]],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    command: str,
+    password: str,
+) -> None:
+    monkeypatch.setenv("STOCKER_PASSWORD", password)
+    cli.main([command])
+    assert len(uvicorn_calls) == 1
+    assert capsys.readouterr().err == ""

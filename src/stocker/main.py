@@ -4,9 +4,12 @@ import asyncio
 import logging
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager, contextmanager
+from datetime import datetime
 
 from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
+from sqlalchemy import text
+from sqlalchemy.orm import Session, sessionmaker
 
 from stocker.clock import SystemClock
 from stocker.config import Settings
@@ -15,6 +18,7 @@ from stocker.db.session import ensure_local_user, make_engine, make_session_fact
 from stocker.i18n import make_jinja_env
 from stocker.scheduler.jobs import daily_runs
 from stocker.scheduler.runner import AlreadyRunning, start_scheduler, stop_scheduler
+from stocker.services import access
 from stocker.services.instruments import exchanges_of, followed_instrument_ids
 from stocker.web import (
     routes_alerts,
@@ -28,6 +32,7 @@ from stocker.web import (
     routes_trades,
     routes_watchlists,
 )
+from stocker.web.access import AccessMiddleware
 from stocker.web.pages import STATIC_DIR
 from stocker.web.security import HostOriginMiddleware
 
@@ -100,6 +105,22 @@ async def _warm_calendars(data: DataLayer) -> None:
         )
 
 
+def _settle_password(
+    session_factory: sessionmaker[Session], settings: Settings, now: datetime
+) -> bool:
+    """Bring the stored password into line with the environment's. True when there is one.
+
+    For a worker thread: it writes, holding the write lock from the start, and hashing
+    a password takes a moment. Raises ``AccessError`` for a password or a hash that is
+    refused, having changed nothing.
+    """
+    with session_factory() as session:
+        session.execute(text("BEGIN IMMEDIATE"))
+        password_set = access.settle_password(session, settings, now)
+        session.commit()
+    return password_set
+
+
 def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or Settings()
 
@@ -118,6 +139,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 # One clock and one data layer, shared by the pages and the alert check.
                 clock = SystemClock()
                 app.state.clock = clock
+                # Whether there is a password, which the gate waits to be told: until
+                # this line it lets nobody in. A password that is refused stops the start.
+                password_set = await asyncio.to_thread(
+                    _settle_password, session_factory, settings, clock.now()
+                )
+                app.state.password_set = password_set
+                app.state.jinja.globals["password_set"] = password_set
                 data = build_data_layer(settings, clock, session_factory)
                 try:
                     app.state.data = data
@@ -159,7 +187,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
     app.state.settings = settings
     app.state.jinja = make_jinja_env(settings)
+    # Starlette puts each middleware it is given outside those before it, so the last
+    # added runs first: the host and origin checks, then the gate. A request the gate
+    # refuses has passed both, and leaves with the security headers.
+    app.add_middleware(AccessMiddleware, state=app.state)
     app.add_middleware(HostOriginMiddleware, allowed_hosts=settings.allowed_hosts)
+    # Before any router: everything under /static/ is this mount's to answer, which is
+    # why the gate can leave the whole prefix open.
     app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
     app.include_router(routes_alerts.router)
     app.include_router(routes_notifications.router)

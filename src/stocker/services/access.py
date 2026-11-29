@@ -13,7 +13,7 @@ judged by ``configured_hash`` and is brought into line with what is stored by
 hash, a session's value or a token.
 
 Each function takes a session and reads or writes on the calling thread; the caller
-commits. ``session_good``, ``find_token``, ``tokens`` and ``password_is`` only read.
+commits. ``session_good``, ``find_token``, ``stamp_due``, ``tokens`` and ``password_is`` only read.
 """
 
 import base64
@@ -421,6 +421,36 @@ def find_token(session: Session, presented: str, now: datetime) -> TokenRow | No
     Its last use is not written down here: ``stamp_token`` does that, in a transaction
     of the caller's choosing. A token does not run out, so ``now`` decides nothing yet.
     """
+    row = _token(session, presented)
+    return None if row is None else _token_row(row)
+
+
+def stamp_due(token: TokenRow, now: datetime) -> bool:
+    """Whether ``stamp_token`` would write for a token read as ``token``: its last use
+    is not noted, or was noted more than a minute before ``now``."""
+    return _stamp_due(token.last_used_at, now)
+
+
+def stamp_token(session: Session, presented: str, now: datetime) -> None:
+    """Note that the token ``presented`` was used at ``now``, unless that was noted
+    within the last minute.
+
+    A script that asks every few seconds then writes once a minute, not every time.
+    The token is found by what was presented, never by its row's number: a number
+    freed by a deleted token and given to a new one stamps nothing. Nothing for a
+    token that is no longer there.
+    """
+    row = _token(session, presented)
+    if row is not None and _stamp_due(row.last_used_at, now):
+        row.last_used_at = now
+        session.flush()
+
+
+def _stamp_due(last_used_at: datetime | None, now: datetime) -> bool:
+    return last_used_at is None or now - last_used_at > _STAMP_EVERY
+
+
+def _token(session: Session, presented: str) -> ApiToken | None:
     if (
         not isinstance(presented, str)
         or len(presented) != _TOKEN_LENGTH
@@ -431,21 +461,7 @@ def find_token(session: Session, presented: str, now: datetime) -> TokenRow | No
     row = session.scalars(select(ApiToken).where(ApiToken.token_hash == hashed)).one_or_none()
     if row is None or not _same(row.token_hash, hashed):
         return None
-    return _token_row(row)
-
-
-def stamp_token(session: Session, token_id: int, now: datetime) -> None:
-    """Note that a token was used at ``now``, unless that was noted within the last minute.
-
-    A script that asks every few seconds then writes once a minute, not every time.
-    Nothing for a token that is no longer there.
-    """
-    row = session.get(ApiToken, token_id)
-    if row is None:
-        return
-    if row.last_used_at is None or now - row.last_used_at > _STAMP_EVERY:
-        row.last_used_at = now
-        session.flush()
+    return row
 
 
 def _token_row(row: ApiToken) -> TokenRow:

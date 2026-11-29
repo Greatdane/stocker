@@ -30,7 +30,7 @@ from stocker.domain.lots import CostMethod, Side
 from stocker.domain.minor_units import MINOR_UNITS, major_currency_or_none
 from stocker.domain.types import Capability, InstrumentKind, Interval
 from stocker.i18n import _
-from stocker.services import user_settings
+from stocker.services import access, user_settings
 from stocker.services.instruments import parse_canonical
 from stocker.web.pages import STATIC_DIR
 
@@ -986,10 +986,18 @@ def main(argv: Sequence[str] | None = None) -> None:
     if args.command not in ("serve", "dev"):
         sys.exit(_run(args.run, args))
 
+    settings = Settings()
+    try:
+        # Said here in a sentence, before anything is started: the application itself
+        # refuses the same password, with a traceback.
+        access.configured_hash(settings)
+    except access.AccessError as error:
+        cli_data.fail(error.message)
+        sys.exit(cli_data.FAILED)
+
     if args.command == "dev":
         build_stylesheet()
 
-    settings = Settings()
     # Exactly one worker: the scheduler lives in the web process and must not be duplicated.
     uvicorn.run(
         "stocker.main:create_app",

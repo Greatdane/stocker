@@ -163,10 +163,25 @@ async def test_refusals_do_not_echo_the_request(client: AsyncClient) -> None:
 
 async def test_allowed_hosts_setting_is_honoured(settings: Settings) -> None:
     configured = settings.model_copy(update={"allowed_hosts": ["stocks.example.com"]})
-    transport = ASGITransport(app=create_app(configured))
-    async with AsyncClient(transport=transport, base_url="http://stocks.example.com") as c:
+    app = create_app(configured)
+    transport = ASGITransport(app=app)
+    # Started: until it is, the gate inside the host check answers every request 503.
+    async with (
+        app.router.lifespan_context(app),
+        AsyncClient(transport=transport, base_url="http://stocks.example.com") as c,
+    ):
         assert (await c.get("/nothing-here")).status_code == 404
         assert (await c.get("/nothing-here", headers={"Host": "example.com"})).status_code == 400
+
+
+async def test_the_host_is_checked_before_stocker_has_started(settings: Settings) -> None:
+    transport = ASGITransport(app=create_app(settings))
+    async with AsyncClient(transport=transport, base_url="http://localhost") as c:
+        assert (await c.get("/nothing-here", headers={"Host": "example.com"})).status_code == 400
+        r = await c.get("/nothing-here")
+        assert r.status_code == 503
+        for name, value in SECURITY_HEADERS.items():
+            assert r.headers.get_list(name) == [value], name
 
 
 async def test_cross_site_post_is_refused(client: AsyncClient) -> None:

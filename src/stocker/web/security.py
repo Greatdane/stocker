@@ -1,8 +1,10 @@
 """Host and origin checks, and the security headers every response carries.
 
-Stocker has no login and trusts its network, so any page open in the owner's
-browser could otherwise reach it: by DNS rebinding (a public name that resolves
-to this machine) to read data, or by a cross-site form or fetch to change it.
+Stocker has no login unless a password is set, and trusts its network, so any page
+open in the owner's browser could otherwise reach it: by DNS rebinding (a public
+name that resolves to this machine) to read data, or by a cross-site form or fetch
+to change it. A password takes neither check away: both run first, before the gate
+(``stocker.web.access``) asks who is there.
 The Host check stops the first, the Origin check the second. The headers keep
 other sites from showing Stocker's pages in a frame, and browsers from
 guessing content types or telling other sites where a link was followed from.

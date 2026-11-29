@@ -41,6 +41,7 @@ from stocker.services.access import (
     password_matches,
     session_good,
     settle_password,
+    stamp_due,
     stamp_token,
     start_session,
     tokens,
@@ -596,7 +597,7 @@ def test_a_deleted_token_is_good_no_longer(session: Session) -> None:
 
 
 def test_a_token_in_use_is_stamped_at_most_once_a_minute(session: Session) -> None:
-    row, shown = create_token(session, "A script that polls", NOW)
+    _, shown = create_token(session, "A script that polls", NOW)
     other, _ = create_token(session, "Never used", NOW)
     session.commit()
 
@@ -607,31 +608,62 @@ def test_a_token_in_use_is_stamped_at_most_once_a_minute(session: Session) -> No
         return found.last_used_at
 
     assert last_used() is None
-    stamp_token(session, row.id, NOW)
+    stamp_token(session, shown, NOW)
     session.commit()
     assert last_used() == NOW
 
     writes = Writes(session)
     for seconds in (1, 30, 59, 60):
-        stamp_token(session, row.id, NOW + timedelta(seconds=seconds))
+        stamp_token(session, shown, NOW + timedelta(seconds=seconds))
         session.commit()
         assert last_used() == NOW, seconds
     # And earlier than the stamp, as a clock set back would have it: nothing.
-    stamp_token(session, row.id, NOW - timedelta(hours=1))
+    stamp_token(session, shown, NOW - timedelta(hours=1))
     session.commit()
     assert last_used() == NOW
     assert writes.statements == []
 
     after = NOW + timedelta(seconds=60, microseconds=1)
-    stamp_token(session, row.id, after)
+    stamp_token(session, shown, after)
     session.commit()
     assert last_used() == after
     assert len(writes.statements) == 1
 
     # A token deleted between the look and the stamp is nothing to stamp.
-    stamp_token(session, 999, NOW)
+    stamp_token(session, TOKEN, NOW)
     session.commit()
     assert tokens(session)[1] == other and other.last_used_at is None
+
+
+def test_a_token_is_stamped_by_what_was_presented_never_by_its_number(session: Session) -> None:
+    """Review m2 of Task 1: a number freed by a deleted token goes to the next one made."""
+    gone, gone_shown = create_token(session, "Deleted between the look and the stamp", NOW)
+    session.commit()
+    delete_token(session, gone.id)
+    session.commit()
+    heir, heir_shown = create_token(session, "Made since", NOW)
+    session.commit()
+    assert heir.id == gone.id
+
+    stamp_token(session, gone_shown, NOW)
+    session.commit()
+    session.expire_all()
+    found = find_token(session, heir_shown, NOW)
+    assert found is not None and found.last_used_at is None
+
+
+def test_a_stamp_is_due_when_it_would_be_written(session: Session) -> None:
+    row, shown = create_token(session, "A script that polls", NOW)
+    session.commit()
+    assert stamp_due(row, NOW)
+    stamp_token(session, shown, NOW)
+    session.commit()
+    session.expire_all()
+    stamped = find_token(session, shown, NOW)
+    assert stamped is not None
+    assert not stamp_due(stamped, NOW + timedelta(seconds=60))
+    assert not stamp_due(stamped, NOW - timedelta(hours=1))
+    assert stamp_due(stamped, NOW + timedelta(seconds=60, microseconds=1))
 
 
 def test_looking_up_a_session_or_a_token_writes_nothing(session: Session) -> None:

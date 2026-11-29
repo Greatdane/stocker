@@ -24,10 +24,12 @@ and not built yet.
 You need Docker. There are no published images yet, so you build the image on
 your own machine; published, versioned images will come later.
 
-**stocker has no login.** Anyone who can reach its port can read and change
-everything in it. Run it only on a home network or behind a VPN, and never
-expose the port to the internet: do not forward it on your router, and do not
-put it behind a public address.
+**stocker has no login unless you set a password.** Without one, anyone who
+can reach its port can read and change everything in it. With one
+(`STOCKER_PASSWORD`, under [Settings](#settings)), every page and the API are
+closed to whoever has not typed it. Either way, run it only on a home network
+or behind a VPN, and never expose the port to the internet: do not forward it
+on your router, and do not put it behind a public address.
 
 ### With Docker Compose
 
@@ -91,7 +93,7 @@ macOS and Windows needs neither.
 
 ### Which addresses it answers to
 
-Because there is no login, stocker accepts requests only when they are
+Password or not, stocker accepts requests only when they are
 addressed to a home-network name or address, and refuses the rest:
 
 - names without a dot, such as `localhost` or `homeserver`;
