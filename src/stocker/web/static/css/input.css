@@ -169,6 +169,11 @@
     gap: 0.75rem;
     margin-inline-start: auto;
   }
+  /* Sign out, where there is a password: words that act, last on the line. */
+  .signout {
+    display: flex;
+    white-space: nowrap;
+  }
   .markets {
     display: flex;
     flex-wrap: wrap;
@@ -347,6 +352,25 @@
     background: var(--color-sheet);
     border: 1px solid var(--color-rule);
     border-radius: var(--radius-sheet);
+  }
+  /* ---- Signing in: one narrow sheet, alone on the page ---- */
+  .signin {
+    max-inline-size: 26rem;
+    margin-inline: auto;
+    padding: clamp(2rem, 12vh, 7rem) var(--spacing-pad) 1.25rem;
+  }
+  .signin .head {
+    padding-block-end: 1rem;
+  }
+  /* The form is the sheet's own here, not a folded part of it: no wash, no inset. */
+  .signin .form {
+    max-inline-size: none;
+    margin: 0;
+    padding: 0 var(--spacing-pad) 1.5rem;
+    background: none;
+  }
+  .signin + .foot {
+    max-inline-size: 26rem;
   }
   .foot {
     max-inline-size: var(--container-page);

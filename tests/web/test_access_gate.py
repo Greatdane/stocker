@@ -160,27 +160,25 @@ def test_what_is_open_is_what_was_decided() -> None:
     assert ACCESS_KEY == "stocker.access"
 
 
-# "/login" is open too, and nothing answers there until signing in has its pages.
-@pytest.mark.parametrize("path", ["/healthz", "/static/css/app.css", "/chrome/look.css"])
+@pytest.mark.parametrize("path", ["/healthz", "/login", "/static/css/app.css", "/chrome/look.css"])
 async def test_what_is_open_without_signing_in(locked: AsyncClient, path: str) -> None:
     r = await locked.get(path)
     assert r.status_code == 200
 
 
-async def test_the_sign_in_page_is_let_through_by_the_gate(
+async def test_the_sign_in_page_is_told_who_is_signed_in_already(
     locked: AsyncClient, locked_app: FastAPI
 ) -> None:
-    """Whatever answers at ``/login``, it is the application and not the gate."""
-
-    async def told(request: Request) -> dict[str, str]:
-        return {"how": how(request)}
-
-    locked_app.add_api_route("/login", told, methods=["GET", "POST"])
-    assert (await locked.get("/login")).json() == {"how": "open"}
-    assert (await locked.post("/login")).json() == {"how": "open"}
-    # Someone signed in already is known there, so that the page can send them on.
-    signed_in = sign_in(locked_app)
-    assert (await locked.get("/login", headers=signed_in)).json() == {"how": "session"}
+    """The one open path the gate looks a session up for: the page, which is the
+    application's to answer and not the gate's, sends someone signed in on."""
+    assert (await locked.get("/login")).status_code == 200
+    # Refused by the page, for the password it was not sent: the gate let it through.
+    assert (await locked.post("/login")).status_code == 401
+    r = await locked.get("/login", headers=sign_in(locked_app))
+    assert r.status_code == 303 and r.headers["location"] == "/"
+    # A cookie that is no session's is nobody's.
+    stale = {"Cookie": f"{access.SESSION_COOKIE}=never-begun"}
+    assert (await locked.get("/login", headers=stale)).status_code == 200
 
 
 @pytest.mark.parametrize(

@@ -1,0 +1,38 @@
+{#
+  Signing in, when a password is set. A page of its own, with none of what the others
+  load for themselves: the bell, the markets and the banners would each be refused.
+  Nothing that was typed is ever written back into it.
+#}
+<!doctype html>
+<html lang="{{ lang }}" dir="{{ dir }}">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{ _("Sign in") }} · stocker</title>
+<link rel="stylesheet" href="/static/css/app.css">
+{# The theme, as the settings have it. After app.css, so that it wins. #}
+<link rel="stylesheet" href="/chrome/look.css">
+</head>
+<body>
+<main class="signin">
+  <div class="sheet">
+    <div class="head">
+      <h1>{{ _("Sign in to stocker") }}</h1>
+    </div>
+    <form class="form" method="post" action="/login">
+      <input type="hidden" name="next" value="{{ next }}">
+      <div class="field">
+        <label for="password">{{ _("Password") }}</label>
+        <input class="input" id="password" name="password" type="password" autocomplete="current-password" autofocus required
+               {% if error %}aria-invalid="true" aria-describedby="password-error"{% endif %}>
+        {% if error %}<p class="error" id="password-error" role="alert">{{ error }}</p>{% endif %}
+      </div>
+      <button class="btn">{{ _("Sign in") }}</button>
+    </form>
+  </div>
+</main>
+<footer class="foot">
+  <p>{{ _("stocker is not financial or tax advice and never places trades.") }}</p>
+</footer>
+</body>
+</html>

@@ -19,11 +19,14 @@ website, is refused before anyone is asked who they are.
 What passes is marked in its ASGI scope, under ``ACCESS_KEY``, with how it came in:
 ``how`` reads the mark. The password, the sign-ins and the tokens themselves are
 ``stocker.services.access``'s; nothing here stores, compares or logs one.
+
+``Tries`` is what slows wrong passwords down: how many each address has lately typed.
 """
 
 import asyncio
 import logging
-from datetime import datetime
+import threading
+from datetime import datetime, timedelta
 from urllib.parse import quote
 
 from sqlalchemy import text
@@ -57,9 +60,70 @@ NOT_JUDGED = ""
 # page instead. Longer than any page's own, shorter than what a proxy refuses.
 _MAX_NEXT = 2000
 
+# After this many wrong passwords from one address within the window, no try from it is
+# judged until fewer than that many are so recent.
+MAX_TRIES = 5
+TRIES_WINDOW = timedelta(minutes=5)
+
 _BEARER = "bearer"
 # Policy violation, and try again later (RFC 6455, section 7.4.1; RFC 6455's registry).
 _WS_REFUSED, _WS_STARTING = 1008, 1013
+
+
+class Tries:
+    """The wrong passwords lately typed, by the address they came from. In memory.
+
+    A restart forgets them, and so does the right password from the same address.
+    Behind a proxy every caller has the proxy's address, and they are counted together.
+    Routes that judge a password run on worker threads, so every reading and writing
+    here is under one lock.
+    """
+
+    def __init__(self) -> None:
+        self._wrong: dict[str, list[datetime]] = {}
+        self._lock = threading.Lock()
+        # Held by whoever is judging a password, from asking ``allowed`` to telling
+        # ``wrong``: tries sent at the same moment are then judged one after another,
+        # and the sixth finds the five before it counted.
+        self.judging = threading.Lock()
+
+    def allowed(self, address: str, now: datetime) -> bool:
+        """Whether a password from ``address`` is judged at ``now``. Counts nothing."""
+        with self._lock:
+            return len(self._recent(address, now)) < MAX_TRIES
+
+    def wrong(self, address: str, now: datetime) -> None:
+        """Count a wrong password from ``address``, typed at ``now``.
+
+        Every other address is looked through on the way, and those whose tries have
+        all aged are dropped: what is kept is then never more than the addresses that
+        typed a wrong password within the window. It costs far less than the hashing
+        that came before it.
+        """
+        with self._lock:
+            for other in list(self._wrong):
+                self._recent(other, now)
+            self._wrong[address] = [*self._recent(address, now), now]
+
+    def forget(self, address: str) -> None:
+        """Count ``address`` from nothing again: it typed the right password."""
+        with self._lock:
+            self._wrong.pop(address, None)
+
+    def held(self) -> dict[str, int]:
+        """How many tries are kept for each address, as they were last looked at."""
+        with self._lock:
+            return {address: len(stamps) for address, stamps in self._wrong.items()}
+
+    def _recent(self, address: str, now: datetime) -> list[datetime]:
+        """The tries of ``address`` newer than the window before ``now``. The older ones
+        are dropped, and the address with them when none is left."""
+        stamps = [at for at in self._wrong.get(address, ()) if at > now - TRIES_WINDOW]
+        if stamps:
+            self._wrong[address] = stamps
+        else:
+            self._wrong.pop(address, None)
+        return stamps
 
 
 def how(request: Request) -> str:

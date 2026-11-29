@@ -21,6 +21,7 @@ from stocker.scheduler.runner import AlreadyRunning, start_scheduler, stop_sched
 from stocker.services import access
 from stocker.services.instruments import exchanges_of, followed_instrument_ids
 from stocker.web import (
+    routes_access,
     routes_alerts,
     routes_api,
     routes_chrome,
@@ -32,7 +33,7 @@ from stocker.web import (
     routes_trades,
     routes_watchlists,
 )
-from stocker.web.access import AccessMiddleware
+from stocker.web.access import AccessMiddleware, Tries
 from stocker.web.pages import STATIC_DIR
 from stocker.web.security import HostOriginMiddleware
 
@@ -187,6 +188,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
     app.state.settings = settings
     app.state.jinja = make_jinja_env(settings)
+    # The wrong passwords lately typed, by address. Kept while this process runs.
+    app.state.tries = Tries()
     # Starlette puts each middleware it is given outside those before it, so the last
     # added runs first: the host and origin checks, then the gate. A request the gate
     # refuses has passed both, and leaves with the security headers.
@@ -195,6 +198,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # Before any router: everything under /static/ is this mount's to answer, which is
     # why the gate can leave the whole prefix open.
     app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+    app.include_router(routes_access.router)
     app.include_router(routes_alerts.router)
     app.include_router(routes_notifications.router)
     app.include_router(routes_api.router)
