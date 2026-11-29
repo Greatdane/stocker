@@ -7,6 +7,7 @@ is stored when it is opened, since a stock's history can only be kept for a stor
 A search can be made for somewhere a pick is to go (``then``). For a watchlist or the
 dashboard's pins, a pick changes what is stored: so a stored match is then a form and
 not a link, and a hit is stored and put on the list, or pinned, in one transaction.
+What is picked for a watchlist can carry a note, kept beside it on that list.
 """
 
 import asyncio
@@ -32,11 +33,13 @@ from stocker.web.pages import (
     data_of,
     is_htmx,
     items_url,
+    locale_of,
     render,
     see_other,
     watchlist_url,
     writing,
 )
+from stocker.web.routes_watchlists import MAX_NOTE_LENGTH, note_refusal
 from stocker.web.stock_view import stock_url
 
 router = APIRouter()
@@ -90,6 +93,13 @@ class Results:
     message: str | None = None
     # Only the stored instruments were looked through.
     local: bool = False
+    # The longest note a pick for a watchlist can carry.
+    max_note: int = MAX_NOTE_LENGTH
+
+    @property
+    def noted(self) -> bool:
+        """Whether a pick is put on a watchlist, where a note can be kept beside it."""
+        return _watchlist(self.then) is not None
 
 
 def known_then(then: str) -> str:
@@ -226,9 +236,11 @@ def _store(
     watchlist_id: int | None,
     *,
     pin: bool = False,
+    note: str = "",
 ) -> int:
     """Store what was described, or find it stored, and put it on the watchlist when
-    one is named, or pin it when ``pin``: in one transaction. For a worker thread.
+    one is named, with ``note`` beside it, or pin it when ``pin``: in one transaction.
+    For a worker thread.
 
     Raises ``WatchlistError`` for a watchlist that is not there, and ``PinError`` when
     no more can be pinned: nothing is then stored.
@@ -240,7 +252,7 @@ def _store(
             session, info, info.source or provider_id, data.exchanges, data.clock.now()
         )
         if watchlist_id is not None:
-            add_item(session, watchlist_id, instrument.id, now=data.clock.now())
+            add_item(session, watchlist_id, instrument.id, note, now=data.clock.now())
         if pin:
             add_pin(session, instrument.id)
         return instrument.id
@@ -253,11 +265,12 @@ def _pin(request: Request, instrument_id: int) -> None:
         add_pin(session, instrument_id)
 
 
-def _watch(request: Request, watchlist_id: int, instrument_id: int) -> None:
-    """Put a stored instrument on the watchlist: one already on it stays as it is.
-    For a worker thread. Raises ``WatchlistError`` for a watchlist that is not there."""
+def _watch(request: Request, watchlist_id: int, instrument_id: int, note: str) -> None:
+    """Put a stored instrument on the watchlist, with ``note`` beside it: one already
+    on it stays as it is, its note as well. For a worker thread. Raises
+    ``WatchlistError`` for a watchlist that is not there."""
     with writing(request) as session:
-        add_item(session, watchlist_id, instrument_id, now=data_of(request).clock.now())
+        add_item(session, watchlist_id, instrument_id, note, now=data_of(request).clock.now())
 
 
 @router.post("/stocks/open")
@@ -266,10 +279,13 @@ async def open_stock(
     provider: Annotated[str, Form()] = "",
     symbol: Annotated[str, Form()] = "",
     then: Annotated[str, Form()] = "",
+    note: Annotated[str, Form()] = "",
 ) -> Response:
     """Store the instrument a source calls ``symbol``, if it is not stored, and go to it.
 
-    Picked for a watchlist, it is put on that list too, and the list is where to go.
+    Picked for a watchlist, it is put on that list too, with ``note`` beside it, and
+    the list is where to go; a note that is too long is refused with 422 before
+    anything is asked or stored. Picked for anything else, a note is not looked at.
     Picked to be pinned, it is pinned, and the dashboard is where to go; with no room
     for another pin it is refused with 422 and the sentence saying why.
     """
@@ -284,12 +300,17 @@ async def open_stock(
         raise HTTPException(status_code=422)
     then = known_then(then)
     watchlist_id = _watchlist(then)
+    if watchlist_id is None:
+        note = ""
+    too_long = note_refusal(note, locale_of(request))
+    if too_long is not None:
+        return _page(request, Results(q=symbol, then=then, message=too_long), 422)
     instrument_id = await asyncio.to_thread(
         _stored_id, request.app.state.session_factory, provider, symbol
     )
     if instrument_id is not None and watchlist_id is not None:
         try:
-            await asyncio.to_thread(_watch, request, watchlist_id, instrument_id)
+            await asyncio.to_thread(_watch, request, watchlist_id, instrument_id, note)
         except WatchlistError as error:
             return _page(request, Results(q=symbol, message=error.message), 404)
     if instrument_id is not None and then == "pin":
@@ -311,7 +332,7 @@ async def open_stock(
             return _page(request, Results(q=symbol, then=then, message=later), 503)
         try:
             instrument_id = await asyncio.to_thread(
-                _store, request, info, provider, watchlist_id, pin=then == "pin"
+                _store, request, info, provider, watchlist_id, pin=then == "pin", note=note
             )
         except WatchlistError as error:
             # The list is gone: nothing was stored, and nothing is left to pick for.

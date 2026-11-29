@@ -26,6 +26,7 @@ from stocker.services.watchlists import (
     move_item,
     remove_item,
     rename_watchlist,
+    set_note,
     watched_instrument_ids,
 )
 
@@ -125,6 +126,41 @@ def test_a_note_is_kept_without_the_spaces_around_it(session: Session) -> None:
     assert add_item(session, watchlist.id, share.id, "  wait for 90  ", now=NOW).note == (
         "wait for 90"
     )
+
+
+def test_a_note_is_set_changed_and_taken_away(session: Session) -> None:
+    watchlist = create_watchlist(session, "Made-up list", now=NOW)
+    other = create_watchlist(session, "Another made-up list", now=NOW)
+    share = money_data.instrument(session)
+    added = add_item(session, watchlist.id, share.id, now=NOW)
+    add_item(session, other.id, share.id, "its own", now=NOW)
+    assert added.note == ""
+
+    noted = set_note(session, watchlist.id, share.id, "  wait for 90  ")
+    assert noted is added and noted.note == "wait for 90"
+    assert set_note(session, watchlist.id, share.id, "sell above 120").note == "sell above 120"
+    # An empty note, or one of spaces alone, takes it away.
+    assert set_note(session, watchlist.id, share.id, "   ").note == ""
+    # Its place, its day and the note it has on another list are as they were.
+    assert (added.sort_order, added.added_at) == (0, NOW)
+    assert session.get_one(WatchlistItem, (other.id, share.id)).note == "its own"
+
+
+def test_a_note_for_a_stock_not_on_the_list_is_refused(session: Session) -> None:
+    watchlist = create_watchlist(session, "Made-up list", now=NOW)
+    other = create_watchlist(session, "Another made-up list", now=NOW)
+    share = money_data.instrument(session)
+    add_item(session, other.id, share.id, "its own", now=NOW)
+
+    with pytest.raises(WatchlistError) as refused:
+        set_note(session, watchlist.id, share.id, "wait for 90")
+    assert refused.value.message.endswith("is not on Made-up list.")
+    with pytest.raises(WatchlistError, match=r"That instrument is not stored\."):
+        set_note(session, watchlist.id, 99, "wait for 90")
+    with pytest.raises(WatchlistError, match=r"That watchlist is no longer there\."):
+        set_note(session, 99, share.id, "wait for 90")
+    assert count(session, WatchlistItem) == 1
+    assert session.get_one(WatchlistItem, (other.id, share.id)).note == "its own"
 
 
 def test_deleting_a_list_keeps_the_instrument_and_its_place_on_other_lists(

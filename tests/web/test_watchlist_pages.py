@@ -17,7 +17,14 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
 from stocker.datalayer import DataLayer
-from stocker.db.models import Alert, CorporateAction, Instrument, Portfolio, Watchlist
+from stocker.db.models import (
+    Alert,
+    CorporateAction,
+    Instrument,
+    Portfolio,
+    Watchlist,
+    WatchlistItem,
+)
 from stocker.domain.errors import ProviderUnavailable
 from stocker.domain.types import Bar, BarSeries, SearchHit
 from stocker.providers.fake import FakeProvider
@@ -336,6 +343,250 @@ async def test_a_note_is_kept_with_the_stock_and_shown_in_its_row(
     r = await client.post(f"/watchlists/{makers}/items", data=sent, headers=HX)
     assert r.status_code == 200
     assert "wait for &lt;90&gt;" in row_of(r.text, stock.id)
+
+
+def note_on(db: sessionmaker[Session], watchlist_id: int, instrument_id: int) -> str:
+    with db() as session:
+        return session.get_one(WatchlistItem, (watchlist_id, instrument_id)).note
+
+
+async def test_a_note_typed_in_the_row_is_shown_in_it(
+    client: AsyncClient, db: sessionmaker[Session], add_stock: AddStock
+) -> None:
+    a, b = add_stock("ZZZA", "Made-up Maker"), add_stock("ZZZB", "Made-up Baker")
+    makers = make_list(db, "Makers", a, b)
+    one = f"/watchlists/{makers}/items/{a.id}/note"
+
+    # With no note, the row offers one; nothing is open before it is asked for.
+    page = (await client.get(f"/watchlists?list={makers}&sort=name")).text
+    row = row_of(page, a.id)
+    assert "Add a note" in text_of(row) and "<form" not in row.split('data-label="Note"')[1][:400]
+    opens = f"/watchlists?list={makers}&amp;sort=name&amp;note={a.id}"
+    assert f'href="{opens}#watch-{a.id}"' in row
+    assert f'hx-get="{opens}" hx-target="#watchlist-table" hx-swap="outerHTML"' in row
+
+    # Asked for, one field opens in that row and in no other.
+    asked = {**HX, "HX-Target": "watchlist-table"}
+    r = await client.get(f"/watchlists?list={makers}&sort=name&note={a.id}", headers=asked)
+    assert r.text.lstrip().startswith('<section id="watchlist-table"')
+    row = row_of(r.text, a.id)
+    assert f'<form class="form" method="post" action="{one}" hx-post="{one}"' in row
+    assert '<input type="hidden" name="sort" value="name">' in row
+    assert 'name="note" type="text" value="" maxlength="200"' in row
+    assert "Save the note" in row and "Cancel" in row and "Add a note" not in text_of(row)
+    assert 'name="note"' not in row_of(r.text, b.id)
+    # Without scripts the same address is the whole page, the field open in it.
+    whole = (await client.get(f"/watchlists?list={makers}&note={a.id}")).text
+    assert "<!doctype html>" in whole.lower() and f'action="{one}"' in row_of(whole, a.id)
+
+    # Saved, it is in the row, without the spaces around it; the page is where it was.
+    r = await client.post(one, data={"note": "  wait for 90  ", "sort": "name"}, headers=HX)
+    assert (
+        r.status_code == 200 and r.headers["HX-Push-Url"] == f"/watchlists?list={makers}&sort=name"
+    )
+    row = row_of(r.text, a.id)
+    assert '<span class="note">wait for 90</span>' in row and 'name="note"' not in row
+    assert "Change" in text_of(row) and "Add a note" not in text_of(row)
+    assert note_on(db, makers, a.id) == "wait for 90" and note_on(db, makers, b.id) == ""
+
+    # Changed: the field opens with what is stored.
+    r = await client.get(f"/watchlists?list={makers}&note={a.id}", headers=asked)
+    assert 'name="note" type="text" value="wait for 90"' in row_of(r.text, a.id)
+    r = await client.post(one, data={"note": "sell above 120"})
+    assert (r.status_code, r.headers["location"]) == (303, f"/watchlists?list={makers}")
+    assert note_on(db, makers, a.id) == "sell above 120"
+
+    # An empty note takes it away.
+    r = await client.post(one, data={"note": "   "}, headers=HX)
+    assert r.status_code == 200 and "Add a note" in text_of(row_of(r.text, a.id))
+    assert note_on(db, makers, a.id) == ""
+
+
+async def test_a_note_of_201_characters_is_refused_and_200_is_kept(
+    client: AsyncClient, db: sessionmaker[Session], add_stock: AddStock
+) -> None:
+    a, b = add_stock("ZZZA", "Made-up Maker"), add_stock("ZZZB", "Made-up Baker")
+    makers = make_list(db, "Makers", a)
+    one = f"/watchlists/{makers}/items/{a.id}/note"
+    await client.post(one, data={"note": "as it was"})
+
+    for headers in (HX, {}):
+        r = await client.post(one, data={"note": "y" * 201}, headers=headers)
+        assert r.status_code == 422
+        row = row_of(r.text, a.id)
+        # The sentence is beside the field, which still has what was typed.
+        assert f'value="{"y" * 201}"' in row and 'aria-invalid="true"' in row
+        assert f'<p class="error" id="note-{a.id}-error">' in row
+        assert "Keep the note to 200 characters or fewer." in text_of(row)
+        assert note_on(db, makers, a.id) == "as it was"
+
+    # The spaces around it are not counted: they are not kept.
+    r = await client.post(one, data={"note": "  " + "y" * 200 + "  "}, headers=HX)
+    assert r.status_code == 200 and note_on(db, makers, a.id) == "y" * 200
+    assert f'<span class="note">{"y" * 200}</span>' in row_of(r.text, a.id)
+
+    # A stock that is not on the list has no note to change, and no list is made up.
+    r = await client.post(f"/watchlists/{makers}/items/{b.id}/note", data={"note": "x"}, headers=HX)
+    assert r.status_code == 422 and "ZZZB is not on Makers." in text_of(r.text)
+    r = await client.post(f"/watchlists/9/items/{a.id}/note", data={"note": "x"}, headers=HX)
+    assert r.status_code == 422 and "That watchlist is no longer there." in text_of(r.text)
+    assert on(db, makers) == ["ZZZA"] and lists(db) == ["Makers"]
+
+
+async def test_a_note_with_markup_in_it_is_shown_as_text(
+    client: AsyncClient, db: sessionmaker[Session], add_stock: AddStock
+) -> None:
+    stock = add_stock("ZZZA", "Made-up Maker")
+    makers = make_list(db, "Makers", stock)
+    typed = '<b>x</b> "quoted" <script>alert(1)</script>'
+    one = f"/watchlists/{makers}/items/{stock.id}/note"
+
+    r = await client.post(one, data={"note": typed}, headers=HX)
+    assert r.status_code == 200 and note_on(db, makers, stock.id) == typed
+    for page in (r.text, (await client.get("/watchlists")).text):
+        row = row_of(page, stock.id)
+        assert "&lt;b&gt;x&lt;/b&gt;" in row and "&lt;script&gt;" in row
+        assert "<b>" not in row and "<script" not in row
+    # In the field it is changed in, too, and in one that was refused.
+    opened = (await client.get(f"/watchlists?list={makers}&note={stock.id}")).text
+    refused = (await client.post(one, data={"note": typed + "y" * 200}, headers=HX)).text
+    for page in (opened, refused):
+        row = row_of(page, stock.id)
+        assert 'value="&lt;b&gt;x&lt;/b&gt; &#34;quoted&#34; &lt;script&gt;' in row
+        assert "<b>" not in row and "<script" not in row
+
+
+async def test_under_all_a_note_links_to_its_list(
+    client: AsyncClient, db: sessionmaker[Session], add_stock: AddStock
+) -> None:
+    a, b, c = add_stock("ZZZA", "Maker"), add_stock("ZZZB", "Baker"), add_stock("ZZZC", "Carter")
+    first = make_list(db, "First", a, b, c)
+    second = make_list(db, "Second <2>", a, b)
+    with db.begin() as session:
+        # On both lists with a note on each; with one on the second only; with none.
+        watchlists.set_note(session, first, a.id, "from the first")
+        watchlists.set_note(session, second, a.id, "from the second")
+        watchlists.set_note(session, second, b.id, "only on the second")
+
+    page = (await client.get("/watchlists?sort=name")).text
+    row = row_of(page, a.id)
+    # The first note there is, in the lists' order, and the way to the list it is from.
+    assert '<span class="note">from the first</span>' in row and "from the second" not in row
+    assert f'<a class="act" href="/watchlists?list={first}#watch-{a.id}"' in row
+    assert "from the first On First" in text_of(row)
+    row = row_of(page, b.id)
+    assert '<span class="note">only on the second</span>' in row
+    assert f'<a class="act" href="/watchlists?list={second}#watch-{b.id}"' in row
+    assert "On Second &lt;2&gt;" in row
+    assert f"list={first}" not in row
+    # It is not changed here: a stock can carry another note on each list.
+    assert "Add a note" not in text_of(page) and "Change" not in text_of(row_of(page, a.id))
+    assert "/note" not in page and "note=" not in page
+    assert "/watchlists?list=" not in row_of(page, c.id)
+    # Asking for a field under "All" opens none.
+    page = (await client.get(f"/watchlists?note={a.id}")).text
+    assert 'name="note"' not in page
+
+    # On its own list each note is its own.
+    assert "from the second" in row_of((await client.get(f"/watchlists?list={second}")).text, a.id)
+
+
+async def test_a_refresh_leaves_an_open_note_field_alone(
+    client: AsyncClient, db: sessionmaker[Session], add_stock: AddStock, fake_provider: FakeProvider
+) -> None:
+    stock = add_stock("ZZZO", "Made-up Open", currency="USD", mic="XNYS")
+    makers = make_list(db, "Makers", stock)
+    fake_provider.set_quote("ZZZO", D("99"), "USD", as_of=FRIDAY)
+    asked = {**HX, "HX-Target": "watchlist-table"}
+    one = f"/watchlists/{makers}/items/{stock.id}/note"
+    with time_machine.travel(FRIDAY, tick=False):
+        # New York is open: the table asks for itself again.
+        table = (await client.get(f"/watchlists?list={makers}", headers=asked)).text
+        assert 'hx-trigger="every 120s"' in table
+        # Opening the field takes the place of a refresh that is on its way.
+        assert 'hx-sync="#watchlist-table:replace"' in row_of(table, stock.id)
+
+        # With a field open it does not: nothing comes to put itself in the field's place.
+        for page in (
+            (await client.get(f"/watchlists?list={makers}&note={stock.id}", headers=asked)).text,
+            (await client.get(f"/watchlists?list={makers}&note={stock.id}")).text,
+            (await client.post(one, data={"note": "y" * 201}, headers=HX)).text,
+        ):
+            assert 'name="note"' in row_of(page, stock.id)
+            assert "hx-trigger" not in page.split('<section id="watchlist-table"')[1].split(">")[0]
+
+        # A field asked for on a stock that is not on the list opens nothing and stops nothing.
+        table = (await client.get(f"/watchlists?list={makers}&note=99", headers=asked)).text
+        assert 'hx-trigger="every 120s"' in table and 'name="note"' not in table
+        r = await client.get(f"/watchlists?list={makers}&note=x")
+        assert r.status_code == 200 and 'name="note"' not in r.text
+
+        # Saved or given up, it asks for itself again.
+        r = await client.post(one, data={"note": "wait for 90"}, headers=HX)
+        assert 'hx-trigger="every 120s"' in r.text and 'name="note"' not in r.text
+        cancel = f'href="/watchlists?list={makers}" hx-get="/watchlists?list={makers}"'
+        opened = (
+            await client.get(f"/watchlists?list={makers}&note={stock.id}", headers=asked)
+        ).text
+        assert cancel in row_of(opened, stock.id)
+
+
+async def test_a_stock_can_be_put_on_a_list_with_a_note_from_the_search(
+    client: AsyncClient, db: sessionmaker[Session], vow: FakeProvider, add_stock: AddStock
+) -> None:
+    stored = add_stock("ZZZA", "Made-up Maker")
+    makers = make_list(db, "Makers")
+    hit = SearchHit(
+        symbol="VOW3.DE",
+        name="Volkswagen AG",
+        kind="share",
+        exchange_code=None,
+        exchange_name="Made-up Exchange",
+        source="fake",
+    )
+    vow.set_search("volks", [hit])
+    then = f"watchlist:{makers}"
+
+    # A stored match has a field for the note in the form that puts it on the list.
+    r = await client.get("/search", params={"q": "maker", "then": then, "local": "1"}, headers=HX)
+    form = r.text.split(f'action="/watchlists/{makers}/items"')[1].split("</form>")[0]
+    assert f'id="note-for-{stored.id}" name="note" type="text" maxlength="200"' in form
+    assert f'<label for="note-for-{stored.id}">' in form
+    sent = {"instrument_id": str(stored.id), "note": "  cheap under 12  "}
+    r = await client.post(f"/watchlists/{makers}/items", data=sent)
+    assert (r.status_code, r.headers["location"]) == (303, f"/watchlists?list={makers}")
+    assert note_on(db, makers, stored.id) == "cheap under 12"
+
+    # A hit that is not stored yet has one too, and is stored with its note.
+    r = await client.get("/search", params={"q": "volks", "then": then})
+    form = r.text.split('action="/stocks/open"')[1].split("</form>")[0]
+    assert 'id="note-for-hit-1" name="note" type="text" maxlength="200"' in form
+    opened = {"provider": "fake", "symbol": "VOW3.DE", "then": then}
+    r = await client.post("/stocks/open", data={**opened, "note": "y" * 201})
+    assert r.status_code == 422 and "Keep the note to 200 characters or fewer." in text_of(r.text)
+    assert on(db, makers) == ["ZZZA"]
+    r = await client.post("/stocks/open", data={**opened, "note": " wait for <70> "})
+    assert (r.status_code, r.headers["location"]) == (303, f"/watchlists?list={makers}")
+    with db() as session:
+        volkswagen = session.scalars(select(Instrument).where(Instrument.ticker != "ZZZA")).one()
+    assert note_on(db, makers, volkswagen.id) == "wait for <70>"
+    page = (await client.get(f"/watchlists?list={makers}")).text
+    assert "wait for &lt;70&gt;" in row_of(page, volkswagen.id)
+
+    # One stored already, opened from a source's hits for another list, takes its note there.
+    others = make_list(db, "Others")
+    again = {**opened, "then": f"watchlist:{others}", "note": "on the other"}
+    r = await client.post("/stocks/open", data=again)
+    assert r.status_code == 303 and note_on(db, others, volkswagen.id) == "on the other"
+    # Already on a list, it stays as it is there, its note as well.
+    r = await client.post("/stocks/open", data={**opened, "note": "another"})
+    assert r.status_code == 303 and note_on(db, makers, volkswagen.id) == "wait for <70>"
+
+    # Nothing else that is searched for has a note: not a pin, and not a stock's own page.
+    for params in ({"q": "maker", "then": "pin"}, {"q": "maker"}, {"q": "volks", "then": "pin"}):
+        assert 'name="note"' not in (await client.get("/search", params=params)).text
+    r = await client.post("/stocks/open", data={**opened, "then": "", "note": "y" * 201})
+    assert r.status_code == 303
 
 
 async def test_removing_a_stock_removes_it_from_this_list_only_and_stays_removed(

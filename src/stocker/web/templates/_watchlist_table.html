@@ -10,7 +10,11 @@
   its colour is that of a rise or a fall, and the words for it are in its label.
 
   While a market is open this part asks for itself again, and is put in the place of
-  the old one. On a named list in its own order a stock can be moved one place; on any
+  the old one: never while the field that changes a note is open (noting), which a
+  refresh would take the place of. On a named list a stock's note is added or changed
+  in one field that opens in its row; under "All" the note is only shown, with the
+  list it is from (note_from), since a stock can carry another note on each list.
+  On a named list in its own order a stock can be moved one place; on any
   named list it can be taken off. Each is sent and answered with the page's whole part.
 
   On a phone a row is a block, and each figure carries the name of its column.
@@ -60,9 +64,39 @@
           {% call cell(_("Nearest alert")) %}
             {%- if row.alert %}{{ row.alert.text }}<small>{{ row.alert.progress.text }}</small>{% endif %}
           {%- endcall %}
-          {% call cell(_("Note")) %}{% if row.note %}<span class="note">{{ row.note }}</span>{% endif %}{% endcall %}
+          {% if shown %}{% set one = "/watchlists/%d/items/%d"|format(shown.id, row.instrument_id) %}{% endif %}
+          {% call cell(_("Note")) %}
+            {%- if shown and noting and noting.instrument_id == row.instrument_id %}
+            <form class="form" method="post" action="{{ one }}/note" hx-post="{{ one }}/note" hx-target="#watchlists-page" hx-swap="outerHTML" novalidate>
+              <input type="hidden" name="sort" value="{{ sort }}">
+              <div class="field">
+                <label for="note-{{ row.instrument_id }}">{% trans name=row.name %}A note beside {{ name }}{% endtrans %}</label>
+                <input class="input" id="note-{{ row.instrument_id }}" name="note" type="text" value="{{ row.note if noting.typed is none else noting.typed }}" maxlength="{{ max_note }}" autocomplete="off" autofocus
+                       aria-describedby="note-{{ row.instrument_id }}-hint{% if noting.error %} note-{{ row.instrument_id }}-error{% endif %}"{% if noting.error %} aria-invalid="true"{% endif %}>
+                <p class="hint" id="note-{{ row.instrument_id }}-hint">{{ _("Leave it empty to have no note.") }}</p>
+                {% if noting.error %}<p class="error" id="note-{{ row.instrument_id }}-error">{{ noting.error }}</p>{% endif %}
+              </div>
+              <div class="acts">
+                <button class="btn">{{ _("Save the note") }}</button>
+                <a class="act" href="{{ address(list_id, sort) }}" hx-get="{{ address(list_id, sort) }}" hx-target="#watchlist-table" hx-swap="outerHTML">{{ _("Cancel") }}</a>
+              </div>
+            </form>
+            {%- elif shown %}
+            {% if row.note %}<span class="note">{{ row.note }}</span>{% endif %}
+            {# Asked for in the table's own name, so that it takes the place of a refresh on its way. #}
+            {% set opens = address(list_id, sort, row.instrument_id) %}
+            {% if row.note -%}
+            <a class="act" href="{{ opens }}#watch-{{ row.instrument_id }}" hx-get="{{ opens }}" hx-target="#watchlist-table" hx-swap="outerHTML" hx-sync="#watchlist-table:replace" aria-label="{% trans name=row.name %}Change the note beside {{ name }}{% endtrans %}">{{ _("Change") }}</a>
+            {%- else -%}
+            <a class="act" href="{{ opens }}#watch-{{ row.instrument_id }}" hx-get="{{ opens }}" hx-target="#watchlist-table" hx-swap="outerHTML" hx-sync="#watchlist-table:replace" aria-label="{% trans name=row.name %}Add a note beside {{ name }}{% endtrans %}">{{ _("Add a note") }}</a>
+            {%- endif %}
+            {%- elif row.note %}
+            <span class="note">{{ row.note }}</span>
+            {% set from = note_from[row.instrument_id] %}
+            <a class="act" href="{{ address(from.id, '') }}#watch-{{ row.instrument_id }}" aria-label="{% trans list=from.name %}This note is on {{ list }}. Go to that list to change it.{% endtrans %}">{% trans list=from.name %}On {{ list }}{% endtrans %}</a>
+            {%- endif %}
+          {%- endcall %}
           {% if shown %}
-          {% set one = "/watchlists/%d/items/%d"|format(shown.id, row.instrument_id) %}
           <td data-label="{{ _('Change the list') }}"><div class="acts">
             {% if movable and not loop.first %}
             <form method="post" action="{{ one }}/move" hx-post="{{ one }}/move" hx-target="#watchlists-page" hx-swap="outerHTML">

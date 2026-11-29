@@ -1,3 +1,22 @@
+{#
+  What a search found: the stocks stored already, then what a source found besides.
+
+  Picked for a watchlist (results.noted), each can be put on the list with a note
+  beside it: a folded field in the same form, sent with it.
+#}
+{# The folded field for a note, inside the form that puts the stock on the list. #}
+{% macro noting(id, name) %}
+<details class="noting">
+  <summary class="act" aria-label="{% trans name=name %}Add {{ name }} with a note{% endtrans %}">{{ _("With a note") }}</summary>
+  <div class="form">
+    <div class="field">
+      <label for="{{ id }}">{% trans name=name %}A note beside {{ name }}{% endtrans %}</label>
+      <input class="input" id="{{ id }}" name="note" type="text" maxlength="{{ results.max_note }}" autocomplete="off">
+    </div>
+    <button class="btn">{{ _("Add it with this note") }}</button>
+  </div>
+</details>
+{% endmacro %}
 <div id="results">
   {% if results.message %}<p class="empty">{{ results.message }}</p>{% endif %}
   {% if results.stored or results.hits %}
@@ -9,6 +28,7 @@
       <form method="post" action="{{ match.add_to }}">
         <input type="hidden" name="instrument_id" value="{{ match.instrument_id }}">
         <button class="act">{{ match.name }}</button>
+        {% if results.noted %}{{ noting("note-for-%d"|format(match.instrument_id), match.name) }}{% endif %}
       </form>
       <span class="tick">{{ match.ticker }}</span>
     </li>
@@ -24,6 +44,7 @@
         <input type="hidden" name="symbol" value="{{ hit.symbol }}">
         {% if results.then %}<input type="hidden" name="then" value="{{ results.then }}">{% endif %}
         <button class="act">{{ hit.name }}</button>
+        {% if results.noted %}{{ noting("note-for-hit-%d"|format(loop.index), hit.name) }}{% endif %}
       </form>
       <span class="tick">{{ hit.symbol }}</span>
       {% if hit.exchange %}<small>{{ hit.exchange }}</small>{% endif %}

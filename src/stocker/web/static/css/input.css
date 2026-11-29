@@ -496,6 +496,19 @@
     font-weight: 600;
     color: var(--color-alert);
   }
+  /* What is found for a watchlist: the name that adds it, its ticker, then the way to
+     add it with a note, which opens under them at the line's whole width. The form
+     is no box of its own, so that its two parts stand in the line like the rest. */
+  .results form {
+    display: contents;
+  }
+  .results .noting {
+    order: 1;
+    margin-inline-start: auto;
+  }
+  .results .noting[open] {
+    flex-basis: 100%;
+  }
 
   /* ---- Pinned stocks: as many cards across as fit ---- */
   .pins {
@@ -1771,6 +1784,18 @@
   .watching .held .acts {
     justify-content: flex-end;
     margin-block-start: 0;
+  }
+  /* The field that changes a note, open in its row: read from its start like any
+     form, though the figures around it stand at the far end. */
+  .watching .held .form {
+    min-inline-size: min(16rem, 100%);
+    margin-block-start: 0;
+    text-align: start;
+    white-space: normal;
+  }
+  .watching .held .form .acts {
+    justify-content: flex-start;
+    align-items: baseline;
   }
   /* ---- The Alerts page: a row for each alert, built around how near it is ---- */
   /* The stock an alert is added on, the button and the way to the search, on one line. */

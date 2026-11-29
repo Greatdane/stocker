@@ -10,16 +10,21 @@ a source is asked for a price again is still the quote service's to decide, and 
 small charts never ask a source for anything (web/dashboard_view.py).
 
 The lists are kept here: one is made, renamed and deleted, and a stock is put on one,
-taken off it, and moved. Each is a form that is sent and answered, and nothing on the
-page changes before the server has said what it did. What was done is answered with the
-page, read again from the database: to a form HTMX sent, the page's own part, for the
-place of the old one; to any other, by sending the browser back to the page. What is
-refused is answered with 422 and the page, the sentence saying why in it. Each write is
-one transaction on a worker thread, made before any price is asked for.
+taken off it, and moved, and the note beside it changed. Each is a form that is sent
+and answered, and nothing on the page changes before the server has said what it did.
+What was done is answered with the page, read again from the database: to a form HTMX
+sent, the page's own part, for the place of the old one; to any other, by sending the
+browser back to the page. What is refused is answered with 422 and the page, the
+sentence saying why in it. Each write is one transaction on a worker thread, made
+before any price is asked for.
 
 A stock is put on a list from the search, which is told the list (``then=watchlist:N``,
-web/routes_search.py). Taking a stock off a list takes it off that list only, and
-deleting a list deletes no stock and changes no other list.
+web/routes_search.py), with a note if one is typed there. The note is changed in a field
+that opens in the stock's own row, on its list's page: under "All" it is only shown, with
+the list it is from, since a stock can carry another note on each list. While a field is
+open the table does not ask for itself again, so nothing takes the field's place. Taking
+a stock off a list takes it off that list only, and deleting a list deletes no stock and
+changes no other list.
 """
 
 import asyncio
@@ -47,6 +52,7 @@ from stocker.services.watchlists import (
     move_item,
     remove_item,
     rename_watchlist,
+    set_note,
 )
 from stocker.web.dashboard_view import SPARK_HEIGHT, SPARK_WIDTH, WatchRow, watch_rows
 from stocker.web.pages import data_of, is_htmx, locale_of, render, see_other, writing
@@ -55,7 +61,7 @@ router = APIRouter()
 
 # The ``id`` of the table's part of the page, which asks for itself again.
 TABLE_ID = "watchlist-table"
-# The longest note a stock on a list can carry.
+# The longest note a stock on a list can carry, by whichever way it comes in.
 MAX_NOTE_LENGTH = 200
 # How the rows are sorted: "" is the list's own order.
 Sort = Literal["", "name", "change", "away"]
@@ -94,6 +100,17 @@ class NewList:
 
 
 @dataclass(frozen=True)
+class NoteForm:
+    """The field that changes one stock's note, open in its row."""
+
+    instrument_id: int
+    # What the field shows: what was typed and refused. None: the note that is stored.
+    typed: str | None = None
+    # Why what was typed was refused.
+    error: str | None = None
+
+
+@dataclass(frozen=True)
 class _Asked:
     """What the database says before any price is asked for."""
 
@@ -102,8 +119,9 @@ class _Asked:
     display: str
     # The stocks to show a row for, in the order of the list, or of the lists.
     instruments: tuple[Instrument, ...]
-    # The note kept with each, by its id, for those that have one.
-    notes: dict[int, str]
+    # The note kept with each, by its id, for those that have one, and the list it is
+    # from: of a stock on several lists, the first note there is, in their order.
+    notes: dict[int, tuple[str, int]]
 
 
 @dataclass(frozen=True)
@@ -121,14 +139,28 @@ def _sort(sort: str) -> Sort:
     return next((known for known in _SORTS if known == sort), "")
 
 
-def address(list_id: int | None, sort: Sort = "") -> str:
-    """Where the page of the list (None: all of them) is, with its rows sorted so."""
+def address(list_id: int | None, sort: Sort = "", note: int | None = None) -> str:
+    """Where the page of the list (None: all of them) is, with its rows sorted so.
+
+    With ``note``, the page with the field open that changes that stock's note.
+    """
     asked: dict[str, str] = {}
     if list_id is not None:
         asked["list"] = str(list_id)
     if sort:
         asked["sort"] = sort
+    if note is not None:
+        asked["note"] = str(note)
     return f"/watchlists?{urlencode(asked)}" if asked else "/watchlists"
+
+
+def note_refusal(note: str, locale: str) -> str | None:
+    """Why ``note`` cannot be kept, or None when it can. The spaces around it are not counted."""
+    if len(note.strip()) <= MAX_NOTE_LENGTH:
+        return None
+    return _("Keep the note to {limit} characters or fewer.").format(
+        limit=format_number(Decimal(MAX_NOTE_LENGTH), locale)
+    )
 
 
 def _line(watchlist: Watchlist, size: int, locale: str) -> ListLine:
@@ -150,12 +182,12 @@ def _read(request: Request, list_id: int | None) -> _Asked | None:
         if list_id is not None and list_id not in {row.id for row in stored}:
             return None
         on_each = {row.id: items_of(session, row.id) for row in stored}
-        notes: dict[int, str] = {}
+        notes: dict[int, tuple[str, int]] = {}
         for row in stored if list_id is None else [session.get_one(Watchlist, list_id)]:
             for item in on_each[row.id]:
                 # Of a stock on several lists, the first note there is, in their order.
                 if item.note:
-                    notes.setdefault(item.instrument_id, item.note)
+                    notes.setdefault(item.instrument_id, (item.note, row.id))
         return _Asked(
             lines=tuple(_line(row, len(on_each[row.id]), locale) for row in stored),
             display=user_settings.display_currency(session),
@@ -196,6 +228,7 @@ async def _page(
     status_code: int = 200,
     form: NewList | None = None,
     refused: _Refused | None = None,
+    noting: NoteForm | None = None,
 ) -> HTMLResponse:
     """The page of the list (None: all of them), read from the database now.
 
@@ -205,7 +238,9 @@ async def _page(
 
     ``form`` is the form that makes a list as it was refused, and ``refused`` a change
     that was not made. With either the lists are shown unfolded, as they are when
-    there is none yet.
+    there is none yet. ``noting`` is the field that changes a stock's note, open in its
+    row: only on a list of its own, and only for a stock that is on it. While it is open
+    the table does not ask for itself again.
     """
     asked = await asyncio.to_thread(_read, request, list_id)
     if asked is None:
@@ -225,6 +260,13 @@ async def _page(
     if refused is not None and not any(line.error for line in lines):
         # Not of a name that is still there to be typed again: said above the rows.
         problem = refused.message
+    if noting is not None and (
+        list_id is None or all(each.id != noting.instrument_id for each in asked.instruments)
+    ):
+        # There is no row for the field to open in. Why a note was refused is still said.
+        problem = problem or noting.error
+        noting = None
+    by_id = {line.id: line for line in lines}
     template = "_watchlists_page.html" if part else "watchlists.html"
     shown: dict[str, Any] = {
         "section": "watchlists",
@@ -241,6 +283,14 @@ async def _page(
         "form": form or NewList(),
         "problem": problem,
         "max_name": MAX_NAME_LENGTH,
+        "max_note": MAX_NOTE_LENGTH,
+        "noting": noting,
+        # Under "All", the list each note is from.
+        "note_from": {
+            instrument_id: by_id[from_id]
+            for instrument_id, (_text, from_id) in asked.notes.items()
+            if list_id is None
+        },
         # With no list yet, the form that makes one is the page's whole point.
         "managing": not lines or form is not None or any(line.error for line in lines),
         "rows": (),
@@ -250,7 +300,11 @@ async def _page(
     data = data_of(request)
     rows = _sorted(
         await watch_rows(
-            data, asked.instruments, asked.notes, asked.display, locale=locale_of(request)
+            data,
+            asked.instruments,
+            {instrument_id: note for instrument_id, (note, _from) in asked.notes.items()},
+            asked.display,
+            locale=locale_of(request),
         ),
         sort,
     )
@@ -259,8 +313,9 @@ async def _page(
         "rows": rows,
         # The places are the list's own: only in its own order can one be changed.
         "movable": list_id is not None and not sort,
+        # Never with a field open: what came back would take the field's place.
         "refresh": request.app.state.settings.page_refresh_seconds
-        if any(row.moving for row in rows)
+        if noting is None and any(row.moving for row in rows)
         else None,
         "spark_width": SPARK_WIDTH,
         "spark_height": SPARK_HEIGHT,
@@ -273,12 +328,21 @@ async def _page(
 
 @router.get("/watchlists")
 async def watchlists_page(
-    request: Request, list_id: _ListQuery = "", sort: str = ""
+    request: Request, list_id: _ListQuery = "", sort: str = "", note: str = ""
 ) -> HTMLResponse:
-    """The stocks on one list, or on all. A 404 for a list that is not there."""
+    """The stocks on one list, or on all. A 404 for a list that is not there.
+
+    ``note`` is the stock whose note is to be changed: the field for it is open in its row.
+    """
     if list_id and not _NUMBER.fullmatch(list_id):
         raise HTTPException(status_code=404)
-    return await _page(request, int(list_id) if list_id else None, _sort(sort), strict=True)
+    return await _page(
+        request,
+        int(list_id) if list_id else None,
+        _sort(sort),
+        strict=True,
+        noting=NoteForm(int(note)) if _NUMBER.fullmatch(note) else None,
+    )
 
 
 # --- the changes ---------------------------------------------------------------------------
@@ -420,17 +484,50 @@ async def add_stock(
     """Put a stored instrument on the list, with a note beside it, and show the list."""
     if not _NUMBER.fullmatch(instrument_id):
         raise HTTPException(status_code=422)
-    if len(note.strip()) > MAX_NOTE_LENGTH:
-        refused: _Refused | None = _Refused(
-            _("Keep the note to {limit} characters or fewer.").format(
-                limit=format_number(Decimal(MAX_NOTE_LENGTH), locale_of(request))
-            )
-        )
+    too_long = note_refusal(note, locale_of(request))
+    if too_long is not None:
+        refused: _Refused | None = _Refused(too_long)
     else:
         refused = await asyncio.to_thread(_add, request, watchlist_id, int(instrument_id), note)
     if refused is None:
         return await _changed(request, watchlist_id, "")
     return await _not_made(request, watchlist_id, "", refused)
+
+
+def _note(request: Request, watchlist_id: int, instrument_id: int, note: str) -> _Refused | None:
+    """For a worker thread: the one write that changes the note beside a stock on a list."""
+    try:
+        with writing(request) as session:
+            set_note(session, watchlist_id, instrument_id, note)
+    except WatchlistError as error:
+        return _Refused(error.message)
+    return None
+
+
+@router.post("/watchlists/{watchlist_id}/items/{instrument_id}/note")
+async def note_stock(
+    request: Request, watchlist_id: int, instrument_id: int, note: _Typed = "", sort: _Typed = ""
+) -> Response:
+    """Keep the note beside a stock on the list, in the place of the one it had.
+
+    An empty note takes it away. One that is too long is refused with 422, the field
+    still open in the row with what was typed and the sentence beside it.
+    """
+    sorted_by = _sort(sort)
+    too_long = note_refusal(note, locale_of(request))
+    if too_long is not None:
+        return await _page(
+            request,
+            watchlist_id,
+            sorted_by,
+            part=is_htmx(request),
+            status_code=422,
+            noting=NoteForm(instrument_id, typed=note, error=too_long),
+        )
+    refused = await asyncio.to_thread(_note, request, watchlist_id, instrument_id, note)
+    if refused is None:
+        return await _changed(request, watchlist_id, sorted_by)
+    return await _not_made(request, watchlist_id, sorted_by, refused)
 
 
 def _remove(request: Request, watchlist_id: int, instrument_id: int) -> _Refused | None:

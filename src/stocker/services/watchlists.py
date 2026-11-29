@@ -111,6 +111,19 @@ def add_item(
     return item
 
 
+def set_note(session: Session, watchlist_id: int, instrument_id: int, note: str) -> WatchlistItem:
+    """Keep ``note`` beside the instrument on this watchlist, in the place of the one it had.
+
+    The spaces around it are not kept, and an empty one takes the note away. Its note
+    on any other list stays as it is. Raises ``WatchlistError`` when the watchlist is
+    not stored, or the instrument is not on it.
+    """
+    item = _item(session, watchlist_id, instrument_id)
+    item.note = note.strip()
+    session.flush()
+    return item
+
+
 def remove_item(session: Session, watchlist_id: int, instrument_id: int) -> None:
     """Take the instrument off the watchlist. The instrument itself stays stored.
 
