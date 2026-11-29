@@ -8,6 +8,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 from sqlalchemy import Engine
 from sqlalchemy.orm import Session, sessionmaker
@@ -33,9 +34,12 @@ from stocker.db.session import (
     make_session_factory,
     run_migrations,
 )
+from stocker.main import create_app
+from stocker.scheduler.runner import AlreadyRunning, SchedulerLock
 from stocker.secrets import seal
 from stocker.services import access, backup, user_settings
 from stocker.services.backup import BackupError, backup_name, write_backup
+from stocker.services.outbox import deliver_due_once, saved_notifiers
 
 NOW = datetime(2026, 3, 4, 14, 40, tzinfo=UTC)
 # Made up, and plainly so: no service hands out an address or a key like these.
@@ -542,3 +546,497 @@ def test_a_backup_that_cannot_be_copied_out_leaves_nothing(
     assert "no room" not in refused.value.message and "OSError" in refused.value.message
     assert list(dest.parent.iterdir()) == []
     assert list(backup.scratch_dir(settings.data_dir).iterdir()) == []
+
+
+# --- restoring ------------------------------------------------------------------------------
+
+KEPT = "stocker.db.before-restore-20260304-144000"
+
+
+def _a_backup(filled: Engine, tmp_path: Path, *, with_secrets: bool = False) -> Path:
+    """A backup of H18's database, and nobody left with the database open."""
+    source = write_backup(filled, tmp_path / "b.db", with_secrets=with_secrets).path
+    filled.dispose()
+    return source
+
+
+def _one_more_trade(session_factory: sessionmaker[Session]) -> None:
+    with session_factory.begin() as session:
+        _trade(session, 4)
+
+
+def _nothing_of_a_restore(settings: Settings) -> bool:
+    """Nothing a restore makes is in the data folder: no kept database, no half-made one."""
+    names = {one.name for one in settings.data_dir.iterdir()}
+    return not any("restor" in name for name in names)
+
+
+def test_restoring_brings_the_backup_back_and_keeps_what_it_replaced(
+    filled: Engine, session_factory: sessionmaker[Session], settings: Settings, tmp_path: Path
+) -> None:
+    source = _a_backup(filled, tmp_path)
+    _one_more_trade(session_factory)
+    filled.dispose()
+    backup_bytes = source.read_bytes()
+
+    kept = backup.restore_backup(settings, source, NOW)
+
+    assert kept == settings.data_dir / KEPT  # H19
+    live = _live(settings)
+    # Nothing SQLite could replay over the new file is beside it.
+    for suffix in ("-wal", "-shm", "-journal"):
+        assert not live.with_name(live.name + suffix).exists()
+        assert not kept.with_name(kept.name + suffix).exists()
+    assert stat.S_IMODE(live.stat().st_mode) == 0o600
+    assert stat.S_IMODE(kept.stat().st_mode) == 0o600
+    # The backup itself is as it was.
+    assert source.read_bytes() == backup_bytes
+    # Both open: the new one the way stocker opens it, the kept one as a plain file.
+    engine = make_engine(settings)
+    try:
+        run_migrations(engine)
+        with make_session_factory(engine)() as session:
+            quantities = session.scalars(
+                Transaction.__table__.select().with_only_columns(Transaction.quantity)
+            ).all()
+            assert sorted(quantities) == [Decimal(1), Decimal(2), Decimal(3)]
+            assert user_settings.display_currency(session) == "EUR"
+    finally:
+        engine.dispose()
+    assert _rows(kept, "PRAGMA integrity_check") == [("ok",)]
+    assert _count(kept, "transactions") == 4
+    assert _count(kept, "notifiers") == 2
+    # The lock was given back.
+    lock = SchedulerLock(settings.data_dir)
+    lock.acquire()
+    lock.release()
+    assert [one.name for one in settings.data_dir.iterdir() if "restoring" in one.name] == []
+
+
+def test_restoring_an_older_revision_migrates_it(settings: Settings, tmp_path: Path) -> None:
+    old = Settings(data_dir=tmp_path / "old", provider="fake", scheduler_enabled=False)
+    engine = make_engine(old)
+    try:
+        run_migrations(engine, "0007")
+        with make_session_factory(engine).begin() as session:
+            ensure_local_user(session)
+            session.add(Portfolio(id=1, user_id=LOCAL_USER_ID, name="ISA", created_at=NOW))
+    finally:
+        engine.dispose()
+    source = old.data_dir / DATABASE_FILE
+    tables = "SELECT name FROM sqlite_master WHERE type = 'table'"
+    assert ("sessions",) not in _rows(source, tables)
+
+    assert backup.restore_backup(settings, source, NOW) is None
+
+    live = _live(settings)
+    assert _rows(live, "SELECT version_num FROM alembic_version") == [("0008",)]
+    assert ("sessions",) in _rows(live, tables)
+    assert _rows(live, "SELECT name FROM portfolios") == [("ISA",)]
+    # The file restored from was only read.
+    assert _rows(source, "SELECT version_num FROM alembic_version") == [("0007",)]
+
+
+def test_restoring_a_file_from_a_newer_stocker_is_refused(
+    filled: Engine, settings: Settings, tmp_path: Path
+) -> None:
+    source = _a_backup(filled, tmp_path)
+    connection = sqlite3.connect(source)
+    connection.execute("UPDATE alembic_version SET version_num = '9999'")
+    connection.commit()
+    connection.close()
+    before = _live(settings).read_bytes()
+
+    with pytest.raises(BackupError) as refused:
+        backup.restore_backup(settings, source, NOW)
+
+    assert "This backup was made by a newer stocker." in refused.value.message
+    assert _live(settings).read_bytes() == before  # byte for byte
+    assert _nothing_of_a_restore(settings)
+    assert _count(_live(settings), "transactions") == 3
+
+
+@pytest.mark.parametrize(
+    "what",
+    [
+        "text",
+        "empty",
+        "sqlite_without_stocker",
+        "truncated",
+        "no_revision",
+        "missing",
+        "a_folder",
+        "the_database_itself",
+    ],
+)
+def test_restoring_what_is_no_backup_is_refused_and_changes_nothing(
+    filled: Engine, settings: Settings, tmp_path: Path, what: str
+) -> None:
+    good = _a_backup(filled, tmp_path)
+    source = tmp_path / "given.db"
+    if what == "text":
+        source.write_text("ticker,quantity\nVOW3.DE,3\n" * 400)
+    elif what == "empty":
+        source.write_bytes(b"")
+    elif what == "sqlite_without_stocker":
+        connection = sqlite3.connect(source)
+        connection.execute("CREATE TABLE notes (said TEXT)")
+        connection.commit()
+        connection.close()
+    elif what == "truncated":
+        whole = good.read_bytes()
+        source.write_bytes(whole[: len(whole) // 2])
+    elif what == "no_revision":
+        source.write_bytes(good.read_bytes())
+        connection = sqlite3.connect(source)
+        connection.execute("DELETE FROM alembic_version")
+        connection.commit()
+        connection.close()
+    elif what == "a_folder":
+        source.mkdir()
+    elif what == "the_database_itself":
+        source = _live(settings)
+    before = _live(settings).read_bytes()
+
+    with pytest.raises(BackupError) as refused:
+        backup.restore_backup(settings, source, NOW)
+
+    assert refused.value.message
+    assert "Nothing was changed." in refused.value.message
+    assert _live(settings).read_bytes() == before
+    assert _nothing_of_a_restore(settings)
+    assert _count(_live(settings), "transactions") == 3
+
+
+def test_restoring_while_stocker_runs_is_refused(
+    filled: Engine, settings: Settings, tmp_path: Path
+) -> None:
+    source = _a_backup(filled, tmp_path)
+    before = _live(settings).read_bytes()
+    running = SchedulerLock(settings.data_dir)
+    running.acquire()
+    try:
+        with pytest.raises(BackupError) as refused:
+            backup.restore_backup(settings, source, NOW)
+    finally:
+        running.release()
+    assert "Stop stocker first." in refused.value.message
+    assert _live(settings).read_bytes() == before
+    assert _nothing_of_a_restore(settings)
+
+
+def test_restoring_while_a_stocker_without_a_scheduler_has_the_database_open_is_refused(
+    filled: Engine, settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # One that serves pages with its scheduler off holds no lock, but has the file open.
+    monkeypatch.setattr(backup, "_BUSY_SECONDS", 0.1)
+    source = _a_backup(filled, tmp_path)
+    with filled.connect() as serving:
+        assert serving.exec_driver_sql("SELECT count(*) FROM transactions").scalar_one() == 3
+        with pytest.raises(BackupError) as refused:
+            backup.restore_backup(settings, source, NOW)
+        assert "Stop stocker first." in refused.value.message
+        assert _nothing_of_a_restore(settings)
+        # It goes on as it was.
+        serving.exec_driver_sql("DELETE FROM transactions WHERE quantity = 3")
+        serving.commit()
+    filled.dispose()
+    assert _count(_live(settings), "transactions") == 2
+    # And with it stopped, the restore goes through.
+    assert backup.restore_backup(settings, source, NOW) == settings.data_dir / KEPT
+    assert _count(_live(settings), "transactions") == 3
+
+
+def test_a_restore_holds_the_lock_so_no_scheduler_starts_meanwhile(
+    filled: Engine, settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = _a_backup(filled, tmp_path)
+    seen: list[str] = []
+    migrate = backup.run_migrations
+
+    def meanwhile(engine: Engine, revision: str = "head") -> None:
+        try:
+            SchedulerLock(settings.data_dir).acquire()
+        except AlreadyRunning:
+            seen.append("held")
+        migrate(engine, revision)
+
+    monkeypatch.setattr(backup, "run_migrations", meanwhile)
+    backup.restore_backup(settings, source, NOW)
+    assert seen == ["held"]
+
+
+def _left_by_a_crash(running: Settings, folder: Path) -> Path:
+    """A byte copy of a database and the -wal beside it, as a stocker that was killed
+    leaves them: the newest rows are in the -wal alone. Returns the copy's main file."""
+    engine = make_engine(running)
+    try:
+        run_migrations(engine)
+        factory = make_session_factory(engine)
+        _fill(factory, running)
+        with engine.connect() as held:
+            # Everything so far goes into the main file, and what follows stays out of it.
+            held.exec_driver_sql("PRAGMA wal_checkpoint(TRUNCATE)")
+            held.exec_driver_sql("PRAGMA wal_autocheckpoint=0")
+            held.exec_driver_sql(
+                "INSERT INTO portfolios (user_id, name, created_at) "
+                "VALUES (1, 'Only in the WAL', '2026-03-04 14:40:00')"
+            )
+            held.commit()
+            folder.mkdir(parents=True, exist_ok=True)
+            main = running.data_dir / DATABASE_FILE
+            copy = folder / DATABASE_FILE
+            copy.write_bytes(main.read_bytes())
+            wal = main.with_name(main.name + "-wal")
+            assert wal.stat().st_size > 0
+            copy.with_name(copy.name + "-wal").write_bytes(wal.read_bytes())
+    finally:
+        engine.dispose()
+    return copy
+
+
+def test_a_backup_whose_wal_is_beside_it_is_restored_whole(
+    settings: Settings, tmp_path: Path
+) -> None:
+    running = Settings(data_dir=tmp_path / "running", provider="fake", scheduler_enabled=False)
+    source = _left_by_a_crash(running, tmp_path / "given")
+    # The main file alone does not have the row: a byte copy of it would lose it.
+    alone = tmp_path / "alone.db"
+    alone.write_bytes(source.read_bytes())
+    assert _rows(alone, "SELECT name FROM portfolios ORDER BY id") == [("ISA",)]
+
+    assert backup.restore_backup(settings, source, NOW) is None
+
+    names = _rows(_live(settings), "SELECT name FROM portfolios ORDER BY id")
+    assert names == [("ISA",), ("Only in the WAL",)]
+    assert _count(_live(settings), "transactions") == 3
+
+
+def test_what_a_killed_stocker_left_in_its_wal_is_kept_and_not_replayed_over_the_restore(
+    filled: Engine, settings: Settings, tmp_path: Path
+) -> None:
+    source = _a_backup(filled, tmp_path)
+    # The live database is swapped for one a kill left: rows in a -wal beside it.
+    running = Settings(data_dir=tmp_path / "running", provider="fake", scheduler_enabled=False)
+    crashed = _left_by_a_crash(running, tmp_path / "crashed")
+    live = _live(settings)
+    live.write_bytes(crashed.read_bytes())
+    wal = live.with_name(live.name + "-wal")
+    wal.write_bytes(crashed.with_name(crashed.name + "-wal").read_bytes())
+
+    kept = backup.restore_backup(settings, source, NOW)
+
+    assert kept is not None
+    assert not wal.exists() and not live.with_name(live.name + "-shm").exists()
+    # What the old -wal held is in the kept file, and not in the restored one.
+    assert _rows(kept, "SELECT name FROM portfolios ORDER BY id") == [
+        ("ISA",),
+        ("Only in the WAL",),
+    ]
+    engine = make_engine(settings)
+    try:
+        with engine.connect() as connection:
+            names = connection.exec_driver_sql("SELECT name FROM portfolios ORDER BY id").all()
+            assert [tuple(row) for row in names] == [("ISA",)]
+            assert connection.exec_driver_sql("PRAGMA integrity_check").all() == [("ok",)]
+    finally:
+        engine.dispose()
+
+
+def test_an_empty_wal_left_beside_the_database_is_no_trouble(
+    filled: Engine, settings: Settings, tmp_path: Path
+) -> None:
+    source = _a_backup(filled, tmp_path)
+    # What a command that only read the database leaves when no stocker runs.
+    live = _live(settings)
+    write_backup(filled, tmp_path / "another.db", with_secrets=False)
+    filled.dispose()
+    live.with_name(live.name + "-wal").touch()
+    live.with_name(live.name + "-shm").touch()
+
+    kept = backup.restore_backup(settings, source, NOW)
+
+    assert kept is not None and _count(kept, "transactions") == 3
+    assert _around(live) >= {DATABASE_FILE, KEPT}
+    assert not {DATABASE_FILE + "-wal", DATABASE_FILE + "-shm"} & _around(live)
+
+
+def test_a_database_that_cannot_be_read_is_kept_as_it_is_and_replaced(
+    settings: Settings, filled: Engine, tmp_path: Path
+) -> None:
+    source = _a_backup(filled, tmp_path)
+    live = _live(settings)
+    broken = b"this was a database once\n" * 300
+    live.write_bytes(broken)
+    live.with_name(live.name + "-wal").write_bytes(b"and this was beside it")
+
+    kept = backup.restore_backup(settings, source, NOW)
+
+    assert kept is not None and kept.read_bytes() == broken
+    assert kept.with_name(kept.name + "-wal").read_bytes() == b"and this was beside it"
+    assert not live.with_name(live.name + "-wal").exists()
+    assert _count(live, "transactions") == 3
+    assert _rows(live, "PRAGMA integrity_check") == [("ok",)]
+
+
+def test_restoring_into_a_folder_with_no_database_keeps_nothing(
+    filled: Engine, tmp_path: Path
+) -> None:
+    source = _a_backup(filled, tmp_path)
+    empty = Settings(data_dir=tmp_path / "third", provider="fake", scheduler_enabled=False)
+
+    assert backup.restore_backup(empty, source, NOW) is None
+
+    live = empty.data_dir / DATABASE_FILE
+    assert _count(live, "transactions") == 3
+    assert stat.S_IMODE(live.stat().st_mode) == 0o600
+    assert stat.S_IMODE(empty.data_dir.stat().st_mode) == 0o700
+    assert {one.name for one in empty.data_dir.iterdir()} == {DATABASE_FILE, "scheduler.lock"}
+
+
+@pytest.mark.parametrize(
+    "fails", ["the_migrations", "the_swap", "the_swap_after_a_move", "the_keeping"]
+)
+def test_a_restore_that_fails_leaves_the_database_as_it_was(
+    filled: Engine,
+    session_factory: sessionmaker[Session],
+    settings: Settings,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fails: str,
+) -> None:
+    source = _a_backup(filled, tmp_path)
+    _one_more_trade(session_factory)
+    filled.dispose()
+    before = _live(settings).read_bytes()
+
+    def broken(*_args: object, **_kwargs: object) -> None:
+        raise OSError("No space left on device: /made/up/path")
+
+    if fails == "the_migrations":
+        monkeypatch.setattr(backup, "run_migrations", broken)
+    elif fails == "the_swap":
+        monkeypatch.setattr(backup.os, "replace", broken)
+    elif fails == "the_swap_after_a_move":
+        monkeypatch.setattr(backup.os, "link", broken)
+        monkeypatch.setattr(backup.os, "replace", broken)
+    else:
+        monkeypatch.setattr(backup.os, "link", broken)
+        monkeypatch.setattr(backup.os, "rename", broken)
+
+    with pytest.raises(BackupError) as refused:
+        backup.restore_backup(settings, source, NOW)
+    monkeypatch.undo()
+
+    assert "Nothing was changed." in refused.value.message
+    assert "/made/up/path" not in refused.value.message
+    assert _nothing_of_a_restore(settings)
+    live = _live(settings)
+    assert _rows(live, "PRAGMA integrity_check") == [("ok",)]
+    assert _count(live, "transactions") == 4
+    assert _count(live, "notifiers") == 2
+    if fails == "the_migrations":
+        # Nothing had been touched yet: byte for byte.
+        assert live.read_bytes() == before
+    # And it can be tried again.
+    assert backup.restore_backup(settings, source, NOW) == settings.data_dir / KEPT
+    assert _count(live, "transactions") == 3
+
+
+def test_a_restore_where_files_cannot_be_linked_moves_the_old_database_instead(
+    filled: Engine,
+    session_factory: sessionmaker[Session],
+    settings: Settings,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = _a_backup(filled, tmp_path)
+    _one_more_trade(session_factory)
+    filled.dispose()
+
+    def unsupported(*_args: object, **_kwargs: object) -> None:
+        raise OSError("Operation not supported")
+
+    monkeypatch.setattr(backup.os, "link", unsupported)
+    kept = backup.restore_backup(settings, source, NOW)
+    assert kept == settings.data_dir / KEPT
+    assert _count(kept, "transactions") == 4
+    assert _count(_live(settings), "transactions") == 3
+
+
+def test_a_kept_database_is_never_written_over(
+    filled: Engine, settings: Settings, tmp_path: Path
+) -> None:
+    source = _a_backup(filled, tmp_path)
+    earlier = settings.data_dir / KEPT
+    earlier.write_bytes(b"kept by a restore in the same second")
+    before = _live(settings).read_bytes()
+
+    with pytest.raises(BackupError) as refused:
+        backup.restore_backup(settings, source, NOW)
+
+    assert "Nothing was changed." in refused.value.message
+    assert earlier.read_bytes() == b"kept by a restore in the same second"
+    assert _live(settings).read_bytes() == before
+
+
+def test_what_a_restore_that_was_killed_left_half_made_is_cleared_by_the_next(
+    filled: Engine, settings: Settings, tmp_path: Path
+) -> None:
+    source = _a_backup(filled, tmp_path)
+    half = settings.data_dir / backup.RESTORING
+    half.write_bytes(b"half a database")
+    half.with_name(half.name + "-journal").write_bytes(b"and its journal")
+
+    assert backup.restore_backup(settings, source, NOW) == settings.data_dir / KEPT
+
+    assert not half.exists() and not half.with_name(half.name + "-journal").exists()
+    assert _count(_live(settings), "transactions") == 3
+
+
+async def test_a_stocker_restored_without_its_secrets_starts_and_sends_nothing(
+    filled: Engine, settings: Settings, tmp_path: Path
+) -> None:
+    source = _a_backup(filled, tmp_path)
+    backup.restore_backup(settings, source, NOW)
+
+    protected = settings.model_copy(update={"password": "a made-up password"})
+    app = create_app(protected)
+    async with app.router.lifespan_context(app):
+        factory = app.state.session_factory
+        with factory() as session:
+            # No backup holds the hash: the start stores it again from the environment.
+            stored = session.get(Setting, (LOCAL_USER_ID, access.HASH_KEY))
+            assert stored is not None
+            assert access.password_matches("a made-up password", stored.value)
+        # What was waiting for a place that was left out goes nowhere, and nothing breaks.
+        async with httpx.AsyncClient() as http:
+            sent = await deliver_due_once(
+                factory,
+                protected,
+                app.state.clock,
+                resolve=saved_notifiers(factory, protected, http),
+            )
+        assert sent.delivered == 0 and sent.failed == 0
+    assert _count(_live(settings), "notifiers") == 0
+    waiting = _rows(_live(settings), "SELECT notifier_id, delivered FROM notification_log")
+    assert [row[0] for row in waiting] == [None]
+
+
+def test_a_wal_beside_a_database_that_is_not_in_wal_mode_is_not_left_for_the_new_one(
+    filled: Engine, settings: Settings, tmp_path: Path
+) -> None:
+    source = _a_backup(filled, tmp_path)
+    # A database a restore put there and no stocker has opened since is one plain file.
+    backup.restore_backup(settings, source, NOW)
+    live = _live(settings)
+    assert _rows(live, "PRAGMA journal_mode") == [("delete",)]
+    stale = live.with_name(live.name + "-wal")
+    stale.write_bytes(b"left from before")
+
+    later = datetime(2026, 3, 4, 14, 41, tzinfo=UTC)
+    kept = backup.restore_backup(settings, source, later)
+
+    assert kept == settings.data_dir / "stocker.db.before-restore-20260304-144100"
+    assert not stale.exists()
+    assert _count(live, "transactions") == 3

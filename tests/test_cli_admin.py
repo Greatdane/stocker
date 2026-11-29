@@ -2,6 +2,7 @@
 
 import argparse
 import io
+import re
 import sqlite3
 import stat
 import sys
@@ -14,7 +15,7 @@ import time_machine
 from sqlalchemy import select
 
 from cli_runner import CliRunner
-from stocker import cli_admin
+from stocker import cli, cli_admin
 from stocker.config import Settings
 from stocker.datalayer import DataLayer
 from stocker.db.models import InstrumentSymbol, Notifier, ProviderSetting
@@ -23,6 +24,7 @@ from stocker.domain.errors import RateLimited
 from stocker.domain.exchanges import load_exchange_table
 from stocker.domain.types import SymbolInfo
 from stocker.providers.health import Health
+from stocker.scheduler.runner import SchedulerLock
 from stocker.secrets import seal
 from stocker.services import access
 from stocker.services.calendars import ExchangeStatus
@@ -834,3 +836,111 @@ def test_backup_into_the_folder_stocker_clears_is_refused(run: CliRunner, tmp_pa
     assert code == 1 and out == ""
     assert "stocker clears that folder out" in err and "Nothing was written." in err
     assert list(scratch.iterdir()) == []
+
+
+# --- stocker restore -------------------------------------------------------------------------
+
+
+def _kept(tmp_path: Path) -> list[Path]:
+    return sorted((tmp_path / "data").glob("stocker.db.before-restore-*"))
+
+
+def test_restore_puts_the_backup_back_and_says_where_the_old_database_is(
+    run: CliRunner, tmp_path: Path
+) -> None:
+    _with_a_place_and_a_key(run, tmp_path)
+    dest = tmp_path / "mine.db"
+    assert run(["backup", str(dest), "--with-secrets"])[0] == 0
+    engine = in_database(tmp_path)
+    try:
+        with make_session_factory(engine).begin() as session:
+            session.query(Notifier).delete()
+    finally:
+        engine.dispose()
+    live = tmp_path / "data" / "stocker.db"
+    assert _count(live, "notifiers") == 0
+
+    code, out, err = run(["restore", str(dest)])
+
+    assert (code, err) == (0, "")
+    (kept,) = _kept(tmp_path)
+    assert re.fullmatch(r"stocker\.db\.before-restore-\d{8}-\d{6}", kept.name)
+    assert f"The backup {dest} was restored." in out
+    assert f"The database that was there before is kept at {kept}." in out
+    assert "Start stocker again." in out
+    assert PLACE not in out and FINNHUB_KEY not in out
+    assert _count(live, "notifiers") == 1 and _count(kept, "notifiers") == 0
+    # And the commands go on from the restored database.
+    assert run(["providers"])[0] == 0
+    assert _count(live, "notifiers") == 1
+
+
+def test_restore_into_an_empty_data_folder_says_there_was_no_database(
+    run: CliRunner, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _with_a_place_and_a_key(run, tmp_path)
+    dest = tmp_path / "mine.db"
+    assert run(["backup", str(dest)])[0] == 0
+    monkeypatch.setenv("STOCKER_DATA_DIR", str(tmp_path / "third"))
+
+    code, out, err = run(["restore", str(dest)])
+
+    assert (code, err) == (0, "")
+    assert "There was no database before it." in out
+    assert _count(tmp_path / "third" / "stocker.db", "provider_settings") == 1
+    assert list((tmp_path / "third").glob("stocker.db.before-restore-*")) == []
+
+
+def test_restore_does_not_open_the_database_before_it_replaces_it(
+    run: CliRunner, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _with_a_place_and_a_key(run, tmp_path)
+    dest = tmp_path / "mine.db"
+    assert run(["backup", str(dest)])[0] == 0
+    opened: list[str] = []
+    monkeypatch.setattr(cli, "make_engine", lambda *_a, **_k: opened.append("engine"))
+    monkeypatch.setattr(cli, "run_migrations", lambda *_a, **_k: opened.append("migrations"))
+
+    assert run(["restore", str(dest)])[0] == 0
+    assert opened == []
+
+
+def test_restore_of_what_is_no_backup_is_refused_in_a_sentence(
+    run: CliRunner, tmp_path: Path
+) -> None:
+    _with_a_place_and_a_key(run, tmp_path)
+    live = tmp_path / "data" / "stocker.db"
+    before = live.read_bytes()
+    notes = tmp_path / "notes.txt"
+    notes.write_text("not a database at all\n" * 200)
+
+    code, out, err = run(["restore", str(notes)])
+
+    assert code == 1 and out == ""
+    assert "is not a backup stocker can restore" in err and "Nothing was changed." in err
+    assert "Traceback" not in err
+    assert live.read_bytes() == before and _kept(tmp_path) == []
+
+    code, out, err = run(["restore", str(tmp_path / "not-there.db")])
+    assert code == 1 and out == "" and "There is no file at" in err
+    assert live.read_bytes() == before
+
+
+def test_restore_while_stocker_runs_is_refused(run: CliRunner, tmp_path: Path) -> None:
+    _with_a_place_and_a_key(run, tmp_path)
+    dest = tmp_path / "mine.db"
+    assert run(["backup", str(dest)])[0] == 0
+    running = SchedulerLock(tmp_path / "data")
+    running.acquire()
+    try:
+        code, out, err = run(["restore", str(dest)])
+    finally:
+        running.release()
+    assert code == 1 and out == ""
+    assert "Stop stocker first." in err
+    assert _kept(tmp_path) == []
+
+
+def test_restore_needs_a_file(run: CliRunner) -> None:
+    code, _out, err = run(["restore"])
+    assert code == 2 and "FILE" in err

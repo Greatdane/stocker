@@ -17,6 +17,13 @@ in the file's free pages until it is rebuilt. While the copy is stripped, SQLite
 keeps a journal beside it that holds what was deleted. So a copy that is to leave
 this machine's data folder is made in the folder ``scratch_dir`` names, and only the
 finished file is taken elsewhere.
+
+Restoring is the other way, and only while no stocker runs: ``restore_backup`` holds
+the scheduler's lock for its whole run. The new database is made whole beside the
+present one first, from the file given, by SQLite's backup again, and brought up to
+this stocker's schema there. Only then is the present database closed, kept under a
+name that says when, and the new one put in its place. Until that last step nothing
+of the present database is changed, and that step either happens or is undone.
 """
 
 import logging
@@ -28,11 +35,15 @@ import sqlite3
 import time
 from contextlib import closing
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
-from sqlalchemy import Engine
+from alembic.config import Config
+from alembic.script import ScriptDirectory
+from sqlalchemy import Engine, NullPool, create_engine, event
 
+from stocker.config import Settings
 from stocker.data_dir import PRIVATE_DIR_MODE, PRIVATE_FILE_MODE, create_private_file
 from stocker.db.models import (
     ApiToken,
@@ -43,7 +54,9 @@ from stocker.db.models import (
     Setting,
     SignIn,
 )
+from stocker.db.session import DATABASE_FILE, MIGRATIONS_DIR, run_migrations
 from stocker.i18n import _
+from stocker.scheduler.runner import AlreadyRunning, SchedulerLock
 from stocker.services.access import HASH_KEY
 
 logger = logging.getLogger(__name__)
@@ -57,6 +70,13 @@ _BESIDE = ("-journal", "-wal", "-shm")
 # The names stocker itself gives a file in the scratch folder, and what SQLite may
 # leave beside one. Nothing with another name there is stocker's to remove.
 _OWN_NAME = re.compile(r"[0-9a-f]{32}\.db(-journal|-wal|-shm)?")
+
+# The database a restore is making, in the data folder, until it takes the place of the
+# present one. One left by a restore that was killed is removed by the next.
+RESTORING = DATABASE_FILE + ".restoring"
+# How long a restore waits for the present database to be free, in seconds. A stocker
+# that was stopped holds nothing; one that still runs will not let go by waiting.
+_BUSY_SECONDS = 1.0
 
 # Emptied in every backup: sign-ins, and the two caches that are fetched again.
 _ALWAYS_EMPTIED = (SignIn.__tablename__, QuoteCache.__tablename__, FundamentalsRow.__tablename__)
@@ -329,3 +349,302 @@ def _strip(dest: Path, *, with_secrets: bool) -> BackupInfo:
         keys_left_out=left_out[1],
         tokens_left_out=left_out[2],
     )
+
+
+def restore_backup(settings: Settings, source: Path, now: datetime) -> Path | None:
+    """Put the backup at ``source`` in the place of the database in the data folder.
+
+    Returns where the database that was there is kept, beside the new one and named
+    for ``now``; None when there was none. ``source`` is only read. For a stocker that
+    is stopped: the scheduler's lock is held from the first step to the last, so none
+    can start meanwhile, and one that has the database open is found out and refused.
+
+    A backup from an older stocker is brought up to this one's schema. Raises
+    ``BackupError`` when stocker runs, when ``source`` is not a whole stocker database
+    or was made by a newer stocker, or when anything fails on the way. The database is
+    then what it was: nothing of it is changed before the new one stands ready, and
+    the exchange itself is undone if it cannot be finished.
+    """
+    lock = SchedulerLock(settings.data_dir)
+    try:
+        lock.acquire()
+    except AlreadyRunning:
+        raise BackupError(_stop_first()) from None
+    except OSError as error:
+        raise BackupError(_not_restored(error)) from None
+    try:
+        return _restore(settings.data_dir, source, now)
+    finally:
+        lock.release()
+
+
+def _stop_first() -> str:
+    return _(
+        "Stop stocker first. A stocker is running on this data folder, and a database "
+        "cannot be exchanged under one. Nothing was changed."
+    )
+
+
+def _not_restored(error: BaseException) -> str:
+    # Only the class: the text of an error may repeat a statement, a value or a path.
+    return _("The backup could not be restored ({error}). Nothing was changed.").format(
+        error=type(error).__name__
+    )
+
+
+def _no_backup(source: Path, why: str) -> str:
+    return _("{path} is not a backup stocker can restore: {why} Nothing was changed.").format(
+        path=source, why=why
+    )
+
+
+def _beside(path: Path) -> list[Path]:
+    return [path.with_name(path.name + suffix) for suffix in _BESIDE]
+
+
+def _there(path: Path) -> bool:
+    return path.exists() or path.is_symlink()
+
+
+def _restore(data_dir: Path, source: Path, now: datetime) -> Path | None:
+    live = data_dir / DATABASE_FILE
+    making = data_dir / RESTORING
+    kept = data_dir / f"{DATABASE_FILE}.before-restore-{now.astimezone(UTC):%Y%m%d-%H%M%S}"
+    if not source.is_file():
+        raise BackupError(_("There is no file at {path}. Nothing was changed.").format(path=source))
+    ours = {one.resolve() for one in (live, making, *_beside(live), *_beside(making))}
+    if source.resolve() in ours:
+        raise BackupError(
+            _(
+                "{path} is the database stocker is using, not a backup of it. Nothing was changed."
+            ).format(path=source)
+        )
+    present = _there(live)
+    if present and any(_there(one) for one in (kept, *_beside(kept))):
+        # Two restores within one second. What the first kept is never written over.
+        raise BackupError(
+            _(
+                "There is already a file at {path}, where the present database would "
+                "be kept. Try again in a moment. Nothing was changed."
+            ).format(path=kept)
+        )
+    # What a restore that was killed left half made. The name is stocker's own.
+    remove_backup(making)
+    try:
+        _make(source, making)
+    except BackupError:
+        remove_backup(making)
+        raise
+    except BaseException as error:
+        remove_backup(making)
+        if isinstance(error, Exception):
+            raise BackupError(_not_restored(error)) from None
+        raise
+    # From here on the present database is touched: closed first, then exchanged.
+    try:
+        settled = present and _settle(live)
+    except BaseException:
+        remove_backup(making)
+        raise
+    _exchange(live, making, kept, present=present, settled=settled)
+    _to_disk(data_dir)
+    return kept if present else None
+
+
+def _known_revisions() -> set[str]:
+    config = Config()
+    config.set_main_option("script_location", MIGRATIONS_DIR.as_posix())
+    return {one.revision for one in ScriptDirectory.from_config(config).walk_revisions()}
+
+
+def _examine(connection: sqlite3.Connection, source: Path) -> None:
+    """Refuse what is not a whole database of a stocker no newer than this one."""
+    try:
+        whole = _checked(connection)
+        stockers = connection.execute(
+            "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'alembic_version'"
+        ).fetchone()[0]
+        revisions = (
+            connection.execute("SELECT version_num FROM alembic_version").fetchall()
+            if stockers
+            else []
+        )
+    except sqlite3.Error as error:
+        if getattr(error, "sqlite_errorcode", None) == sqlite3.SQLITE_NOTADB:
+            raise BackupError(_no_backup(source, _("it is not a database."))) from None
+        raise BackupError(
+            _no_backup(
+                source,
+                _("it is damaged, or could not be read ({error}).").format(
+                    error=type(error).__name__
+                ),
+            )
+        ) from None
+    if not whole:
+        raise BackupError(_no_backup(source, _("it is damaged.")))
+    if len(revisions) != 1:
+        raise BackupError(_no_backup(source, _("it is not a database of stocker.")))
+    if str(revisions[0][0]) not in _known_revisions():
+        raise BackupError(
+            _(
+                "This backup was made by a newer stocker. Update stocker, then restore "
+                "it. Nothing was changed."
+            )
+        )
+
+
+def _make(source: Path, making: Path) -> None:
+    """Make the new database at ``making`` from ``source``: copied by SQLite, so that
+    what a -wal beside the source holds comes too; one file, with nothing beside it;
+    at this stocker's schema; and whole."""
+    address = f"{source.resolve().as_uri()}?mode=ro"
+    try:
+        reading = sqlite3.connect(address, uri=True, timeout=_WAIT_SECONDS)
+    except sqlite3.Error as error:
+        raise BackupError(
+            _no_backup(
+                source, _("it could not be opened ({error}).").format(error=type(error).__name__)
+            )
+        ) from None
+    with closing(reading):
+        _examine(reading, source)
+        # Exclusively: the name was cleared a moment ago, under the lock.
+        os.close(os.open(making, os.O_CREAT | os.O_EXCL | os.O_WRONLY, PRIVATE_FILE_MODE))
+        with closing(sqlite3.connect(making, timeout=_WAIT_SECONDS)) as target:
+            reading.backup(target)
+    with closing(sqlite3.connect(making, timeout=_WAIT_SECONDS, isolation_level=None)) as made:
+        # A database copied from a running stocker says WAL in its header. This one
+        # is to be one file until it is in place: a -wal could not be moved with it.
+        if made.execute("PRAGMA journal_mode=DELETE").fetchone()[0] != "delete":
+            raise sqlite3.OperationalError("journal mode")
+    engine = create_engine(f"sqlite:///{making}", hide_parameters=True, poolclass=NullPool)
+
+    @event.listens_for(engine, "connect")
+    def _foreign_keys(dbapi_connection: Any, _record: Any) -> None:
+        # As ``make_engine`` does, but for WAL: see above.
+        cursor = dbapi_connection.cursor()
+        cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.close()
+
+    try:
+        run_migrations(engine)
+    finally:
+        engine.dispose()
+    with closing(sqlite3.connect(making, timeout=_WAIT_SECONDS)) as made:
+        whole = _checked(made)
+    if not whole or any(_there(one) for one in _beside(making)):
+        raise BackupError(
+            _(
+                "The backup could not be restored: the new database did not pass its "
+                "check. Nothing was changed."
+            )
+        )
+    descriptor = os.open(making, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def _settle(live: Path) -> bool:
+    """Bring everything the present database holds into its one file, and close it.
+
+    True when that was done: nothing beside it holds anything any more. False when it
+    cannot be read as a database at all: it is then kept as it is, with what is beside
+    it. Raises ``BackupError`` when someone else has it open, which a stocker that
+    serves pages does even with its scheduler off.
+    """
+    try:
+        # Asked first of a connection that can only read. One that can write, closed
+        # on a file it could not read, takes the -wal beside that file away with it.
+        address = f"{live.resolve().as_uri()}?mode=ro"
+        with closing(sqlite3.connect(address, uri=True, timeout=_BUSY_SECONDS)) as asked:
+            asked.execute("SELECT count(*) FROM sqlite_master").fetchone()
+    except sqlite3.Error as error:
+        if _busy(error):
+            raise BackupError(_stop_first()) from None
+        return False
+    try:
+        with closing(sqlite3.connect(live, timeout=_BUSY_SECONDS, isolation_level=None)) as old:
+            # Leaving WAL mode needs the database to oneself: SQLite refuses while any
+            # other connection is open on it, in this process or another. It moves the
+            # -wal into the file and removes it and the -shm.
+            mode = old.execute("PRAGMA journal_mode=DELETE").fetchone()[0]
+    except sqlite3.Error as error:
+        if _busy(error):
+            raise BackupError(_stop_first()) from None
+        return False
+    if mode != "delete":
+        raise BackupError(_stop_first())
+    return True
+
+
+def _busy(error: sqlite3.Error) -> bool:
+    """Whether SQLite gave up because someone else has the database."""
+    code = getattr(error, "sqlite_errorcode", None)
+    return code is not None and code & 0xFF in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+
+
+def _exchange(live: Path, making: Path, kept: Path, *, present: bool, settled: bool) -> None:
+    """Keep the present database as ``kept`` and put ``making`` in its place, or leave
+    everything as it was and raise ``BackupError``."""
+    moved: list[tuple[Path, Path]] = []
+    linked = False
+    try:
+        if present and settled:
+            # Dead, after ``_settle``. Left there, SQLite would take a -wal for the
+            # new database's own and replay it over the restored file.
+            for one in _beside(live):
+                one.unlink(missing_ok=True)
+        elif present:
+            # Not readable, so nothing is known to be dead: it all goes with the file.
+            for one, to in zip(_beside(live), _beside(kept), strict=True):
+                if _there(one):
+                    os.rename(one, to)
+                    moved.append((one, to))
+        if present:
+            try:
+                # A second name for the present file: there is then no moment at
+                # which the data folder holds no database, even if this is killed.
+                os.link(live, kept)
+                linked = True
+            except FileExistsError:
+                raise
+            except OSError:
+                # Where files cannot have two names, it is moved.
+                os.rename(live, kept)
+                moved.append((live, kept))
+        os.replace(making, live)
+    except BaseException as error:
+        try:
+            if linked:
+                kept.unlink()
+            for one, to in reversed(moved):
+                os.rename(to, one)
+        except OSError:
+            raise BackupError(
+                _(
+                    "The backup could not be restored, and the database that was there "
+                    "could not be put back. It is whole, at {kept}: move it back to "
+                    "{live} before you start stocker."
+                ).format(kept=kept, live=live)
+            ) from None
+        finally:
+            remove_backup(making)
+        if isinstance(error, Exception):
+            raise BackupError(_not_restored(error)) from None
+        raise
+
+
+def _to_disk(folder: Path) -> None:
+    """Ask that the folder's new names reach the disk. Not every system can: no matter."""
+    try:
+        descriptor = os.open(folder, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(descriptor)
+    except OSError:
+        pass
+    finally:
+        os.close(descriptor)

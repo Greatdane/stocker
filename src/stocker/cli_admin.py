@@ -14,6 +14,10 @@ takes. The password is never printed, and never taken from the command line.
 
 ``stocker backup`` writes a backup of the database to a file, beside a running
 ``stocker serve`` or without one. What it prints never holds a secret.
+
+``stocker restore`` puts a backup in the place of the database. It takes no data
+layer either: the database must not be opened, or brought up to date, before it is
+replaced.
 """
 
 import argparse
@@ -29,7 +33,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from stocker import key_check
 from stocker.cli_data import FAILED, OK, USAGE, fail, problem
-from stocker.clock import Clock
+from stocker.clock import Clock, SystemClock
 from stocker.config import Settings
 from stocker.datalayer import DataLayer, build_data_layer
 from stocker.domain.errors import ProviderError
@@ -570,6 +574,39 @@ def run_password_hash(args: argparse.Namespace, out: TextIO) -> int:
         _(
             "The line above is the hash of that password. Set STOCKER_PASSWORD_HASH to it, "
             "leave STOCKER_PASSWORD unset, and start stocker again."
+        ),
+        file=out,
+    )
+    return OK
+
+
+def run_restore(args: argparse.Namespace, out: TextIO) -> int:
+    """Put the backup named in the place of the database, and say where the database
+    that was there is kept.
+
+    Only while no stocker runs on the data folder: one that does is found and the
+    restore refused, with nothing changed. The settings are read here, for the data
+    folder; the database is opened by nothing but the restore itself.
+    """
+    source = Path(args.file).expanduser()
+    try:
+        kept = backup.restore_backup(Settings(), source, SystemClock().now())
+    except backup.BackupError as error:
+        fail(error.message)
+        return FAILED
+    print(_("The backup {path} was restored.").format(path=source), file=out)
+    if kept is None:
+        print(_("There was no database before it."), file=out)
+    else:
+        print(
+            _("The database that was there before is kept at {path}.").format(path=kept),
+            file=out,
+        )
+    print(
+        _(
+            "Start stocker again. Nobody is signed in any more. Saved places, keys of "
+            "data sources and access tokens are there only if the backup was made "
+            "with them."
         ),
         file=out,
     )

@@ -434,6 +434,8 @@ exactly as one provider writes it goes under that provider's name in capitals:
 | `stocker watchlist put NAME CANONICAL [--note TEXT]` | Put an instrument at the end of a watchlist, storing it if it is new; one already on it stays as it is | `stocker watchlist put Tech XNAS:AAPL --note "wait for 180"` |
 | `stocker watchlist drop NAME CANONICAL` | Take an instrument off a watchlist; it stays stored | `stocker watchlist drop Tech XNAS:AAPL` |
 | `stocker watchlist show [NAME]` | What is on one watchlist, or on any of them (each instrument once), each with its price now | `stocker watchlist show Tech` |
+| `stocker backup FILE [--with-secrets]` | Write a backup of the database to a file, while stocker runs or not. Saved places for notifications, keys of data sources and access tokens are left out unless `--with-secrets` is given; sign-ins and the password are never in it | `stocker backup ~/stocker-backup.db` |
+| `stocker restore FILE` | Put a backup in the place of the database. **Stop every stocker that uses this data folder first**, one run with `STOCKER_SCHEDULER_ENABLED=false` included; it refuses while one runs. The database that was there is kept beside the new one as `stocker.db.before-restore-<date>-<time>` | `stocker restore ~/stocker-backup.db` |
 
 ### Portfolios and trades
 

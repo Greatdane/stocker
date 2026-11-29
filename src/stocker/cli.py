@@ -4,8 +4,9 @@
 does one thing with the data layer and exits: those of ``stocker.cli_data`` show
 market data, those of ``stocker.cli_admin`` show and change settings, and those of
 ``stocker.cli_portfolio`` keep the portfolios and their trades and show what they
-come to, and keep the watchlists. ``stocker password hash`` alone needs no data: it
-is run without the settings being read or the database opened.
+come to, and keep the watchlists. ``stocker password hash`` needs no data: it is run
+without the settings being read or the database opened. ``stocker restore`` is run
+the same way, since it must find the database closed, and reads the settings itself.
 """
 
 import argparse
@@ -42,8 +43,8 @@ STYLESHEET = STATIC_DIR / "css" / "app.css"
 # What a command is: it is given the data layer, its arguments and where to print, and
 # returns the exit code.
 Command = Callable[[DataLayer, argparse.Namespace, TextIO], Awaitable[int]]
-# A command that needs no data layer, and so no settings and no database: it is given
-# its arguments and where to print.
+# A command that is given no data layer, and for which no database is opened or brought
+# up to date first: it is given its arguments and where to print.
 AloneCommand = Callable[[argparse.Namespace, TextIO], int]
 
 DEFAULT_HISTORY_DAYS = 30
@@ -368,6 +369,20 @@ def _parser() -> _Parser:
         help=_("Keep the saved places, keys and access tokens in it."),
     )
     backup.set_defaults(run=cli_admin.run_backup)
+
+    restore = commands.add_parser(
+        "restore",
+        help=_("Put a backup in the place of the database. Stop stocker first."),
+        description=_(
+            "Puts the backup FILE in the place of the database in the data folder. "
+            "Stop stocker first, every one that uses this data folder, and start it "
+            "again afterwards. The database that was there is kept beside the new one, "
+            "under a name that says when it was replaced. A backup made by an older "
+            "stocker is brought up to date; one made by a newer stocker is refused."
+        ),
+    )
+    restore.add_argument("file", metavar="FILE", help=_("The backup to restore."))
+    restore.set_defaults(run_alone=cli_admin.run_restore)
 
     instruments = commands.add_parser("instruments", help=_("Look after the stored instruments."))
     jobs = instruments.add_subparsers(dest="action", required=True)
@@ -970,7 +985,8 @@ def _run(command: Command, args: argparse.Namespace) -> int:
 
 
 def _run_alone(command: AloneCommand, args: argparse.Namespace) -> int:
-    """Run one command that needs no data: no settings are read, no database is opened."""
+    """Run one command that is given no data layer: no settings are read here and no
+    database is opened or brought up to date before it."""
     try:
         return command(args, sys.stdout)
     except Exception as error:
