@@ -1,0 +1,5 @@
+symbol,date,side,quantity,price,fees,note
+XLON:ZZZA,2026-01-05,buy,20,50.00,1.50,A made-up stock: put your own trades in place of these rows
+XLON:ZZZA,2026-02-02,buy,20,70.00,1.50,
+XLON:ZZZA,2026-03-02,sell,10,80.00,1.50,
+XNAS:ZZZB,2026-01-12,buy,5,120.25,0,

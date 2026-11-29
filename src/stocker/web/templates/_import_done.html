@@ -1,0 +1,7 @@
+{# What came in, once it is written, and the way to the page that shows it. #}
+<ul class="counts" role="status">
+  <li>{{ brought }}</li>
+  {% for sentence in left %}<li>{{ sentence }}</li>{% endfor %}
+</ul>
+<p class="hint">{{ _("The file you sent is no longer kept here.") }}</p>
+<p class="more"><a class="act" href="/holdings">{{ _("See your holdings") }}</a> <a class="act" href="/import">{{ _("Import another file") }}</a></p>

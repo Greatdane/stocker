@@ -1,0 +1,112 @@
+{#
+  The third step: how many rows will be added, are already there and cannot be read;
+  every row that will not be added, with its line in the file and why; then the rows
+  that will be, each as the trades table shows a trade.
+
+  The form under them sends back the choices and the preview's token, never a row:
+  the file is read again where it is kept, and what is written is what that gives,
+  only if it is still what is shown here.
+#}
+{% if changed %}<p class="error" role="alert">{{ changed }}</p>{% endif %}
+<ul class="counts" role="status">
+  {% for sentence in counts %}<li>{{ sentence }}</li>{% endfor %}
+</ul>
+<p class="hint">{% trans name=portfolio %}A row that names no portfolio of its own goes into {{ name }}.{% endtrans %}</p>
+{% if pence_read == "pence" %}
+<p class="hint">{{ _("The prices of the shares quoted in pence were read as pence.") }}</p>
+{% elif pence_read == "pounds" %}
+<p class="hint">{{ _("The prices of the shares quoted in pence were read as pounds.") }}</p>
+{% elif pence_read == "own" %}
+<p class="hint">{{ _("This file has the columns stocker writes its own trades with, so every price in it was read as pounds.") }}</p>
+{% endif %}
+
+{% if unsynced %}
+<div class="unsynced" role="note">
+  <p class="said">{{ _("The splits of these stocks could not be fetched just now. Their rows were judged on the splits stored here, and may come out differently once the splits are fetched: a sell refused here may then be covered. Try again later to be sure.") }}</p>
+  <ul class="named">
+    {% for name in unsynced %}<li>{{ name }}</li>{% endfor %}
+  </ul>
+</div>
+{% endif %}
+
+{% if left %}
+<section>
+  <h2>{{ _("Rows that will not be added") }}</h2>
+  <div class="wide">
+    <table class="left-out-rows">
+      <thead>
+        <tr>
+          <th scope="col">{{ _("Line") }}</th>
+          <th scope="col">{{ _("Stock") }}</th>
+          <th scope="col">{{ _("Why") }}</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for row in left %}
+        <tr>
+          <td>{{ row.line }}</td>
+          <td>{{ row.symbol }}</td>
+          <td>{{ row.why }}
+            {%- if row.column %} <small>{% trans column=row.column %}In the column {{ column }}.{% endtrans %}</small>{% endif %}
+            {%- if row.differs %} <small>{{ _("Its fees, what was paid or its note are not as the stored trade has them. The stored trade is kept as it is: to change it, edit it on the Holdings page.") }}</small>{% endif %}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+{% endif %}
+
+{% if added %}
+<section>
+  <h2>{{ _("Rows that will be added") }}</h2>
+  <div class="wide">
+    <table>
+      <thead>
+        <tr>
+          <th scope="col">{{ _("Line") }}</th>
+          <th scope="col">{{ _("Date") }}</th>
+          <th scope="col">{{ _("Stock") }}</th>
+          <th scope="col">{{ _("Portfolio") }}</th>
+          <th scope="col">{{ _("What") }}</th>
+          <th scope="col">{{ _("How many") }}</th>
+          <th scope="col">{{ _("Price") }}</th>
+          <th scope="col">{{ _("Fees") }}</th>
+          <th scope="col">{{ _("Paid or received") }}</th>
+          <th scope="col">{{ _("Note") }}</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for row in added %}
+        <tr>
+          <td>{{ row.line }}</td>
+          <td>{{ row.date }}</td>
+          <td>{{ row.symbol }} <small>{{ row.name }}</small></td>
+          <td>{{ row.portfolio }}</td>
+          <td>{{ row.what }}</td>
+          <td>{{ row.quantity }}</td>
+          <td>{{ row.price }}</td>
+          <td>{{ row.fees }}</td>
+          <td>{{ row.paid }}{% if row.rate %} <small>{{ row.rate }}</small>{% endif %}</td>
+          <td class="note">{{ row.note }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+{% endif %}
+
+<div class="acts">
+  <form method="post" action="/import/{{ upload_id }}">
+    {% for name, value in kept.items() %}<input type="hidden" name="{{ name }}" value="{{ value }}">{% endfor %}
+    <input type="hidden" name="token" value="{{ token }}">
+    <button class="btn"{% if not adding %} disabled{% endif %}>{{ bring }}</button>
+  </form>
+  <form method="post" action="/import/{{ upload_id }}/preview">
+    {% for name, value in kept.items() %}<input type="hidden" name="{{ name }}" value="{{ value }}">{% endfor %}
+    <input type="hidden" name="again" value="1">
+    <button class="act">{{ _("Change the columns") }}</button>
+  </form>
+  <a class="act" href="/import" hx-delete="/import/{{ upload_id }}" hx-swap="none">{{ _("Start again") }}</a>
+</div>

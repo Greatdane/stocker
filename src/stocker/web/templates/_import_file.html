@@ -1,0 +1,30 @@
+{#
+  The first step: the file and the portfolio its trades go into. With no portfolio
+  there is nowhere to put a trade, and the page says where one is made.
+#}
+{% if not portfolios %}
+<p class="error" role="alert">{{ _("There is no portfolio yet, and a trade is kept in one. Add a portfolio first, then come back.") }}</p>
+<p class="more"><a class="act" href="/holdings">{{ _("Your portfolios") }}</a></p>
+{% else %}
+<form class="form" method="post" action="/import" enctype="multipart/form-data">
+  <div class="field">
+    <label for="import-csv">{{ _("A CSV file of trades") }}</label>
+    <input class="input" id="import-csv" type="file" name="file" accept=".csv,.txt,text/csv,text/plain" required aria-describedby="import-csv-hint{% if errors.file %} import-csv-error{% endif %}"{% if errors.file %} aria-invalid="true"{% endif %}>
+    <p class="hint" id="import-csv-hint">{{ limits }}</p>
+    {% if errors.file %}<p class="error" id="import-csv-error" role="alert">{{ errors.file }}</p>{% endif %}
+  </div>
+  <div class="field">
+    <label for="import-portfolio">{{ _("Portfolio the trades go into") }}</label>
+    <select class="input" id="import-portfolio" name="portfolio_id"{% if errors.portfolio_id %} aria-invalid="true" aria-describedby="import-portfolio-error"{% endif %}>
+      {% for number, name in portfolios %}
+      <option value="{{ number }}"{% if number|string == chosen %} selected{% endif %}>{{ name }}</option>
+      {% endfor %}
+    </select>
+    {% if errors.portfolio_id %}<p class="error" id="import-portfolio-error">{{ errors.portfolio_id }}</p>{% endif %}
+  </div>
+  <button class="btn">{{ _("Read the file") }}</button>
+  <a class="act" href="/holdings">{{ _("Leave it") }}</a>
+</form>
+<p class="hint">{{ _("Each row is one trade. A row needs its stock, written with its exchange like XLON:VOD, its date, its quantity and its price per share. A file made by a broker or a spreadsheet will do: you say which column is which in the next step.") }}</p>
+<p class="hint">{{ _("A file to start from, with made-up stocks:") }} <a class="act" href="{{ sample }}" download>{{ _("Download a sample file") }}</a></p>
+{% endif %}

@@ -37,9 +37,11 @@ from stocker.services.trade_import import (
     MAX_ECHO,
     MAX_STOCKS,
     Changed,
+    NotAsShown,
     PenceIn,
     Preview,
     bring_in,
+    differing,
     pence_answer,
     preview,
     readings,
@@ -893,3 +895,54 @@ async def test_a_token_tells_what_would_be_written(data: DataLayer) -> None:
     }
     assert len(tokens) == 5
     assert all(len(token) == 64 for token in tokens)
+
+
+# --- what 14a asked of the service (ruling 186) --------------------------------------------
+
+
+async def test_a_token_that_is_not_the_previews_writes_nothing(data: DataLayer) -> None:
+    # M6: the page sends back the token it was shown with; another one is another preview.
+    share(data, "ZZZE", "EUR")
+    p = broker(data)
+    shown = await shown_of(data, H12, p)
+    with data.session_factory() as session:
+        session.execute(text("BEGIN IMMEDIATE"))
+        with pytest.raises(NotAsShown) as refused:
+            bring_in(session, shown, now=NOW, locale=LOCALE, token="0" * 64)
+        session.rollback()
+    assert isinstance(refused.value, TradeError)
+    assert "Nothing was brought in" in refused.value.message
+    assert stored_trades(data) == []
+    with data.session_factory() as session:
+        session.execute(text("BEGIN IMMEDIATE"))
+        assert len(bring_in(session, shown, now=NOW, locale=LOCALE, token=shown.token)) == 3
+        session.commit()
+
+
+async def test_a_row_already_there_that_says_something_else_is_found(data: DataLayer) -> None:
+    # M2: equal in the six things of decision 18, and not in the rest.
+    share(data, "ZZZE", "EUR")
+    p = broker(data)
+    head = "symbol,date,side,quantity,price,fees,note\n"
+    first = head + "FAKE:ZZZE,2026-01-05,buy,20,50,1.50,first\n"
+    write(data, await shown_of(data, first, p))
+
+    async def found(file: str) -> frozenset[int]:
+        shown = await shown_of(data, file, p)
+        with data.session_factory() as session:
+            return differing(session, shown)
+
+    # The same in everything, also written another way: 1.5 is 1.50, EUR is the stock's own.
+    assert await found(first) == frozenset()
+    assert await found(first.replace("1.50", "1.5")) == frozenset()
+    assert await found(first.replace("1.50", "2")) == {2}
+    assert await found(first.replace("first", "second")) == {2}
+    # Of two rows equal to the one stored trade the first in the file is the one left
+    # out (decision 18 counts, it does not choose), and it is the one that is told.
+    both = head + "FAKE:ZZZE,2026-01-05,buy,20,50,9,other\n" + first.split("\n", 1)[1]
+    shown = await shown_of(data, both, p)
+    assert outcomes(shown) == ["there", "add"]
+    with data.session_factory() as session:
+        assert differing(session, shown) == {2}
+    # A row that is to be added, or was refused, is never among them.
+    assert await found(head + "FAKE:ZZZE,2026-01-06,buy,20,50,1,x\n") == frozenset()

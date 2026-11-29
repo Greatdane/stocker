@@ -32,6 +32,7 @@
     {% for sentence in left_out %}<p class="hint" role="note">{{ sentence }}</p>{% endfor %}
   </form>
   <p class="hint">{{ _("Your trades alone, as a table a spreadsheet opens, with a row for each trade:") }} <a class="act" href="/holdings/trades.csv">{{ _("Export trades as CSV") }}</a></p>
+  <p class="hint">{{ _("Trades from a broker or a spreadsheet, as a CSV file, can be added to what is here: you match its columns, see what would come in, and only then bring it in.") }} <a class="act" href="/import">{{ _("Import trades from a CSV file") }}</a></p>
 
   <p class="lede next">{{ _("An export can be brought into a stocker that has nothing in it yet: no portfolio, trade, watchlist, pinned stock or alert. It comes in whole or not at all, and its settings take the place of the ones here. No data source is asked for anything.") }}</p>
   <p class="lede">{{ _("Every alert comes in paused, for you to switch on the ones you still want. Your own table of exchanges (exchanges.toml) and what stocker is started with are not part of an export, and do not come in with it.") }}</p>

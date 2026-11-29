@@ -1,0 +1,90 @@
+{#
+  The second step: the start of the file as it is, then which of its columns holds
+  each thing, how its dates and numbers are written and, only once a row has been
+  found to be of a share quoted in pence, whether those prices are in pounds or pence.
+
+  A way of writing is chosen already only where the columns chosen can be read one
+  way alone. shown_for says which matching of columns that was worked out for: sent
+  with another, a choice here is not taken, and is asked again.
+#}
+{% set e = errors %}
+<p class="hint">{{ _("The start of your file, as it is written:") }}</p>
+<div class="wide">
+  <table class="as-written">
+    <thead>
+      <tr>{% for cell in header %}<th scope="col">{{ cell }}</th>{% endfor %}</tr>
+    </thead>
+    <tbody>
+      {% for row in sample %}
+      <tr>{% for cell in row %}<td>{{ cell }}</td>{% endfor %}</tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+<form class="form" method="post" action="/import/{{ upload_id }}/preview" novalidate>
+  <input type="hidden" name="shown_for" value="{{ shown_for }}">
+  {% if refused %}<p class="error" role="alert">{{ refused }}</p>{% endif %}
+  <div class="field">
+    <label for="import-portfolio">{{ _("Portfolio the trades go into") }}</label>
+    <select class="input" id="import-portfolio" name="portfolio_id"{% if e.portfolio_id %} aria-invalid="true" aria-describedby="import-portfolio-error"{% endif %}>
+      {% for number, name in portfolios %}
+      <option value="{{ number }}"{% if number|string == portfolio_id %} selected{% endif %}>{{ name }}</option>
+      {% endfor %}
+    </select>
+    {% if e.portfolio_id %}<p class="error" id="import-portfolio-error">{{ e.portfolio_id }}</p>{% endif %}
+  </div>
+
+  {% for one in fields %}
+  <div class="field">
+    <label for="import-{{ one.name }}">{{ one.label }}{% if one.needed %} <span class="needed">{{ _("(needed)") }}</span>{% endif %}</label>
+    <select class="input" id="import-{{ one.name }}" name="{{ one.name }}"
+            {%- if one.hint or e[one.name] %} aria-describedby="{% if one.hint %}import-{{ one.name }}-hint{% endif %}{% if one.hint and e[one.name] %} {% endif %}{% if e[one.name] %}import-{{ one.name }}-error{% endif %}"{% endif %}{% if e[one.name] %} aria-invalid="true"{% endif %}>
+      <option value="">{{ _("Not in this file") }}</option>
+      {% for cell in header %}
+      <option value="{{ loop.index0 }}"{% if loop.index0|string == one.chosen %} selected{% endif %}>{{ cell }}</option>
+      {% endfor %}
+    </select>
+    {% if one.hint %}<p class="hint" id="import-{{ one.name }}-hint">{{ one.hint }}</p>{% endif %}
+    {% if e[one.name] %}<p class="error" id="import-{{ one.name }}-error">{{ e[one.name] }}</p>{% endif %}
+  </div>
+  {% endfor %}
+
+  <fieldset class="field">
+    <legend>{{ _("How the dates are written") }}</legend>
+    <div class="seg">
+      <label><input type="radio" name="date_form" value="iso"{% if date_form == "iso" %} checked{% endif %}><span>{{ _("2026-03-04 (year first)") }}</span></label>
+      <label><input type="radio" name="date_form" value="dmy"{% if date_form == "dmy" %} checked{% endif %}><span>{{ _("04/03/2026 (day first)") }}</span></label>
+      <label><input type="radio" name="date_form" value="mdy"{% if date_form == "mdy" %} checked{% endif %}><span>{{ _("03/04/2026 (month first)") }}</span></label>
+    </div>
+    {% if e.date_form %}<p class="error" role="alert">{{ e.date_form }}</p>{% endif %}
+  </fieldset>
+
+  <fieldset class="field">
+    <legend>{{ _("How the numbers are written") }}</legend>
+    <div class="seg">
+      <label><input type="radio" name="decimal_sign" value="point"{% if decimal_sign == "point" %} checked{% endif %}><span>{{ _("1,234.56 (a point before the decimals)") }}</span></label>
+      <label><input type="radio" name="decimal_sign" value="comma"{% if decimal_sign == "comma" %} checked{% endif %}><span>{{ _("1.234,56 (a comma before the decimals)") }}</span></label>
+    </div>
+    {% if e.decimal_sign %}<p class="error" role="alert">{{ e.decimal_sign }}</p>{% endif %}
+  </fieldset>
+
+  {% if in_pence %}
+  <fieldset class="field">
+    <legend>{{ _("Prices of shares quoted in pence are written in") }}</legend>
+    <div class="seg">
+      <label><input type="radio" name="pence_in" value="pounds"{% if pence_in == "pounds" %} checked{% endif %}><span>{{ _("Pounds (0.742)") }}</span></label>
+      <label><input type="radio" name="pence_in" value="pence"{% if pence_in == "pence" %} checked{% endif %}><span>{{ _("Pence (74.2)") }}</span></label>
+    </div>
+    <p class="hint">{{ _("These stocks in your file are quoted in pence, and nothing in a file says which way their prices are written:") }}</p>
+    <ul class="named">
+      {% for name in in_pence %}<li>{{ name }}</li>{% endfor %}
+    </ul>
+    {% if e.pence_in %}<p class="error" role="alert">{{ e.pence_in }}</p>{% endif %}
+  </fieldset>
+  {% elif pence_in %}
+  <input type="hidden" name="pence_in" value="{{ pence_in }}">
+  {% endif %}
+
+  <button class="btn">{{ _("See what would come in") }}</button>
+  <a class="act" href="/import" hx-delete="/import/{{ upload_id }}" hx-swap="none">{{ _("Start again") }}</a>
+</form>

@@ -1556,6 +1556,97 @@
     overflow-wrap: anywhere;
   }
 
+  /* ---- Trades from a CSV file: the file, its columns, what would come in ---- */
+  .bring > .part {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0.75rem;
+    padding: 0 var(--spacing-pad) 1.5rem;
+  }
+  .bring .form {
+    margin-block-start: 0;
+  }
+  /* A table of the file is as wide as the file: it is moved sideways within its own
+     place, and the page stays as wide as the phone. */
+  .bring .wide {
+    position: relative;
+    overflow-x: auto;
+  }
+  .bring table {
+    inline-size: 100%;
+    border-collapse: collapse;
+    font-size: var(--text-row);
+  }
+  .bring th {
+    padding-block: 0.375rem;
+    border-block-end: 1px solid var(--color-rule);
+    color: var(--color-soft);
+    font-size: var(--text-small);
+    font-weight: 500;
+    text-align: start;
+    white-space: nowrap;
+  }
+  .bring td {
+    padding-block: 0.5rem;
+    vertical-align: top;
+    white-space: nowrap;
+  }
+  .bring th + th,
+  .bring td + td {
+    padding-inline-start: 0.875rem;
+  }
+  .bring td small {
+    display: block;
+    color: var(--color-soft);
+    font-size: var(--text-small);
+  }
+  /* Why a row is left out is a sentence: it wraps, so that on a phone the whole of it
+     is read without moving the table. A note may be a sentence too. */
+  .bring .left-out-rows td {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .bring .left-out-rows td:first-child {
+    white-space: nowrap;
+  }
+  .bring td.note {
+    min-inline-size: 14rem;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .bring h2 {
+    margin-block: 0.5rem 0.375rem;
+    font-size: var(--text-small);
+    font-weight: 500;
+    color: var(--color-soft);
+  }
+  .bring .counts {
+    display: grid;
+    gap: 0.25rem;
+    font-size: var(--text-row);
+  }
+  .bring .counts > li:first-child {
+    font-weight: 500;
+  }
+  .bring .named {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.25rem 0.75rem;
+    font-size: var(--text-row);
+    overflow-wrap: anywhere;
+  }
+  .bring .needed {
+    color: var(--color-soft);
+    font-weight: 400;
+  }
+  .bring .acts {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.75rem 1rem;
+    margin-block-start: 0.5rem;
+  }
+
   /* ---- The Holdings page: what it all comes to, a row for each holding, the spread ---- */
   /* All of the page that a change to a portfolio is answered with: spaced as the page is. */
   .parts {

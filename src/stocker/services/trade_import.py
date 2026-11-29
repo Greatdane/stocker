@@ -162,6 +162,21 @@ class Changed(TradeError):
         self.outcome = outcome
 
 
+class NotAsShown(TradeError):
+    """The preview a person saw is not the one that would now be written. Nothing was.
+
+    Raised by ``bring_in`` when the token the page sent back is not the token of the
+    preview worked out again: the file, the choices or what is stored gave another
+    result since.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(
+            "id",
+            _("Something has changed since this was shown. Nothing was brought in."),
+        )
+
+
 @dataclass(frozen=True)
 class Readings:
     """How the dates and numbers of a file are to be read, for one matching of its columns."""
@@ -451,6 +466,9 @@ async def _splits_fetched(data: DataLayer, stocks: Sequence[Instrument]) -> list
 
 
 _Key = tuple[int, int, Side, date, Decimal, Decimal]
+# What else a trade says: its fees and their currency, the currency paid in, the
+# total, the rate and the note.
+_Rest = tuple[Decimal, str | None, str | None, Decimal | None, Decimal | None, str]
 
 
 def _key_of(new: NewTrade) -> _Key:
@@ -592,9 +610,76 @@ async def preview(
     )
 
 
-def bring_in(session: Session, shown: Preview, *, now: datetime, locale: str) -> list[Transaction]:
+def differing(session: Session, shown: Preview) -> frozenset[int]:
+    """The lines of ``shown`` that are "already there" and yet not as the stored trade
+    is: their fees, what was paid or their note differ. By the line of the file.
+
+    A row is left out for being equal to a stored trade in six things (decision 18).
+    What else it says is not written, and the person is told so beside the row. Each
+    such row is set against a stored trade of its own: one that is the same in
+    everything first, and only then one that is not. Reads the database; writes nothing.
+    """
+    there = [line for line in shown.lines if line.outcome == "there" and line.new is not None]
+    if not there:
+        return frozenset()
+    quotes: dict[int, str | None] = {}
+    stored: dict[_Key, list[_Rest]] = {}
+    for line in there:
+        new = line.new
+        assert new is not None
+        if new.instrument_id not in quotes:
+            stock = session.get(Instrument, new.instrument_id)
+            quotes[new.instrument_id] = None if stock is None else stock.quote_currency
+    for portfolio_id, instrument_id in sorted(
+        {(line.new.portfolio_id, line.new.instrument_id) for line in there if line.new is not None}
+    ):
+        for row in trades_of(session, portfolio_id, instrument_id):
+            stored.setdefault(_key_of_stored(row), []).append(
+                (
+                    row.fees,
+                    row.fee_currency,
+                    row.paid_currency,
+                    row.paid_total,
+                    row.fx_rate,
+                    row.note,
+                )
+            )
+    unmatched: list[Line] = []
+    for line in there:
+        new = line.new
+        assert new is not None
+        quote = quotes[new.instrument_id]
+        rest: _Rest = (
+            new.fees,
+            new.fee_currency or quote,
+            new.paid_currency or quote,
+            new.paid_total,
+            new.fx_rate,
+            new.note,
+        )
+        left = stored.get(_key_of(new), [])
+        if rest in left:
+            left.remove(rest)
+        else:
+            unmatched.append(line)
+    return frozenset(line.line for line in unmatched)
+
+
+def bring_in(
+    session: Session,
+    shown: Preview,
+    *,
+    now: datetime,
+    locale: str,
+    token: str | None = None,
+) -> list[Transaction]:
     """Write every line of ``shown`` marked ``add``, or nothing. The rows stored, in
     the order of the file.
+
+    ``token`` is the token of the preview the person saw, when ``shown`` was worked
+    out again since (a page does, between showing and writing). If it is not
+    ``shown.token``, ``NotAsShown`` is raised with nothing written: what would be
+    written is not what was seen.
 
     For the caller's write transaction (``pages.writing``, off the event loop), which
     holds the write lock: every row that became a trade is judged again here against
@@ -603,6 +688,8 @@ def bring_in(session: Session, shown: Preview, *, now: datetime, locale: str) ->
     So what is written is what was shown, also when a trade was typed, or the same
     file sent, since. No source is asked for anything, and no alert is written.
     """
+    if token is not None and token != shown.token:
+        raise NotAsShown
     judged = [line for line in shown.lines if line.new is not None]
     again = _judged(
         session,

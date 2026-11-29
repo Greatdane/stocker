@@ -1,0 +1,35 @@
+{#
+  Trades brought in from a CSV file (web/routes_import.py): three steps on one
+  address, each a plain form that is sent and answered with the next, or with itself
+  and what is wrong beside it. Then what came in.
+
+  Nothing a file holds is trusted: every cell of it here is escaped, and cut short
+  before it gets here.
+#}
+{% extends "base.html" %}
+{% block title %}{{ _("Import trades from a CSV file") }}{% endblock %}
+{% block content %}
+<div class="sheet bring">
+  <div class="head">
+    <h1>{{ _("Import trades from a CSV file") }}</h1>
+    {% if step == "file" %}
+    <p class="lede">{{ _("Step 1 of 3: the file. Nothing is written until you have seen what would come in.") }}</p>
+    {% elif step == "columns" %}
+    <p class="lede">{{ _("Step 2 of 3: which column holds what. Nothing is written yet.") }}</p>
+    {% elif step == "preview" %}
+    <p class="lede">{{ _("Step 3 of 3: what would come in. Nothing is written until you press the button under the table.") }}</p>
+    {% endif %}
+  </div>
+  <div class="part">
+    {% if step == "file" %}
+    {% include "_import_file.html" %}
+    {% elif step == "columns" %}
+    {% include "_import_columns.html" %}
+    {% elif step == "preview" %}
+    {% include "_import_preview.html" %}
+    {% else %}
+    {% include "_import_done.html" %}
+    {% endif %}
+  </div>
+</div>
+{% endblock %}

@@ -29,6 +29,7 @@ from stocker.web import (
     routes_dashboard,
     routes_data,
     routes_holdings,
+    routes_import,
     routes_notifications,
     routes_search,
     routes_settings,
@@ -147,6 +148,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 await asyncio.to_thread(backup.clear_scratch, settings.data_dir)
                 # One clock and one data layer, shared by the pages and the alert check.
                 clock = SystemClock()
+                # A file of trades that was sent and never brought in, a day ago or more.
+                await asyncio.to_thread(routes_import.clear_stale, settings.data_dir, clock.now())
                 app.state.clock = clock
                 # Whether there is a password, which the gate waits to be told: until
                 # this line it lets nobody in. A password that is refused stops the start.
@@ -217,6 +220,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(routes_dashboard.router)
     app.include_router(routes_data.router)
     app.include_router(routes_holdings.router)
+    app.include_router(routes_import.router)
     app.include_router(routes_search.router)
     app.include_router(routes_settings.router)
     app.include_router(routes_setup.router)
