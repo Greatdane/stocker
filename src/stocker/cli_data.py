@@ -23,11 +23,8 @@ from typing import TextIO
 from stocker.datalayer import DataLayer
 from stocker.db.models import Instrument
 from stocker.domain.errors import (
-    AuthError,
-    CapabilityNotSupported,
     ProviderError,
     ProviderUnavailable,
-    RateLimited,
     SymbolNotSupported,
 )
 from stocker.domain.types import Quote
@@ -43,6 +40,7 @@ from stocker.providers.registry import UnknownProvider
 from stocker.providers.router import InstrumentRef
 from stocker.services.fx import IDENTITY
 from stocker.services.instruments import ref_for_canonical, resolve_identity
+from stocker.stock_lookup import problem
 
 OK = 0
 FAILED = 1
@@ -56,30 +54,6 @@ _COLUMNS = "  "
 def fail(sentence: str) -> None:
     """Say what went wrong, where it does not mix with what was found."""
     print(sentence, file=sys.stderr)
-
-
-def problem(subject: str, error: Exception) -> str:
-    """Why ``subject`` could not be had, by the class of ``error`` and never in its words."""
-    if isinstance(error, SymbolNotSupported):
-        return _(
-            "{subject}: no provider in use knows it. Check how it is written, "
-            "or look for it with `stocker search`."
-        ).format(subject=subject)
-    if isinstance(error, RateLimited):
-        # A refusal by the provider, or one it is still being rested after.
-        return _(
-            "{subject}: the provider refused the request for now and is being rested. "
-            "Try again later."
-        ).format(subject=subject)
-    if isinstance(error, AuthError):
-        return _(
-            "{subject}: the key was refused. Save it again with `stocker providers key`."
-        ).format(subject=subject)
-    if isinstance(error, CapabilityNotSupported):
-        return _("{subject}: no provider in use can do this.").format(subject=subject)
-    return _("{subject}: no provider could answer. Check the connection, then try again.").format(
-        subject=subject
-    )
 
 
 def source_name(data: DataLayer, provider_id: str) -> str:

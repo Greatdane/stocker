@@ -1,10 +1,11 @@
 """The Your data section of Settings: a backup of the database, downloaded, and what a
 person made taken out as JSON and CSV."""
 
+import asyncio
 import json
 import logging
 import sqlite3
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Collection
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -18,9 +19,10 @@ from sqlalchemy.orm import Session, sessionmaker
 from test_access_gate import At, browser, sign_in
 from test_settings_pages import section, text_of
 
+from stocker import after_trade
 from stocker.config import Settings
 from stocker.data_dir import ensure_data_dir
-from stocker.db.models import Alert, Notifier, Setting, Transaction
+from stocker.db.models import Alert, Instrument, Notifier, Setting, Transaction
 from stocker.main import create_app
 from stocker.secrets import seal, unseal
 from stocker.services import access, alerts, backup, provider_config, user_settings
@@ -758,6 +760,57 @@ async def test_a_refresh_that_fails_does_not_fail_what_was_brought_in(
     assert r.status_code == 200
     assert "3 trades came in." in text_of(section(r.text, "data"))
     assert _stored(other)["transactions"] == 3
+
+
+async def test_what_follows_a_file_brought_in_is_begun_and_not_waited_for(
+    client: AsyncClient,
+    db: sessionmaker[Session],
+    settings: Settings,
+    other: FastAPI,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Ruling 147: ``after_import`` for the stocks of the file, in the background.
+    file = await _a_file(client, db, settings)
+    go = asyncio.Event()
+    begun: list[set[int]] = []
+    finished: list[int] = []
+
+    async def slow(data: object, instrument_ids: Collection[int], *, rates: bool = True) -> None:
+        assert data is other.state.data and rates
+        begun.append(set(instrument_ids))
+        await go.wait()
+        finished.append(1)
+
+    monkeypatch.setattr(after_trade, "after_import", slow)
+    async with browser(other) as c:
+        r = await c.post(IMPORT, files=_sent(file))
+    assert r.status_code == 200
+    assert "3 trades came in." in text_of(section(r.text, "data"))
+    await asyncio.sleep(0)
+    with other.state.session_factory() as session:
+        stocks = {row.id for row in session.query(Instrument)}
+    # The page has answered, and what follows is under way for the one stock of the file.
+    assert begun == [stocks] and len(stocks) == 1 and finished == []
+    go.set()
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert finished == [1]
+
+
+async def test_a_file_that_is_refused_is_followed_by_nothing(
+    other: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    begun: list[int] = []
+
+    async def counted(*_: object, **__: object) -> None:
+        begun.append(1)
+
+    monkeypatch.setattr(after_trade, "after_import", counted)
+    async with browser(other) as c:
+        r = await c.post(IMPORT, files=_sent(b"{}"))
+    assert r.status_code == 422
+    await asyncio.sleep(0)
+    assert begun == []
 
 
 async def test_bringing_a_file_in_asks_no_source_for_anything(

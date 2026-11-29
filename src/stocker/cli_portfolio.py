@@ -65,7 +65,6 @@ from stocker.cli_data import (
     OK,
     fail,
     print_credits,
-    problem,
     quote_line,
     source_name,
 )
@@ -79,11 +78,11 @@ from stocker.db.models import (
     WatchlistItem,
 )
 from stocker.domain.dividend_maths import with_dividends
-from stocker.domain.errors import ProviderError, ProviderUnavailable, SymbolNotSupported
+from stocker.domain.errors import ProviderError, ProviderUnavailable
 from stocker.domain.exact import MAX_PLACES, divide, exact, from_fraction, maths
 from stocker.domain.gains import Amount, Gain, Realised, display_parts, real_rate
 from stocker.domain.lots import Side, split_factor
-from stocker.domain.types import Split, SymbolInfo
+from stocker.domain.types import Split
 from stocker.i18n import (
     _,
     currency_places,
@@ -112,11 +111,8 @@ from stocker.services.dividends import (
 )
 from stocker.services.holdings import Holding, MissingRate, Summary, figures_missing
 from stocker.services.instruments import (
-    CanonicalTaken,
-    ensure_instrument,
     find_instrument,
     instrument_refs,
-    ref_for_canonical,
     unknown_exchange,
 )
 from stocker.services.portfolios import (
@@ -149,6 +145,7 @@ from stocker.services.watchlists import (
     remove_item,
     rename_watchlist,
 )
+from stocker.stock_lookup import StockNotFound, problem, stored_or_described
 
 _COLUMNS = "  "
 # What the lines of one holding, and of the totals, are set in by.
@@ -195,63 +192,15 @@ def _whole(count: int, data: DataLayer) -> str:
 async def stored_instrument(data: DataLayer, canonical: str) -> Instrument | None:
     """The stored instrument written ``canonical`` (``XLON:VOD``), stored now if it is not yet.
 
-    One that is not stored is described by the first provider in use that has a
-    symbol for it and knows it, and stored as described. None, after saying why on
-    standard error, when it cannot be: the text names no instrument, or no provider
+    As ``stock_lookup.stored_or_described`` finds or stores it. None, after saying why
+    on standard error, when it cannot be: the text names no instrument, or no provider
     could describe it. The instrument returned belongs to no session.
     """
     try:
-        ref, stored = await asyncio.to_thread(_look_up, data, canonical)
-    except LookupError as error:
-        # Its message is written for the user.
-        fail(str(error))
+        return await stored_or_described(data, canonical)
+    except StockNotFound as error:
+        fail(error.message)
         return None
-    if stored is not None:
-        return stored
-    # Nobody in use has a symbol for it: nobody knows it.
-    refusal: ProviderError = SymbolNotSupported(canonical)
-    described: tuple[SymbolInfo, str] | None = None
-    in_use = data.router.usable("describe", mic=ref.mic, kind=ref.kind)
-    for position, provider_id in enumerate(p for p in in_use if p in ref.symbols):
-        try:
-            info = await data.router.describe(ref.symbols[provider_id], provider_id)
-        except ProviderError as error:
-            if position == 0:
-                refusal = error
-            continue
-        described = (info, info.source or provider_id)
-        break
-    if described is None:
-        fail(problem(canonical, refusal))
-        return None
-    try:
-        return await asyncio.to_thread(_store, data, *described)
-    except CanonicalTaken:
-        fail(
-            _(
-                "{id} cannot be stored: another stored instrument already has that "
-                "name, in another currency."
-            ).format(id=canonical)
-        )
-        return None
-
-
-def _look_up(data: DataLayer, canonical: str) -> tuple[InstrumentRef, Instrument | None]:
-    with data.session_factory() as session:
-        ref = ref_for_canonical(session, canonical, data.registry, data.exchanges)
-        stored = session.get(Instrument, ref.instrument_id) if ref.instrument_id > 0 else None
-        return ref, stored
-
-
-def _store(data: DataLayer, info: SymbolInfo, provider_id: str) -> Instrument:
-    with data.session_factory() as session:
-        # The write lock first, so two commands cannot both store the instrument.
-        session.execute(text("BEGIN IMMEDIATE"))
-        instrument = ensure_instrument(session, info, provider_id, data.exchanges, data.clock.now())
-        session.commit()
-        session.refresh(instrument)
-        session.expunge(instrument)
-        return instrument
 
 
 # --- portfolio ---------------------------------------------------------------------------

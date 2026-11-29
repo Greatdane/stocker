@@ -37,7 +37,7 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session, sessionmaker
 
 from stocker import after_trade, key_check
-from stocker.cli_data import FAILED, OK, USAGE, fail, problem
+from stocker.cli_data import FAILED, OK, USAGE, fail
 from stocker.clock import Clock, SystemClock
 from stocker.config import Settings
 from stocker.datalayer import DataLayer, build_data_layer
@@ -71,6 +71,7 @@ from stocker.services.provider_config import (
     set_limits,
     set_probed,
 )
+from stocker.stock_lookup import problem
 from stocker.web.uploads import MAX_JSON_BYTES
 
 _LIST = ", "

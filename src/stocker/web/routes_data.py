@@ -177,8 +177,11 @@ async def bring_in_export(request: Request) -> Response:
     No ``File()`` and no ``Form()`` parameter: the size is judged before the body is
     read (411 with no length, 413 over the limit). What refuses the file is said
     under the form, with its place in the file: 422. Nothing of the file is in the
-    answer. A source is asked for nothing; the targets that follow a cost are worked
-    out again once the file is in, and a failure of that undoes nothing.
+    answer. Bringing the file in asks a source for nothing. Once it is in, the targets
+    that follow a cost are worked out again, and what follows any import of trades is
+    begun and not waited for: the dividend estimates of its stocks are brought into
+    line, and the past exchange rates its trades need are fetched, so that the
+    holdings page finds them stored. A failure of either undoes nothing.
     """
     state = request.app.state
     try:
@@ -211,9 +214,12 @@ async def bring_in_export(request: Request) -> Response:
     # The keys, switches and orders of the sources that came in are put in force. No
     # source is asked for anything by that.
     await state.data.reload()
-    # Never raises: what it follows is stored already. ``imported.instrument_ids`` are
-    # the stocks whatever else follows an import is for.
+    # Never raises: what it follows is stored already. Of every stock, and waited
+    # for, so that the page that answers shows the targets as they now are.
     await after_trade.all_alerts_follow(state.data)
+    # Begun, and not waited for: a long history asks for a rate for each of its days.
+    # It never raises either, and stopping stocker stops it with nothing lost.
+    state.data.in_background(after_trade.after_import(state.data, imported.instrument_ids))
     return await asyncio.to_thread(
         routes_settings.settings_page,
         request,
