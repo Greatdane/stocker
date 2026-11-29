@@ -1,0 +1,37 @@
+{#
+  New alerts: what the form for a new alert starts with. What happens after it fires,
+  and, for one that keeps alerting, how far back the price has to move and the least
+  time between two firings. One form; answered with this part. No alert is changed.
+#}
+<div id="settings-alerts" class="settings-part">
+  <form class="form" method="post" action="/settings/alerts" hx-post="/settings/alerts" hx-target="#settings-alerts" hx-swap="outerHTML" novalidate>
+    <fieldset class="field">
+      <legend>{{ _("After it fires") }}</legend>
+      <div class="seg">
+        <label><input type="radio" name="after_fire" value="spend"{% if new_alerts.after_fire == "spend" %} checked{% endif %}{% if new_alerts_errors.after_fire %} aria-invalid="true" aria-describedby="settings-alerts-after_fire-error"{% endif %}><span>{{ _("Spent once") }}</span></label>
+        <label><input type="radio" name="after_fire" value="keep"{% if new_alerts.after_fire == "keep" %} checked{% endif %}><span>{{ _("Keep alerting") }}</span></label>
+      </div>
+      {% if new_alerts_errors.after_fire %}<p class="error" id="settings-alerts-after_fire-error" role="alert">{{ new_alerts_errors.after_fire }}</p>{% endif %}
+    </fieldset>
+
+    <div class="field">
+      <label for="settings-alerts-margin">{{ _("How far back before it can fire again") }}</label>
+      <input class="input" id="settings-alerts-margin" name="margin" type="text" inputmode="decimal" value="{{ new_alerts.margin }}" maxlength="40" autocomplete="off"
+             aria-describedby="settings-alerts-margin-hint{% if new_alerts_errors.margin %} settings-alerts-margin-error{% endif %}"{% if new_alerts_errors.margin %} aria-invalid="true"{% endif %}>
+      <p class="hint" id="settings-alerts-margin-hint">{% trans most=new_alerts.most_margin %}A percent of the target, from 0 to {{ most }}. An alert that keeps alerting is armed again once the price has moved back across its target by this much.{% endtrans %}</p>
+      {% if new_alerts_errors.margin %}<p class="error" id="settings-alerts-margin-error" role="alert">{{ new_alerts_errors.margin }}</p>{% endif %}
+    </div>
+
+    <div class="field">
+      <label for="settings-alerts-cooldown">{{ _("At least this long between two firings") }}</label>
+      <input class="input" id="settings-alerts-cooldown" name="cooldown" type="text" inputmode="numeric" value="{{ new_alerts.cooldown }}" maxlength="40" autocomplete="off"
+             aria-describedby="settings-alerts-cooldown-hint{% if new_alerts_errors.cooldown %} settings-alerts-cooldown-error{% endif %}"{% if new_alerts_errors.cooldown %} aria-invalid="true"{% endif %}>
+      <p class="hint" id="settings-alerts-cooldown-hint">{% trans most=new_alerts.most_minutes %}In minutes, from 0 to {{ most }}, which is a week. An alert that keeps alerting does not fire again sooner than this after it last fired.{% endtrans %}</p>
+      {% if new_alerts_errors.cooldown %}<p class="error" id="settings-alerts-cooldown-error" role="alert">{{ new_alerts_errors.cooldown }}</p>{% endif %}
+    </div>
+
+    <button class="btn">{{ _("Save") }}</button>
+    {% if saved == "alerts" %}<p class="said" role="status">{{ _("Saved.") }}</p>{% endif %}
+  </form>
+  <p class="hint">{{ _("This is what the form for a new alert starts with. No alert you already have is changed.") }}</p>
+</div>

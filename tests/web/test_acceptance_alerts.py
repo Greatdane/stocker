@@ -488,10 +488,7 @@ async def test_the_golden_day_of_alerts(world: World, db: sessionmaker[Session])
     # 14:31, G24: the same price, now a session's. The webhook fails its first call.
     said(seen["14:31"], OPENED)
     assert seen["14:31"].result.fired == 1 and seen["14:31"].calls == 1
-    assert (
-        "House Failed, trying again at 14:32: DeliveryError: The webhook answered 500."
-        in seen["14:31"].log
-    )
+    assert "House Failed, trying again at 14:32: The webhook answered 500." in seen["14:31"].log
     assert "Fired 4 Mar 2026, 14:31 UTC" in seen["14:31"].rows["ZZZU"]
     # 14:32, G27's first step: tried again a minute later, and it arrives.
     assert seen["14:32"].calls == 2 and w.hook.calls[0] == w.hook.calls[1]
@@ -694,7 +691,7 @@ async def test_a_webhook_that_never_answers_well_is_tried_six_times_and_given_up
     first = await w.step("14:40")
     assert first.result.fired == 1 and first.calls == 1
     tries = 1
-    failed = "House Failed, trying again at {due}: DeliveryError: The webhook answered 500."
+    failed = "House Failed, trying again at {due}: The webhook answered 500."
     for early, due in (
         ("14:40", "14:41"),
         ("14:45", "14:46"),
@@ -711,10 +708,7 @@ async def test_a_webhook_that_never_answers_well_is_tried_six_times_and_given_up
         tries += 1
         assert (await w.step(due)).calls == tries, due
     given_up = w.seen["23:16"]
-    assert (
-        "House Not delivered after 6 tries: DeliveryError: The webhook answered 500."
-        in given_up.log
-    )
+    assert "House Not delivered after 6 tries: The webhook answered 500." in given_up.log
     assert "trying again" not in given_up.log
     # Nothing more is sent, and the alert fired once all the same.
     w.at("23:59")

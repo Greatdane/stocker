@@ -528,7 +528,7 @@ def make_jinja_env(settings: Settings) -> Environment:
     def percent(value: Decimal) -> str:
         return format_percent(value, locale)
 
-    def when(moment: datetime, tz: str = "UTC") -> str:
+    def when(moment: datetime, tz: str) -> str:
         return format_when(moment, locale, tz)
 
     env.filters.update(number=number, percent=percent, when=when)

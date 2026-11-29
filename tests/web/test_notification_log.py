@@ -16,7 +16,8 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from stocker.db.models import Alert, Instrument, NotificationLog, Notifier
 from stocker.db.session import ensure_local_user
-from stocker.secrets import seal
+from stocker.secrets import SecretError, seal
+from stocker.services import outbox, user_settings
 from stocker.web import notifications_view
 from stocker.web.notifications_view import Entry
 
@@ -182,7 +183,9 @@ async def test_a_failure_says_when_it_is_tried_again_and_why(
     with time_machine.travel(FIRED + timedelta(seconds=30), tick=False):
         page = (await client.get(LOG)).text
     (row,) = _rows(page)
-    assert "Failed, trying again at 14:41: DeliveryError: The webhook answered 503." in row
+    assert "Failed, trying again at 14:41: The webhook answered 503." in row
+    # Why is said in words: the class of the error is nobody's reading.
+    assert "DeliveryError" not in page
     assert 'class="outcome failed"' in row
     # Where it goes is a secret: no part of it is on the page.
     for part in (SECRET_ADDRESS, "hooks.example.com", "s3cr3t"):
@@ -205,7 +208,8 @@ async def test_a_row_given_up_on_says_how_many_tries(client: AsyncClient, add_ro
     add_row(channel="Mail", delivered=False, attempts=6)
 
     mail, phone, old = _rows((await client.get(LOG)).text)
-    assert "Not delivered after 6 tries: DeliveryError" in phone
+    assert "Not delivered after 6 tries: It could not be sent." in phone
+    assert "DeliveryError" not in phone
     assert f"Not delivered after 1 try: {gone}" in old
     # Nothing was written down of why: no colon with nothing after it.
     assert "Not delivered after 6 tries." in mail
@@ -458,7 +462,7 @@ def test_log_rows_are_every_channels_newest_first(session: Session) -> None:
     phone = _log(session, instrument_id=instrument_id, channel="Phone", attempts=1)
     session.commit()
 
-    rows = notifications_view.log_rows(session, locale="en_GB", now=FIRED)
+    rows = notifications_view.log_rows(session, locale="en_GB", now=FIRED, zone="UTC")
     assert [row.id for row in rows] == [phone, in_app]
     assert rows[1] == notifications_view.LogRow(
         id=in_app,
@@ -473,7 +477,10 @@ def test_log_rows_are_every_channels_newest_first(session: Session) -> None:
     )
     assert (rows[0].channel, rows[0].outcome) == ("Phone", "Delivered")
     assert [
-        row.id for row in notifications_view.log_rows(session, limit=1, locale="en_GB", now=FIRED)
+        row.id
+        for row in notifications_view.log_rows(
+            session, limit=1, locale="en_GB", now=FIRED, zone="UTC"
+        )
     ] == [phone]
     assert notifications_view.log_size(session) == 2
 
@@ -491,23 +498,32 @@ def test_a_new_try_on_another_day_names_its_day(session: Session) -> None:
     )
     session.commit()
 
-    def outcome(now: datetime) -> str:
-        (row,) = notifications_view.log_rows(session, locale="en_GB", now=now)
+    def outcome(now: datetime, zone: str = "UTC") -> str:
+        (row,) = notifications_view.log_rows(session, locale="en_GB", now=now, zone=zone)
         return row.outcome
 
     # Tomorrow's is written as the row's own time is: the day, the time and the zone.
     assert outcome(late) == (
-        "Failed, trying again at 5 Mar 2026, 05:30 UTC: DeliveryError: The webhook answered 503."
+        "Failed, trying again at 5 Mar 2026, 05:30 UTC: The webhook answered 503."
     )
     # Once that day has come, the time of day says it.
     assert outcome(late + timedelta(hours=1)) == (
-        "Failed, trying again at 05:30: DeliveryError: The webhook answered 503."
+        "Failed, trying again at 05:30: The webhook answered 503."
     )
     # A try that is long overdue (stocker was off) is not taken for one of today.
     assert "at 5 Mar 2026, 05:30 UTC:" in outcome(late + timedelta(days=3))
-    # The day is the log's own, UTC, whatever zone the moment is given in.
+    # The day is the zone's that was chosen, whatever zone the moment is given in.
     in_tokyo = (late + timedelta(hours=1)).astimezone(ZoneInfo("Asia/Tokyo"))
     assert "trying again at 05:30:" in outcome(in_tokyo)
+    # In Tokyo 23:30 UTC is already 5 March, 08:30 (H6), and the try is that day's, at 14:30.
+    assert outcome(late, "Asia/Tokyo") == "Failed, trying again at 14:30: The webhook answered 503."
+    # In New York it is still 4 March (18:30), and the try is half past midnight on the 5th.
+    assert "trying again at 5 Mar 2026, 00:30 Eastern Standard Time:" in outcome(
+        late, "America/New_York"
+    )
+    # Read the evening before in Berlin (4 March, 22:59), the try is tomorrow's there.
+    early = datetime(2026, 3, 4, 21, 59, tzinfo=UTC)
+    assert "trying again at 5 Mar 2026, 06:30 CET:" in outcome(early, "Europe/Berlin")
 
 
 async def test_deleting_every_entry_says_what_else_is_emptied(
@@ -532,3 +548,210 @@ async def test_a_delete_has_the_bell_ask_again(client: AsyncClient, add_row: Add
     # A delete that is refused changes nothing, and says nothing of the bell.
     r = await client.post(f"{LOG}/delete", headers=HTMX)
     assert r.status_code == 422 and "HX-Trigger" not in r.headers
+
+
+# --- the time zone of Settings ---------------------------------------------------------------
+
+
+def _choose_zone(db: sessionmaker[Session], zone: str) -> None:
+    with db.begin() as session:
+        user_settings.set_time_zone(session, zone)
+
+
+@pytest.mark.parametrize(
+    ("zone", "written"),
+    [
+        # H6: Berlin is an hour ahead in winter, Tokyo nine, and New York five behind
+        # until its summer time starts on 8 March.
+        ("Europe/Berlin", "4 Mar 2026, 15:40 CET"),
+        ("Asia/Tokyo", "4 Mar 2026, 23:40 +0900"),
+        ("America/New_York", "4 Mar 2026, 09:40 Eastern Standard Time"),
+    ],
+)
+async def test_the_log_shows_times_in_the_zone_chosen(
+    client: AsyncClient, db: sessionmaker[Session], add_row: AddRow, zone: str, written: str
+) -> None:
+    add_row()
+    _choose_zone(db, zone)
+    for headers in ({}, HTMX):
+        page = (await client.get(LOG, headers=headers)).text
+        (row,) = _rows(page)
+        assert f"> {written}</th>" in row
+        assert f'aria-label="Select the entry of {written}, sent to In the app"' in row
+        assert "14:40" not in page and "UTC" not in row
+
+
+async def test_a_time_late_in_the_day_falls_on_the_next_day_in_tokyo(
+    client: AsyncClient, db: sessionmaker[Session], add_row: AddRow
+) -> None:
+    add_row(sent_at=datetime(2026, 3, 4, 23, 30, tzinfo=UTC))
+    _choose_zone(db, "Asia/Tokyo")
+    (row,) = _rows((await client.get(LOG)).text)
+    assert "> 5 Mar 2026, 08:30 +0900</th>" in row
+    assert "4 Mar" not in row
+
+
+async def test_with_no_zone_chosen_the_time_is_named_utc(
+    client: AsyncClient, add_row: AddRow
+) -> None:
+    add_row()
+    (row,) = _rows((await client.get(LOG)).text)
+    assert "> 4 Mar 2026, 14:40 UTC</th>" in row
+
+
+async def test_a_new_try_is_said_in_the_zone_chosen(
+    client: AsyncClient, db: sessionmaker[Session], add_row: AddRow
+) -> None:
+    add_row(
+        **_waiting(
+            "Hook",
+            attempts=1,
+            next_attempt_at=FIRED + timedelta(minutes=1),
+            error="ConnectError: All connection attempts failed",
+        )
+    )
+    _choose_zone(db, "Europe/Berlin")
+    with time_machine.travel(FIRED + timedelta(seconds=30), tick=False):
+        (row,) = _rows((await client.get(LOG)).text)
+    assert "Failed, trying again at 15:41: It could not be reached." in row
+    assert "ConnectError" not in row
+
+
+async def test_a_delete_answers_with_the_log_still_in_the_zone_chosen(
+    client: AsyncClient, db: sessionmaker[Session], add_row: AddRow
+) -> None:
+    add_row()
+    gone = add_row(channel="Phone")
+    _choose_zone(db, "Europe/Berlin")
+    r = await client.delete(f"{LOG}/{gone}", headers=HTMX)
+    assert r.status_code == 200
+    (row,) = _rows(r.text)
+    assert "> 4 Mar 2026, 15:40 CET</th>" in row
+
+
+# --- an error, in words ----------------------------------------------------------------------
+
+GONE = "The place this was to be sent to is gone."
+OFF = "The place this was to be sent to is switched off."
+IN_TIME = "It did not answer in time."
+NOT_REACHED = "It could not be reached."
+NOT_SENT = "It could not be sent."
+KEY_SENTENCE = "Its saved address could not be read. Check STOCKER_SECRET_KEY."
+
+
+def test_an_error_is_shown_in_words_never_as_a_class() -> None:
+    error_in_words = notifications_view.error_in_words
+    assert error_in_words("TimeoutError") == IN_TIME
+    assert "Error" not in (error_in_words("ConnectError: All connection attempts failed") or "")
+
+
+@pytest.mark.parametrize(
+    ("stored", "shown"),
+    [
+        (None, None),
+        # A send that ran out of time: ``asyncio.wait_for`` says nothing.
+        ("TimeoutError", IN_TIME),
+        ("TimeoutError: timed out", IN_TIME),
+        ("ReadTimeout", IN_TIME),
+        ("ConnectTimeout: took too long", IN_TIME),
+        ("httpx.ReadTimeout", IN_TIME),
+        # A connection that was not made.
+        ("ConnectError", NOT_REACHED),
+        ("ConnectError: All connection attempts failed", NOT_REACHED),
+        ("ConnectionError: refused", NOT_REACHED),
+        ("ConnectionRefusedError: [Errno 61] Connection refused", NOT_REACHED),
+        # The channel could not be looked up: only the class was kept.
+        ("SecretError", KEY_SENTENCE),
+        ("SecretError: the key is wrong", KEY_SENTENCE),
+        ("OperationalError", NOT_SENT),
+        ("RuntimeError", NOT_SENT),
+        # What a notifier says of itself is said, without its class.
+        ("DeliveryError", NOT_SENT),
+        ("DeliveryError: ", NOT_SENT),
+        ("DeliveryError: The webhook answered 503.", "The webhook answered 503."),
+        (
+            "DeliveryError: The address is not one a webhook can be sent to.",
+            "The address is not one a webhook can be sent to.",
+        ),
+        (
+            "DeliveryError: Apprise could not deliver the message.",
+            "Apprise could not deliver the message.",
+        ),
+        ("ValueError: a: b", "a: b"),
+        # A notifier that names the class of what stopped it, in brackets at its end.
+        ("DeliveryError: The webhook could not be reached (ConnectError).", NOT_REACHED),
+        ("DeliveryError: The webhook could not be reached (ConnectTimeout).", IN_TIME),
+        ("DeliveryError: The webhook could not be reached (ReadTimeout).", IN_TIME),
+        (
+            "DeliveryError: The webhook could not be reached (RemoteProtocolError).",
+            "The webhook could not be reached.",
+        ),
+        # A whole sentence is shown as it is.
+        (GONE, GONE),
+        (OFF, OFF),
+        ("Der Ort ist weg.", "Der Ort ist weg."),
+    ],
+)
+def test_every_form_an_error_is_stored_in_has_its_sentence(
+    stored: str | None, shown: str | None
+) -> None:
+    assert notifications_view.error_in_words(stored) == shown
+
+
+def test_the_stored_error_is_not_changed_by_being_shown(session: Session) -> None:
+    kept = "ConnectError: All connection attempts failed"
+    row_id = _log(session, channel="Hook", delivered=False, attempts=6, error=kept)
+    session.commit()
+    (row,) = notifications_view.log_rows(session, locale="en_GB", now=FIRED, zone="UTC")
+    assert row.outcome == "Not delivered after 6 tries: It could not be reached."
+    assert session.get_one(NotificationLog, row_id).error == kept
+
+
+async def test_what_the_outbox_stores_is_shown_in_words(
+    client: AsyncClient, app: FastAPI, db: sessionmaker[Session], add_row: AddRow
+) -> None:
+    """Each way a send fails, through the outbox itself, then as the log says it."""
+
+    class Slow:
+        name = "Slow"
+        address = None
+
+        async def send(self, *args: Any, **kwargs: Any) -> None:
+            raise TimeoutError
+
+    class Refusing:
+        name = "Refusing"
+        address = None
+
+        async def send(self, *args: Any, **kwargs: Any) -> None:
+            raise ConnectionRefusedError(61, "Connection refused")
+
+    def resolve(due: outbox.Due) -> Any:
+        if due.channel == "Slow":
+            return Slow()
+        if due.channel == "Refusing":
+            return Refusing()
+        if due.channel == "Sealed":
+            raise SecretError("cannot be unsealed")
+        if due.channel == "Off":
+            raise outbox.SwitchedOff("off")
+        return None
+
+    for channel in ("Slow", "Refusing", "Sealed", "Off", "Gone"):
+        add_row(**_waiting(channel))
+    with time_machine.travel(FIRED, tick=False):
+        await outbox.deliver_due_once(db, app.state.settings, app.state.clock, resolve=resolve)
+        page = (await client.get(LOG)).text
+    said = {
+        channel: row
+        for row in _rows(page)
+        for channel in ("Slow", "Refusing", "Sealed", "Off", "Gone")
+        if f"<div>{channel}</div>" in row
+    }
+    assert f"Failed, trying again at 14:41: {IN_TIME}" in said["Slow"]
+    assert f"Failed, trying again at 14:41: {NOT_REACHED}" in said["Refusing"]
+    assert f"Failed, trying again at 14:41: {KEY_SENTENCE}" in said["Sealed"]
+    assert f"Not delivered after 1 try: {OFF}" in said["Off"]
+    assert f"Not delivered after 1 try: {GONE}" in said["Gone"]
+    for name in ("TimeoutError", "ConnectionRefusedError", "SecretError", "SwitchedOff", "Errno"):
+        assert name not in page

@@ -283,6 +283,24 @@ def delete_alerts(session: Session, alert_ids: Collection[int]) -> int:
     return result.rowcount
 
 
+def check_firing_again(rearm_margin_pct: Decimal, cooldown_minutes: int) -> None:
+    """Raise the ``AlertError`` for a margin or a wait that no alert can have.
+
+    The one rule, and its sentences, for an alert that is stored and for what a new
+    alert starts with (the Settings page). It reads and writes nothing.
+    """
+    if not rearm_margin_pct.is_finite() or not 0 <= rearm_margin_pct <= MAX_REARM_MARGIN_PCT:
+        raise AlertError(
+            "rearm_margin_pct", _("How far back the price has to move is from 0 to 50 percent.")
+        )
+    # A bool is an int to Python, and is not a number of minutes.
+    if isinstance(cooldown_minutes, bool) or not 0 <= cooldown_minutes <= MAX_COOLDOWN_MINUTES:
+        raise AlertError(
+            "cooldown_minutes",
+            _("The time between two alerts is from 0 to 10080 minutes, which is a week."),
+        )
+
+
 def _checked(session: Session, new: NewAlert) -> NewAlert:
     """``new`` with its note trimmed, or the ``AlertError`` for what is wrong with it.
 
@@ -293,18 +311,7 @@ def _checked(session: Session, new: NewAlert) -> NewAlert:
         raise LookupError(f"instrument {new.instrument_id} is not stored")
     _check_shape(session, new, instrument)
     _check_threshold(new)
-    margin = new.rearm_margin_pct
-    if not margin.is_finite() or not 0 <= margin <= MAX_REARM_MARGIN_PCT:
-        raise AlertError(
-            "rearm_margin_pct", _("How far back the price has to move is from 0 to 50 percent.")
-        )
-    cooldown = new.cooldown_minutes
-    # A bool is an int to Python, and is not a number of minutes.
-    if isinstance(cooldown, bool) or not 0 <= cooldown <= MAX_COOLDOWN_MINUTES:
-        raise AlertError(
-            "cooldown_minutes",
-            _("The time between two alerts is from 0 to 10080 minutes, which is a week."),
-        )
+    check_firing_again(new.rearm_margin_pct, new.cooldown_minutes)
     note = new.note.strip()
     if len(note) > MAX_NOTE_LENGTH:
         raise AlertError("note", _("Keep the note to 200 characters or fewer."))

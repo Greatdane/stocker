@@ -23,6 +23,7 @@ from stocker.i18n import _, format_number, ngettext
 from stocker.providers.notify.apprise_notifier import valid_apprise_address
 from stocker.providers.notify.webhook_notifier import valid_webhook_address
 from stocker.secrets import SecretError, mask, seal, unseal
+from stocker.services import user_settings
 from stocker.services.alert_dispatch import IN_APP_CHANNEL, redact
 from stocker.web import notifications_view, routes_settings
 from stocker.web.pages import is_htmx, locale_of, render, see_other, stock_url, writing
@@ -423,6 +424,7 @@ def _bell(request: Request) -> HTMLResponse:
     with request.app.state.session_factory() as session:
         unread = notifications_view.unread_count(session)
         entries = notifications_view.recent(session, limit=BELL_ENTRIES)
+        zone = user_settings.time_zone(session)
     lines = [
         BellLine(
             title=entry.title,
@@ -433,7 +435,9 @@ def _bell(request: Request) -> HTMLResponse:
         )
         for entry in entries
     ]
-    return render(request, "_bell.html", unread=Decimal(unread), entries=lines, log_url=LOG_PATH)
+    return render(
+        request, "_bell.html", unread=Decimal(unread), entries=lines, zone=zone, log_url=LOG_PATH
+    )
 
 
 @router.get("/notifications/bell")
@@ -481,6 +485,7 @@ def _log(
             limit=LOG_ENTRIES,
             locale=locale_of(request),
             now=request.app.state.clock.now(),
+            zone=user_settings.time_zone(session),
         )
         total = notifications_view.log_size(session)
     template = "_log_rows.html" if is_htmx(request) else "notification_log.html"

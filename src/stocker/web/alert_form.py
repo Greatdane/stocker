@@ -345,17 +345,10 @@ def read(typed: AlertTyped, defaults: AlertDefaults, *, locale: str) -> AlertRea
     after_fire = _after_fire(typed.after_fire, defaults)
     if after_fire is None:
         errors["after_fire"] = _("Choose Stop after it fires once or Keep alerting.")
-    margin = defaults.rearm_margin_pct
-    if typed.margin.strip():
-        try:
-            margin = parse_amount(typed.margin, locale)
-        except AmountError as error:
-            errors["margin"] = error.message
-    cooldown: int | None = defaults.cooldown_minutes
-    if typed.cooldown.strip():
-        cooldown = _whole(typed.cooldown.strip())
-        if cooldown is None:
-            errors["cooldown"] = _("Enter a whole number of minutes, like 60.")
+    margin, cooldown, again_errors = read_again(
+        typed.margin, typed.cooldown, defaults, locale=locale
+    )
+    errors.update(again_errors)
     note = typed.note.strip()
     if len(note) > MAX_NOTE_LENGTH:
         errors["note"] = _("Keep the note to {limit} characters or fewer.").format(
@@ -375,6 +368,32 @@ def read(typed: AlertTyped, defaults: AlertDefaults, *, locale: str) -> AlertRea
         cooldown_minutes=cooldown,
         note=note,
     )
+
+
+def read_again(
+    margin: str, cooldown: str, defaults: AlertDefaults, *, locale: str
+) -> tuple[Decimal, int | None, dict[str, str]]:
+    """How far back and how long between two firings, as they were typed: the margin
+    in percent, the minutes (None when they cannot be read), and what is wrong, by
+    field (``margin``, ``cooldown``).
+
+    One left empty is as ``defaults`` has it. Only the text is judged: how much each
+    can be is the writer's rule (``alerts.check_firing_again``). The form for an alert
+    and the Settings page both read these two here.
+    """
+    errors: dict[str, str] = {}
+    margin_pct = defaults.rearm_margin_pct
+    if margin.strip():
+        try:
+            margin_pct = parse_amount(margin, locale)
+        except AmountError as error:
+            errors["margin"] = error.message
+    minutes: int | None = defaults.cooldown_minutes
+    if cooldown.strip():
+        minutes = _whole(cooldown.strip())
+        if minutes is None:
+            errors["cooldown"] = _("Enter a whole number of minutes, like 60.")
+    return margin_pct, minutes, errors
 
 
 def beside(error: AlertError, typed: AlertTyped) -> str:

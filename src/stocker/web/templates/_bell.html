@@ -18,7 +18,7 @@
   <div class="bell-entry{% if entry.unread %} unread{% endif %}">
     <div class="bell-title">{% if entry.url %}<a href="{{ entry.url }}">{{ entry.title }}</a>{% else %}{{ entry.title }}{% endif %}</div>
     <div class="bell-body">{{ entry.body }}</div>
-    <div class="bell-when">{{ entry.sent_at|when }}</div>
+    <div class="bell-when">{{ entry.sent_at|when(zone) }}</div>
   </div>
   {% else %}
   <p class="bell-empty">{{ _("Nothing yet. An alert that fires shows up here.") }}</p>

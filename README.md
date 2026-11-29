@@ -134,7 +134,9 @@ to whether it arrived, when it will be tried again, or that it was given up.
 [docs/money.md](docs/money.md) has every rule an alert is judged and sent by,
 with an example each, under "Alerts".
 
-Times in notifications and on the pages are in UTC, and say so.
+A time written into a notification is in UTC, and says so. In the bell and the
+notification log, a time is in the time zone chosen under Settings (UTC until
+one is), and names it. The API gives times in UTC.
 
 ## The pages
 
@@ -190,7 +192,8 @@ cost, in one portfolio or in all, and moves when you buy or sell. Under "After
 it fires" an alert either stops after it fires once or keeps alerting: it then
 fires again once the price has gone back by a percentage of the target and a
 number of minutes have passed, 2% and 60 minutes unless you say otherwise
-there or with `stocker settings alert-defaults`. A target is typed in the
+there, or for every new alert under "New alerts" on the Settings page or with
+`stocker settings alert-defaults`. A target is typed in the
 stock's own currency: pounds for a share quoted in pence, which is asked about
 when it looks typed in pence. A target the price has met already is asked
 about too, since it would fire at the first price it can be judged on.

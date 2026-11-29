@@ -6,18 +6,26 @@ settings; the other sections' forms are answered by their own routes.
 """
 
 from dataclasses import replace
+from decimal import Decimal
 from typing import Annotated, Any, get_args
 
 from fastapi import APIRouter, Form, Request
 from fastapi.responses import HTMLResponse, Response
 
+from stocker.db.models import AfterFire
 from stocker.domain.minor_units import major_currency_or_none
 from stocker.i18n import _
-from stocker.services import user_settings
-from stocker.services.user_settings import DashboardSection, Theme
-from stocker.web import chrome, routes_dashboard, routes_notifications, settings_view
-from stocker.web.pages import is_htmx, render, see_other, writing
-from stocker.web.settings_view import Look, Shows
+from stocker.services import alerts, user_settings
+from stocker.services.user_settings import AlertDefaults, DashboardSection, Theme
+from stocker.web import (
+    alert_form,
+    chrome,
+    routes_dashboard,
+    routes_notifications,
+    settings_view,
+)
+from stocker.web.pages import is_htmx, locale_of, render, see_other, writing
+from stocker.web.settings_view import Look, NewAlerts, Shows
 
 router = APIRouter()
 
@@ -29,6 +37,7 @@ SETTINGS_PATH = "/settings"
 TEMPLATES: dict[str, str] = {
     "look": "_settings_look.html",
     "shows": "_settings_shows.html",
+    "alerts": "_settings_alerts.html",
     "notifications": "_settings_notifications.html",
     "access": "_settings_access.html",
     "install": "_settings_install.html",
@@ -58,13 +67,15 @@ def _read(request: Request, given: dict[str, Any]) -> dict[str, Any]:
     It reads the database: for a plain ``def`` route, or a worker thread.
     """
     state = request.app.state
-    context: dict[str, Any] = {"look_errors": {}, "saved": None, **given}
-    if "look" not in context or "shows" not in context:
+    context: dict[str, Any] = {"look_errors": {}, "new_alerts_errors": {}, "saved": None, **given}
+    if "look" not in context or "shows" not in context or "new_alerts" not in context:
         with state.session_factory() as session:
             if "look" not in context:
                 context["look"] = settings_view.look(session)
             if "shows" not in context:
                 context["shows"] = settings_view.shows(session, state.exchanges)
+            if "new_alerts" not in context:
+                context["new_alerts"] = settings_view.new_alerts(session, locale_of(request))
     if "notifiers" not in context:
         context["notifiers"] = routes_notifications.load_rows(state.session_factory, state.settings)
     context.setdefault("form", routes_notifications.NotifierForm())
@@ -85,7 +96,8 @@ def _read(request: Request, given: dict[str, Any]) -> dict[str, Any]:
 
 def settings_page(request: Request, status_code: int = 200, **parts: Any) -> HTMLResponse:
     """The whole page. A part given replaces what its section would read: ``look``
-    and ``look_errors``, ``shows``, ``notifiers`` and ``form``, ``access``, ``token_form``
+    and ``look_errors``, ``shows``, ``new_alerts`` and ``new_alerts_errors``, ``notifiers``
+    and ``form``, ``access``, ``token_form``
     and ``made``, ``install``.
 
     It reads the database: for a plain ``def`` route, or a worker thread.
@@ -244,3 +256,86 @@ def save_shows(
     if not is_htmx(request):
         return see_other(section_path("shows"))
     return _shows_part(request, saved=True)
+
+
+# --- new alerts ------------------------------------------------------------------------------
+
+# The fields of the form, by the field of an alert the writer's refusal names.
+_ALERT_FIELDS = {"rearm_margin_pct": "margin", "cooldown_minutes": "cooldown"}
+
+
+def _new_alerts_part(
+    request: Request,
+    status_code: int = 200,
+    *,
+    new_alerts: NewAlerts | None = None,
+    errors: dict[str, str] | None = None,
+    saved: bool = False,
+) -> HTMLResponse:
+    """The section's own part, for HTMX: as stored, or as it was typed and refused."""
+    if new_alerts is None:
+        with request.app.state.session_factory() as session:
+            new_alerts = settings_view.new_alerts(session, locale_of(request))
+    return render(
+        request,
+        TEMPLATES["alerts"],
+        status_code,
+        new_alerts=new_alerts,
+        new_alerts_errors=errors or {},
+        saved="alerts" if saved else None,
+    )
+
+
+@router.post("/settings/alerts")
+def save_new_alerts(
+    request: Request,
+    after_fire: _Typed = "",
+    margin: _Typed = "",
+    cooldown: _Typed = "",
+) -> Response:
+    """Store what a new alert starts with: what happens after it fires, how far back
+    the price has to move, and the least time between two firings.
+
+    All three or none: what is refused is said beside its field, 422, with the rest
+    as it was typed. A number left empty stays as it is stored, as the command leaves
+    what it is not given. The numbers are read as the form for an alert reads them,
+    and judged by the rule an alert is stored under. No alert is read or written.
+    """
+    locale = locale_of(request)
+    with request.app.state.session_factory() as session:
+        stored = user_settings.alert_defaults(session)
+    chosen: AfterFire | None = next(
+        (known for known in get_args(AfterFire) if known == after_fire), None
+    )
+    margin_pct, minutes, errors = alert_form.read_again(margin, cooldown, stored, locale=locale)
+    if chosen is None:
+        errors["after_fire"] = _("Choose Spent once or Keep alerting.")
+    if "margin" not in errors:
+        try:
+            alerts.check_firing_again(margin_pct, 0)
+        except alerts.AlertError as error:
+            errors[_ALERT_FIELDS[error.field]] = error.message
+    if minutes is not None:
+        try:
+            alerts.check_firing_again(Decimal(0), minutes)
+        except alerts.AlertError as error:
+            errors[_ALERT_FIELDS[error.field]] = error.message
+    if chosen is None or minutes is None or errors:
+        as_stored = settings_view.new_alerts_of(stored, locale)
+        # What was typed, where it can be shown as typed; a choice that is neither of
+        # those on offer, and a number left empty, stay as they are stored.
+        typed = replace(
+            as_stored,
+            after_fire=chosen or stored.after_fire,
+            margin=margin.strip() or as_stored.margin,
+            cooldown=cooldown.strip() or as_stored.cooldown,
+        )
+        if is_htmx(request):
+            return _new_alerts_part(request, 422, new_alerts=typed, errors=errors)
+        return settings_page(request, 422, new_alerts=typed, new_alerts_errors=errors)
+
+    with writing(request) as session:
+        user_settings.set_alert_defaults(session, AlertDefaults(chosen, margin_pct, minutes))
+    if not is_htmx(request):
+        return see_other(section_path("alerts"))
+    return _new_alerts_part(request, saved=True)

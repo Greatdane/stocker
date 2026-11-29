@@ -15,11 +15,18 @@ from zoneinfo import available_timezones
 from sqlalchemy.orm import Session
 
 from stocker.config import Settings
+from stocker.db.models import AfterFire
 from stocker.domain.exchanges import ExchangeTable
-from stocker.i18n import _, format_number, format_when, ngettext
+from stocker.i18n import _, format_number, format_typed, format_when, ngettext
 from stocker.services import access as access_service
 from stocker.services import user_settings
-from stocker.services.user_settings import DashboardSection, Theme
+from stocker.services.user_settings import (
+    MAX_COOLDOWN_MINUTES,
+    MAX_REARM_MARGIN_PCT,
+    AlertDefaults,
+    DashboardSection,
+    Theme,
+)
 from stocker.web import chrome
 
 
@@ -77,6 +84,19 @@ class Shows:
     # Each exchange of what is held, watched or pinned: its MIC, its name, and
     # whether it is in the markets row.
     exchanges: list[tuple[str, str, bool]]
+
+
+@dataclass(frozen=True)
+class NewAlerts:
+    """What a new alert starts with, as its form has it: the choice, and the two
+    numbers as text, as they are stored or as they were typed."""
+
+    after_fire: AfterFire
+    margin: str
+    cooldown: str
+    # The most each can be, written out: the percent, and the minutes.
+    most_margin: str
+    most_minutes: str
 
 
 @dataclass(frozen=True)
@@ -164,6 +184,22 @@ def look(session: Session) -> Look:
         display=display,
         currencies=sorted({display, *others}),
     )
+
+
+def new_alerts_of(defaults: AlertDefaults, locale: str) -> NewAlerts:
+    """``defaults`` as the form shows them: each number as it is typed in ``locale``."""
+    return NewAlerts(
+        after_fire=defaults.after_fire,
+        margin=format_typed(defaults.rearm_margin_pct, locale),
+        cooldown=str(defaults.cooldown_minutes),
+        most_margin=format_number(MAX_REARM_MARGIN_PCT, locale, 0),
+        most_minutes=format_number(Decimal(MAX_COOLDOWN_MINUTES), locale, 0),
+    )
+
+
+def new_alerts(session: Session, locale: str) -> NewAlerts:
+    """What a new alert starts with, as stored."""
+    return new_alerts_of(user_settings.alert_defaults(session), locale)
 
 
 def shows(session: Session, exchanges: ExchangeTable) -> Shows:

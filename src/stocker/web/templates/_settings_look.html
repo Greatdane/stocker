@@ -21,7 +21,7 @@
       <label for="settings-time-zone">{{ _("Time zone") }}</label>
       <input class="input" id="settings-time-zone" name="time_zone" type="text" value="{{ look.time_zone }}" list="settings-time-zones" maxlength="64" autocomplete="off" autocapitalize="off" spellcheck="false"
              aria-describedby="settings-time-zone-hint{% if look_errors.time_zone %} settings-time-zone-error{% endif %}"{% if look_errors.time_zone %} aria-invalid="true"{% endif %}>
-      <p class="hint" id="settings-time-zone-hint">{{ _("Times are shown in this time zone. Write its name, like Europe/London.") }}</p>
+      <p class="hint" id="settings-time-zone-hint">{{ _("When something happened here is shown in this time zone: when an alert fired, a notification in the bell or the log, a token's last use. The time a price is from can be in its exchange's own time, and says so. Write the zone's name, like Europe/London.") }}</p>
       {% if look_errors.time_zone %}<p class="error" id="settings-time-zone-error" role="alert">{{ look_errors.time_zone }}</p>{% endif %}
     </div>
     <datalist id="settings-time-zones">

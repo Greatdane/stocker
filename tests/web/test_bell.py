@@ -20,6 +20,7 @@ from test_access_gate import NEVER_MADE, PLAIN, bearer, browser, make_token, sig
 from stocker.config import Settings
 from stocker.db.models import Alert, Instrument, InstrumentSymbol, NotificationLog
 from stocker.main import create_app
+from stocker.services import user_settings
 from stocker.services.alert_dispatch import record_fire
 from stocker.services.alert_eval import Fire
 from stocker.web import notifications_view, routes_api
@@ -799,3 +800,58 @@ async def test_a_sub_app_under_the_api_is_behind_the_gate_though_not_the_check(
         r = await c.get("/api/v1/extra/ping")
         assert r.status_code == 200 and r.json() == {"mark": "open"}
         assert checked == []
+
+
+# --- the time zone of Settings ---------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("zone", "written"),
+    [
+        # H6.
+        (None, "4 Mar 2026, 14:40 UTC"),
+        ("Europe/Berlin", "4 Mar 2026, 15:40 CET"),
+        ("Asia/Tokyo", "4 Mar 2026, 23:40 +0900"),
+        ("America/New_York", "4 Mar 2026, 09:40 Eastern Standard Time"),
+    ],
+)
+async def test_the_bell_shows_times_in_the_zone_chosen(
+    client: AsyncClient,
+    db: sessionmaker[Session],
+    add_entry: Callable[..., int],
+    zone: str | None,
+    written: str,
+) -> None:
+    add_entry(sent_at=FIRED)
+    if zone is not None:
+        with db.begin() as session:
+            user_settings.set_time_zone(session, zone)
+    bell = (await client.get("/notifications/bell")).text
+    assert f'<div class="bell-when">{written}</div>' in bell
+    # Marking as read answers with the bell, in the same zone.
+    r = await client.post("/notifications/read", headers=HTMX)
+    assert f'<div class="bell-when">{written}</div>' in r.text
+
+
+async def test_the_bell_puts_a_late_time_on_the_next_day_in_tokyo(
+    client: AsyncClient, db: sessionmaker[Session], add_entry: Callable[..., int]
+) -> None:
+    add_entry(sent_at=datetime(2026, 3, 4, 23, 30, tzinfo=UTC))
+    with db.begin() as session:
+        user_settings.set_time_zone(session, "Asia/Tokyo")
+    bell = (await client.get("/notifications/bell")).text
+    assert '<div class="bell-when">5 Mar 2026, 08:30 +0900</div>' in bell
+
+
+@pytest.mark.parametrize("zone", ["Europe/Berlin", "Asia/Tokyo", "America/New_York"])
+async def test_the_api_keeps_utc_whatever_the_zone(
+    client: AsyncClient, db: sessionmaker[Session], add_entry: Callable[..., int], zone: str
+) -> None:
+    add_entry(sent_at=FIRED)
+    with db.begin() as session:
+        user_settings.set_time_zone(session, zone)
+    (entry,) = (await client.get("/api/v1/notifications")).json()
+    assert entry["sent_at"] == "2026-03-04T14:40:00+00:00"
+    # And ``since`` is still read as it was.
+    r = await client.get("/api/v1/notifications", params={"since": "2026-03-04T14:40:00+00:00"})
+    assert r.json() == []
