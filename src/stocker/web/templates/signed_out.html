@@ -1,0 +1,33 @@
+{#
+  What a form sent without a sign-in is answered with: the sign-in ran out while its
+  page was open. A page of its own, like the sign-in page, with none of what the others
+  load for themselves. Nothing that was sent is in it but where to go back to, which
+  the gate has judged to be a path of this site.
+#}
+<!doctype html>
+<html lang="{{ lang }}" dir="{{ dir }}">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{ _("Sign in") }} · stocker</title>
+<link rel="stylesheet" href="/static/css/app.css">
+{# The theme, as the settings have it. After app.css, so that it wins. #}
+<link rel="stylesheet" href="/chrome/look.css">
+</head>
+<body>
+<main class="signin">
+  <div class="sheet">
+    <div class="head">
+      <h1>{{ _("Sign in to stocker") }}</h1>
+    </div>
+    <div class="form">
+      <p role="alert">{{ signed_out }}</p>
+      <a class="btn" href="{{ sign_in }}">{{ _("Sign in") }}</a>
+    </div>
+  </div>
+</main>
+<footer class="foot">
+  <p>{{ _("stocker is not financial or tax advice and never places trades.") }}</p>
+</footer>
+</body>
+</html>

@@ -1,5 +1,7 @@
 import re
 from collections.abc import AsyncIterator
+from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 import fastapi.routing
@@ -8,7 +10,11 @@ from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
 from stocker.config import Settings
+from stocker.db.models import ApiToken, ProviderSetting
 from stocker.main import create_app
+from stocker.providers.registry import load_registry
+from stocker.services import access, provider_config
+from stocker.web import routes_import
 from stocker.web.security import HostOriginMiddleware, host_allowed
 
 UNSAFE_METHODS = ["POST", "PUT", "PATCH", "DELETE"]
@@ -469,3 +475,58 @@ def test_the_walk_finds_the_routes_of_an_included_router(app: FastAPI) -> None:
     assert found["/healthz"] == {"GET"}
     assert "DELETE" in found["/alerts/{alert_id}"]
     assert "GET" in found["/chrome/look.css"]
+
+
+# What is typed for a key here. Made up.
+SAMPLE_VALUE = "made-up-value-1234567890"
+THEN = datetime(2026, 1, 2, 15, 0, tzinfo=UTC)
+
+
+@pytest.mark.parametrize(
+    "path", ["/import/{upload}", "/settings/tokens/{token}", "/settings/sources/{source}/key"]
+)
+@pytest.mark.parametrize(
+    "elsewhere", [{"Origin": "http://evil.example"}, {"Sec-Fetch-Site": "cross-site"}]
+)
+async def test_a_delete_from_another_site_is_refused(
+    path: str, elsewhere: dict[str, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """W-8: a kept file, an access token and a source's key, each with a DELETE of its own."""
+    for spec in load_registry().all():
+        monkeypatch.delenv(provider_config.api_key_variable(spec.id), raising=False)
+    # The registered sources: the made-up one has no source that takes a key.
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        provider="yfinance",
+        scheduler_enabled=False,
+        secret_key="a passphrase for this test",
+    )
+    app = create_app(settings)
+    async with app.router.lifespan_context(app):
+        source = next(spec.id for spec in app.state.data.registry.all() if spec.requires_api_key)
+        upload = routes_import.keep(settings.data_dir, b"symbol,date\n", THEN)
+        with app.state.session_factory.begin() as session:
+            token = access.create_token(session, "A script", THEN)[0].id
+            provider_config.set_api_key(session, settings, source, SAMPLE_VALUE, THEN)
+        kept_file = settings.data_dir / routes_import.IMPORTS / f"{upload}.csv"
+
+        def there() -> tuple[bool, bool, bool]:
+            with app.state.session_factory() as session:
+                row = session.get(ProviderSetting, source)
+                return (
+                    kept_file.exists(),
+                    session.get(ApiToken, token) is not None,
+                    row is not None and row.api_key_sealed is not None,
+                )
+
+        assert there() == (True, True, True)
+        aimed_at = path.format(upload=upload, token=token, source=source)
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://localhost") as c:
+            r = await c.delete(aimed_at, headers=elsewhere)
+            assert r.status_code == 403
+            assert "another website" in r.text
+            assert there() == (True, True, True)
+            # The same address from this site is one that deletes: it was aimed right.
+            r = await c.delete(aimed_at, headers={"Origin": "http://localhost"})
+            assert r.status_code in (200, 204)
+            assert sorted(there()) == [False, True, True]

@@ -228,6 +228,34 @@ async def test_the_last_step_is_the_places_and_says_where_a_password_is_set(
     assert "password" in text_of(link[1])
 
 
+async def test_step_four_offers_a_password_only_when_none_is_set(
+    client: AsyncClient, settings: Settings
+) -> None:
+    """W-9: with a password set, there is nothing left to point at."""
+    offer = "To ask for a password before these pages open, see Access in Settings."
+    without = main_of((await client.get("/setup?step=4")).text)
+    assert offer in text_of(without) and '<a href="/settings#access"' in without
+    app = create_app(
+        settings.model_copy(update={"data_dir": settings.data_dir / "locked", "password": PLAIN})
+    )
+    async with (
+        app.router.lifespan_context(app),
+        AsyncClient(
+            transport=ASGITransport(app=app),
+            base_url="http://localhost",
+            headers={"Origin": "http://localhost"},
+        ) as visitor,
+    ):
+        assert (await visitor.post("/login", data={"password": PLAIN})).status_code == 303
+        page = await visitor.get("/setup?step=4")
+        assert page.status_code == 200
+        with_one = main_of(page.text)
+        # The same step, with its places and its way out.
+        assert 'id="notifiers-panel"' in with_one and 'action="/setup/4"' in with_one
+        assert "password" not in text_of(with_one)
+        assert 'href="/settings#access"' not in with_one
+
+
 # --- what each step stores --------------------------------------------------------------------
 
 

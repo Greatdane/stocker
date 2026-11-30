@@ -34,12 +34,15 @@ from stocker.web.access import (
     OPEN_PATHS,
     OPEN_PREFIXES,
     AccessMiddleware,
+    _sign_in_address_for,
     how,
 )
 
 # What the owner chose, as the environment gives it. Any eight characters would do.
 PLAIN = "correct horse"
 HTMX = {"HX-Request": "true"}
+# Something typed into a form, that no answer of the gate may repeat.
+SAMPLE_VALUE = "typed-into-a-form-0123456789"
 # A token as one is written, that was never made.
 NEVER_MADE = "stk_" + "A" * 43
 # H4: a session begun then, for 30 days, is good until a second before this time on 3 April.
@@ -78,6 +81,17 @@ async def locked_app(settings: Settings) -> AsyncIterator[FastAPI]:
 @pytest.fixture
 async def locked(locked_app: FastAPI) -> AsyncIterator[AsyncClient]:
     async with browser(locked_app) as c:
+        yield c
+
+
+@pytest.fixture
+async def visitor(locked_app: FastAPI) -> AsyncIterator[AsyncClient]:
+    """A browser at ``http://testserver``, not signed in."""
+    async with AsyncClient(
+        transport=ASGITransport(app=locked_app),
+        base_url="http://testserver",
+        headers={"Origin": "http://testserver"},
+    ) as c:
         yield c
 
 
@@ -315,6 +329,174 @@ async def test_an_htmx_get_without_a_session_is_not_sent_a_page(locked: AsyncCli
     assert r.headers["HX-Redirect"] == "/login"
     assert "location" not in r.headers
     assert "<" not in r.text
+
+
+# --- signed out in the middle of something --------------------------------------------------
+
+# Where the person was, as a browser reports it, that is no page of this site. Review
+# Focus 5: none of these is ever where signing in goes.
+NOT_A_PAGE_HERE = [
+    "http://evil.example/x",
+    "//evil.example",
+    "/\\evil.example",
+    "javascript:alert(1)",
+    "",
+    None,
+    # Ruling 205: the name before the @ is not the host, and a second / starts one.
+    "http://testserver@evil.example/x",
+    "http://testserver//evil.example",
+    "http://someone@testserver/x",
+    "http://testserver.evil.example/x",
+    "http://evil.example/http://testserver/x",
+    "http://testserver:81/x",
+    "ftp://testserver/x",
+    "data:text/html,x",
+    "watchlists?list=2",
+    "http://testserver/a\\b",
+    "http://testserver/x?to=//evil.example",
+    # The first page is where signing in goes anyway.
+    "http://testserver/",
+    "http://testserver",
+    "http://testserver/alerts?" + "a" * 2000,
+]
+
+
+def was_at(header: str, was: str | None) -> dict[str, str]:
+    return {} if was is None else {header: was}
+
+
+async def test_an_htmx_request_without_a_session_is_sent_to_sign_in_and_back(
+    visitor: AsyncClient,
+) -> None:
+    """W-2: the bell asks once a minute, and finds the sign-in has run out on a watchlist."""
+    was = {"HX-Current-URL": "http://testserver/watchlists?list=2"}
+    for method, path in (("GET", "/notifications/bell"), ("POST", "/notifications/read")):
+        r = await visitor.request(method, path, headers={**HTMX, **was})
+        assert r.status_code == 401, method
+        assert r.headers["HX-Redirect"] == "/login?next=%2Fwatchlists%3Flist%3D2", method
+        assert "location" not in r.headers and "<" not in r.text
+
+
+@pytest.mark.parametrize("was", NOT_A_PAGE_HERE)
+async def test_where_the_person_was_is_only_ever_a_path_here(
+    visitor: AsyncClient, was: str | None
+) -> None:
+    r = await visitor.get("/notifications/bell", headers={**HTMX, **was_at("HX-Current-URL", was)})
+    assert r.status_code == 401
+    assert r.headers["HX-Redirect"] == "/login"
+    r = await visitor.post("/import", headers=was_at("Referer", was))
+    assert r.status_code == 401
+    assert re.findall(r'href="([^"]*)"', r.text.split("<body>", 1)[1]) == ["/login"]
+
+
+async def test_where_the_person_was_said_twice_is_neither(visitor: AsyncClient) -> None:
+    twice = [("HX-Current-URL", "http://testserver/alerts"), ("HX-Current-URL", "//evil.example")]
+    r = await visitor.get("/notifications/bell", headers=[("HX-Request", "true"), *twice])
+    assert r.headers["HX-Redirect"] == "/login"
+    twice = [("Referer", "http://testserver/alerts"), ("Referer", "http://testserver/holdings")]
+    r = await visitor.post("/import", headers=twice)
+    assert re.findall(r'href="([^"]*)"', r.text.split("<body>", 1)[1]) == ["/login"]
+
+
+@pytest.mark.parametrize(
+    ("address", "host", "sent_to"),
+    [
+        (
+            "http://testserver/watchlists?list=2",
+            "testserver",
+            "/login?next=%2Fwatchlists%3Flist%3D2",
+        ),
+        ("/watchlists?list=2", "testserver", "/login?next=%2Fwatchlists%3Flist%3D2"),
+        # The host is one whatever its case, and the part after # is no part of the page.
+        ("HTTP://TestServer/a?b=1#c", "testserver", "/login?next=%2Fa%3Fb%3D1"),
+        ("http://testserver/a", "TESTSERVER", "/login?next=%2Fa"),
+        ("/a#c", "testserver", "/login?next=%2Fa"),
+        ("https://stocks.home.arpa/alerts", "stocks.home.arpa", "/login?next=%2Falerts"),
+        ("http://localhost:8765/alerts", "localhost:8765", "/login?next=%2Falerts"),
+        ("http://[::1]:8765/alerts", "[::1]:8765", "/login?next=%2Falerts"),
+        ("http://testserver/a%20b?c=d%26e", "testserver", "/login?next=%2Fa%2520b%3Fc%3Dd%2526e"),
+        # A colon with no port after it names no port.
+        ("http://localhost:/alerts", "localhost", "/login?next=%2Falerts"),
+        # Another port is another site.
+        ("http://localhost:8765/alerts", "localhost", "/login"),
+        ("http://localhost/alerts", "localhost:8765", "/login"),
+        ("http://localhost:port/alerts", "localhost:port", "/login"),
+        # What cannot be read as an address at all.
+        ("http://[::1/alerts", "[::1", "/login"),
+        ("http:///alerts", "", "/login"),
+        ("/alerts", "", "/login?next=%2Falerts"),
+        # What a browser drops from an address before it reads it.
+        ("/\t/evil.example", "testserver", "/login"),
+        ("http://testserver/\t/evil.example", "testserver", "/login"),
+        ("java\tscript:alert(1)", "testserver", "/login"),
+        (" /alerts", "testserver", "/login"),
+        ("/alerts\r\nSet-Cookie: a=b", "testserver", "/login"),
+        ("/" + "a" * 1999, "testserver", "/login?next=%2F" + "a" * 1999),
+        ("/" + "a" * 2000, "testserver", "/login"),
+    ],
+)
+def test_where_signing_in_goes_back_to(address: str, host: str, sent_to: str) -> None:
+    assert _sign_in_address_for(address, host) == sent_to
+
+
+async def test_a_plain_post_without_a_session_gets_a_page_with_a_way_to_sign_in(
+    visitor: AsyncClient,
+) -> None:
+    """W-3: "Bring in 4 trades", pressed after the sign-in ran out."""
+    r = await visitor.post("/import", headers={"Referer": "http://testserver/import?portfolio=2"})
+    assert r.status_code == 401
+    assert r.headers["content-type"] == "text/html; charset=utf-8"
+    assert "location" not in r.headers and "HX-Redirect" not in r.headers
+    for name, value in SECURITY_HEADERS.items():
+        assert r.headers.get_list(name) == [value], name
+    assert "You are not signed in to Stocker. Sign in, then try again." in r.text
+    link = re.search(r'<a class="btn" href="([^"]*)">\s*Sign in\s*</a>', r.text)
+    assert link is not None
+    assert link[1] == "/login?next=%2Fimport%3Fportfolio%3D2"
+    # A page of its own, like the sign-in page: nothing in it asks for more.
+    assert "hx-" not in r.text and "<script" not in r.text and "<form" not in r.text
+    assert '<link rel="stylesheet" href="/chrome/look.css">' in r.text
+
+
+@pytest.mark.parametrize("method", ["POST", "PUT", "PATCH", "DELETE"])
+async def test_every_change_without_a_session_gets_that_page(
+    visitor: AsyncClient, method: str
+) -> None:
+    r = await visitor.request(method, "/holdings")
+    assert r.status_code == 401
+    assert 'href="/login"' in r.text
+
+
+async def test_that_page_repeats_nothing_that_was_posted(
+    visitor: AsyncClient, caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level(logging.DEBUG):
+        r = await visitor.post(
+            f"/settings/tokens?name={SAMPLE_VALUE}",
+            data={"name": SAMPLE_VALUE, "password": SAMPLE_VALUE},
+            headers={"Referer": "http://testserver/settings", "X-Typed": SAMPLE_VALUE},
+        )
+    assert r.status_code == 401
+    assert 'href="/login?next=%2Fsettings"' in r.text
+    assert SAMPLE_VALUE not in r.text + repr(sorted(r.headers.items()))
+    # The client here writes down the address it asked for; stocker writes nothing of it.
+    ours = [one.getMessage() for one in caplog.records if one.name != "httpx"]
+    assert SAMPLE_VALUE not in repr(ours)
+
+
+async def test_the_api_still_answers_in_json(visitor: AsyncClient) -> None:
+    was = {"HX-Current-URL": "http://testserver/alerts", "Referer": "http://testserver/alerts"}
+    for headers in ({}, was, {**HTMX, **was}):
+        for method in ("GET", "POST"):
+            r = await visitor.request(method, "/api/v1/notifications", headers=headers)
+            assert r.status_code == 401
+            assert r.headers["content-type"] == "application/json"
+            assert r.headers["WWW-Authenticate"] == "Bearer"
+            assert "HX-Redirect" not in r.headers and "location" not in r.headers
+            assert r.json() == {
+                "detail": "This needs an access token. Send one in the Authorization header, "
+                "after the word Bearer."
+            }
 
 
 async def test_a_change_without_a_session_is_refused_and_changes_nothing(

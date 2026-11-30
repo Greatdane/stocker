@@ -8,8 +8,10 @@ With no password set, every request passes, as it always did. With one set:
   or the cookie of a browser that is signed in, and is otherwise answered 401 in JSON;
 - everything else needs that cookie. Without it, a request HTMX sent is answered 401
   with ``HX-Redirect``, whatever its method (a redirect would be followed, and the
-  sign-in page swapped into a part of the page); a GET is sent to sign in, and back
-  afterwards; anything else is answered 401.
+  sign-in page swapped into a part of the page); a GET is sent to sign in; anything
+  else is answered 401 with a small page that has a link to sign in. Each of the three
+  carries where the person was, when that is a page of this site, so that signing in
+  goes back there.
 
 It is a layer around the whole application and not a dependency of its routes, so
 that an application mounted beside the routes is behind it too. It runs inside the
@@ -28,16 +30,24 @@ import logging
 import re
 import threading
 from datetime import datetime, timedelta
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
+from jinja2 import Environment
 from sqlalchemy import text
 from starlette.datastructures import State
 from starlette.requests import HTTPConnection, Request
-from starlette.responses import JSONResponse, PlainTextResponse, RedirectResponse, Response
+from starlette.responses import (
+    HTMLResponse,
+    JSONResponse,
+    PlainTextResponse,
+    RedirectResponse,
+    Response,
+)
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from stocker.i18n import _
 from stocker.services import access
+from stocker.web import chrome
 
 logger = logging.getLogger(__name__)
 
@@ -60,6 +70,8 @@ NOT_JUDGED = ""
 # An address longer than this is not carried through signing in: it goes to the first
 # page instead. Longer than any page's own, shorter than what a proxy refuses.
 _MAX_NEXT = 2000
+# The only kinds of address a page of this site has.
+_PAGE_SCHEMES = frozenset({"http", "https"})
 
 # After this many wrong passwords from one address within the window, no try from it is
 # judged until fewer than that many are so recent.
@@ -191,8 +203,63 @@ def _sign_in_address(scope: Scope) -> str:
     return f"{LOGIN_PATH}?next={quote(wanted, safe='')}"
 
 
-def _refusal(scope: Scope, connection: HTTPConnection) -> Response:
-    """What a request that may not pass is answered with. Nothing of the request is in it."""
+def _sign_in_address_for(address: str | None, host: str) -> str:
+    """Where a request that is not for a page sends the person to sign in: the sign-in
+    page, with where they were as its ``next`` when that is a page of this site.
+
+    ``address`` is what the browser said of where it was (``HX-Current-URL``, or
+    ``Referer``), and ``host`` the ``Host`` the request came for. Anyone can send
+    either, so only a path is ever taken from it:
+
+    - a whole address must be ``http`` or ``https``, name nobody before an ``@``, and be
+      for ``host``, port and all, whatever its case; its path and query are then judged;
+    - anything else is judged as it was given;
+    - what follows a ``#`` is dropped: it is never sent, and is no part of a page.
+
+    The judge is the sign-in page's own, ``chrome.local_path``, which signing in asks
+    again. Whatever it would not go to, the first page, and an address too long to
+    carry are all answered with the sign-in page alone.
+    """
+    if not address:
+        return LOGIN_PATH
+    try:
+        parts = urlsplit(address)
+        port = parts.port
+    except ValueError:
+        return LOGIN_PATH
+    if parts.scheme:
+        name = parts.hostname
+        if parts.scheme not in _PAGE_SCHEMES or not name or "@" in parts.netloc:
+            return LOGIN_PATH
+        if ":" in name:
+            name = f"[{name}]"
+        named = name if port is None else f"{name}:{port}"
+        if named.lower() != host.lower():
+            return LOGIN_PATH
+        candidate = f"{parts.path}?{parts.query}" if parts.query else parts.path
+    else:
+        candidate = address.partition("#")[0]
+    if (
+        chrome.local_path(candidate) != candidate
+        or candidate == chrome.HOME
+        or len(candidate) > _MAX_NEXT
+    ):
+        return LOGIN_PATH
+    return f"{LOGIN_PATH}?next={quote(candidate, safe='')}"
+
+
+def _said_once(connection: HTTPConnection, name: str) -> str | None:
+    """The value of a header sent once, or None. Neither of two is picked."""
+    values = connection.headers.getlist(name)
+    return values[0] if len(values) == 1 else None
+
+
+def _refusal(scope: Scope, connection: HTTPConnection, pages: Environment) -> Response:
+    """What a request that may not pass is answered with.
+
+    Nothing that was sent is in it but where the browser says it was, and of that only
+    a path of this site (``_sign_in_address_for``).
+    """
     if scope["path"].startswith(API_PREFIX):
         return JSONResponse(
             {
@@ -208,11 +275,17 @@ def _refusal(scope: Scope, connection: HTTPConnection) -> Response:
     # Asked before the method: an HTMX GET that was redirected would have the sign-in
     # page swapped into whatever part of the page asked. HTMX follows HX-Redirect on
     # any status.
+    host = _said_once(connection, "host") or ""
     if connection.headers.get("hx-request") == "true":
-        return PlainTextResponse(signed_out, status_code=401, headers={"HX-Redirect": LOGIN_PATH})
+        back = _sign_in_address_for(_said_once(connection, "hx-current-url"), host)
+        return PlainTextResponse(signed_out, status_code=401, headers={"HX-Redirect": back})
     if scope["method"] == "GET":
         return RedirectResponse(_sign_in_address(scope), status_code=303)
-    return PlainTextResponse(signed_out, status_code=401)
+    # A form sent by the browser itself: the answer is shown as a page, so it is one,
+    # with a way on. Where the form was is where signing in goes back to.
+    back = _sign_in_address_for(_said_once(connection, "referer"), host)
+    page = pages.get_template("signed_out.html").render(signed_out=signed_out, sign_in=back)
+    return HTMLResponse(page, status_code=401)
 
 
 class AccessMiddleware:
@@ -220,6 +293,7 @@ class AccessMiddleware:
 
     ``state`` is the application's: ``password_set``, ``session_factory`` and ``clock``
     are put there by the lifespan. Until ``password_set`` is there, nobody is let in.
+    ``jinja`` is there from the start, for the one refusal that is a page.
     """
 
     def __init__(self, app: ASGIApp, *, state: State) -> None:
@@ -251,7 +325,7 @@ class AccessMiddleware:
             if scope["type"] == "websocket":
                 await send({"type": "websocket.close", "code": _WS_REFUSED})
                 return
-            await _refusal(scope, connection)(scope, receive, send)
+            await _refusal(scope, connection, self.state.jinja)(scope, receive, send)
             return
         scope[ACCESS_KEY] = mark
         await self.app(scope, receive, send)

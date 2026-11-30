@@ -520,6 +520,38 @@ async def test_the_gates_own_next_brings_the_browser_back(locked: AsyncClient) -
     assert r.headers["location"] == asked
 
 
+async def test_where_the_person_was_is_where_signing_in_goes_back_to(locked: AsyncClient) -> None:
+    """W-2 and W-3: what the gate makes of ``HX-Current-URL`` and of ``Referer``, followed."""
+    was = "/watchlists?list=2&note=a%20b%26c"
+    here = f"http://localhost{was}"
+    by_htmx = await locked.get(
+        "/notifications/bell", headers={"HX-Request": "true", "HX-Current-URL": here}
+    )
+    by_form = await locked.post("/import", headers={"Referer": here})
+    link = re.search(r'<a class="btn" href="([^"]*)"', by_form.text)
+    assert link is not None
+    assert by_htmx.headers["HX-Redirect"] == link[1].replace("&amp;", "&")
+    page = await locked.get(by_htmx.headers["HX-Redirect"])
+    assert page.status_code == 200
+    hidden = re.search(r'name="next" value="([^"]*)"', page.text)
+    assert hidden is not None
+    carried = hidden.group(1).replace("&amp;", "&")
+    assert carried == was
+    r = await typed(locked, PLAIN, next=carried)
+    assert r.headers["location"] == was
+
+
+@pytest.mark.parametrize("was", ["/login", "/login?next=/alerts", "/logout"])
+async def test_signing_in_never_goes_back_to_signing_in(locked: AsyncClient, was: str) -> None:
+    """The sign-in page's own address, should a request ever name it as where it was."""
+    r = await locked.get(
+        "/notifications/bell",
+        headers={"HX-Request": "true", "HX-Current-URL": f"http://localhost{was}"},
+    )
+    page = await locked.get(r.headers["HX-Redirect"])
+    assert '<input type="hidden" name="next" value="/">' in page.text
+
+
 # --- signing out, and running out ---------------------------------------------------------------
 
 

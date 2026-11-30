@@ -95,7 +95,9 @@
 </section>
 {% endif %}
 <div class="finish">
+  {% if not password_set %}
   <p class="hint"><a href="/settings#access">{{ _("To ask for a password before these pages open, see Access in Settings.") }}</a></p>
+  {% endif %}
   <form method="post" action="/setup/4">
     <button class="btn">{{ _("Finish") }}</button>
   </form>
