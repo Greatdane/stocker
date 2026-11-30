@@ -19,9 +19,10 @@
 #       printed for the gate, and a name other than the GitHub handle fails the row
 #    2  no commit message has a Co-Authored-By, a Signed-off-by of anyone else, or a
 #       "Generated with"
-#    3  gitleaks finds nothing in the history, nor in HEAD's files, under the default
-#       rules or the repository's own committed config: nothing in the working folder
-#       or the environment changes what it looks for
+#    3  gitleaks finds nothing in the history (a mirror of every ref), nor in HEAD's
+#       files, under the default rules or the repository's own committed config and
+#       .gitleaksignore: nothing in the working folder or the environment changes what
+#       it looks for
 #    4  nothing that stays untracked on purpose is tracked, or ever was
 #    5  no home folder, real e-mail address, Tailscale name or private term in any
 #       version of any file or in a commit message (the private terms also in file
@@ -720,13 +721,23 @@ row3() {
     : >"$ignore"
     [ -f "$TREE/.gitleaks.toml" ] && config="$TREE/.gitleaks.toml"
     [ -f "$TREE/.gitleaksignore" ] && ignore="$TREE/.gitleaksignore"
-    env -u GITLEAKS_CONFIG -u GITLEAKS_CONFIG_TOML gitleaks git --no-banner --redact \
-        --log-level error --exit-code 0 --config "$config" --gitleaks-ignore-path "$ignore" \
-        --report-format json --report-path "$WORK/history.json" . >/dev/null 2>&1
+    # gitleaks reads a .gitleaksignore from the folder it scans whatever it is told, so
+    # it scans a mirror of every ref and HEAD's committed files, both in a folder of the
+    # audit's own, from there: nothing in the working folder is ever beside it.
+    if ! git clone --quiet --mirror "$REPO" "$WORK/mirror.git" 2>/dev/null; then
+        bad "the history could not be copied for gitleaks"
+        end
+        return
+    fi
+    (cd "$WORK" && env -u GITLEAKS_CONFIG -u GITLEAKS_CONFIG_TOML gitleaks git --no-banner \
+        --redact --log-level error --exit-code 0 --config "$config" \
+        --gitleaks-ignore-path "$ignore" --report-format json \
+        --report-path "$WORK/history.json" "$WORK/mirror.git" >/dev/null 2>&1)
     CHECK_PREFIX="in the history: " check leaks "$WORK/history.json" ""
-    env -u GITLEAKS_CONFIG -u GITLEAKS_CONFIG_TOML gitleaks dir --no-banner --redact \
-        --log-level error --exit-code 0 --config "$config" --gitleaks-ignore-path "$ignore" \
-        --report-format json --report-path "$WORK/tree.json" "$TREE" >/dev/null 2>&1
+    (cd "$WORK" && env -u GITLEAKS_CONFIG -u GITLEAKS_CONFIG_TOML gitleaks dir --no-banner \
+        --redact --log-level error --exit-code 0 --config "$config" \
+        --gitleaks-ignore-path "$ignore" --report-format json \
+        --report-path "$WORK/tree.json" "$TREE" >/dev/null 2>&1)
     CHECK_PREFIX="in HEAD's files: " check leaks "$WORK/tree.json" "$TREE"
     say "gitleaks scanned the history and HEAD's files with $([ "$config" = "$WORK/gitleaks.toml" ] && echo "its default rules" || echo "the committed .gitleaks.toml")"
     end

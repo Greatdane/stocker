@@ -5,6 +5,7 @@ row and on no other. Each exception the repository rightly holds is planted the 
 and the audit must still pass.
 """
 
+import json
 import os
 import re
 import secrets
@@ -827,3 +828,41 @@ def test_any_other_port_line_in_ci_still_fails(repo: Path, where: str) -> None:
     done = audit(repo)
     assert_fails_on(done, 9)
     assert "ci.yml:6" in done.stdout
+
+
+def fingerprints_of(repo: Path, tmp_path: Path) -> list[str]:
+    """What gitleaks calls each finding of the history, as a .gitleaksignore line takes it."""
+    report = tmp_path / "found.json"
+    subprocess.run(
+        [
+            *("gitleaks", "git", "--no-banner", "--redact", "--exit-code", "0"),
+            *("--log-level", "error", "--report-format", "json"),
+            *("--report-path", str(report), "."),
+        ],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+    )
+    found = [finding["Fingerprint"] for finding in json.loads(report.read_text())]
+    assert found
+    return found
+
+
+@pytest.mark.skipif(not HAS_GITLEAKS, reason="gitleaks is not on the path")
+@pytest.mark.parametrize("where", ["in history only", "in HEAD"])
+def test_an_untracked_gitleaksignore_with_the_findings_does_not_quiet_row_3(
+    repo: Path, tmp_path: Path, where: str
+) -> None:
+    tracked_secret(repo)
+    if where == "in history only":
+        (repo / "config.txt").unlink()
+        commit(repo, "Take it out")
+    ignored = fingerprints_of(repo, tmp_path)
+    # The same findings as a scan of the files alone names them.
+    ignored += [line.split(":", 1)[1] for line in ignored]
+    write(repo, ".gitleaksignore", "\n".join(ignored) + "\n")
+    done = audit(repo)
+    assert_fails_on(done, 3)
+    assert "in the history: " in done.stdout
+    if where == "in HEAD":
+        assert "in HEAD's files: " in done.stdout
