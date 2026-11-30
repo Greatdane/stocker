@@ -26,9 +26,9 @@ from stocker.services.calendars import (
 )
 
 # The exchanges whose calendar the library cannot build, with the pandas installed, when
-# it is asked for from 2 October 2025, as the clock of these tests has it asked. Tel
-# Aviv's (XTAE) it can build from a later day; the other two it cannot build at all.
-CANNOT_LOAD = ["ASEX", "XBSE", "XTAE"]
+# it is asked for from 2 October 2025, as the clock of these tests has it asked. Up to
+# exchange_calendars 4.13.2 these were Athens, Bucharest and Tel Aviv; 4.13.4 builds all.
+CANNOT_LOAD: list[str] = []
 NO_CALENDAR = ["DSMD", "XDFM", "XHAN", "XKUW", "XMUN", "XSTC"]
 
 

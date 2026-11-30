@@ -462,7 +462,7 @@ def test_the_money_doc_states_the_limits_the_code_has() -> None:
         "100 times too small",
         "second process",
         "31 December 2026",
-        "Athens and Bucharest",
+        "Shanghai and Shenzhen",
     ):
         assert known in said, known
 

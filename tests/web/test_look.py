@@ -174,6 +174,42 @@ def test_only_the_tokens_name_a_colour() -> None:
     assert not re.findall(r":\s*(?:white|black|red|green|gr[ae]y|orange)\b", rest)
 
 
+JAPANESE_RANGE = "U+3000-30FF, U+4E00-9FFF, U+FF00-FFEF"
+
+
+def font_faces(family: str) -> list[dict[str, str]]:
+    """Each @font-face rule of ``family`` in the stylesheet, as its declarations."""
+    faces = [
+        dict(re.findall(r"([\w-]+):\s*([^;]+);", body))
+        for body in re.findall(r"@font-face\s*\{([^}]*)\}", INPUT_CSS)
+    ]
+    return [face for face in faces if face["font-family"] == f'"{family}"']
+
+
+def test_the_stylesheet_names_the_japanese_family_after_the_latin_one() -> None:
+    assert (
+        '--font-sans: "IBM Plex Sans", "IBM Plex Sans JP", system-ui, sans-serif;'
+        in theme_block(INPUT_CSS)
+    )
+
+
+def test_the_japanese_faces_are_fetched_only_for_japanese_text() -> None:
+    faces = font_faces("IBM Plex Sans JP")
+    assert {face["font-weight"]: face["src"] for face in faces} == {
+        "400 500": 'url("../fonts/IBMPlexSansJP-Regular.woff2") format("woff2")',
+        "600": 'url("../fonts/IBMPlexSansJP-SemiBold.woff2") format("woff2")',
+    }
+    for face in faces:
+        assert face["unicode-range"] == JAPANESE_RANGE
+        assert (face["font-style"], face["font-display"]) == ("normal", "swap")
+    # No Latin face answers for a Japanese character, and no Japanese face for a Latin one.
+    latin = font_faces("IBM Plex Sans")
+    assert len(latin) == 3
+    for face in latin:
+        assert "U+0020-007E" in face["unicode-range"]
+        assert not re.search(r"U\+(3[0-9A-F]{3}|[4-9][0-9A-F]{3}|FF)", face["unicode-range"])
+
+
 def test_one_width_turns_the_columns_into_one() -> None:
     assert set(re.findall(r"@media\s*\(([^)]+)\)", INPUT_CSS)) == {"min-width: 47.5rem"}
 

@@ -6,7 +6,9 @@ import re
 import shutil
 import subprocess
 import tomllib
+import warnings
 import zipfile
+from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -29,6 +31,29 @@ IN_THE_CHART_FILE = (
 )
 # ECharts' own LICENSE names code it copied from d3; two of those files are in the build.
 D3_IN_ECHARTS = "d3 (code copied into Apache ECharts)"
+# The whole Japanese faces, by the weight each is used for, with its size in bytes.
+JAPANESE_FONTS = {
+    "IBMPlexSansJP-Regular.woff2": 2_282_284,
+    "IBMPlexSansJP-SemiBold.woff2": 2_439_764,
+}
+# What the npm registry gave as dist.integrity for @ibm/plex-sans-jp@3.0.0 on 2026-11-30.
+JAPANESE_FONT_INTEGRITY = (
+    "sha512-/v46f2qWBwOg0U/At3R9yVIWrHZKYHM0ByCz2lnNk60VqTHATcC"
+    "HUT9djTmYBlRwaepybLzDsvx2DtxpHpIPvA=="
+)
+# Ninety days past the day 0.1.0 is released: every calendar is to reach this day.
+CALENDARS_REACH = date(2027, 2, 28)
+# The exchanges whose calendar, in the exchange_calendars version uv.lock names, ends
+# sooner, with its last day. After it they read "opening hours unknown" and their alerts
+# are judged on each fresh quote. Bombay's calendar is also the National Stock Exchange
+# of India's, and Shanghai's is Shenzhen's.
+KNOWN_SHORT = {
+    "XBOM": date(2026, 12, 31),
+    "XNSE": date(2026, 12, 31),
+    "XSES": date(2026, 12, 31),
+    "XSHG": date(2026, 12, 31),
+    "XSHE": date(2026, 12, 31),
+}
 
 
 def runtime_dependency_names() -> list[str]:
@@ -113,6 +138,35 @@ def test_the_calendar_library_ships_with_the_app() -> None:
         assert entries.get(name) == locked[name], name
 
 
+def test_no_calendar_stocker_ships_ends_within_ninety_days_of_the_release() -> None:
+    from stocker.domain.exchanges import load_exchange_table
+    from stocker.services.calendars import _read_calendar
+
+    readme = " ".join((ROOT / "README.md").read_text().split())
+    hours = readme.split("## Opening hours of exchanges", 1)[1].split(" ## ", 1)[0]
+    last_days: dict[str, date] = {}
+    short: dict[str, date] = {}
+    read = 0
+    for exchange in load_exchange_table().all():
+        if exchange.calendar is None:
+            continue
+        if exchange.calendar not in last_days:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                last_days[exchange.calendar] = _read_calendar(
+                    exchange.calendar, date(2026, 11, 1)
+                ).last
+        read += 1
+        if last_days[exchange.calendar] < CALENDARS_REACH:
+            short[exchange.mic] = last_days[exchange.calendar]
+    # Every calendar the table names can be read, so none slips past unlooked at.
+    assert read >= 60
+    assert short == KNOWN_SHORT
+    for mic, last in KNOWN_SHORT.items():
+        assert f"(`{mic}`)" in hours, mic
+        assert f"{last.day} {last:%B %Y}" in hours, mic
+
+
 def test_every_licence_entry_names_a_licence_and_carries_text() -> None:
     text = (ROOT / "THIRD_PARTY_LICENSES").read_text()
     # An entry starts with a name and a version; a licence text may hold other "Name:" lines.
@@ -185,6 +239,59 @@ def test_the_exchange_table_ships_in_the_wheel(tmp_path: Path) -> None:
     assert "stocker/data/__init__.py" in names
 
 
+def test_everything_the_pages_load_ships_in_the_wheel(tmp_path: Path) -> None:
+    static = "src/stocker/web/static"
+    stylesheet = ROOT / static / "css/app.css"
+    # The built stylesheet is git-ignored: CI's checks and a fresh clone have none.
+    was_built = stylesheet.exists()
+    git = shutil.which("git")
+    assert git, "git is needed to list the tracked files"
+    listed = subprocess.run(
+        [git, "-C", str(ROOT), "ls-files", "-z", "--", static],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    tracked = {name.removeprefix("src/") for name in listed.split("\0") if name}
+    # The list is the one meant: it holds what each page asks for by name.
+    for needed in (
+        "vendor/echarts.custom.min.js",
+        "vendor/echarts.LICENSE",
+        "vendor/echarts.LICENSE-d3",
+        "vendor/echarts.LICENSE-tslib",
+        "vendor/echarts.LICENSE-zrender",
+        "vendor/echarts.NOTICE",
+        "vendor/htmx.min.js",
+        "vendor/htmx.LICENSE",
+        "vendor/alpine.min.js",
+        "vendor/alpine.LICENSE.md",
+        "fonts/IBMPlexSans-Regular-Latin1.woff2",
+        "fonts/IBMPlexSans-Medium-Latin1.woff2",
+        "fonts/IBMPlexSans-SemiBold-Latin1.woff2",
+        "fonts/IBMPlexSansJP-Regular.woff2",
+        "fonts/IBMPlexSansJP-SemiBold.woff2",
+        "fonts/OFL.txt",
+        "sample-trades.csv",
+    ):
+        assert f"stocker/web/static/{needed}" in tracked, needed
+    uv = shutil.which("uv")
+    assert uv, "uv is needed to build the wheel"
+    subprocess.run(
+        [uv, "build", "--wheel", "--out-dir", str(tmp_path), str(ROOT)],
+        check=True,
+        capture_output=True,
+    )
+    (wheel,) = tmp_path.glob("*.whl")
+    names = set(zipfile.ZipFile(wheel).namelist())
+    assert sorted(tracked - names) == []
+    if was_built:
+        assert "stocker/web/static/css/app.css" in names
+    # Wherever it is built, the wheel is told to carry it.
+    pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text())
+    wheel_target = pyproject["tool"]["hatch"]["build"]["targets"]["wheel"]
+    assert f"{static}/css/app.css" in wheel_target["artifacts"]
+
+
 def names_in(checksums: Path) -> set[str]:
     return {line.split()[1] for line in checksums.read_text().splitlines()}
 
@@ -221,6 +328,37 @@ def test_vendored_files_match_their_checksums() -> None:
         for line in lines:
             digest, name = line.split()
             assert hashlib.sha256((folder / name).read_bytes()).hexdigest() == digest, name
+
+
+def test_the_japanese_font_files_match_their_checksums() -> None:
+    lines = dict(reversed(line.split()) for line in (FONTS / "CHECKSUMS").read_text().splitlines())
+    for name, size in JAPANESE_FONTS.items():
+        content = (FONTS / name).read_bytes()
+        assert len(content) == size, name
+        assert hashlib.sha256(content).hexdigest() == lines[name], name
+    assert {path.name for path in FONTS.glob("IBMPlexSansJP-*")} == JAPANESE_FONTS.keys()
+    # Every font file, and the licence beside them, has its line.
+    assert {path.name for path in FONTS.iterdir()} - {"CHECKSUMS"} == names_in(FONTS / "CHECKSUMS")
+
+
+def test_the_japanese_font_has_a_licence_entry() -> None:
+    entries = bundled_entries()
+    assert "IBM Plex Sans JP" in entries
+    entry = entries["IBM Plex Sans JP"]
+    assert "Version: 3.0.0\n" in entry
+    assert "License: OFL-1.1\n" in entry
+    assert "Files: src/stocker/web/static/fonts/IBMPlexSansJP-*.woff2\n" in entry
+    # Where the files came from, so that anyone can fetch the same bytes.
+    assert "@ibm/plex-sans-jp" in entry
+    assert JAPANESE_FONT_INTEGRITY in entry
+    for name in JAPANESE_FONTS:
+        assert name in entry, name
+    # The licence whole, as the package carries it and as it is kept beside the files.
+    assert 'Copyright © 2017 IBM Corp. with Reserved Font Name "Plex"' in entry
+    assert "SIL OPEN FONT LICENSE Version 1.1 - 26 February 2007" in entry
+    assert "OTHER DEALINGS IN THE FONT SOFTWARE." in entry
+    beside = (FONTS / "OFL.txt").read_text(encoding="utf-8")
+    assert " ".join(beside.split()) in " ".join(entry.split())
 
 
 def test_every_vendored_script_has_a_checksum() -> None:

@@ -829,17 +829,25 @@ because every calendar is read.
 Where stocker cannot know, it says "opening hours unknown" and why. It never
 guesses that an exchange is open.
 
-- **No calendar.** The library has none for six exchanges in the table: Qatar
+- **No calendar.** stocker follows none for six exchanges in the table: Qatar
   (`DSMD`), Dubai (`XDFM`), Hanover (`XHAN`), Kuwait (`XKUW`), Munich (`XMUN`)
-  and Ho Chi Minh City (`XSTC`).
+  and Ho Chi Minh City (`XSTC`). The library has none for five of them. It has
+  one for Dubai, new in the version stocker installs, which stocker does not
+  use yet.
 - **The calendar could not be read.** The library has a calendar but cannot
-  build it. As this is written that is so for Athens (`ASEX`) and Bucharest
-  (`XBSE`), and for Tel Aviv (`XTAE`) when the calendar reaches back to
-  October 2025. stocker's log names each such calendar once.
+  build it. As this is written it builds every calendar stocker follows. When
+  one fails, stocker's log names it once.
 - **The calendar ends before now.** A calendar is read when it is first
   needed and runs about a year ahead: restart stocker to read it afresh. A
   few calendars in the library stop at the end of the year they were written
-  in, and need a newer version of the library to go on.
+  in, and need a newer version of the library to go on. With the version
+  stocker installs (exchange_calendars 4.13.4), five exchanges have a calendar
+  that ends on 31 December 2026: Bombay (`XBOM`), the National Stock Exchange
+  of India (`XNSE`), Singapore (`XSES`), Shanghai (`XSHG`) and Shenzhen
+  (`XSHE`). From 1 January 2027 they read "opening hours unknown", and an
+  alert on one of their stocks is judged on every fresh price, whether or not
+  the exchange was trading when the price was made. Every other calendar
+  reaches at least 28 February 2027.
 
 Crypto trades on no exchange and never has opening hours.
 
@@ -914,6 +922,9 @@ the image are in [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES).
 
 The scripts and fonts stocker serves are kept in this repository, under
 `src/stocker/web/static/`, each with its sha256 in a `CHECKSUMS` file beside
-it; no page loads anything from another site. The chart library is a cut-down
+it; no page loads anything from another site. The fonts are IBM Plex Sans,
+cut down to Latin, and IBM Plex Sans JP in two weights, whole, which a browser
+fetches only for a page with Japanese in it; both are under the SIL Open Font
+License 1.1. The chart library is a cut-down
 build of Apache ECharts made by `scripts/echarts/build.sh`. Node is needed only
 to remake that file, never to build, test or run stocker.

@@ -30,6 +30,10 @@ NOT_ON_YAHOO = {
     # Yahoo listed nothing on it when the proof ran (2026-11-18).
     "XPHS",
 }
+# A calendar the library has for an exchange in the table that the table does not follow.
+# exchange_calendars 4.13.4 brought one for Dubai, and it ends on 2026-12-31. Dubai stays
+# "opening hours unknown" in 0.1.0, as it was when the table was proved.
+NOT_FOLLOWED_YET = {"XDFM"}
 
 A_VALID_ENTRY = '[XZZZ]\nname = "Z"\ncountry = "ZZ"\ntimezone = "UTC"\ncurrency = "USD"\n'
 ITS_SYMBOLS = A_VALID_ENTRY + "[XZZZ.symbols.yfinance]\n"
@@ -67,7 +71,13 @@ def test_every_calendar_yahoo_covers_has_an_exchange() -> None:
     import exchange_calendars
 
     wanted = set(exchange_calendars.get_calendar_names(include_aliases=False)) - NOT_ON_YAHOO
-    assert wanted <= {e.calendar for e in load_exchange_table().all()}
+    table = load_exchange_table()
+    assert wanted - NOT_FOLLOWED_YET <= {e.calendar for e in table.all()}
+    # Each one left for later is an exchange in the table, with no calendar named.
+    assert wanted >= NOT_FOLLOWED_YET
+    for mic in NOT_FOLLOWED_YET:
+        exchange = table.get(mic)
+        assert exchange is not None and exchange.calendar is None, mic
 
 
 def test_every_calendar_named_exists() -> None:

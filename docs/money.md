@@ -1092,14 +1092,13 @@ These are known, and stated so that you can allow for them.
   its own count of how often it has asked a source, so the two together can ask
   more often than the limits in [polling.md](polling.md) allow. Run it when you
   need it, not on a timer.
-- **Some exchange calendars end soon, and two cannot be read.** With the
-  version of the exchange_calendars library that stocker installs now, the
+- **Some exchange calendars end soon.** With the version of the
+  exchange_calendars library that stocker installs now (4.13.4), the
   calendars of Bombay, the National Stock Exchange of India, Singapore,
   Shanghai and Shenzhen end on 31 December 2026. After that day those exchanges
-  read "opening hours unknown" until the library is upgraded. The calendars of
-  Athens and Bucharest cannot be read at all. A dividend's ex-date and an
-  alert's day are still worked out in the exchange's own time zone, which does
-  not depend on the calendar.
+  read "opening hours unknown" until the library is upgraded. A dividend's
+  ex-date and an alert's day are still worked out in the exchange's own time
+  zone, which does not depend on the calendar.
 - **A CSV file read the wrong way gives wrong trades.** `1,234` read with a
   comma as the decimal sign is 1.234 shares, and `04/03/2026` read with the
   month first is 3 April. stocker asks whenever a file can be read two ways,

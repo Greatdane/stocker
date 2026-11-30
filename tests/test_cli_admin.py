@@ -10,6 +10,7 @@ import sys
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
@@ -554,12 +555,33 @@ def test_exchanges_shows_each_exchanges_state_and_next_change(run: CliRunner) ->
     assert state_of(out, "XASX") == "open until 2 Mar 2026, 16:00 +1100"
     # The 2nd of March is a holiday in Seoul, in place of the 1st, a Sunday.
     assert state_of(out, "XKRX") == "closed for a holiday until 3 Mar 2026, 09:00 +0900"
-    assert state_of(out, "ASEX") == (
-        "opening hours unknown (the calendar of this exchange could not be read)"
-    )
+    assert state_of(out, "ASEX") == "closed until 2 Mar 2026, 10:00 EET"
     assert state_of(out, "XMUN") == (
         "opening hours unknown (stocker has no calendar for this exchange)"
     )
+
+
+def test_exchanges_says_when_a_calendar_could_not_be_read(
+    run: CliRunner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The library builds every calendar the table names, so the fault is made up.
+    import exchange_calendars
+
+    real = exchange_calendars.get_calendar
+
+    def get_calendar(name: str, **more: Any) -> Any:
+        if name == "ASEX":
+            raise RuntimeError("made-up fault")
+        return real(name, **more)
+
+    monkeypatch.setattr(exchange_calendars, "get_calendar", get_calendar)
+    with time_machine.travel(datetime(2026, 3, 2, 3, 0, tzinfo=UTC), tick=False):
+        code, out, _err = run(["exchanges"])
+    assert code == 0
+    assert state_of(out, "ASEX") == (
+        "opening hours unknown (the calendar of this exchange could not be read)"
+    )
+    assert state_of(out, "XLON") == "closed until 2 Mar 2026, 08:00 GMT"
 
 
 def test_exchanges_says_when_a_day_ends_early(run: CliRunner) -> None:
