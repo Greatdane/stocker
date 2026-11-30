@@ -383,8 +383,12 @@ async def h12_brought_in(
     assert trades(db) == []
 
     r = await visitor.post(f"/import/{kept_as}", data=chosen(preview))
-    assert r.status_code == 200, text_of(r.text)
-    assert "3 trades were brought in." in text_of(r.text)
+    assert r.status_code == 303, text_of(r.text)
+    # The page that says what came in is read with a GET, and again: nothing is sent twice.
+    for _time in range(2):
+        done = await visitor.get(r.headers["location"])
+        assert done.status_code == 200
+        assert "3 trades were brought in." in text_of(done.text)
     assert trades(db) == H12_STORED
     await holdings_are_h12(visitor)
 
@@ -590,6 +594,8 @@ async def into_a_second_stocker(
         r = await visitor.post(
             "/settings/import", files={"file": ("export.json", raw, "application/json")}
         )
+        assert r.status_code == 303, text_of(r.text)
+        r = await visitor.get(r.headers["location"])
         assert r.status_code == 200, text_of(r.text)
         said = text_of(r.text)
         assert "3 trades came in." in said

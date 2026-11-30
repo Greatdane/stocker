@@ -42,6 +42,7 @@ from stocker.web import (
 )
 from stocker.web.access import AccessMiddleware, Tries
 from stocker.web.pages import STATIC_DIR
+from stocker.web.results import Results
 from stocker.web.security import HostOriginMiddleware, refused_unread
 
 logger = logging.getLogger(__name__)
@@ -212,6 +213,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.jinja = make_jinja_env(settings)
     # The wrong passwords lately typed, by address. Kept while this process runs.
     app.state.tries = Tries()
+    # What the last imports did, for the pages that say so. Kept while this process runs.
+    app.state.results = Results()
     # A request FastAPI cannot read is answered without what it sent: its own answer
     # would repeat a body or a file's name, and either may be a secret.
     app.add_exception_handler(RequestValidationError, refused_unread)

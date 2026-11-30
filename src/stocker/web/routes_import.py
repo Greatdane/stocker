@@ -9,6 +9,10 @@
 3. **The preview.** What every row would become: added, left out because that trade
    is already there, or refused, and why. Only then is anything written.
 
+Then what came in, on a page of its own. Bringing a file in is answered with that
+page's address and not with the page: a reload of it is a GET, and sends nothing
+again. What it says is kept in ``web/results.py``, as counts and nothing of the file.
+
 **Where the file is kept between the steps.** As a file of its own in the data folder,
 ``imports/<32 hex>.csv``, readable by its owner alone, and that random name is all a
 page carries of it. Not in a hidden field: a file of 2 MB would go back and forth with
@@ -73,13 +77,16 @@ from stocker.services.portfolios import list_portfolios
 from stocker.services.trade_import import PenceIn, Preview, Readings
 from stocker.services.trades import TradeError
 from stocker.web import figures, uploads
-from stocker.web.pages import data_of, locale_of, render, writing
+from stocker.web.pages import data_of, is_htmx, locale_of, render, see_other, writing
+from stocker.web.results import Results
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
 IMPORT_PATH = "/import"
+# Where what came in is said: this, then the id its result is kept under.
+DONE_PATH = IMPORT_PATH + "/done"
 SAMPLE_PATH = "/static/sample-trades.csv"
 # The field of the first form the file is sent in.
 FILE_FIELD = "file"
@@ -630,22 +637,62 @@ def _left_rows(
     return left
 
 
-def _counts(shown: Preview) -> list[str]:
+def _whole(count: int, locale: str) -> str:
+    """A count as the locale writes it. The count itself chooses the plural."""
+    return format_number(Decimal(count), locale, 0)
+
+
+def _counts(shown: Preview, locale: str) -> list[str]:
     return [
         ngettext(
             "{count} trade will be added.", "{count} trades will be added.", shown.adding
-        ).format(count=shown.adding),
+        ).format(count=_whole(shown.adding, locale)),
         ngettext(
             "{count} is already there, and is left as it is.",
             "{count} are already there, and are left as they are.",
             shown.there,
-        ).format(count=shown.there),
+        ).format(count=_whole(shown.there, locale)),
         ngettext(
             "{count} cannot be brought in, and is left out.",
             "{count} cannot be brought in, and are left out.",
             shown.refused,
-        ).format(count=shown.refused),
+        ).format(count=_whole(shown.refused, locale)),
     ]
+
+
+@dataclass(frozen=True)
+class Brought:
+    """What bringing a file in did, counted: all that is kept of it for its page."""
+
+    added: int
+    there: int
+    refused: int
+
+
+def done_sentences(brought: Brought, locale: str) -> list[str]:
+    """What came in, then what was left and why: a sentence for each there is one of."""
+    said = [
+        ngettext(
+            "{count} trade was brought in.", "{count} trades were brought in.", brought.added
+        ).format(count=_whole(brought.added, locale))
+    ]
+    if brought.there:
+        said.append(
+            ngettext(
+                "{count} row was already there, and was left as it is.",
+                "{count} rows were already there, and were left as they are.",
+                brought.there,
+            ).format(count=_whole(brought.there, locale))
+        )
+    if brought.refused:
+        said.append(
+            ngettext(
+                "{count} row could not be brought in, and was left out.",
+                "{count} rows could not be brought in, and were left out.",
+                brought.refused,
+            ).format(count=_whole(brought.refused, locale))
+        )
+    return said
 
 
 def _preview_step(
@@ -669,10 +716,10 @@ def _preview_step(
         status_code,
         step="preview",
         upload_id=upload_id,
-        counts=_counts(shown),
+        counts=_counts(shown, locale),
         adding=shown.adding,
         bring=ngettext("Bring in {count} trade", "Bring in {count} trades", shown.adding).format(
-            count=shown.adding
+            count=_whole(shown.adding, locale)
         ),
         unsynced=shown.unsynced,
         in_pence=shown.in_pence,
@@ -792,9 +839,6 @@ async def _worked(
             request, upload_id, table, portfolios, typed, asked, status_code, **said
         )
 
-    if typed.again and not typed.token:
-        # Asked for by the preview's own button: nothing is wrong with what was chosen.
-        return None, again(200 if not asked.errors else 422)
     if asked.errors or asked.read.choices is None or asked.portfolio_id is None:
         return None, again()
     locale = locale_of(request)
@@ -809,6 +853,13 @@ async def _worked(
         )
     except CsvRefused as refused:
         return None, again(refused=refused.message)
+    if typed.again and not typed.token:
+        # Asked for by the preview's own button: nothing is wrong with what was chosen.
+        # The pence question is on the page again whenever the file has a row it is
+        # about, with what was answered, so that the answer can be seen and changed. A
+        # file of stocker's own is never asked: its prices are in pounds (ruling 183).
+        own = csv_reader.is_stockers_own(table)
+        return None, again(200, in_pence=[] if own else shown.in_pence)
     if shown.asks_pence:
         # Nothing judged is shown until it is answered (ruling 166).
         return None, again(
@@ -847,6 +898,9 @@ async def bring_in(request: Request, upload_id: str) -> Response:
     longer as it was shown, nothing is written and the preview as it now is is the
     answer, 422. The file is then removed, so a second send finds nothing: 404. What
     follows an import is begun and not waited for.
+
+    What came in is kept as three counts, and the answer is the address of the page
+    that says them: 303, or for a request HTMX sent 200 with ``HX-Redirect``.
     """
     state = request.app.state
     _path(state.settings.data_dir, upload_id)
@@ -903,36 +957,26 @@ async def bring_in(request: Request, upload_id: str) -> Response:
     # Never raises, and what it follows is stored already. Begun and not waited for: a
     # long history asks for a rate for each of its days.
     data.in_background(after_trade.after_import(data, shown.instrument_ids))
-    count = len(stored)
-    return _page(
-        request,
-        step="done",
-        brought=ngettext(
-            "{count} trade was brought in.", "{count} trades were brought in.", count
-        ).format(count=count),
-        left=[
-            sentence
-            for sentence, counted in (
-                (
-                    ngettext(
-                        "{count} row was already there, and was left as it is.",
-                        "{count} rows were already there, and were left as they are.",
-                        shown.there,
-                    ).format(count=shown.there),
-                    shown.there,
-                ),
-                (
-                    ngettext(
-                        "{count} row could not be brought in, and was left out.",
-                        "{count} rows could not be brought in, and were left out.",
-                        shown.refused,
-                    ).format(count=shown.refused),
-                    shown.refused,
-                ),
-            )
-            if counted
-        ],
-    )
+    results: Results = state.results
+    where = f"{DONE_PATH}/{results.keep(Brought(len(stored), shown.there, shown.refused))}"
+    if is_htmx(request):
+        # A 303 would be followed where the person cannot see it, and the page it
+        # leads to put into a part of this one, under this address.
+        return Response(status_code=200, headers={"HX-Redirect": where})
+    return see_other(where)
+
+
+@router.get(DONE_PATH + "/{result_id}")
+def done(request: Request, result_id: str) -> Response:
+    """What a file that was brought in did. Reading it writes nothing, however often.
+
+    A result that is no longer kept, or an id that never was one, is answered 200
+    with a sentence saying so: the trades are stored, and nothing has failed.
+    """
+    brought = request.app.state.results.get(result_id)
+    if not isinstance(brought, Brought):
+        return _page(request, step="done", said=[])
+    return _page(request, step="done", said=done_sentences(brought, locale_of(request)))
 
 
 @router.delete(IMPORT_PATH + "/{upload_id}")

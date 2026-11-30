@@ -13,7 +13,9 @@ is a link.
 An export is brought in by sending the file. Its size is judged before it is read,
 it is read into a checked plan before the database is touched, and it is written
 whole or not at all, into a stocker with nothing in it. The file may hold secrets:
-nothing of it is written into the answer or the log.
+nothing of it is written into the answer or the log. A file that came in is answered
+with the address of a page that says what did, read with a GET: a reload of it sends
+nothing again. What it says is kept in ``web/results.py``, as counts alone.
 """
 
 import asyncio
@@ -35,7 +37,8 @@ from stocker.services.backup import BackupError, BackupInfo
 from stocker.services.import_plan import ImportRefused, plan_from_file
 from stocker.services.import_write import Imported
 from stocker.web import routes_settings, uploads
-from stocker.web.pages import locale_of, see_other, writing
+from stocker.web.pages import is_htmx, locale_of, see_other, writing
+from stocker.web.results import Results
 
 logger = logging.getLogger(__name__)
 
@@ -45,8 +48,12 @@ BACKUP_PATH = "/settings/backup"
 EXPORT_PATH = "/settings/export"
 TRADES_CSV_PATH = "/holdings/trades.csv"
 IMPORT_PATH = "/settings/import"
+# Where what came in is said: this, then the id its result is kept under.
+IMPORT_DONE_PATH = IMPORT_PATH + "/done"
 # The field of the form the file is sent in.
 IMPORT_FIELD = "file"
+# The section of the Settings page the form is in.
+DATA_SECTION = "data"
 _MEGABYTE = 1_048_576
 # What a ticked box sends. Anything else is not asking for the secrets.
 ASKED = "1"
@@ -167,12 +174,14 @@ async def _not_brought_in(request: Request, status_code: int, said: list[str]) -
 @router.get(IMPORT_PATH)
 def import_section() -> Response:
     """Where a file is brought in from: the address a file is sent to shows nothing."""
-    return see_other(routes_settings.section_path("data"))
+    return see_other(routes_settings.section_path(DATA_SECTION))
 
 
 @router.post(IMPORT_PATH)
 async def bring_in_export(request: Request) -> Response:
-    """Bring a JSON export into this stocker, whole or not at all, and say what came in.
+    """Bring a JSON export into this stocker, whole or not at all, and answer with the
+    address of the page that says what came in: 303, or for a request HTMX sent 200
+    with ``HX-Redirect``, which a 303 would be followed past.
 
     No ``File()`` and no ``Form()`` parameter: the size is judged before the body is
     read (411 with no length, 413 over the limit). What refuses the file is said
@@ -220,8 +229,26 @@ async def bring_in_export(request: Request) -> Response:
     # Begun, and not waited for: a long history asks for a rate for each of its days.
     # It never raises either, and stopping stocker stops it with nothing lost.
     state.data.in_background(after_trade.after_import(state.data, imported.instrument_ids))
-    return await asyncio.to_thread(
-        routes_settings.settings_page,
-        request,
-        imported=import_write.said_of(imported, locale_of(request)),
-    )
+    # Counts, and the stocks by their numbers here: nothing of the file itself.
+    results: Results = state.results
+    # With the section's anchor, so that the browser shows what came in.
+    where = f"{IMPORT_DONE_PATH}/{results.keep(imported)}#{DATA_SECTION}"
+    if is_htmx(request):
+        return Response(status_code=200, headers={"HX-Redirect": where})
+    return see_other(where)
+
+
+@router.get(IMPORT_DONE_PATH + "/{result_id}")
+def brought_in(request: Request, result_id: str) -> Response:
+    """What an export that was brought in did, under its form on the Settings page.
+    Reading it writes nothing, however often.
+
+    A result that is no longer kept, or an id that never was one, is answered 200
+    with a sentence saying so: what came in is stored, and nothing has failed.
+    """
+    imported = request.app.state.results.get(result_id)
+    if not isinstance(imported, Imported):
+        said = [_("This result is no longer kept. What was brought in is on the Holdings page.")]
+    else:
+        said = import_write.said_of(imported, locale_of(request))
+    return routes_settings.settings_page(request, imported=said)

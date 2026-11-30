@@ -2,6 +2,8 @@
   The second step: the start of the file as it is, then which of its columns holds
   each thing, how its dates and numbers are written and, only once a row has been
   found to be of a share quoted in pence, whether those prices are in pounds or pence.
+  That question is always one a person can see and change, never a hidden field: on
+  the way back from the preview it is here again, with what was answered.
 
   A way of writing is chosen already only where the columns chosen can be read one
   way alone. shown_for says which matching of columns that was worked out for: sent
@@ -81,8 +83,6 @@
     </ul>
     {% if e.pence_in %}<p class="error" role="alert">{{ e.pence_in }}</p>{% endif %}
   </fieldset>
-  {% elif pence_in %}
-  <input type="hidden" name="pence_in" value="{{ pence_in }}">
   {% endif %}
 
   <button class="btn">{{ _("See what would come in") }}</button>

@@ -594,12 +594,20 @@ month first, and whether the decimal sign is a point or a comma, are each
 asked when the file can be read two ways. Whether prices are in pounds or in
 pence is asked when one of the file's stocks is quoted in pence, unless the
 file has exactly the columns stocker writes its own CSV with, which is in
-pounds. Then every row is shown with what would
-become of it. A row equal to a trade that is already there is left out, so the
+pounds. That answer is on the page again when you go back from the preview
+with "Change the columns", and can be changed there. Then every row is shown
+with what would become of it. A row equal to a trade that is already there is left out, so the
 same file brought in twice adds nothing the second time. A row that cannot be
 read, or that no typed trade could be (a sell of more than is held), is left
 out with its line and the reason. The rest come in together, or none does.
 Bringing trades in fires no alert and arms none.
+
+Once a file is in, stocker shows a page of its own that says how many trades
+came in and how many rows were left. Reloading that page brings nothing in a
+second time. stocker remembers what the last 20 imports did until it is
+restarted; after that the page says the result is no longer kept, and what was
+brought in is on Holdings as before. The same holds for a JSON export brought
+in on the Settings page.
 
 `stocker trade import FILE.csv --portfolio NAME` does the same from the command
 line, with `--date-form`, `--decimal` and `--pence-in` for the three questions:

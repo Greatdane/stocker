@@ -4,6 +4,7 @@ person made taken out as JSON and CSV."""
 import asyncio
 import json
 import logging
+import re
 import sqlite3
 from collections.abc import AsyncIterator, Collection
 from datetime import UTC, date, datetime
@@ -13,7 +14,7 @@ from pathlib import Path
 import money_data
 import pytest
 from fastapi import FastAPI
-from httpx import AsyncClient
+from httpx import AsyncClient, Response
 from sqlalchemy import text
 from sqlalchemy.orm import Session, sessionmaker
 from test_access_gate import At, browser, sign_in
@@ -29,6 +30,7 @@ from stocker.services import access, alerts, backup, provider_config, user_setti
 from stocker.services.alerts import NewAlert
 from stocker.services.backup import BackupError
 from stocker.web import uploads
+from stocker.web.pages import STATIC_DIR
 
 BACKUP = "/settings/backup"
 NOW = datetime(2026, 3, 4, 14, 40, tzinfo=UTC)
@@ -468,6 +470,10 @@ async def test_the_section_says_how_many_secrets_cannot_be_read(
 # --- an export brought in ------------------------------------------------------------------
 
 IMPORT = "/settings/import"
+# Where the browser is sent once a file is in, to its section of the page. Nothing of
+# the file is in it.
+DONE = re.compile(r"/settings/import/done/[0-9a-f]{32}#data", re.ASCII)
+NOT_KEPT = "This result is no longer kept. What was brought in is on the Holdings page."
 EXPORT_PATH = "/settings/export"
 
 
@@ -505,6 +511,14 @@ def _sent(body: bytes, name: str = "stocker-export.json") -> dict[str, tuple[str
     return {"file": (name, body, "application/json")}
 
 
+async def came_in(c: AsyncClient, file: bytes, headers: dict[str, str] | None = None) -> Response:
+    """Bring a file in, and read the page the answer sends the browser to."""
+    r = await c.post(IMPORT, files=_sent(file), headers=headers)
+    assert r.status_code == 303, text_of(r.text)
+    assert r.text == "" and DONE.fullmatch(r.headers["location"]) is not None
+    return await c.get(r.headers["location"], headers=headers)
+
+
 def _stored(app: FastAPI) -> dict[str, int]:
     with app.state.session_factory() as session:
         return {
@@ -534,7 +548,7 @@ async def test_an_export_is_brought_in_and_the_page_says_what_came_in(
 
     other.state.data.reload = counted
     async with browser(other) as c:
-        r = await c.post(IMPORT, files=_sent(file))
+        r = await came_in(c, file)
     assert r.status_code == 200
     said = text_of(section(r.text, "data"))
     for sentence in (
@@ -736,9 +750,16 @@ async def test_bringing_a_file_in_is_behind_the_password(
         r = await c.post(IMPORT, files=_sent(file))
         assert r.status_code == 401
         assert _stored(locked)["portfolios"] == 0
-        r = await c.post(IMPORT, files=_sent(file), headers=sign_in(locked))
-        assert r.status_code == 200
+        signed_in = sign_in(locked)
+        r = await c.post(IMPORT, files=_sent(file), headers=signed_in)
+        assert r.status_code == 303
         assert _stored(locked)["portfolios"] == 1
+        # What came in is said to someone signed in, and to no one else.
+        where = r.headers["location"]
+        r = await c.get(where)
+        assert r.status_code == 303 and r.headers["location"].startswith("/login")
+        r = await c.get(where, headers=signed_in)
+        assert r.status_code == 200 and "3 trades came in." in text_of(r.text)
 
 
 async def test_a_refresh_that_fails_does_not_fail_what_was_brought_in(
@@ -756,7 +777,7 @@ async def test_a_refresh_that_fails_does_not_fail_what_was_brought_in(
 
     monkeypatch.setattr(other.state.data.follow_targets, "refresh", broken)
     async with browser(other) as c:
-        r = await c.post(IMPORT, files=_sent(file))
+        r = await came_in(c, file)
     assert r.status_code == 200
     assert "3 trades came in." in text_of(section(r.text, "data"))
     assert _stored(other)["transactions"] == 3
@@ -784,8 +805,7 @@ async def test_what_follows_a_file_brought_in_is_begun_and_not_waited_for(
     monkeypatch.setattr(after_trade, "after_import", slow)
     async with browser(other) as c:
         r = await c.post(IMPORT, files=_sent(file))
-    assert r.status_code == 200
-    assert "3 trades came in." in text_of(section(r.text, "data"))
+    assert r.status_code == 303
     await asyncio.sleep(0)
     with other.state.session_factory() as session:
         stocks = {row.id for row in session.query(Instrument)}
@@ -820,7 +840,7 @@ async def test_bringing_a_file_in_asks_no_source_for_anything(
     fake = other.state.provider
     asked = len(fake.calls)
     async with browser(other) as c:
-        assert (await c.post(IMPORT, files=_sent(file))).status_code == 200
+        assert (await came_in(c, file)).status_code == 200
     assert len(fake.calls) == asked
 
 
@@ -844,3 +864,84 @@ async def test_the_section_says_how_a_file_is_brought_in(client: AsyncClient) ->
         assert sentence in said, sentence
     # Nothing is said of a file until one is sent.
     assert "came in." not in said and "Nothing was brought in" not in said
+
+
+# --- what came in, read again ------------------------------------------------------------
+
+
+async def test_a_json_import_answers_with_an_address_that_can_be_reloaded(
+    client: AsyncClient, db: sessionmaker[Session], settings: Settings, other: FastAPI
+) -> None:
+    # W-5.
+    file = await _a_file(client, db, settings)
+    async with browser(other) as c:
+        r = await c.post(IMPORT, files=_sent(file))
+        assert r.status_code == 303 and r.text == ""
+        where = r.headers["location"]
+        assert DONE.fullmatch(where) is not None
+        stored = _stored(other)
+        assert stored["transactions"] == 3
+        for _time in range(2):
+            r = await c.get(where)
+            assert r.status_code == 200
+            said = text_of(section(r.text, "data"))
+            assert "The file was brought in." in said and "3 trades came in." in said
+            assert "1 saved place for notifications came in." in said
+            # The address of the place came in with the file, and is on no page.
+            assert WEBHOOK not in r.text
+        assert _stored(other) == stored
+        # The same file sent again is refused: this stocker is no longer empty.
+        assert (await c.post(IMPORT, files=_sent(file))).status_code == 422
+        assert _stored(other) == stored
+
+
+async def test_an_htmx_json_import_is_sent_to_the_result_address(
+    client: AsyncClient, db: sessionmaker[Session], settings: Settings, other: FastAPI
+) -> None:
+    # Ruling 206.
+    file = await _a_file(client, db, settings)
+    async with browser(other) as c:
+        r = await c.post(IMPORT, files=_sent(file), headers={"HX-Request": "true"})
+        assert r.status_code == 200 and r.content == b""
+        assert "location" not in r.headers
+        where = r.headers["HX-Redirect"]
+        assert DONE.fullmatch(where) is not None
+        assert _stored(other)["transactions"] == 3
+        assert "3 trades came in." in text_of((await c.get(where)).text)
+
+
+@pytest.mark.parametrize("result_id", ["0" * 32, "nothing", "A" * 32])
+async def test_a_json_result_no_longer_kept_says_so(client: AsyncClient, result_id: str) -> None:
+    r = await client.get(f"{IMPORT}/done/{result_id}")
+    assert r.status_code == 200
+    said = text_of(section(r.text, "data"))
+    assert NOT_KEPT in said
+    assert "came in." not in said and "Nothing was brought in" not in said
+
+
+async def test_a_result_of_trades_is_not_shown_as_an_export(
+    client: AsyncClient, app: FastAPI
+) -> None:
+    other_kind = app.state.results.keep(object())
+    r = await client.get(f"{IMPORT}/done/{other_kind}")
+    assert r.status_code == 200 and NOT_KEPT in text_of(section(r.text, "data"))
+
+
+# --- commands on a page ------------------------------------------------------------------
+
+
+def test_every_command_in_a_template_carries_a_note_for_translators() -> None:
+    # W-7. A command in a translated string: only its made-up words are translated.
+    note = "{# Translators: a command. Translate only FILE. #}"
+    templates = Path(STATIC_DIR).parent / "templates"
+    commands = []
+    for template in sorted(templates.glob("*.html")):
+        lines = template.read_text(encoding="utf-8").splitlines()
+        for number, line in enumerate(lines):
+            if re.search(r"<code>\s*{{\s*_\(", line) is None:
+                continue
+            commands.append((template.name, line.strip()))
+            assert lines[number - 1].strip() == note, (template.name, number + 1)
+    assert commands == [
+        ("_settings_data.html", '<p><code>{{ _("stocker restore FILE") }}</code></p>')
+    ]

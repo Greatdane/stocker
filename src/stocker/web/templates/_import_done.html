@@ -1,7 +1,14 @@
-{# What came in, once it is written, and the way to the page that shows it. #}
+{#
+  What came in, once it is written, and the way to the page that shows it. Read with
+  a GET at an address of its own, so that a reload sends nothing again. said is empty
+  when the result is no longer kept (web/results.py).
+#}
+{% if said %}
 <ul class="counts" role="status">
-  <li>{{ brought }}</li>
-  {% for sentence in left %}<li>{{ sentence }}</li>{% endfor %}
+  {% for sentence in said %}<li>{{ sentence }}</li>{% endfor %}
 </ul>
 <p class="hint">{{ _("The file you sent is no longer kept here.") }}</p>
+{% else %}
+<p class="hint" role="status">{{ _("This result is no longer kept. What was brought in is on the Holdings page.") }}</p>
+{% endif %}
 <p class="more"><a class="act" href="/holdings">{{ _("See your holdings") }}</a> <a class="act" href="/import">{{ _("Import another file") }}</a></p>

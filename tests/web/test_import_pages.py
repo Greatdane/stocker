@@ -28,7 +28,7 @@ from stocker.main import create_app
 from stocker.providers.fake import FakeProvider
 from stocker.services import csv_reader, export, trade_import
 from stocker.services.portfolios import create_portfolio
-from stocker.web import routes_import, uploads
+from stocker.web import results, routes_import, uploads
 from stocker.web.pages import STATIC_DIR
 
 AddStock = Callable[..., Instrument]
@@ -44,6 +44,11 @@ H12 = (
 )
 # Nothing in an answer may run: this is what a cell of a file would have run.
 MARKUP = "<script>alert(1)</script>"
+# Where the browser is sent once a file is in: nothing of the file is in it.
+DONE = re.compile(r"/import/done/[0-9a-f]{32}", re.ASCII)
+# H11: a share quoted in pence, its price cell 74.2, 20 shares.
+H11 = "symbol,date,quantity,price\nZZZP,2026-01-05,20,74.2\n"
+NOT_KEPT = "This result is no longer kept. What was brought in is on the Holdings page."
 
 
 @pytest.fixture
@@ -120,6 +125,27 @@ async def confirm(client: AsyncClient, kept_as: str, preview_html: str) -> Respo
     return await client.post(f"{IMPORT}/{kept_as}", data=chosen(preview_html))
 
 
+async def brought(client: AsyncClient, kept_as: str, preview_html: str) -> Response:
+    """Bring the file in, and read the page the answer sends the browser to."""
+    r = await confirm(client, kept_as, preview_html)
+    assert r.status_code == 303, text_of(r.text)
+    assert DONE.fullmatch(r.headers["location"]) is not None
+    return await client.get(r.headers["location"])
+
+
+def going_back(html: str) -> dict[str, str]:
+    """What the preview's "Change the columns" sends."""
+    form = re.split(r'<form[^>]*action="/import/[0-9a-f]{32}/preview"', html)[1]
+    sent = dict(re.findall(r'name="([^"]+)" value="([^"]*)"', form.split("</form>", 1)[0]))
+    assert sent["again"] == "1" and "token" not in sent
+    return sent
+
+
+def section_of(html: str) -> str:
+    """The page's own part, without what is around every page."""
+    return html.split('<div class="sheet bring">', 1)[1]
+
+
 def trades(db: sessionmaker[Session]) -> list[tuple[str, str, str, str]]:
     with db() as session:
         return [
@@ -148,7 +174,7 @@ async def test_the_three_steps_bring_in_h12(
     assert "Bring in 3 trades" in said
     assert trades(db) == []  # A preview writes no trade.
 
-    r = await confirm(client, kept_as, r.text)
+    r = await brought(client, kept_as, r.text)
     assert r.status_code == 200
     assert "3 trades were brought in." in text_of(r.text)
     assert 'href="/holdings"' in r.text
@@ -443,6 +469,61 @@ async def test_pounds_or_pence_is_asked_only_for_a_pence_share(
     assert trades(db) == [("buy", "2026-01-05", "20", "0.742")]
 
 
+async def test_changing_the_columns_asks_about_pence_again_with_the_answer_given(
+    client: AsyncClient, db: sessionmaker[Session], broker: int, zzzp: Instrument
+) -> None:
+    # W-4. H11 answered "pounds", which is wrong for it: 74.2 pounds a share.
+    kept_as, r = await shown(client, H11, broker, pence_in="pounds")
+    assert r.status_code == 200 and "were read as pounds" in r.text
+    assert "<td>7,420p</td>" in r.text
+
+    sent = going_back(r.text)
+    assert sent["pence_in"] == "pounds"
+    r = await client.post(f"{IMPORT}/{kept_as}/preview", data=sent)
+    assert r.status_code == 200
+    # The question is on the page again, with what was answered, and can be changed.
+    assert "Prices of shares quoted in pence are written in" in r.text
+    assert "<li>ZZZP</li>" in r.text
+    assert '<input type="radio" name="pence_in" value="pounds" checked>' in r.text
+    assert '<input type="radio" name="pence_in" value="pence">' in r.text
+    assert 'type="hidden" name="pence_in"' not in r.text
+    assert "Say whether these prices are in pounds or pence." not in r.text
+    assert trades(db) == []
+
+    r = await client.post(
+        f"{IMPORT}/{kept_as}/preview", data=chosen(r.text) | {"pence_in": "pence"}
+    )
+    assert r.status_code == 200
+    assert "were read as pence" in r.text and "<td>74.2p</td>" in r.text
+    await confirm(client, kept_as, r.text)
+    # 74.2 / 100
+    assert trades(db) == [("buy", "2026-01-05", "20", "0.742")]
+
+
+async def test_a_file_with_no_pence_share_is_still_not_asked(
+    client: AsyncClient, broker: int, zzze: Instrument, zzzp: Instrument
+) -> None:
+    kept_as, r = await shown(client, H12, broker)
+    assert r.status_code == 200
+    again = going_back(r.text)
+    # Even with an answer made by hand.
+    r = await client.post(f"{IMPORT}/{kept_as}/preview", data=again | {"pence_in": "pence"})
+    assert r.status_code == 200 and "Step 2 of 3" in r.text
+    assert "quoted in pence" not in r.text and 'name="pence_in"' not in r.text
+
+
+async def test_changing_the_columns_of_stockers_own_file_does_not_ask_about_pence(
+    client: AsyncClient, broker: int, zzzp: Instrument
+) -> None:
+    # Ruling 183: its prices are in pounds, whatever is answered.
+    own = ",".join(export.CSV_COLUMNS) + "\nBroker A,ZZZP,2026-01-05,buy,20,0.742,0,GBP,GBP,,,\n"
+    kept_as, r = await shown(client, own, broker)
+    again = going_back(r.text)
+    r = await client.post(f"{IMPORT}/{kept_as}/preview", data=again)
+    assert r.status_code == 200 and "Step 2 of 3" in r.text
+    assert 'name="pence_in"' not in r.text
+
+
 async def test_a_pence_shares_added_price_reads_in_pence(
     client: AsyncClient, db: sessionmaker[Session], broker: int, zzzp: Instrument
 ) -> None:
@@ -522,7 +603,7 @@ async def test_a_refused_line_names_its_line_and_why(
     # Two of the three were read, and then refused: the count does not say otherwise.
     assert "3 cannot be brought in, and are left out." in said
     assert "cannot be read" not in said
-    r = await confirm(client, kept_as, r.text)
+    r = await brought(client, kept_as, r.text)
     assert len(trades(db)) == 3
     done = text_of(r.text)
     assert "3 rows could not be brought in, and were left out." in done
@@ -651,7 +732,7 @@ async def test_bringing_in_twice_adds_once(
     page = r.text
     assert len(kept(settings)) == 1
     r = await confirm(client, kept_as, page)
-    assert r.status_code == 200
+    assert r.status_code == 303
     assert kept(settings) == []  # The file is gone once its trades are in.
     r = await confirm(client, kept_as, page)
     assert r.status_code == 404
@@ -674,7 +755,7 @@ async def test_what_changed_since_it_was_shown_is_not_written(
     as it now is, and writes nothing."""
     one, first = await shown(client, H12, broker)
     two, second = await shown(client, H12, broker)
-    assert (await confirm(client, one, first.text)).status_code == 200
+    assert (await confirm(client, one, first.text)).status_code == 303
 
     r = await confirm(client, two, second.text)
     assert r.status_code == 422
@@ -701,7 +782,7 @@ async def test_a_preview_is_never_made_from_what_a_page_sends(
     r = await client.post(
         f"{IMPORT}/{kept_as}", data=sent | {"quantity": "9999", "lines": "ZZZE,2026-01-05,buy,9,9"}
     )
-    assert r.status_code == 200
+    assert r.status_code == 303
     assert [row[2] for row in trades(db)] == ["20", "20", "10"]
 
 
@@ -827,7 +908,7 @@ async def test_the_answer_does_not_wait_for_what_follows(
     kept_as, r = await shown(client, H12, broker)
     r = await confirm(client, kept_as, r.text)
     # The answer is here, the trades are stored, and what follows has not finished.
-    assert r.status_code == 200 and len(trades(db)) == 3
+    assert r.status_code == 303 and len(trades(db)) == 3
     assert followed == []
     release.set()
     for _wait in range(200):
@@ -859,7 +940,7 @@ async def test_bringing_trades_in_arms_no_alert(
     file = HEAD + "VOW3.DE,2026-01-05,buy,20,50\n"
     kept_as, r = await shown(client, file, broker)
     r = await confirm(client, kept_as, r.text)
-    assert r.status_code == 200
+    assert r.status_code == 303
     assert alerts() == before
 
 
@@ -908,3 +989,145 @@ async def test_a_long_note_is_shown_cut_and_stored_whole(
     await confirm(client, kept_as, r.text)
     with db() as session:
         assert session.scalars(select(Transaction.note)).one() == note
+
+
+# --- what came in, read again ------------------------------------------------------------
+
+
+async def test_a_bring_in_answers_with_an_address_that_can_be_reloaded(
+    client: AsyncClient, db: sessionmaker[Session], broker: int, zzze: Instrument
+) -> None:
+    # W-5, J13: three trades, once.
+    kept_as, r = await shown(client, H12 + "ZZZE,2026-03-03,sell,x,80\n", broker)
+    r = await confirm(client, kept_as, r.text)
+    assert r.status_code == 303 and r.text == ""
+    where = r.headers["location"]
+    for _time in range(2):
+        r = await client.get(where)
+        assert r.status_code == 200
+        said = text_of(r.text)
+        assert "3 trades were brought in." in said
+        assert "1 row could not be brought in, and was left out." in said
+        assert "already there" not in said
+        assert 'href="/holdings"' in r.text and 'href="/import"' in r.text
+        # Nothing on the page sends anything again.
+        assert "<form" not in section_of(r.text) and "Step " not in said
+    assert len(trades(db)) == 3
+
+
+async def test_an_htmx_bring_in_is_sent_to_the_result_address(
+    client: AsyncClient, db: sessionmaker[Session], broker: int, zzze: Instrument
+) -> None:
+    # Ruling 206: a 303 would be followed inside the swap.
+    kept_as, r = await shown(client, H12, broker)
+    r = await client.post(
+        f"{IMPORT}/{kept_as}", data=chosen(r.text), headers={"HX-Request": "true"}
+    )
+    assert r.status_code == 200 and r.content == b""
+    assert "location" not in r.headers
+    where = r.headers["HX-Redirect"]
+    assert DONE.fullmatch(where) is not None
+    assert len(trades(db)) == 3
+    assert "3 trades were brought in." in text_of((await client.get(where)).text)
+
+
+@pytest.mark.parametrize("result_id", ["0" * 32, "f" * 32, "nothing", "A" * 32, "0" * 33, "%2e%2e"])
+async def test_a_result_no_longer_kept_says_so(
+    client: AsyncClient, broker: int, result_id: str
+) -> None:
+    r = await client.get(f"{IMPORT}/done/{result_id}")
+    assert r.status_code == 200
+    said = text_of(r.text)
+    assert NOT_KEPT in said
+    assert "brought in." not in said and "was left" not in said
+    assert 'href="/holdings"' in r.text
+
+
+async def test_a_result_pushed_out_by_twenty_more_says_so(
+    client: AsyncClient, app: FastAPI, broker: int, zzze: Instrument
+) -> None:
+    kept_as, r = await shown(client, H12, broker)
+    where = (await confirm(client, kept_as, r.text)).headers["location"]
+    for _more in range(results.KEPT):
+        app.state.results.keep(object())
+    r = await client.get(where)
+    assert r.status_code == 200 and NOT_KEPT in text_of(r.text)
+
+
+async def test_a_result_of_another_kind_is_not_shown_as_trades(
+    client: AsyncClient, app: FastAPI, broker: int
+) -> None:
+    other = app.state.results.keep(object())
+    r = await client.get(f"{IMPORT}/done/{other}")
+    assert r.status_code == 200 and NOT_KEPT in text_of(r.text)
+
+
+async def test_a_result_address_holds_nothing_of_the_file(
+    client: AsyncClient, broker: int, zzze: Instrument
+) -> None:
+    file = HEAD.replace("price", "price,note") + "ZZZE,2026-01-05,buy,20,50,secretnote\n"
+    kept_as, r = await shown(client, file, broker)
+    r = await confirm(client, kept_as, r.text)
+    where = r.headers["location"]
+    assert DONE.fullmatch(where) is not None
+    # Not the name the file was kept under either: that one is spent.
+    assert kept_as not in where
+    assert "secretnote" not in (await client.get(where)).text
+
+
+async def test_a_result_is_behind_the_gate(settings: Settings, tmp_path: Path) -> None:
+    locked = create_app(
+        settings.model_copy(update={"password": "correct horse", "data_dir": tmp_path / "locked"})
+    )
+    async with (
+        locked.router.lifespan_context(locked),
+        AsyncClient(
+            transport=ASGITransport(app=locked),
+            base_url="http://localhost",
+            headers={"Origin": "http://localhost"},
+        ) as c,
+    ):
+        kept_as = locked.state.results.keep(routes_import.Brought(3, 0, 0))
+        r = await c.get(f"{IMPORT}/done/{kept_as}")
+        assert r.status_code == 303 and r.headers["location"].startswith("/login")
+        assert "brought in" not in r.text
+
+
+# --- counts, as the locale writes them ---------------------------------------------------
+
+
+@pytest.mark.parametrize(("locale", "written"), [("en_GB", "2,000"), ("de_DE", "2.000")])
+async def test_two_thousand_is_written_as_the_locale_writes_it(
+    client: AsyncClient,
+    app: FastAPI,
+    db: sessionmaker[Session],
+    settings: Settings,
+    broker: int,
+    zzze: Instrument,
+    locale: str,
+    written: str,
+) -> None:
+    # W-6. The most rows a file may have.
+    app.state.settings = settings.model_copy(update={"locale": locale})
+    day = datetime(2020, 1, 1).date()
+    file = HEAD + "".join(
+        f"ZZZE,{(day + timedelta(days=number)).isoformat()},buy,1,50\n"
+        for number in range(csv_reader.MAX_ROWS)
+    )
+    kept_as, r = await shown(client, file, broker)
+    assert r.status_code == 200
+    said = text_of(r.text)
+    assert f"{written} trades will be added." in said
+    assert f">Bring in {written} trades</button>" in r.text
+    r = await brought(client, kept_as, r.text)
+    assert f"{written} trades were brought in." in text_of(r.text)
+    assert len(trades(db)) == csv_reader.MAX_ROWS
+
+
+def test_the_counts_of_rows_left_are_written_as_the_locale_writes_them() -> None:
+    said = routes_import.done_sentences(routes_import.Brought(1000, 2000, 3000), "de_DE")
+    assert said == [
+        "1.000 trades were brought in.",
+        "2.000 rows were already there, and were left as they are.",
+        "3.000 rows could not be brought in, and were left out.",
+    ]

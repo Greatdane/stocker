@@ -2273,6 +2273,41 @@ def test_trade_import_as_a_dry_run_writes_nothing_and_says_the_three_counts(
     assert count(tmp_path, Transaction) == 0
 
 
+@pytest.mark.parametrize(("locale", "written"), [("en_GB", "2,000"), ("de_DE", "2.000")])
+def test_the_command_writes_its_counts_the_same_way(
+    broker: CliRunner,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    locale: str,
+    written: str,
+) -> None:
+    # W-6: as the pages write them. Half the rows twice, so each of the counts is 1,000 or more.
+    monkeypatch.setenv("STOCKER_LOCALE", locale)
+    first = date(2015, 1, 1)
+    rows = [
+        f"FAKE:DEMO.A,{(first + timedelta(days=number)).isoformat()},buy,1,50\n"
+        for number in range(2000)
+    ]
+    head = "symbol,date,side,quantity,price\n"
+    code, out, err = broker(bring(csv_file(tmp_path, head + "".join(rows))))
+    assert code == 0 and err == ""
+    lines = out.splitlines()
+    assert lines[0] == f"{written} trades will be added."
+    assert lines[-1] == f"{written} trades were brought in."
+
+    half = "".join(rows[:1000])
+    bad = "FAKE:DEMO.A,2014-01-01,sell,1,50\n" * 1000
+    code, out, err = broker(bring(csv_file(tmp_path, head + half + bad)))
+    assert code == 0 and err == ""
+    one = written.replace("2", "1")
+    assert out.splitlines()[:3] == [
+        "0 trades will be added.",
+        f"{one} are already there, and are left as they are.",
+        f"{one} cannot be brought in, and are left out.",
+    ]
+    assert count(tmp_path, Transaction) == 2000
+
+
 def test_trade_import_twice_adds_once(broker: CliRunner, tmp_path: Path) -> None:
     file = csv_file(tmp_path, H12)
     assert broker(bring(file))[0] == 0

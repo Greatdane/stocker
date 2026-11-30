@@ -19,6 +19,7 @@
     {% if data_error %}<p class="error" role="alert">{{ data_error }}</p>{% endif %}
   </form>
   <p class="hint">{{ _("To restore a backup, use the command line, not a page. Stop stocker first, every one that uses this data folder, then run this command with the name of the file, and start stocker again:") }}</p>
+  {# Translators: a command. Translate only FILE. #}
   <p><code>{{ _("stocker restore FILE") }}</code></p>
 
   <p class="lede next">{{ _("An export is one file, written as JSON, with what you made and set: your portfolios and trades, the dividends you added, confirmed or ignored, the splits of your stocks, your watchlists, pinned stocks, alerts and settings. It holds no prices, no history and no exchange rates, so it is small and can be read with any text editor.") }}</p>
