@@ -733,15 +733,45 @@ async def test_bringing_in_twice_adds_once(
     assert len(kept(settings)) == 1
     r = await confirm(client, kept_as, page)
     assert r.status_code == 303
+    where = r.headers["location"]
     assert kept(settings) == []  # The file is gone once its trades are in.
+    # Sent again, as a double-click sends it: the page of what came in, not a sentence
+    # saying nothing was, and nothing written twice.
     r = await confirm(client, kept_as, page)
-    assert r.status_code == 404
+    assert r.status_code == 303 and r.headers["location"] == where
+    assert "3 trades were brought in." in text_of((await client.get(where)).text)
+    r = await client.post(f"{IMPORT}/{kept_as}", data=chosen(page), headers={"HX-Request": "true"})
+    assert r.status_code == 200 and r.headers["HX-Redirect"] == where
     assert len(trades(db)) == 3
+    # Another token for the same file is not the one that brought it in: still 404.
+    r = await client.post(f"{IMPORT}/{kept_as}", data=chosen(page) | {"token": "0" * 64})
+    assert r.status_code == 404
 
     # Review Focus 1: the same file sent again adds nothing.
     kept_as, r = await shown(client, H12, broker)
     said = text_of(r.text)
     assert "0 trades will be added." in said and "3 are already there" in said
+
+
+async def test_a_double_click_brings_in_once_and_both_answers_are_the_result(
+    client: AsyncClient,
+    db: sessionmaker[Session],
+    settings: Settings,
+    broker: int,
+    zzze: Instrument,
+) -> None:
+    """Bring in is a plain form: a double-click sends it twice, the second while the
+    first is still writing, and the browser shows the second answer."""
+    kept_as, r = await shown(client, H12, broker)
+    first, second = await asyncio.gather(
+        confirm(client, kept_as, r.text), confirm(client, kept_as, r.text)
+    )
+    assert (first.status_code, second.status_code) == (303, 303), text_of(second.text)
+    assert first.headers["location"] == second.headers["location"]
+    said = text_of((await client.get(second.headers["location"])).text)
+    assert "3 trades were brought in." in said
+    assert len(trades(db)) == 3
+    assert kept(settings) == []
 
 
 async def test_what_changed_since_it_was_shown_is_not_written(

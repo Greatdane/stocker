@@ -464,6 +464,10 @@ def test_the_money_doc_states_the_limits_the_code_has() -> None:
         "second process",
         "31 December 2026",
         "Shanghai and Shenzhen",
+        "Bucharest is shown as trading on 6 and 7 January",
+        "Romanian public holidays",
+        "Every Friday, Tel Aviv is shown as closing early",
+        "earlier than usual",
     ):
         assert known in said, known
 

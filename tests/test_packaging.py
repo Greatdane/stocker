@@ -970,7 +970,8 @@ def test_contributing_says_how_to_run_every_check_and_what_never_goes_in() -> No
     flat = " ".join(contributing.split())
     full_check = (
         "uv run pytest -q && uv run ruff check . && uv run ruff format --check . "
-        "&& uv run mypy && uv run pybabel extract -F babel.cfg -o /tmp/stocker.pot src"
+        "&& uv run mypy && uv run pybabel extract -F babel.cfg "
+        '-c "Translators:" -o /tmp/stocker.pot src'
     )
     assert full_check in flat
     assert "uv run pytest -m browser" in flat

@@ -21,7 +21,7 @@ STOCKER_PROVIDER=fake STOCKER_DATA_DIR=/tmp/stocker-dev uv run stocker serve
 Every change passes the full check before it is sent:
 
 ```bash
-uv run pytest -q && uv run ruff check . && uv run ruff format --check . && uv run mypy && uv run pybabel extract -F babel.cfg -o /tmp/stocker.pot src
+uv run pytest -q && uv run ruff check . && uv run ruff format --check . && uv run mypy && uv run pybabel extract -F babel.cfg -c "Translators:" -o /tmp/stocker.pot src
 ```
 
 A change to a page also passes `uv run pytest -m browser -q`, which opens every

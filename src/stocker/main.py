@@ -215,6 +215,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.tries = Tries()
     # What the last imports did, for the pages that say so. Kept while this process runs.
     app.state.results = Results()
+    # Held while a CSV file is brought in, so that the same form sent twice is answered
+    # the second time once the first is done: with what it brought in.
+    app.state.bringing_in = asyncio.Lock()
     # A request FastAPI cannot read is answered without what it sent: its own answer
     # would repeat a body or a file's name, and either may be a secret.
     app.add_exception_handler(RequestValidationError, refused_unread)

@@ -175,9 +175,10 @@ to `docker run`, or a `user:` line holding your own two numbers (shown by
 `id -u` and `id -g`) to the service in `docker-compose.yml`. Docker Desktop on
 macOS and Windows needs neither.
 
-When stocker cannot write in the folder it does not start: it stops at once
-and says so in one line of its log, which names the folder and the number of
-the user it runs as.
+When stocker cannot write in the folder, or in its database there, it does
+not start: it stops at once and says why in one line of its log, which names
+the folder. When the folder or the database belongs to another user, the line
+also gives the number of the user stocker runs as.
 
 ### Which addresses it answers to
 

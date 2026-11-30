@@ -595,6 +595,33 @@ async def test_demo_stocks_come_with_everything_a_command_can_ask_for() -> None:
     ]
 
 
+async def test_a_demo_stock_is_found_by_any_part_of_its_ticker_or_name() -> None:
+    # The search page says "Try the ticker, or part of the name": both must find it.
+    p = FakeProvider(FixedClock(NOON))
+    p.add_demo_stocks()
+
+    async def found(query: str) -> list[str]:
+        return [h.symbol for h in await p.search(query)]
+
+    assert await found("demo") == ["DEMO.A", "DEMO.B", "DEMO-USD"]
+    assert await found("DEMO.A") == ["DEMO.A"]
+    assert await found(" demo.b ") == ["DEMO.B"]
+    assert await found("usd") == ["DEMO-USD"]
+    assert await found("Made-up") == ["DEMO.A", "DEMO.B", "DEMO-USD"]
+    assert await found("company") == ["DEMO.A", "DEMO.B"]
+    assert await found("COIN") == ["DEMO-USD"]
+    assert await found("demo") == await found("DEMO")
+    assert (await p.search("made", limit=2))[1].symbol == "DEMO.B"
+    assert len(await p.search("made", limit=2)) == 2
+    assert await found("nothing like it") == []
+    assert await found("   ") == []
+
+
+async def test_a_part_search_finds_no_demo_stock_until_they_are_added() -> None:
+    p = FakeProvider()
+    assert await p.search("DEMO.A") == []
+
+
 # --- market value and price to earnings ----------------------------------------------
 
 

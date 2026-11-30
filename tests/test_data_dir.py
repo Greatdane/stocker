@@ -1,5 +1,6 @@
 """Who may read the data directory and the files Stocker creates in it."""
 
+import errno
 import logging
 import os
 import stat
@@ -9,7 +10,8 @@ from pathlib import Path
 import pytest
 
 from stocker.config import Settings
-from stocker.data_dir import check_writable, create_private_file, ensure_data_dir
+from stocker.data_dir import DATABASE_FILES, check_writable, create_private_file, ensure_data_dir
+from stocker.db.session import DATABASE_FILE
 from stocker.main import create_app
 
 
@@ -145,3 +147,99 @@ def test_a_path_that_is_a_file_is_said_in_a_sentence(tmp_path: Path) -> None:
     file.write_text("")
     said = check_writable(file)
     assert said is not None and str(file) in said
+    assert "is a file" in said and "\n" not in said
+    # Not a matter of who owns it, so no user is told to take it.
+    assert "user number" not in said
+
+
+def test_a_path_below_a_file_is_said_to_be_below_a_file(tmp_path: Path) -> None:
+    file = tmp_path / "data"
+    file.write_text("")
+    said = check_writable(file / "inner")
+    assert said is not None and str(file / "inner") in said
+    assert "is a file" in said and "user number" not in said
+
+
+def refusing(monkeypatch: pytest.MonkeyPatch, number: int) -> None:
+    """Make creating the check's file fail as the operating system does with ``number``."""
+
+    def refuse(*args: object, **kwargs: object) -> int:
+        raise OSError(number, os.strerror(number))
+
+    monkeypatch.setattr(os, "open", refuse)
+
+
+@pytest.mark.parametrize("number", [errno.EACCES, errno.EPERM])
+def test_a_folder_refused_to_this_user_says_whose_it_must_be(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, number: int
+) -> None:
+    refusing(monkeypatch, number)
+    said = check_writable(tmp_path / "data")
+    assert said is not None and str(tmp_path / "data") in said
+    assert f"user number {os.geteuid()}" in said and "give that user the folder" in said
+
+
+def test_a_read_only_mount_is_said_to_be_read_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    refusing(monkeypatch, errno.EROFS)
+    said = check_writable(tmp_path / "data")
+    assert said is not None and str(tmp_path / "data") in said
+    assert "read-only" in said and "\n" not in said
+    assert "user number" not in said and "give that user" not in said
+
+
+@pytest.mark.parametrize("number", [errno.ENOSPC, errno.EDQUOT])
+def test_a_full_disk_is_said_to_be_full(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, number: int
+) -> None:
+    refusing(monkeypatch, number)
+    said = check_writable(tmp_path / "data")
+    assert said is not None and str(tmp_path / "data") in said
+    assert "no room" in said and "\n" not in said
+    assert "user number" not in said and "give that user" not in said
+
+
+def test_any_other_failure_names_the_folder_and_the_systems_reason(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    refusing(monkeypatch, errno.EIO)
+    said = check_writable(tmp_path / "data")
+    assert said is not None and str(tmp_path / "data") in said
+    assert os.strerror(errno.EIO) in said and "\n" not in said
+    assert "user number" not in said and "give that user" not in said
+
+
+# --- the database's own files ------------------------------------------------------
+
+
+def test_the_database_files_checked_are_the_ones_stocker_opens() -> None:
+    assert DATABASE_FILES[0] == DATABASE_FILE
+    assert DATABASE_FILES[1:] == (f"{DATABASE_FILE}-wal", f"{DATABASE_FILE}-shm")
+
+
+@pytest.mark.parametrize("name", ["stocker.db", "stocker.db-wal", "stocker.db-shm"])
+def test_a_database_file_this_user_cannot_write_is_said_in_a_sentence(
+    tmp_path: Path, name: str
+) -> None:
+    if os.geteuid() == 0:
+        pytest.skip("root writes in any file")
+    folder = tmp_path / "data"
+    folder.mkdir(mode=0o700)
+    for each in DATABASE_FILES:
+        (folder / each).write_text("")
+    (folder / name).chmod(0o400)
+    try:
+        said = check_writable(folder)
+    finally:
+        (folder / name).chmod(0o600)
+    assert said is not None and str(folder / name) in said
+    assert f"user number {os.geteuid()}" in said and "\n" not in said
+    assert sorted(path.name for path in folder.iterdir()) == sorted(DATABASE_FILES)
+
+
+def test_database_files_this_user_can_write_pass(tmp_path: Path) -> None:
+    folder = tmp_path / "data"
+    folder.mkdir(mode=0o700)
+    (folder / DATABASE_FILE).write_text("")
+    assert check_writable(folder) is None

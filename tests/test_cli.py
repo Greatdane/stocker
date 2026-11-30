@@ -264,3 +264,32 @@ def test_serve_makes_a_missing_data_folder_and_leaves_no_probe_in_it(
     assert len(uvicorn_calls) == 1
     assert stat.S_IMODE(folder.stat().st_mode) == 0o700
     assert list(folder.iterdir()) == []
+
+
+@pytest.mark.usefixtures("no_password_in_the_environment")
+def test_serve_refuses_a_database_file_it_cannot_write_in_one_sentence(
+    uvicorn_calls: list[tuple[tuple[Any, ...], dict[str, Any]]],
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A folder handed to this user without the database in it: the migration would fail
+    # inside the application, with a traceback, and a container would restart for ever.
+    if os.geteuid() == 0:
+        pytest.skip("root writes in any file")
+    folder = tmp_path / "data"
+    folder.mkdir(mode=0o700)
+    database = folder / "stocker.db"
+    database.write_text("")
+    database.chmod(0o400)
+    monkeypatch.setenv("STOCKER_DATA_DIR", str(folder))
+    try:
+        with pytest.raises(SystemExit) as exit_:
+            cli.main(["serve"])
+    finally:
+        database.chmod(0o600)
+    assert exit_.value.code == 1 and uvicorn_calls == []
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert len(err.splitlines()) == 1 and "Traceback" not in err
+    assert str(database) in err and f"user number {os.geteuid()}" in err

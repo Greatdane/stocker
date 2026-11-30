@@ -103,7 +103,8 @@ DEMO_RATES: tuple[tuple[str, str, Decimal], ...] = (
     ("USD", "GBP", Decimal("0.79")),
 )
 DEMO_RATE_DAYS = 30
-# What a search must be for to find the demo stocks.
+# A search for this finds all the demo stocks, in the order above. Any other part of
+# a demo stock's ticker or name, in any letter case, finds that stock too.
 DEMO_SEARCH = "demo"
 
 
@@ -143,6 +144,8 @@ class FakeProvider:
         # (market value, its currency, price to earnings) by symbol.
         self._fundamentals: dict[str, tuple[Decimal | None, str | None, Decimal | None]] = {}
         self._searches: dict[str, list[SearchHit]] = {}
+        # The demo stocks, found by any part of their ticker or name once added.
+        self._demo_hits: list[SearchHit] = []
         self._rates: dict[tuple[str, str], tuple[Decimal, date | None, bool]] = {}
         self._historical_rates: dict[tuple[str, str, date], tuple[Decimal, date]] = {}
         self._errors: dict[str, ProviderError] = {}
@@ -257,6 +260,7 @@ class FakeProvider:
                 on = today - timedelta(days=days_ago)
                 self.set_historical_rate(base, quote, on, rate, rate_date=on - timedelta(days=1))
         self.set_search(DEMO_SEARCH, hits)
+        self._demo_hits = hits
 
     def _now(self) -> datetime:
         return DEFAULT_AS_OF if self._clock is None else self._clock.now()
@@ -389,7 +393,17 @@ class FakeProvider:
 
     async def search(self, query: str, limit: int = 10) -> list[SearchHit]:
         self._called("search", query, limit)
-        return self._searches.get(_search_key(query), [])[:limit]
+        key = _search_key(query)
+        if key in self._searches:
+            return self._searches[key][:limit]
+        if not key:
+            return []
+        hits = [
+            hit
+            for hit in self._demo_hits
+            if key in hit.symbol.casefold() or key in hit.name.casefold()
+        ]
+        return hits[:limit]
 
     async def get_history(
         self, symbol: str, interval: Interval, start: datetime, end: datetime

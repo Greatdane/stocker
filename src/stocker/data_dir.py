@@ -6,6 +6,7 @@ A directory that was already there is the owner's to arrange: it is used as it
 is, with a warning if others can get into it.
 """
 
+import errno
 import logging
 import os
 import secrets
@@ -18,6 +19,11 @@ logger = logging.getLogger(__name__)
 
 PRIVATE_DIR_MODE = 0o700
 PRIVATE_FILE_MODE = 0o600
+
+# The database and the two files SQLite keeps beside it while it is open. The first is
+# ``stocker.db.session.DATABASE_FILE``, which imports this module and so cannot be
+# imported here; a test holds the two the same.
+DATABASE_FILES = ("stocker.db", "stocker.db-wal", "stocker.db-shm")
 
 # Directories already warned about, so that one start says it once.
 _warned: set[Path] = set()
@@ -67,8 +73,9 @@ def check_writable(data_dir: Path) -> str | None:
 
     The folder is made if it is missing, as ``ensure_data_dir`` makes it. A file is then
     created in it for its owner alone and removed again, so nothing is left behind and
-    nothing that was there is touched. It is asked before the web application starts, so
-    that a folder given to another user is said in a sentence and not in a traceback.
+    nothing that was there is touched. The database's files that are there must be ones
+    this user can read and write. It is asked before the web application starts, so that a
+    folder given to another user is said in a sentence and not in a traceback.
     """
     probe = data_dir / f".stocker-write-check-{secrets.token_hex(8)}"
     try:
@@ -76,9 +83,41 @@ def check_writable(data_dir: Path) -> str | None:
         descriptor = os.open(probe, os.O_CREAT | os.O_EXCL | os.O_WRONLY, PRIVATE_FILE_MODE)
         os.close(descriptor)
         probe.unlink()
-    except OSError:
+    except OSError as error:
+        return _why_not(data_dir, error)
+    for name in DATABASE_FILES:
+        path = data_dir / name
+        if path.exists() and not os.access(path, os.R_OK | os.W_OK):
+            return _(
+                "stocker cannot write in the file {file} in its data folder: it runs as user "
+                "number {user}, so give that user the folder and everything in it, or run "
+                "stocker as the user that owns them."
+            ).format(file=path, user=os.geteuid())
+    return None
+
+
+def _why_not(data_dir: Path, error: OSError) -> str:
+    """The sentence for ``error``, met making ``data_dir`` or writing in it."""
+    if error.errno in (errno.EACCES, errno.EPERM):
         return _(
             "stocker cannot write in its data folder {folder}: it runs as user number "
             "{user}, so give that user the folder, or run stocker as the user that owns it."
         ).format(folder=data_dir, user=os.geteuid())
-    return None
+    if error.errno == errno.EROFS:
+        return _(
+            "stocker cannot write in its data folder {folder}: it is on a read-only file "
+            "system, so give stocker a folder it can write in, or mount this one writable."
+        ).format(folder=data_dir)
+    if error.errno in (errno.ENOTDIR, errno.EEXIST):
+        return _(
+            "stocker cannot use {folder} as its data folder: it, or a folder above it, is a "
+            "file and not a folder."
+        ).format(folder=data_dir)
+    if error.errno in (errno.ENOSPC, errno.EDQUOT):
+        return _(
+            "stocker cannot write in its data folder {folder}: there is no room left on the "
+            "disk it is on, so make room there and start stocker again."
+        ).format(folder=data_dir)
+    return _(
+        'stocker cannot write in its data folder {folder}: the system says "{reason}".'
+    ).format(folder=data_dir, reason=error.strerror or error.__class__.__name__)

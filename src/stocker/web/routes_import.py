@@ -896,15 +896,41 @@ async def bring_in(request: Request, upload_id: str) -> Response:
     again; nothing a page sends is written. It must have the token the page was shown
     with, and every row is judged once more under the write lock: if anything is no
     longer as it was shown, nothing is written and the preview as it now is is the
-    answer, 422. The file is then removed, so a second send finds nothing: 404. What
-    follows an import is begun and not waited for.
+    answer, 422. The file is then removed. What follows an import is begun and not
+    waited for.
 
     What came in is kept as three counts, and the answer is the address of the page
-    that says them: 303, or for a request HTMX sent 200 with ``HX-Redirect``.
+    that says them: 303, or for a request HTMX sent 200 with ``HX-Redirect``. The same
+    form sent again, as a double-click sends it, waits for the first and is answered
+    with that same address: its trades are in, and nothing is written twice. Anything
+    else sent for a file that is gone is a 404.
     """
     state = request.app.state
     _path(state.settings.data_dir, upload_id)
     typed = await _typed(request)
+    # One at a time, so that a second send sees what the first did. Only one person
+    # brings files in, and each waits only for the other's write.
+    async with state.bringing_in:
+        return await _bring_in(request, upload_id, typed)
+
+
+def _brought_in_at(request: Request, where: str) -> Response:
+    """The answer that sends the browser to the page of what came in, at ``where``."""
+    if is_htmx(request):
+        # A 303 would be followed where the person cannot see it, and the page it
+        # leads to put into a part of this one, under this address.
+        return Response(status_code=200, headers={"HX-Redirect": where})
+    return see_other(where)
+
+
+async def _bring_in(request: Request, upload_id: str, typed: Typed) -> Response:
+    state = request.app.state
+    results: Results = state.results
+    # The file and the preview this form was shown: the same form, sent again.
+    sent = f"{upload_id}:{typed.token}"
+    done_before = results.kept_for(sent) if typed.token else None
+    if done_before is not None:
+        return _brought_in_at(request, f"{DONE_PATH}/{done_before}")
     worked, answer = await _worked(request, upload_id, typed)
     if worked is None:
         assert answer is not None
@@ -957,13 +983,8 @@ async def bring_in(request: Request, upload_id: str) -> Response:
     # Never raises, and what it follows is stored already. Begun and not waited for: a
     # long history asks for a rate for each of its days.
     data.in_background(after_trade.after_import(data, shown.instrument_ids))
-    results: Results = state.results
-    where = f"{DONE_PATH}/{results.keep(Brought(len(stored), shown.there, shown.refused))}"
-    if is_htmx(request):
-        # A 303 would be followed where the person cannot see it, and the page it
-        # leads to put into a part of this one, under this address.
-        return Response(status_code=200, headers={"HX-Redirect": where})
-    return see_other(where)
+    kept_as = results.keep(Brought(len(stored), shown.there, shown.refused), key=sent)
+    return _brought_in_at(request, f"{DONE_PATH}/{kept_as}")
 
 
 @router.get(DONE_PATH + "/{result_id}")
