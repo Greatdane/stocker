@@ -4,7 +4,16 @@ from pathlib import Path
 
 import harness
 import pytest
-from harness import PLAIN, WIDTHS, Stocker, free_port, open_page, setting, start_stocker
+from harness import (
+    PLAIN,
+    WIDTHS,
+    Stocker,
+    free_port,
+    never_logged,
+    open_page,
+    setting,
+    start_stocker,
+)
 from pages import PAGES, address, colour_of, contrast, scrolls_sideways, seed_of
 from playwright.sync_api import Browser
 
@@ -182,6 +191,40 @@ def test_a_stocker_that_logged_a_traceback_fails_when_it_stops(tmp_path: Path) -
 
     with pytest.raises(AssertionError, match="logged a traceback"):
         next(running, None)
+
+
+def test_a_stocker_that_logged_the_password_fails_when_it_stops_and_does_not_repeat_it(
+    tmp_path: Path,
+) -> None:
+    running = start_stocker(tmp_path / "data")
+    next(running)
+    with (tmp_path / "data.log").open("a") as written:
+        written.write(f"made up for this test: {PLAIN}\n")
+
+    with pytest.raises(AssertionError, match="never to be logged") as failed:
+        next(running, None)
+    repeated = PLAIN in str(failed.value)
+    assert not repeated
+
+
+def test_a_stocker_that_logged_what_a_test_said_never_to_fails_when_it_stops(
+    tmp_path: Path,
+) -> None:
+    running = start_stocker(tmp_path / "data")
+    stocker = next(running)
+    never_logged(stocker, "made up, with a space")
+    with (tmp_path / "data.log").open("a") as written:
+        # As an address would hold it.
+        written.write('"GET /somewhere?next=made+up%2C+with+a+space HTTP/1.1" 200 OK\n')
+
+    with pytest.raises(AssertionError, match="never to be logged"):
+        next(running, None)
+
+    # What one stocker was told is not asked of the next in the same folder.
+    again = start_stocker(tmp_path / "data")
+    next(again)
+    (tmp_path / "data.log").write_text("")
+    assert next(again, None) is None
 
 
 def test_a_fresh_seed_is_its_own_and_knows_its_ids(

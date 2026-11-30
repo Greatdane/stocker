@@ -23,7 +23,7 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
-from urllib.parse import urlsplit
+from urllib.parse import quote, quote_plus, urlsplit
 
 from playwright.sync_api import Browser, ConsoleMessage, Dialog, Page, Request, Response
 
@@ -76,6 +76,9 @@ _SHOWN: dict[str, tuple[re.Pattern[str], Callable[[re.Match[str]], str]]] = {
 # The theme each stocker was last given through ``setting`` or ``set_theme``, by its data
 # folder: what ``open_page`` tells the browser its device prefers. A stocker starts light.
 _THEME: dict[Path, str] = {}
+# What a test said its stocker must never log, by the stocker's data folder: a token it
+# was shown, a key it typed. Looked for in the log once the stocker has stopped.
+_NEVER_LOGGED: dict[Path, list[str]] = {}
 
 
 class CommandFailed(Exception):
@@ -140,6 +143,9 @@ def start_stocker(tmp: Path, **env: str) -> Iterator[Stocker]:
 
     Waits up to 30 seconds for ``/healthz``. Afterwards the child is sent SIGTERM and
     given 10 seconds; a traceback in what it logged is raised as an ``AssertionError``.
+    So is the made-up password, the password it was started with and anything a test
+    gave ``never_logged``, were one of them in the log: that error says only that
+    something was, and repeats neither it nor the log.
     Its log is the file ``<tmp>.log`` beside ``tmp``.
     """
     if not STYLESHEET.is_file():
@@ -177,6 +183,7 @@ def start_stocker(tmp: Path, **env: str) -> Iterator[Stocker]:
             yield stocker
         finally:
             _THEME.pop(tmp, None)
+            never = [PLAIN, env.get("STOCKER_PASSWORD", ""), *_NEVER_LOGGED.pop(tmp, [])]
             if child.poll() is None:
                 child.send_signal(signal.SIGTERM)
                 try:
@@ -185,8 +192,28 @@ def start_stocker(tmp: Path, **env: str) -> Iterator[Stocker]:
                     child.kill()
                     child.wait()
     logged = log_path.read_text()
+    if any(written in logged for secret in never if secret for written in _as_logged(secret)):
+        raise AssertionError(
+            "the stocker under test logged something that is never to be logged: the "
+            f"made-up password, or what a test gave never_logged. Its log is {log_path.name}."
+        )
     if "Traceback (most recent call last)" in logged:
         raise AssertionError(f"the stocker under test logged a traceback:\n{logged}")
+
+
+def _as_logged(secret: str) -> set[str]:
+    """``secret`` as a log line could hold it: as it is, or as an address writes it."""
+    return {secret, quote(secret), quote_plus(secret)}
+
+
+def never_logged(stocker: Stocker, *secrets: str) -> None:
+    """Say what ``stocker`` must never log: a token it showed, a key typed into it.
+
+    Each is looked for in the stocker's log once it has stopped, with the made-up
+    password, which is looked for in every stocker's log unasked. One that is found
+    fails the test the stocker was started for, without being repeated.
+    """
+    _NEVER_LOGGED.setdefault(stocker.data_dir, []).extend(secrets)
 
 
 def _wait_until_healthy(stocker: Stocker, child: subprocess.Popen[bytes], log_path: Path) -> None:

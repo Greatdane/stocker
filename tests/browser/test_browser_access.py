@@ -1,19 +1,32 @@
 """Signing in and out, every section of Settings, and the four first steps, in a real
 browser.
 
-A password, a session's cookie and an access token are at stake here. No assertion
+A password, a session's cookie, an access token and a source's key are at stake here. No assertion
 holds one of them: each is looked for where it must not be, and only whether it was
 found is asserted, so that a test that fails says nothing of it.
 """
 
 import re
 import sqlite3
+from collections.abc import Iterator
 from contextlib import closing
 from importlib import metadata
+from pathlib import Path
 from urllib.parse import quote
 
 import pytest
-from harness import PLAIN, THEMES, WIDTHS, Stocker, open_page, set_theme, theme_of
+from harness import (
+    HOST,
+    PLAIN,
+    THEMES,
+    WIDTHS,
+    Stocker,
+    never_logged,
+    open_page,
+    set_theme,
+    start_stocker,
+    theme_of,
+)
 from pages import (
     COIN,
     PAGES,
@@ -47,6 +60,10 @@ REFUSED = "console error: Failed to load resource: the server responded with a s
 # The ids a locked stocker gives what a command put in. Nobody signed out is told
 # whether they are right: every address is sent to sign in, whatever it names.
 SOME = Seed(demo_a=1, demo_b=2, coin=3, portfolio=1, watchlist=1)
+# Typed where a source's key is asked for. A neutral name again.
+SAMPLE_VALUE = "SAMPLE_VALUE"
+# A port of this machine that nothing listens on: what is sent there goes nowhere.
+NOWHERE = f"http://{HOST}:9"
 # The length of an access token, and what it begins with.
 TOKEN_LENGTH = 47
 TOKEN_BEGINS = "stk_"
@@ -380,6 +397,7 @@ def test_a_token_is_shown_once(width: int, fresh_seeded: Stocker, chromium: Brow
     answered(page)
 
     token = made.locator("code").first.inner_text()
+    never_logged(fresh_seeded, token)
     # Each looked at by itself: a failure says a length or a yes, and not the token.
     length, begins = len(token), token.startswith(TOKEN_BEGINS)
     assert length == TOKEN_LENGTH
@@ -405,6 +423,82 @@ def test_a_token_is_shown_once(width: int, fresh_seeded: Stocker, chromium: Brow
     only_the_last_four = row.locator("code").inner_text() == f"…{token[-4:]}"
     assert only_the_last_four
     assert inside(again, row) and not scrolls_sideways(again)
+
+
+@pytest.fixture
+def real_sources(tmp_path: Path) -> Iterator[Stocker]:
+    """A new stocker with the sources a person has, two of which need a key: the
+    made-up source needs none, and has no field for one.
+
+    Nothing it asks for leaves this machine. Every request it makes is sent by way of
+    an address here where nothing listens, so each fails at once, and it holds no
+    stock to ask about.
+    """
+    by_way_of = {
+        name: NOWHERE
+        for name in (
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+        )
+    }
+    yield from start_stocker(
+        tmp_path / "data", STOCKER_PROVIDER="yfinance", NO_PROXY="", no_proxy="", **by_way_of
+    )
+
+
+@pytest.mark.parametrize("width", WIDTHS)
+def test_a_saved_key_is_never_shown_again(
+    width: int, real_sources: Stocker, chromium: Browser
+) -> None:
+    never_logged(real_sources, SAMPLE_VALUE)
+    page = open_page(chromium, real_sources, "/settings#sources", width=width)
+    asking = page.locator("#sources .source-row").filter(has=page.locator("input[name=key]"))
+    assert asking.count() == 2
+    row = page.locator(f"#{asking.first.get_attribute('id')}")
+    assert row.locator(".status").inner_text() == "needs a key"
+    assert row.locator(".key-said").inner_text() == "No key"
+    field = row.locator("input[name=key]")
+    assert field.get_attribute("type") == "password"
+
+    field.fill(SAMPLE_VALUE)
+    row.get_by_role("button", name="Save the key", exact=True).click()
+    told = row.locator(".told")
+    told.wait_for()
+    answered(page)
+
+    # It is saved, and tried at once: the try reached nobody, and says so.
+    said = told.locator("p").all_inner_texts()
+    assert said[0].startswith("Saved the key for ")
+    assert said[1:] == ["Nothing could be checked just now. Try it again later."]
+    assert row.locator(".status").inner_text() != "needs a key"
+
+    def only_its_end(page: Page) -> None:
+        row = page.locator(f"#{asking.first.get_attribute('id')}")
+        shown = _has(page, SAMPLE_VALUE)
+        assert not shown
+        # The field for a new one is empty, and of the saved one only the end is said.
+        assert row.get_by_label("A new key", exact=True).input_value() == ""
+        end_is_said = SAMPLE_VALUE[-4:] in row.locator(".key-said").inner_text()
+        assert end_is_said
+        assert row.get_by_role("button", name="Forget the key", exact=True).is_visible()
+        assert inside(page, row) and not scrolls_sideways(page)
+
+    only_its_end(page)
+    assert page.url == f"{real_sources.url}/settings#sources"
+    assert page.problems == []
+    again = open_page(chromium, real_sources, "/settings#sources", width=width)
+    only_its_end(again)
+    assert again.problems == []
+    # Nor is it in an export that was not asked to hold it.
+    data = again.locator("#settings-data")
+    with again.expect_download() as given:
+        data.get_by_role("button", name="Download an export", exact=True).click()
+    in_the_export = SAMPLE_VALUE.encode() in Path(given.value.path()).read_bytes()
+    assert not in_the_export
 
 
 @pytest.mark.parametrize("width", WIDTHS)
@@ -491,7 +585,7 @@ def test_the_four_steps_end_on_a_dashboard_with_a_portfolio(
     _clicked_through(page, go_on)
     assert page.url == _step_address(new_stocker, 4)
 
-    # No place to send alerts is saved, and no key.
+    # No place to send alerts is saved yet, and the step says so.
     assert setup.get_by_text("Nowhere yet. Alerts only show up under the bell.").is_visible()
     assert not scrolls_sideways(page)
     _clicked_through(page, setup.get_by_role("button", name="Finish", exact=True))

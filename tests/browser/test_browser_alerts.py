@@ -10,7 +10,16 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 
 import pytest
-from harness import THEMES, WIDTHS, Stocker, free_port, open_page, setting, start_stocker
+from harness import (
+    THEMES,
+    WIDTHS,
+    Stocker,
+    free_port,
+    never_logged,
+    open_page,
+    setting,
+    start_stocker,
+)
 from pages import (
     LOG,
     add_alert,
@@ -311,6 +320,7 @@ def test_each_notifier_form_fits_a_phone_in_both_themes(
 def test_a_saved_place_never_shows_its_address_again(
     width: int, fresh_seeded: Stocker, chromium: Browser
 ) -> None:
+    never_logged(fresh_seeded, SAMPLE_VALUE)
     page = open_page(chromium, fresh_seeded, "/settings", width=width)
 
     add_webhook(page, "Made-up hook", _nowhere())
