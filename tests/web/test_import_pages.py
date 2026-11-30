@@ -144,7 +144,7 @@ async def test_the_three_steps_bring_in_h12(
     assert r.status_code == 200
     said = text_of(r.text)
     assert "3 trades will be added." in said
-    assert "0 are already there" in said and "0 cannot be read" in said
+    assert "0 are already there" in said and "0 cannot be brought in" in said
     assert "Bring in 3 trades" in said
     assert trades(db) == []  # A preview writes no trade.
 
@@ -483,7 +483,7 @@ async def test_the_preview_counts_with_their_plurals(
     assert r.status_code == 200
     text = text_of(r.text)
     assert said in text and f">{button}</button>" in r.text
-    assert "1 cannot be read, and is left out." in text
+    assert "1 cannot be brought in, and is left out." in text
     assert "0 are already there, and are left as they are." in text
 
 
@@ -517,9 +517,16 @@ async def test_a_refused_line_names_its_line_and_why(
     assert rows[0].strip().startswith("5 ZZZE That sells more than there is")
     assert rows[1].strip().startswith("6 NOPE No stored stock has the ticker NOPE.")
     assert rows[2].strip().startswith("7 ") and "In the column date." in rows[2]
-    assert "3 trades will be added." in text_of(r.text)
-    await confirm(client, kept_as, r.text)
+    said = text_of(r.text)
+    assert "3 trades will be added." in said
+    # Two of the three were read, and then refused: the count does not say otherwise.
+    assert "3 cannot be brought in, and are left out." in said
+    assert "cannot be read" not in said
+    r = await confirm(client, kept_as, r.text)
     assert len(trades(db)) == 3
+    done = text_of(r.text)
+    assert "3 rows could not be brought in, and were left out." in done
+    assert "could not be read" not in done
 
 
 async def test_a_note_with_markup_is_shown_as_text(

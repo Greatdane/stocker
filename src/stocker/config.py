@@ -20,7 +20,8 @@ class Settings(BaseSettings):
     provider: Literal["yfinance", "fake"] = "yfinance"
     # Never more often than every 30 seconds: each check asks the provider for every symbol.
     alert_interval_seconds: int = Field(default=120, ge=30)
-    secret_key: str | None = None
+    # repr=False: never in what the settings print of themselves.
+    secret_key: str | None = Field(default=None, repr=False)
     locale: str = "en_GB"
     scheduler_enabled: bool = True
     # The address and port ``stocker serve`` listens on. This machine only, unless told

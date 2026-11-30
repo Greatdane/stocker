@@ -39,7 +39,7 @@ from stocker.scheduler.runner import AlreadyRunning, SchedulerLock
 from stocker.secrets import seal
 from stocker.services import access, backup, user_settings
 from stocker.services.backup import BackupError, backup_name, write_backup
-from stocker.services.outbox import deliver_due_once, saved_notifiers
+from stocker.services.outbox import claim_due, deliver_due_once, saved_notifiers
 
 NOW = datetime(2026, 3, 4, 14, 40, tzinfo=UTC)
 # Made up, and plainly so: no service hands out an address or a key like these.
@@ -220,6 +220,87 @@ def test_what_was_waiting_for_a_left_out_place_is_as_deleting_the_place_leaves_i
     ]
 
 
+def _more_in_the_log(factory: sessionmaker[Session]) -> None:
+    """Beside the one not tried yet: one that failed and waits, one that arrived, and
+    one that was given up before."""
+    with factory.begin() as session:
+        for title, delivered, attempts, error, due in (
+            ("Failed and waiting", False, 2, "ConnectError", NOW),
+            ("Arrived", True, 1, None, None),
+            ("Given up before", False, 6, "ConnectError", None),
+        ):
+            session.add(
+                NotificationLog(
+                    sent_at=NOW,
+                    cause="target_reached",
+                    channel="webhook",
+                    title=title,
+                    body="VOW3.DE rose to €76.40.",
+                    delivered=delivered,
+                    notifier_id=1,
+                    attempts=attempts,
+                    error=error,
+                    next_attempt_at=due,
+                )
+            )
+
+
+LOG = "SELECT title, delivered, attempts, error, next_attempt_at FROM notification_log ORDER BY id"
+
+
+@pytest.mark.parametrize("with_secrets", [False, True])
+def test_what_was_waiting_to_be_sent_is_given_up_in_a_backup_and_not_deleted(
+    filled: Engine,
+    session_factory: sessionmaker[Session],
+    settings: Settings,
+    tmp_path: Path,
+    with_secrets: bool,
+) -> None:
+    # Ruling 188: a restore, days later, sends nothing that waited when the backup was made.
+    _more_in_the_log(session_factory)
+    live = _rows(_live(settings), LOG)
+
+    info = write_backup(filled, tmp_path / "b.db", with_secrets=with_secrets)
+
+    assert _rows(info.path, LOG) == [
+        ("Volkswagen AG reached €76.40", 0, 0, backup.NOT_SENT, None),
+        ("Failed and waiting", 0, 2, backup.NOT_SENT, None),
+        ("Arrived", 1, 1, None, None),
+        ("Given up before", 0, 6, "ConnectError", None),
+    ]
+    assert backup.NOT_SENT == (
+        "It was still waiting to be sent when the backup was made, and nothing that "
+        "waited then is sent from a backup."
+    )
+    assert _count(info.path, "notification_log WHERE next_attempt_at IS NOT NULL") == 0
+    # The stocker that runs still sends its own.
+    assert _rows(_live(settings), LOG) == live
+    assert _count(_live(settings), "notification_log WHERE next_attempt_at IS NOT NULL") == 2
+
+
+@pytest.mark.parametrize("with_secrets", [False, True])
+def test_a_restored_backup_has_no_row_due_to_send(
+    filled: Engine,
+    session_factory: sessionmaker[Session],
+    settings: Settings,
+    tmp_path: Path,
+    with_secrets: bool,
+) -> None:
+    _more_in_the_log(session_factory)
+    source = _a_backup(filled, tmp_path, with_secrets=with_secrets)
+    backup.restore_backup(settings, source, NOW)
+
+    engine = make_engine(settings)
+    try:
+        long_after = datetime(2027, 3, 4, 14, 40, tzinfo=UTC)
+        assert claim_due(make_session_factory(engine), long_after, None) == []
+    finally:
+        engine.dispose()
+    assert _count(_live(settings), "notification_log") == 4
+    # With its secrets the place is still there to send to, and still nothing is sent.
+    assert _count(_live(settings), "notifiers") == (2 if with_secrets else 0)
+
+
 def _holds(folder: Path, what: bytes) -> list[str]:
     """Every file under ``folder`` that has ``what`` in its bytes."""
     return [one.name for one in folder.rglob("*") if one.is_file() and what in one.read_bytes()]
@@ -297,6 +378,14 @@ def test_every_other_table_is_row_for_row_the_same(
             everything = (
                 f"SELECT * FROM settings WHERE key != '{access.HASH_KEY}' ORDER BY user_id, key"
             )
+        if table.name == "notification_log":
+            # What was waiting to be sent is given up in a backup: all but those two.
+            kept = ", ".join(
+                column.name
+                for column in table.columns
+                if column.name not in ("error", "next_attempt_at")
+            )
+            everything = f"SELECT {kept} FROM notification_log ORDER BY rowid"
         live = _rows(_live(settings), everything)
         assert _rows(info.path, everything) == live, table.name
         seen += len(live)

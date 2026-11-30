@@ -324,10 +324,14 @@ one the daily sync makes for a stock: its splits and its dividends, which is
 two requests or more, and when it finds a new split, or the stock split in the
 last 7 days (`STOCKER_HISTORY_REFETCH_DAYS`), the stock's stored price history
 is discarded, to be fetched again when it is next wanted. It is made once for
-a stock in a check, however many of its alerts wait, and only in a check whose
-price is back across a waiting alert's target: an alert is armed again once
-for each time it fires. A coin, an index and a currency do not split, and
-nothing is fetched for them.
+a stock in a check, however many of its alerts wait, and only in a check that
+would arm a waiting alert again. For an alert on a target that is a check
+whose price is back across the target. For an alert on a move within a day it
+is the first check with a price from a later day at the share's exchange than
+the day it fired, so such an alert that keeps alerting has the fetch made on
+each day after one it fired on. An alert is armed again once for each time it
+fires. A coin, an index and a currency do not split, and nothing is fetched
+for them.
 
 An alert for a rise to 300.00 that keeps alerting, with a margin of 2%, has
 fired and waits: it is armed again at or below 300 × 0.98 = 294.00. The
@@ -853,7 +857,11 @@ fetched behind the page.
 
 Export it again from the new stocker and the file is the first one, but for
 when it was written, the status of each alert, which is now paused, and any
-saved place whose address the first file did not hold.
+saved place whose address the first file did not hold. Where the new stocker
+had a saved place of its own before the file came in, the file's places are
+switched off in the second file, and its own are in it too. Where it had a
+saved key for a data source, the second file has that key, when keys are
+asked for, and not the first file's.
 
 ## On the pages
 

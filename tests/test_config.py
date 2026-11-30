@@ -306,6 +306,14 @@ def test_a_password_is_never_in_what_the_settings_print_of_themselves() -> None:
         assert "session_days=30" in printed
 
 
+def test_the_secret_key_is_never_in_what_the_settings_print_of_themselves() -> None:
+    s = Settings(secret_key="a-made-up-secret-key")
+    assert s.secret_key == "a-made-up-secret-key"
+    for printed in (repr(s), str(s), f"{s}", f"{s!r}"):
+        assert "a-made-up-secret-key" not in printed and "secret_key" not in printed
+        assert "session_days=30" in printed
+
+
 def test_a_setting_refused_beside_a_password_does_not_repeat_the_password() -> None:
     with pytest.raises(ValidationError) as refused:
         Settings(password="hunter22", password_hash="made-up-hash", session_days=0)

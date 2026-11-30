@@ -7,7 +7,9 @@ WAL mode, stripped, vacuumed and checked.
 
 What is stripped, always: the sign-ins and the stored hash of the password, which no
 backup holds, asked or not; and the stored quotes and market values, which stocker
-fetches again and some of which may not be kept for longer than a day. Unless the
+fetches again and some of which may not be kept for longer than a day. And every
+notification still waiting to be sent is marked as given up, with why: the row stays,
+and a restore sends nothing that waited when the backup was made. Unless the
 secrets were asked for: every saved place, every access token, and every provider's
 key with what that key was found able to do. A key given in the environment is not in
 the database, and so in no backup.
@@ -48,6 +50,7 @@ from stocker.data_dir import PRIVATE_DIR_MODE, PRIVATE_FILE_MODE, create_private
 from stocker.db.models import (
     ApiToken,
     FundamentalsRow,
+    NotificationLog,
     Notifier,
     ProviderSetting,
     QuoteCache,
@@ -80,6 +83,14 @@ _BUSY_SECONDS = 1.0
 
 # Emptied in every backup: sign-ins, and the two caches that are fetched again.
 _ALWAYS_EMPTIED = (SignIn.__tablename__, QuoteCache.__tablename__, FundamentalsRow.__tablename__)
+
+# What a backup says of a notification that was still to be sent, or sent again, when it
+# was made. A whole sentence, as the outbox stores for a place that is gone: the log
+# shows it as it is.
+NOT_SENT = _(
+    "It was still waiting to be sent when the backup was made, and nothing that "
+    "waited then is sent from a backup."
+)
 
 
 @dataclass(frozen=True)
@@ -311,6 +322,14 @@ def _strip(dest: Path, *, with_secrets: bool) -> BackupInfo:
             connection.execute(
                 f"DELETE FROM {Setting.__tablename__} WHERE key = ?",
                 (HASH_KEY,),
+            )
+            # Given up, as the outbox gives a row up: no next time, and why. A restore
+            # is made days later, and would send again what the stocker that made the
+            # backup went on to send itself (ruling 188). The rows are kept.
+            connection.execute(
+                f"UPDATE {NotificationLog.__tablename__} SET error = ?, next_attempt_at = NULL "
+                "WHERE next_attempt_at IS NOT NULL",
+                (NOT_SENT,),
             )
             left_out = (0, 0, 0)
             if not with_secrets:

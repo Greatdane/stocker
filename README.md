@@ -514,6 +514,11 @@ older stocker is brought up to date. The database that was there is kept
 beside the new one, as `stocker.db.before-restore-20260304-144000`. Restored
 into an empty data folder, there is none to keep.
 
+After a restore the alerts are as they were when the backup was made, so one
+can fire again for a crossing you were already told of since then. A
+notification that was still waiting to be sent when the backup was made is
+not sent after a restore: the log shows it as not delivered, and says why.
+
 ### A JSON export
 
 "Download an export" saves what you made and set as one JSON file, named like
@@ -594,14 +599,16 @@ Bringing trades in fires no alert and arms none.
 `stocker trade import FILE.csv --portfolio NAME` does the same from the command
 line, with `--date-form`, `--decimal` and `--pence-in` for the three questions:
 where the file leaves one open and its option is not given, the command stops
-and names the option. It reads the columns by their headings and cannot be
-told which is which: a file whose headings it does not know is brought in on
-the page, or has its headings renamed. It ends with:
+and names the option. A file with the columns of stocker's own CSV of trades
+has its prices in pounds always, and `--pence-in pence` is refused for it. It
+reads the columns by their headings and cannot be told which is which: a file
+whose headings it does not know is brought in on the page, or has its headings
+renamed. It ends with:
 
 | Exit code | When |
 |---|---|
-| `0` | A row came in. Or none did because every row that could was already there: the file was brought in before. Or it was a `--dry-run`, whatever it showed, rows that cannot be read included. |
-| `1` | Nothing could come in and nothing was already there: every row was refused. Or the file, the portfolio or an option was at fault, and no row was looked at. |
+| `0` | A row came in. Or none did because every row that could was already there: the file was brought in before. Or it was a `--dry-run`, whatever it showed, rows that cannot be brought in included. |
+| `1` | No trade was written. Nothing could come in and nothing was already there: every row was refused. Or the file, the portfolio or an option was at fault; when the fault is found only once the rows are looked at, as a missing `--pence-in` is, a stock looked up for them may have been stored, as after a `--dry-run`. Or what is stored changed between showing the rows and writing them: run the command again. |
 | `2` | The command was mistyped. |
 
 `--dry-run` writes no trade, and is not without effect: a stock the file names
@@ -648,7 +655,7 @@ exactly as one provider writes it goes under that provider's name in capitals:
 | `stocker trade add PORTFOLIO CANONICAL buy\|sell\|received YYYY-MM-DD QUANTITY PRICE [--fees N] [--fee-currency CCY] [--paid-currency CCY] [--paid-total N \| --fx-rate N] [--note TEXT]` | Add a trade, storing the instrument if it is new and fetching the splits of a share or fund first | `stocker trade add "Broker A" XLON:VOD buy 2026-11-06 100 0.7256 --fees 5` |
 | `stocker trade list [PORTFOLIO] [CANONICAL]` | Trades as they were traded, with what each is now after any split | `stocker trade list "Broker A"` |
 | `stocker trade delete ID` | Delete a trade, unless a sell needs the shares it bought | `stocker trade delete 12` |
-| `stocker trade import FILE.csv --portfolio NAME [--date-form iso\|dmy\|mdy] [--decimal point\|comma] [--pence-in pounds\|pence] [--dry-run]` | Bring in the trades of a CSV file, as the import page does: every row is shown with what becomes of it, a row equal to a trade already there or one that cannot be read is left out with its line and why, and the rest come in, all or none. Where the file does not say how its dates or numbers are written, or whether the prices of a share quoted in pence are in pounds or in pence, the option has to be given: nothing is assumed. `--dry-run` shows it all and brings no trade in. A file of 2 MB and 2,000 rows at most. The exit codes are under [Trades from a CSV file](#trades-from-a-csv-file) | `stocker trade import ~/trades.csv --portfolio "Broker A" --dry-run` |
+| `stocker trade import FILE.csv --portfolio NAME [--date-form iso\|dmy\|mdy] [--decimal point\|comma] [--pence-in pounds\|pence] [--dry-run]` | Bring in the trades of a CSV file, as the import page does: every row is shown with what becomes of it, a row equal to a trade already there or one that cannot be brought in is left out with its line and why, and the rest come in, all or none. Where the file does not say how its dates or numbers are written, or whether the prices of a share quoted in pence are in pounds or in pence, the option has to be given: nothing is assumed. `--dry-run` shows it all and brings no trade in. A file of 2 MB and 2,000 rows at most. The exit codes are under [Trades from a CSV file](#trades-from-a-csv-file) | `stocker trade import ~/trades.csv --portfolio "Broker A" --dry-run` |
 | `stocker holdings [PORTFOLIO] [--in CCY]` | What is held, what it cost and what it has gained, for one portfolio or all, with the totals | `stocker holdings "Broker A" --in GBP` |
 | `stocker settings` | Every setting below, as it is now | `stocker settings` |
 | `stocker settings display-currency CCY` | Choose the currency holdings and gains are shown in (US dollars until told) | `stocker settings display-currency GBP` |

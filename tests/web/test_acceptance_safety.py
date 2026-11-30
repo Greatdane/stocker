@@ -378,7 +378,7 @@ async def h12_brought_in(
     kept_as, preview = await csv_page(visitor, portfolio)
     said = text_of(preview)
     assert "3 trades will be added." in said
-    assert "0 are already there" in said and "0 cannot be read" in said
+    assert "0 are already there" in said and "0 cannot be brought in" in said
     assert "5 Jan 2026" in said and "2 Mar 2026" in said
     assert trades(db) == []
 
@@ -410,7 +410,7 @@ async def the_same_file_again(
     kept_as, preview = await csv_page(visitor, portfolio)
     said = text_of(preview)
     assert "0 trades will be added." in said
-    assert "3 are already there" in said and "0 cannot be read" in said
+    assert "3 are already there" in said and "0 cannot be brought in" in said
     # Sent all the same, as a page left open would: nothing comes in twice.
     await visitor.post(f"/import/{kept_as}", data=chosen(preview))
     assert trades(db) == H12_STORED

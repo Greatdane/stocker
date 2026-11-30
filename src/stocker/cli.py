@@ -976,7 +976,7 @@ def _trade_commands(
             "note, exchange and portfolio are taken when they are there. A stock is "
             "written with its exchange, like XLON:VOD. Every row is shown with what "
             "becomes of it: a row equal to a trade already there is left out, and so is "
-            "one that cannot be read, with its line and why. The rest come in, all or "
+            "one that cannot be brought in, with its line and why. The rest come in, all or "
             "none. Where the file does not say how its dates or numbers are written, or "
             "whether the prices of a share quoted in pence are in pounds or in pence, "
             "the option that says it has to be given. A file of 2 MB and 2,000 rows at "

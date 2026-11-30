@@ -641,8 +641,8 @@ def _counts(shown: Preview) -> list[str]:
             shown.there,
         ).format(count=shown.there),
         ngettext(
-            "{count} cannot be read, and is left out.",
-            "{count} cannot be read, and are left out.",
+            "{count} cannot be brought in, and is left out.",
+            "{count} cannot be brought in, and are left out.",
             shown.refused,
         ).format(count=shown.refused),
     ]
@@ -923,8 +923,8 @@ async def bring_in(request: Request, upload_id: str) -> Response:
                 ),
                 (
                     ngettext(
-                        "{count} row could not be read, and was left out.",
-                        "{count} rows could not be read, and were left out.",
+                        "{count} row could not be brought in, and was left out.",
+                        "{count} rows could not be brought in, and were left out.",
                         shown.refused,
                     ).format(count=shown.refused),
                     shown.refused,

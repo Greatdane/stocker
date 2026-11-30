@@ -2213,7 +2213,7 @@ H12 = (
 COUNTS_OF_H12 = [
     "3 trades will be added.",
     "0 are already there, and are left as they are.",
-    "0 cannot be read, and are left out.",
+    "0 cannot be brought in, and are left out.",
 ]
 
 
@@ -2281,7 +2281,7 @@ def test_trade_import_twice_adds_once(broker: CliRunner, tmp_path: Path) -> None
     assert out.splitlines()[:3] == [
         "0 trades will be added.",
         "3 are already there, and are left as they are.",
-        "0 cannot be read, and are left out.",
+        "0 cannot be brought in, and are left out.",
     ]
     assert "Line 2, FAKE:DEMO.A: This trade is already there." in out
     assert "There is nothing to bring in: no row of this file will be added." in out
@@ -2309,7 +2309,7 @@ def test_trade_import_names_each_row_left_out_with_its_line_and_why(
     assert lines[:3] == [
         "1 trade will be added.",
         "0 are already there, and are left as they are.",
-        "3 cannot be read, and are left out.",
+        "3 cannot be brought in, and are left out.",
     ]
     # A row the reader refused names the column it could not read, as the file heads it.
     (unread,) = [line for line in lines if line.startswith("Line 3:")]
@@ -2319,8 +2319,10 @@ def test_trade_import_names_each_row_left_out_with_its_line_and_why(
     assert any(line.startswith("Line 5, FAKE:NOSUCH:") for line in lines)
     assert lines[-2:] == [
         "1 trade was brought in.",
-        "3 rows could not be read, and were left out.",
+        "3 rows could not be brought in, and were left out.",
     ]
+    # Two of the three were read, and then refused: no count says they were not.
+    assert "be read, and" not in out
     assert count(tmp_path, Transaction) == 1
 
     # The same trade with other fees is already there, and is told that it differs.
@@ -2344,7 +2346,7 @@ def test_trade_import_of_a_file_no_row_of_which_can_be_read_exits_1(
     file = csv_file(tmp_path, "symbol,date,quantity,price\nFAKE:DEMO.A,2025-07-01,-5,80\n")
     code, out, err = broker(bring(file))
     assert code == 1
-    assert "1 cannot be read, and is left out." in out and "Line 2, FAKE:DEMO.A:" in out
+    assert "1 cannot be brought in, and is left out." in out and "Line 2, FAKE:DEMO.A:" in out
     assert err.strip() == "There is nothing to bring in: no row of this file will be added."
     assert count(tmp_path, Transaction) == 0
     # A dry run of it is a look, and no failure.
@@ -2417,10 +2419,30 @@ def test_trade_import_never_asks_pounds_or_pence_of_a_file_stocker_wrote(
     code, _, err = broker(bring(file))
     assert code == 0 and err == ""
     assert [row[3] for row in stored(tmp_path)] == [Decimal("0.742")]
-    # And whatever is answered, nothing is divided.
+    # Answered what the file says anyway, nothing is divided.
     assert broker(["trade", "delete", "1"])[0] == 0
-    assert broker(bring(file, "--pence-in", "pence"))[0] == 0
+    assert broker(bring(file, "--pence-in", "pounds"))[0] == 0
     assert [row[3] for row in stored(tmp_path)] == [Decimal("0.742")]
+
+
+def test_trade_import_refuses_pence_for_a_file_stocker_wrote(
+    broker: CliRunner, tmp_path: Path
+) -> None:
+    # Ruling 189: a row added by hand in pence would come in a hundred times too high.
+    a_pence_share(tmp_path)
+    cells = "Broker A,FAKE:ZZZP,2025-07-01,buy,20,74.2"
+    more = "," * (len(CSV_COLUMNS) - 6)
+    file = csv_file(tmp_path, ",".join(CSV_COLUMNS) + "\n" + cells + more + "\n")
+    for dry in ([], ["--dry-run"]):
+        code, out, err = broker(bring(file, "--pence-in", "pence", *dry))
+        assert code == 1 and out == ""
+        assert err.strip() == (
+            "This file has the columns of stocker's own CSV of trades, whose prices are "
+            "always in pounds, so `--pence-in pence` cannot be taken for it. Put the rows "
+            "whose prices are in pence in a file of their own, with other columns. "
+            "Nothing was brought in."
+        )
+    assert count(tmp_path, Transaction) == 0
 
 
 def test_trade_import_names_a_needed_column_the_file_does_not_have(

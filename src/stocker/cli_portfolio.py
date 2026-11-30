@@ -117,6 +117,7 @@ from stocker.services.csv_reader import (
     Table,
     TradeRow,
     guess,
+    is_stockers_own,
     read_rows,
     read_table,
 )
@@ -603,6 +604,19 @@ async def _import_trades(data: DataLayer, args: argparse.Namespace, out: TextIO)
         )
     if read.choices is None:
         return FAILED
+    if args.pence_in == "pence" and is_stockers_own(table):
+        # Never passed over in silence: a row added to such a file by hand, in pence,
+        # would come in a hundred times too high (ruling 189). Before any stock is
+        # looked for.
+        fail(
+            _(
+                "This file has the columns of stocker's own CSV of trades, whose prices "
+                "are always in pounds, so `--pence-in pence` cannot be taken for it. Put "
+                "the rows whose prices are in pence in a file of their own, with other "
+                "columns. Nothing was brought in."
+            )
+        )
+        return FAILED
     try:
         rows = read_rows(table, read.choices)
         shown = await preview(
@@ -668,8 +682,8 @@ async def _import_trades(data: DataLayer, args: argparse.Namespace, out: TextIO)
     if shown.refused:
         print(
             ngettext(
-                "{count} row could not be read, and was left out.",
-                "{count} rows could not be read, and were left out.",
+                "{count} row could not be brought in, and was left out.",
+                "{count} rows could not be brought in, and were left out.",
                 shown.refused,
             ).format(count=_whole(shown.refused, data)),
             file=out,
@@ -707,8 +721,8 @@ def _shown_lines(
             shown.there,
         ).format(count=_whole(shown.there, data)),
         ngettext(
-            "{count} cannot be read, and is left out.",
-            "{count} cannot be read, and are left out.",
+            "{count} cannot be brought in, and is left out.",
+            "{count} cannot be brought in, and are left out.",
             shown.refused,
         ).format(count=_whole(shown.refused, data)),
     ]
