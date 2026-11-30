@@ -604,6 +604,32 @@ async def test_a_row_already_there_that_says_something_else_is_told_so(
         assert row.fees == D("1.5")  # The stored trade is kept.
 
 
+async def test_of_two_equal_rows_the_one_already_there_is_the_one_that_is_the_same(
+    client: AsyncClient, db: sessionmaker[Session], broker: int, zzze: Instrument
+) -> None:
+    # One stored with fees 1.5. Line 2 says fees 9, line 3 is as the stored trade is.
+    head = "symbol,date,side,quantity,price,fees,note\n"
+    same = "ZZZE,2026-01-05,buy,20,50,1.5,first\n"
+    kept_as, r = await shown(client, head + same, broker)
+    await confirm(client, kept_as, r.text)
+
+    kept_as, r = await shown(client, head + "ZZZE,2026-01-05,buy,20,50,9,other\n" + same, broker)
+    said = text_of(r.text)
+    assert "1 trade will be added." in said and "1 is already there" in said
+    left = r.text.split('<table class="left-out-rows">', 1)[1].split("</table>", 1)[0]
+    (row,) = [text_of(each) for each in left.split("<tr>")[2:]]
+    # Line 3, the identical one, and nothing is said of its fees: they are the same.
+    assert row.strip().startswith("3 ZZZE This trade is already there.")
+    assert "are not as the stored trade has them" not in r.text
+    added = r.text.split("Rows that will be added", 1)[1]
+    assert "€9.00" in added and "other" in added
+
+    await confirm(client, kept_as, r.text)
+    with db() as session:
+        fees = sorted(row.fees for row in session.scalars(select(Transaction)))
+    assert fees == [D("1.5"), D(9)]
+
+
 # --- bringing in -------------------------------------------------------------------------
 
 

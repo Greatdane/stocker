@@ -937,12 +937,47 @@ async def test_a_row_already_there_that_says_something_else_is_found(data: DataL
     assert await found(first.replace("1.50", "1.5")) == frozenset()
     assert await found(first.replace("1.50", "2")) == {2}
     assert await found(first.replace("first", "second")) == {2}
-    # Of two rows equal to the one stored trade the first in the file is the one left
-    # out (decision 18 counts, it does not choose), and it is the one that is told.
+    # Of two rows equal to the one stored trade, the one that says what is stored in
+    # everything is the one left out, wherever it stands; the other comes in.
     both = head + "FAKE:ZZZE,2026-01-05,buy,20,50,9,other\n" + first.split("\n", 1)[1]
     shown = await shown_of(data, both, p)
-    assert outcomes(shown) == ["there", "add"]
+    assert outcomes(shown) == ["add", "there"]
     with data.session_factory() as session:
-        assert differing(session, shown) == {2}
+        assert differing(session, shown) == frozenset()
     # A row that is to be added, or was refused, is never among them.
     assert await found(head + "FAKE:ZZZE,2026-01-06,buy,20,50,1,x\n") == frozenset()
+
+
+async def test_of_two_equal_rows_the_one_that_says_something_else_comes_in(
+    data: DataLayer,
+) -> None:
+    # Stored: fees 1.50. The file: fees 9 on line 2, and line 3 as the stored trade is.
+    # What is stored afterwards is what the file says: 1.50 and 9, not 1.50 twice.
+    share(data, "ZZZE", "EUR")
+    p = broker(data)
+    head = "symbol,date,side,quantity,price,fees,note\n"
+    same = "FAKE:ZZZE,2026-01-05,buy,20,50,1.50,first\n"
+    other = "FAKE:ZZZE,2026-01-05,buy,20,50,9,other\n"
+    write(data, await shown_of(data, head + same, p))
+
+    def fees_and_notes() -> list[tuple[Decimal, str]]:
+        with data.session_factory() as session:
+            return sorted((row.fees, row.note) for row in trades_of(session, p.id))
+
+    for file in (head + other + same, head + same + other):
+        shown = await shown_of(data, file, p)
+        assert (shown.adding, shown.there) == (1, 1)
+        (added,) = [line for line in shown.lines if line.outcome == "add"]
+        assert added.new is not None and added.new.fees == D(9)
+        with data.session_factory() as session:
+            assert differing(session, shown) == frozenset()
+    # ``bring_in`` judges the same way, so what was shown is what is written.
+    assert write(data, shown) == 1
+    assert fees_and_notes() == [(D("1.50"), "first"), (D(9), "other")]
+
+    # With no row the same in everything, the first in the file is left out and told (H15).
+    again = head + other.replace(",9,other", ",3,third") + other.replace(",9,other", ",4,fourth")
+    shown = await shown_of(data, again, p)
+    assert outcomes(shown) == ["there", "there"]
+    with data.session_factory() as session:
+        assert differing(session, shown) == {2, 3}

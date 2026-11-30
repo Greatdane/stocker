@@ -24,8 +24,10 @@ In the order ``preview`` works:
    That sync stores what any sync does. One that failed stops nothing: the stock is
    named in ``Preview.unsynced`` and its rows are judged on the splits stored.
 5. A row equal to a stored trade (portfolio, stock, side, day, quantity and price) is
-   left out, counted: of two equal rows against one stored trade, one comes in. So
-   the same file brought in twice adds nothing the second time.
+   left out, counted: of two equal rows against one stored trade, one comes in. The
+   one left out is the one that says what the stored trade says in everything else
+   too, when there is one, so that the fees and notes of the file are what end up
+   stored. So the same file brought in twice adds nothing the second time.
 6. The rest are judged together by ``trades.check_trades``, under every rule of a
    typed trade.
 
@@ -493,6 +495,62 @@ def _key_of_stored(row: Transaction) -> _Key:
     )
 
 
+def _rest_of_stored(row: Transaction) -> _Rest:
+    return (
+        row.fees,
+        row.fee_currency,
+        row.paid_currency,
+        row.paid_total,
+        row.fx_rate,
+        row.note,
+    )
+
+
+def _paired(session: Session, news: Sequence[NewTrade]) -> list[bool | None]:
+    """Each trade set against a stored trade it is equal to, or against none. In the
+    order given: True for one paired with a stored trade that is the same in
+    everything, False for one paired with a stored trade equal only in the six things
+    of decision 18, None for one that no stored trade is left for.
+
+    A stored trade is paired once. The rows that are the same in everything take
+    theirs first, wherever they stand in the file, and only then the rest, in the
+    order of the file. So of two rows equal to one stored trade, the one that says
+    exactly what is stored is the one left out, and the one that says something else
+    (other fees, another note) is the one that comes in: what the file says is then
+    what is stored. Reads the database; writes nothing.
+    """
+    quotes: dict[int, str | None] = {}
+    for instrument_id in sorted({new.instrument_id for new in news}):
+        stock = session.get(Instrument, instrument_id)
+        quotes[instrument_id] = None if stock is None else stock.quote_currency
+    stored: dict[_Key, list[_Rest]] = {}
+    for portfolio_id, instrument_id in sorted({(n.portfolio_id, n.instrument_id) for n in news}):
+        for row in trades_of(session, portfolio_id, instrument_id):
+            stored.setdefault(_key_of_stored(row), []).append(_rest_of_stored(row))
+    paired: list[bool | None] = [None] * len(news)
+    for index, new in enumerate(news):
+        quote = quotes[new.instrument_id]
+        # An empty currency is the stock's own, as it is stored.
+        rest: _Rest = (
+            new.fees,
+            new.fee_currency or quote,
+            new.paid_currency or quote,
+            new.paid_total,
+            new.fx_rate,
+            new.note,
+        )
+        left = stored.get(_key_of(new), [])
+        if rest in left:
+            left.remove(rest)
+            paired[index] = True
+    for index, new in enumerate(news):
+        left = stored.get(_key_of(new), [])
+        if paired[index] is None and left:
+            left.pop()
+            paired[index] = False
+    return paired
+
+
 def _judged(
     session: Session, news: Sequence[NewTrade], *, now: datetime, locale: str
 ) -> list[tuple[Outcome, str, str]]:
@@ -501,17 +559,7 @@ def _judged(
 
     Steps 5 and 6 of the preview, and what ``bring_in`` holds the preview to.
     """
-    stored: Counter[_Key] = Counter()
-    for portfolio_id, instrument_id in sorted({(n.portfolio_id, n.instrument_id) for n in news}):
-        stored.update(
-            _key_of_stored(row) for row in trades_of(session, portfolio_id, instrument_id)
-        )
-    there: list[bool] = []
-    for new in news:
-        key = _key_of(new)
-        there.append(stored[key] > 0)
-        if there[-1]:
-            stored[key] -= 1
+    there = [pairing is not None for pairing in _paired(session, news)]
     rest = [new for new, is_there in zip(news, there, strict=True) if not is_there]
     refusals = iter(check_trades(session, rest, now=now, locale=locale))
     judged: list[tuple[Outcome, str, str]] = []
@@ -616,53 +664,14 @@ def differing(session: Session, shown: Preview) -> frozenset[int]:
 
     A row is left out for being equal to a stored trade in six things (decision 18).
     What else it says is not written, and the person is told so beside the row. Each
-    such row is set against a stored trade of its own: one that is the same in
-    everything first, and only then one that is not. Reads the database; writes nothing.
+    such row is set against a stored trade of its own, as ``_paired`` pairs them: one
+    that is the same in everything first. Reads the database; writes nothing.
     """
     there = [line for line in shown.lines if line.outcome == "there" and line.new is not None]
-    if not there:
-        return frozenset()
-    quotes: dict[int, str | None] = {}
-    stored: dict[_Key, list[_Rest]] = {}
-    for line in there:
-        new = line.new
-        assert new is not None
-        if new.instrument_id not in quotes:
-            stock = session.get(Instrument, new.instrument_id)
-            quotes[new.instrument_id] = None if stock is None else stock.quote_currency
-    for portfolio_id, instrument_id in sorted(
-        {(line.new.portfolio_id, line.new.instrument_id) for line in there if line.new is not None}
-    ):
-        for row in trades_of(session, portfolio_id, instrument_id):
-            stored.setdefault(_key_of_stored(row), []).append(
-                (
-                    row.fees,
-                    row.fee_currency,
-                    row.paid_currency,
-                    row.paid_total,
-                    row.fx_rate,
-                    row.note,
-                )
-            )
-    unmatched: list[Line] = []
-    for line in there:
-        new = line.new
-        assert new is not None
-        quote = quotes[new.instrument_id]
-        rest: _Rest = (
-            new.fees,
-            new.fee_currency or quote,
-            new.paid_currency or quote,
-            new.paid_total,
-            new.fx_rate,
-            new.note,
-        )
-        left = stored.get(_key_of(new), [])
-        if rest in left:
-            left.remove(rest)
-        else:
-            unmatched.append(line)
-    return frozenset(line.line for line in unmatched)
+    paired = _paired(session, [line.new for line in there if line.new is not None])
+    return frozenset(
+        line.line for line, pairing in zip(there, paired, strict=True) if pairing is not True
+    )
 
 
 def bring_in(
