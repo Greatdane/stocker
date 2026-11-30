@@ -20,7 +20,7 @@ from cli_runner import CliRunner
 from stocker import cli, cli_admin
 from stocker.config import Settings
 from stocker.datalayer import DataLayer
-from stocker.db.models import InstrumentSymbol, Notifier, ProviderSetting
+from stocker.db.models import ApiToken, InstrumentSymbol, Notifier, ProviderSetting
 from stocker.db.session import ensure_local_user, make_engine, make_session_factory
 from stocker.domain.errors import RateLimited
 from stocker.domain.exchanges import load_exchange_table
@@ -313,15 +313,63 @@ def test_a_key_saved_during_an_outage_is_kept_and_nothing_is_called_working(
     assert code == 0 and FINNHUB_KEY not in out + err
     assert "Saved the key for Finnhub. Nothing could be checked just now" in out
     assert "It can do" not in out
-    # Nothing is held against the key because the network was down.
-    assert saved_capabilities(tmp_path, "finnhub") == [
-        "describe",
-        "history_daily",
-        "quote",
-        "search",
-        "splits",
+    # A try that learnt nothing stores nothing, and so nothing is held against the key:
+    # with nothing stored, it is taken to do all that Finnhub says a key can.
+    assert saved_capabilities(tmp_path, "finnhub") is None
+    line = line_of(real(["providers"])[1], "finnhub")
+    assert "…5678" in line and "  ok  " in line and "can do nothing" not in line
+
+
+def _no_history(request: httpx.Request) -> httpx.Response:
+    """Finnhub's made-up answers, with the daily history refused for this key."""
+    if request.url.path.endswith("/stock/candle"):
+        return httpx.Response(403, json={})
+    return finnhub_answers(request)
+
+
+def test_saving_the_same_key_while_the_source_is_down_keeps_what_was_refused(
+    real: CliRunner, tmp_path: Path
+) -> None:
+    real.respond = _no_history
+    assert real(["providers", "key", "finnhub"], stdin=FINNHUB_KEY + "\n")[0] == 0
+    found = ["describe", "quote", "search", "splits"]
+    assert saved_capabilities(tmp_path, "finnhub") == found
+
+    real.respond = unreachable
+    code, out, err = real(["providers", "key", "finnhub"], stdin=FINNHUB_KEY + "\n")
+
+    assert code == 0 and FINNHUB_KEY not in out + err
+    assert "Saved the key for Finnhub. Nothing could be checked just now" in out
+    # J7: the try confirmed nothing and refused nothing, so the history is still refused.
+    assert saved_capabilities(tmp_path, "finnhub") == found
+
+
+def test_a_try_that_found_a_refusal_is_still_stored(real: CliRunner, tmp_path: Path) -> None:
+    real.respond = finnhub_answers
+    assert real(["providers", "key", "finnhub"], stdin=FINNHUB_KEY + "\n")[0] == 0
+    everything = ["describe", "history_daily", "quote", "search", "splits"]
+    assert saved_capabilities(tmp_path, "finnhub") == everything
+
+    def only_a_refusal(request: httpx.Request) -> httpx.Response:
+        # Nothing answers but the history, and that with a refusal: nothing is confirmed.
+        if request.url.path.endswith("/stock/candle"):
+            return httpx.Response(403, json={})
+        return unreachable(request)
+
+    real.respond = only_a_refusal
+    code, out, _err = real(["providers", "key", "finnhub"], stdin=FINNHUB_KEY + "\n")
+
+    assert code == 0
+    assert out.splitlines()[:2] == [
+        "Saved the key for Finnhub.",
+        "Not allowed with this key: history_daily.",
     ]
-    assert "…5678" in line_of(real(["providers"])[1], "finnhub")
+    assert saved_capabilities(tmp_path, "finnhub") == ["describe", "quote", "search", "splits"]
+
+    # And a key the source refuses outright is stored as able to do nothing.
+    real.respond = lambda _request: httpx.Response(401, json={"error": "made-up refusal"})
+    assert real(["providers", "key", "finnhub"], stdin=FINNHUB_KEY + "\n")[0] == 1
+    assert saved_capabilities(tmp_path, "finnhub") == []
 
 
 def test_a_key_is_saved_with_what_was_confirmed_and_what_could_not_be_checked(
@@ -875,6 +923,161 @@ def test_restore_puts_the_backup_back_and_says_where_the_old_database_is(
     # And the commands go on from the restored database.
     assert run(["providers"])[0] == 0
     assert _count(live, "notifiers") == 1
+
+
+# Made up: what a stored token's SHA-256 looks like, and no more.
+FIRST_STORED = "a" * 64
+SECOND_STORED = "b" * 64
+ONLY_WITH_THEM = "access tokens are there only if the backup was made with them"
+
+
+def _with_tokens(run: CliRunner, tmp_path: Path, *named: tuple[str, str, str]) -> None:
+    """A stocker whose only access tokens are these: each a name, what is stored of it
+    and its last four characters, oldest first."""
+    assert run(["providers"])[0] == 0
+    engine = in_database(tmp_path)
+    try:
+        with make_session_factory(engine).begin() as session:
+            ensure_local_user(session)
+            session.query(ApiToken).delete()
+            for day, (name, stored, ending) in enumerate(named, start=1):
+                session.add(
+                    ApiToken(
+                        user_id=1,
+                        name=name,
+                        token_hash=stored,
+                        hint=ending,
+                        created_at=datetime(2026, 3, day, tzinfo=UTC),
+                        last_used_at=None,
+                    )
+                )
+    finally:
+        engine.dispose()
+
+
+def _delete_token(tmp_path: Path, name: str) -> None:
+    engine = in_database(tmp_path)
+    try:
+        with make_session_factory(engine).begin() as session:
+            session.query(ApiToken).filter(ApiToken.name == name).delete()
+    finally:
+        engine.dispose()
+
+
+def test_a_restore_names_each_token_it_brought_back(run: CliRunner, tmp_path: Path) -> None:
+    _with_tokens(run, tmp_path, ("phone", FIRST_STORED, "AAAA"), ("script", SECOND_STORED, "BBBB"))
+    dest = tmp_path / "mine.db"
+    assert run(["backup", str(dest), "--with-secrets"])[0] == 0
+    _delete_token(tmp_path, "script")
+    live = tmp_path / "data" / "stocker.db"
+    assert _count(live, "api_tokens") == 1
+
+    code, out, err = run(["restore", str(dest)])
+
+    assert (code, err) == (0, "")
+    assert _count(live, "api_tokens") == 2
+    # J5, and ruling 203's words.
+    assert (
+        "This backup brought back 2 access tokens, and each works again, also any you "
+        "deleted after the backup was made: phone (…AAAA), script (…BBBB)."
+    ) in out
+    assert "Delete any you no longer use, under Access in Settings." in out
+    assert ONLY_WITH_THEM not in out
+    assert "Saved places and keys of data sources are there only if" in out
+    assert "Start stocker again. Nobody is signed in any more." in out
+
+
+def test_a_restore_that_brought_one_token_back_says_so_of_one(
+    run: CliRunner, tmp_path: Path
+) -> None:
+    _with_tokens(run, tmp_path, ("phone", FIRST_STORED, "AAAA"))
+    dest = tmp_path / "mine.db"
+    assert run(["backup", str(dest), "--with-secrets"])[0] == 0
+
+    code, out, _err = run(["restore", str(dest)])
+
+    assert code == 0
+    assert (
+        "This backup brought back 1 access token, and it works again, even if you "
+        "deleted it after the backup was made: phone (…AAAA)."
+    ) in out
+
+
+def test_a_restore_that_brought_none_back_says_nothing_of_tokens_coming_back(
+    run: CliRunner, tmp_path: Path
+) -> None:
+    _with_tokens(run, tmp_path, ("phone", FIRST_STORED, "AAAA"), ("script", SECOND_STORED, "BBBB"))
+    dest = tmp_path / "mine.db"
+    assert run(["backup", str(dest)])[0] == 0
+
+    code, out, err = run(["restore", str(dest)])
+
+    assert (code, err) == (0, "")
+    assert _count(tmp_path / "data" / "stocker.db", "api_tokens") == 0
+    assert "brought back" not in out and "works again" not in out
+    assert "Delete any you no longer use" not in out
+    assert "phone" not in out and "AAAA" not in out
+    assert ONLY_WITH_THEM in out
+
+
+def test_a_token_name_is_printed_without_control_characters(run: CliRunner, tmp_path: Path) -> None:
+    # An escape that clears a terminal, a bell, a new line that would start a made-up
+    # sentence, and a mark that turns the reading order round.
+    _with_tokens(
+        run,
+        tmp_path,
+        ("a\x1b[2Jb", FIRST_STORED, "AAAA"),
+        ("c\x07\nd\u202ee\x9b", SECOND_STORED, "B\x1bBB"),
+    )
+    dest = tmp_path / "mine.db"
+    assert run(["backup", str(dest), "--with-secrets"])[0] == 0
+
+    code, out, err = run(["restore", str(dest)])
+
+    assert (code, err) == (0, "")
+    assert "a[2Jb (…AAAA), cde (…BBB)." in out
+    for character in ("\x1b", "\x07", "\u202e", "\x9b"):
+        assert character not in out
+    assert out.count("\n") == 5
+
+
+def test_a_token_itself_is_never_printed(run: CliRunner, tmp_path: Path) -> None:
+    # A real token, made as the page makes one, and a file that holds far more than
+    # four characters where the last four belong.
+    assert run(["providers"])[0] == 0
+    engine = in_database(tmp_path)
+    try:
+        with make_session_factory(engine).begin() as session:
+            row, plain = access.create_token(session, "phone", datetime(2026, 3, 4, tzinfo=UTC))
+            stored = session.get(ApiToken, row.id).token_hash  # type: ignore[union-attr]
+            session.add(
+                ApiToken(
+                    user_id=1,
+                    name="script",
+                    token_hash=SECOND_STORED,
+                    hint=SECOND_STORED,
+                    created_at=datetime(2026, 3, 5, tzinfo=UTC),
+                    last_used_at=None,
+                )
+            )
+    finally:
+        engine.dispose()
+    dest = tmp_path / "mine.db"
+    assert run(["backup", str(dest), "--with-secrets"])[0] == 0
+
+    code, out, err = run(["restore", str(dest)])
+
+    said = out + err
+    # Compared apart from the assertion, so a failure prints no part of either.
+    told = {
+        "the token": plain in said,
+        "five of its characters": plain[-5:] in said,
+        "what is stored of it": stored in said or stored[:16] in said,
+        "more than four characters of an ending": "bbbbb" in said,
+    }
+    assert code == 0 and told == dict.fromkeys(told, False)
+    shown = plain[-4:] in said
+    assert shown and "script (…bbbb)" in said
 
 
 def test_restore_into_an_empty_data_folder_says_there_was_no_database(

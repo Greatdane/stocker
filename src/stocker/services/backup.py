@@ -397,6 +397,63 @@ def restore_backup(settings: Settings, source: Path, now: datetime) -> Path | No
         lock.release()
 
 
+@dataclass(frozen=True)
+class TokenBack:
+    """An access token a database holds, as it can be named: never the token nor what is
+    stored of it, only its name and its last four characters."""
+
+    name: str
+    ending: str
+
+
+# How much of what is stored as a token's last characters is ever read.
+_ENDING_CHARACTERS = 4
+
+
+def tokens_in(data_dir: Path) -> tuple[TokenBack, ...]:
+    """The access tokens in the database of ``data_dir``, oldest first.
+
+    For the moment after a restore, when no stocker has the database open: the file is
+    opened by a connection that can only read, and nothing is left beside it. Empty
+    when there is no database or it has no table of tokens. Never raises: a database
+    that cannot be read gives none, and the log says so with the class of the error.
+
+    A name is given as it is stored, and a restored file may not have been written by
+    stocker: whoever shows one takes out what a terminal would act on. Of the ending,
+    the last four characters at most are read, whatever the file holds there.
+    """
+    database = data_dir / DATABASE_FILE
+    if not database.is_file():
+        return ()
+    table = ApiToken.__tablename__
+    try:
+        address = f"{database.resolve().as_uri()}?mode=ro"
+        with closing(sqlite3.connect(address, uri=True, timeout=_BUSY_SECONDS)) as connection:
+            there = connection.execute(
+                "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)
+            ).fetchone()[0]
+            if not there:
+                return ()
+            rows = connection.execute(
+                f"SELECT name, hint FROM {table} ORDER BY created_at, id"
+            ).fetchall()
+    except sqlite3.Error as error:
+        # Only the class: SQLite's text may repeat a statement, or a value in a row.
+        logger.warning(
+            "The access tokens of the restored database could not be read (%s)",
+            type(error).__name__,
+        )
+        return ()
+    return tuple(
+        TokenBack(name=_text(name), ending=_text(hint)[-_ENDING_CHARACTERS:]) for name, hint in rows
+    )
+
+
+def _text(value: object) -> str:
+    """A column that holds text, as text; anything else a file may hold there, as none."""
+    return value if isinstance(value, str) else ""
+
+
 def _stop_first() -> str:
     return _(
         "Stop stocker first. A stocker is running on this data folder, and a database "

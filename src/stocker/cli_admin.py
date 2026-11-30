@@ -28,6 +28,7 @@ import argparse
 import asyncio
 import getpass
 import sys
+import unicodedata
 from collections.abc import Iterable
 from decimal import Decimal
 from pathlib import Path
@@ -206,8 +207,11 @@ async def run_providers_key(data: DataLayer, args: argparse.Namespace, out: Text
         key_check.with_outcome(check, "confirmed"),
         key_check.with_outcome(check, "unchecked"),
     )
-    if hasattr(provider, "check"):
+    refused = key_check.with_outcome(check, "refused")
+    if hasattr(provider, "check") and (check.key_refused or confirmed or refused):
         # What could not be checked is not held against the key: only a refusal is.
+        # A try that learnt nothing at all stores nothing, as the page's Save does:
+        # what an earlier one found of this key, a refusal included, stands.
         with data.session_factory.begin() as session:
             set_probed(session, spec.id, frozenset(confirmed + unchecked), data.clock.now())
     if check.key_refused:
@@ -218,7 +222,6 @@ async def run_providers_key(data: DataLayer, args: argparse.Namespace, out: Text
             ).format(name=name)
         )
         return FAILED
-    refused = key_check.with_outcome(check, "refused")
     if confirmed:
         print(
             _("Saved the key for {name}. It can do: {capabilities}.").format(
@@ -598,11 +601,14 @@ def run_restore(args: argparse.Namespace, out: TextIO) -> int:
     folder; the database is opened by nothing but the restore itself.
     """
     source = Path(args.file).expanduser()
+    settings = Settings()
     try:
-        kept = backup.restore_backup(Settings(), source, SystemClock().now())
+        kept = backup.restore_backup(settings, source, SystemClock().now())
     except backup.BackupError as error:
         fail(error.message)
         return FAILED
+    # Only now: the restore is done and has let go of the database.
+    tokens = backup.tokens_in(settings.data_dir)
     print(_("The backup {path} was restored.").format(path=source), file=out)
     if kept is None:
         print(_("There was no database before it."), file=out)
@@ -611,15 +617,51 @@ def run_restore(args: argparse.Namespace, out: TextIO) -> int:
             _("The database that was there before is kept at {path}.").format(path=kept),
             file=out,
         )
+    if not tokens:
+        print(
+            _(
+                "Start stocker again. Nobody is signed in any more. Saved places, keys of "
+                "data sources and access tokens are there only if the backup was made "
+                "with them."
+            ),
+            file=out,
+        )
+        return OK
     print(
         _(
-            "Start stocker again. Nobody is signed in any more. Saved places, keys of "
-            "data sources and access tokens are there only if the backup was made "
-            "with them."
+            "Start stocker again. Nobody is signed in any more. Saved places and keys of "
+            "data sources are there only if the backup was made with them."
         ),
         file=out,
     )
+    # A token deleted because it leaked is good again: the person is told which are back.
+    print(
+        ngettext(
+            "This backup brought back {count} access token, and it works again, even if "
+            "you deleted it after the backup was made: {names}.",
+            "This backup brought back {count} access tokens, and each works again, also "
+            "any you deleted after the backup was made: {names}.",
+            len(tokens),
+        ).format(
+            count=format_number(Decimal(len(tokens)), settings.locale, 0),
+            names=", ".join(
+                _("{name} (…{ending})").format(
+                    name=_for_a_terminal(one.name), ending=_for_a_terminal(one.ending)
+                )
+                for one in tokens
+            ),
+        ),
+        file=out,
+    )
+    print(_("Delete any you no longer use, under Access in Settings."), file=out)
     return OK
+
+
+def _for_a_terminal(text: str) -> str:
+    """``text`` without what a terminal acts on and does not show: control characters
+    (an escape, a new line) and format characters (a mark that turns the reading order
+    round). A restored file may hold a name that stocker itself did not write."""
+    return "".join(one for one in text if unicodedata.category(one) not in ("Cc", "Cf"))
 
 
 async def run_backup(data: DataLayer, args: argparse.Namespace, out: TextIO) -> int:

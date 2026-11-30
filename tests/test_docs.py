@@ -793,6 +793,12 @@ def test_the_readme_states_the_limits_of_a_file_as_the_code_has_them() -> None:
     assert "**In an export they are plain text**" in part
     assert "only a stocker started with the same key can read them" in part
     assert "`stocker restore` refuses while one runs" in part
+    # A restore brings deleted access tokens back, and the command says which.
+    assert (
+        "A restore from a backup made with secrets brings back every access token the "
+        "backup held, and each works again, one you deleted since included; `stocker "
+        "restore` lists them by name and last four characters"
+    ) in part
     for name in (
         "stocker-backup-2026-03-04-1440.db",
         "stocker-export-2026-03-04-1440.json",

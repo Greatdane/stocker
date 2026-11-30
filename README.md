@@ -519,6 +519,11 @@ can fire again for a crossing you were already told of since then. A
 notification that was still waiting to be sent when the backup was made is
 not sent after a restore: the log shows it as not delivered, and says why.
 
+A restore from a backup made with secrets brings back every access token the
+backup held, and each works again, one you deleted since included; `stocker
+restore` lists them by name and last four characters, so delete any you no
+longer use under Access in Settings.
+
 ### A JSON export
 
 "Download an export" saves what you made and set as one JSON file, named like

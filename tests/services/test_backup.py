@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from stocker.config import Settings
 from stocker.db.models import (
+    ApiToken,
     Base,
     FundamentalsRow,
     Instrument,
@@ -1129,3 +1130,112 @@ def test_a_wal_beside_a_database_that_is_not_in_wal_mode_is_not_left_for_the_new
     assert kept == settings.data_dir / "stocker.db.before-restore-20260304-144100"
     assert not stale.exists()
     assert _count(live, "transactions") == 3
+
+
+# --- what a restore brought back ------------------------------------------------------------
+
+# Made up: what a stored token's SHA-256 looks like, and no more.
+FIRST_STORED = "a" * 64
+SECOND_STORED = "b" * 64
+
+
+def _two_tokens(factory: sessionmaker[Session]) -> None:
+    """J5: ``phone`` (ends AAAA) and ``script`` (ends BBBB), and no other. ``script`` was
+    stored first and made later, so the order read is that of the making."""
+    with factory.begin() as session:
+        session.query(ApiToken).delete()
+        session.add(
+            ApiToken(
+                id=1,
+                user_id=LOCAL_USER_ID,
+                name="script",
+                token_hash=SECOND_STORED,
+                hint="BBBB",
+                created_at=datetime(2026, 3, 2, tzinfo=UTC),
+                last_used_at=None,
+            )
+        )
+        session.add(
+            ApiToken(
+                id=2,
+                user_id=LOCAL_USER_ID,
+                name="phone",
+                token_hash=FIRST_STORED,
+                hint="AAAA",
+                created_at=datetime(2026, 3, 1, tzinfo=UTC),
+                last_used_at=None,
+            )
+        )
+
+
+def test_the_tokens_a_backup_holds_are_read_oldest_first(
+    filled: Engine, session_factory: sessionmaker[Session], settings: Settings, tmp_path: Path
+) -> None:
+    _two_tokens(session_factory)
+    source = _a_backup(filled, tmp_path, with_secrets=True)
+    # Deleted after the backup was made: the restore brings it back all the same.
+    with session_factory.begin() as session:
+        session.query(ApiToken).filter(ApiToken.name == "script").delete()
+    filled.dispose()
+    assert backup.tokens_in(settings.data_dir) == (backup.TokenBack("phone", "AAAA"),)
+
+    backup.restore_backup(settings, source, NOW)
+
+    assert backup.tokens_in(settings.data_dir) == (  # J5: 2
+        backup.TokenBack("phone", "AAAA"),
+        backup.TokenBack("script", "BBBB"),
+    )
+    # Only read: nothing is left beside the database, and it is whole.
+    live = _live(settings)
+    for suffix in ("-wal", "-shm", "-journal"):
+        assert not live.with_name(live.name + suffix).exists()
+    assert _rows(live, "PRAGMA integrity_check") == [("ok",)]
+
+
+def test_a_backup_without_secrets_holds_none(
+    filled: Engine, session_factory: sessionmaker[Session], settings: Settings, tmp_path: Path
+) -> None:
+    _two_tokens(session_factory)
+    source = _a_backup(filled, tmp_path)
+
+    backup.restore_backup(settings, source, NOW)
+
+    assert backup.tokens_in(settings.data_dir) == ()  # J5: ()
+
+
+def test_no_tokens_are_read_where_there_is_no_database_or_no_table_of_them(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    assert backup.tokens_in(tmp_path) == ()
+    assert not (tmp_path / DATABASE_FILE).exists()
+    with sqlite3.connect(tmp_path / DATABASE_FILE) as connection:
+        connection.execute("CREATE TABLE other (id INTEGER)")
+    connection.close()
+    assert backup.tokens_in(tmp_path) == ()
+    assert caplog.records == []
+
+
+def test_a_database_that_cannot_be_read_gives_no_tokens_and_the_log_only_the_class(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    (tmp_path / DATABASE_FILE).write_text("not a database at all\n" * 200)
+
+    assert backup.tokens_in(tmp_path) == ()
+
+    (record,) = caplog.records
+    assert "DatabaseError" in record.getMessage()
+    assert "not a database" not in record.getMessage() and str(tmp_path) not in record.getMessage()
+
+
+def test_only_the_last_four_characters_of_what_is_stored_as_an_ending_are_read(
+    filled: Engine, session_factory: sessionmaker[Session], settings: Settings
+) -> None:
+    # A file that was not made by stocker may hold anything where the last four belong.
+    _two_tokens(session_factory)
+    with session_factory.begin() as session:
+        session.query(ApiToken).filter(ApiToken.name == "phone").update({"hint": FIRST_STORED})
+    filled.dispose()
+
+    first, second = backup.tokens_in(settings.data_dir)
+
+    assert first == backup.TokenBack("phone", "aaaa") and second.ending == "BBBB"
