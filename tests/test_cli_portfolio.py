@@ -8,7 +8,9 @@ from contextlib import contextmanager
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
+from typing import Any
 
+import money_data
 import pytest
 from babel.messages.extract import extract_from_dir
 from sqlalchemy import func, select
@@ -41,6 +43,8 @@ from stocker.providers import fake as fake_module
 from stocker.providers.registry import Credit, ProviderSpec
 from stocker.scheduler.jobs import DailyRuns, daily_runs
 from stocker.scheduler.runner import first_daily_run
+from stocker.services.export import CSV_COLUMNS
+from stocker.services.trade_import import Changed
 
 ROOT = Path(__file__).parent.parent
 # Stands for anything a provider's error might carry that must never be shown.
@@ -378,7 +382,7 @@ def test_nothing_on_the_command_line_calls_a_method_a_tax_method(run: CliRunner)
         ["portfolio"],
         *(["portfolio", action] for action in ("list", "add", "method", "rename", "delete")),
         ["trade"],
-        *(["trade", action] for action in ("add", "list", "delete")),
+        *(["trade", action] for action in ("add", "list", "delete", "import")),
         ["holdings"],
         ["settings"],
         *(
@@ -2195,3 +2199,380 @@ def test_changing_the_method_or_deleting_a_portfolio_moves_the_targets(
     # A refusal changes nothing, and nothing is worked out for it.
     assert broker(["portfolio", "delete", "Broker A"])[0] == 1
     assert followed(tmp_path, of_a) == (Decimal("18"), True)
+
+
+# --- trade import ------------------------------------------------------------------------
+
+# H12, on days after DEMO.A's made-up split: 10 x 50 + 20 x 70 = 1,900 for the 30 left.
+H12 = (
+    "symbol,date,side,quantity,price\n"
+    "FAKE:DEMO.A,2025-07-01,buy,20,50\n"
+    "FAKE:DEMO.A,2025-08-01,buy,20,70\n"
+    "FAKE:DEMO.A,2025-09-01,sell,10,80\n"
+)
+COUNTS_OF_H12 = [
+    "3 trades will be added.",
+    "0 are already there, and are left as they are.",
+    "0 cannot be read, and are left out.",
+]
+
+
+def csv_file(tmp_path: Path, content: str | bytes, name: str = "trades.csv") -> str:
+    file = tmp_path / name
+    file.write_bytes(content if isinstance(content, bytes) else content.encode())
+    return str(file)
+
+
+def bring(file: str, *more: str) -> list[str]:
+    return ["trade", "import", file, "--portfolio", "Broker A", *more]
+
+
+def stored(tmp_path: Path) -> list[tuple[str, date, Decimal, Decimal]]:
+    with database(tmp_path) as session:
+        return [
+            (row.side, row.trade_date, row.quantity, row.price)
+            for row in session.scalars(select(Transaction).order_by(Transaction.id))
+        ]
+
+
+def a_pence_share(tmp_path: Path) -> None:
+    """ZZZP, stored as a share quoted in pence."""
+    with database(tmp_path) as session:
+        share = money_data.instrument(session, currency="GBP", ticker="ZZZP", provider="fake")
+        share.quote_unit_scale = 100
+
+
+def test_trade_import_brings_in_a_file_of_trades(broker: CliRunner, tmp_path: Path) -> None:
+    code, out, err = broker(bring(csv_file(tmp_path, H12)))
+    assert code == 0 and err == ""
+    lines = out.splitlines()
+    assert lines[:3] == COUNTS_OF_H12
+    assert lines[-1] == "3 trades were brought in."
+    # Each trade that comes in is shown with the line of the file it stands on.
+    assert sum(line.startswith("Line ") for line in lines) == 3
+    assert any(line.startswith("Line 4:") and "Sell 10 at €80.00" in line for line in lines)
+    assert stored(tmp_path) == [
+        ("buy", date(2025, 7, 1), Decimal("20"), Decimal("50")),
+        ("buy", date(2025, 8, 1), Decimal("20"), Decimal("70")),
+        ("sell", date(2025, 9, 1), Decimal("10"), Decimal("80")),
+    ]
+    code, out, err = broker(["holdings", "Broker A", "--in", "EUR"])
+    assert code == 0 and "Held: 30\n" in out
+    assert "Cost: €1,900.00" in out and "From shares you sold: €300.00" in out
+
+
+def test_trade_import_as_a_dry_run_writes_nothing_and_says_the_three_counts(
+    broker: CliRunner, tmp_path: Path
+) -> None:
+    code, out, err = broker(bring(csv_file(tmp_path, H12), "--dry-run"))
+    assert code == 0 and err == ""
+    lines = out.splitlines()
+    assert lines[:3] == COUNTS_OF_H12
+    assert lines[-1] == "This was a dry run: nothing was brought in."
+    assert "were brought in" not in out
+    assert count(tmp_path, Transaction) == 0
+
+
+def test_trade_import_twice_adds_once(broker: CliRunner, tmp_path: Path) -> None:
+    file = csv_file(tmp_path, H12)
+    assert broker(bring(file))[0] == 0
+    code, out, err = broker(bring(file))
+    assert code == 0 and err == ""
+    assert out.splitlines()[:3] == [
+        "0 trades will be added.",
+        "3 are already there, and are left as they are.",
+        "0 cannot be read, and are left out.",
+    ]
+    assert "Line 2, FAKE:DEMO.A: This trade is already there." in out
+    assert "There is nothing to bring in: no row of this file will be added." in out
+    assert count(tmp_path, Transaction) == 3
+    # No failure either when some of its rows are there and the others cannot be read.
+    more = csv_file(tmp_path, H12 + "FAKE:DEMO.A,2025-09-02,sell,500,80\n")
+    code, out, err = broker(bring(more))
+    assert code == 0 and err == "" and "Line 5, FAKE:DEMO.A:" in out
+
+
+def test_trade_import_names_each_row_left_out_with_its_line_and_why(
+    broker: CliRunner, tmp_path: Path
+) -> None:
+    file = csv_file(
+        tmp_path,
+        "Ticker,Trade Date,Side,Qty,Price,Fees\n"
+        "FAKE:DEMO.A,2025-07-01,buy,20,50,\n"
+        "FAKE:DEMO.A,someday,buy,1,50,\n"
+        "FAKE:DEMO.A,2025-09-01,sell,50,80,\n"
+        "FAKE:NOSUCH,2025-09-01,buy,1,80,\n",
+    )
+    code, out, err = broker(bring(file))
+    assert code == 0 and err == ""
+    lines = out.splitlines()
+    assert lines[:3] == [
+        "1 trade will be added.",
+        "0 are already there, and are left as they are.",
+        "3 cannot be read, and are left out.",
+    ]
+    # A row the reader refused names the column it could not read, as the file heads it.
+    (unread,) = [line for line in lines if line.startswith("Line 3:")]
+    assert unread.endswith("In the column Trade Date.")
+    (oversold,) = [line for line in lines if line.startswith("Line 4, FAKE:DEMO.A:")]
+    assert "sells more than there is" in oversold
+    assert any(line.startswith("Line 5, FAKE:NOSUCH:") for line in lines)
+    assert lines[-2:] == [
+        "1 trade was brought in.",
+        "3 rows could not be read, and were left out.",
+    ]
+    assert count(tmp_path, Transaction) == 1
+
+    # The same trade with other fees is already there, and is told that it differs.
+    again = csv_file(
+        tmp_path, "symbol,date,side,quantity,price,fees\nFAKE:DEMO.A,2025-07-01,buy,20,50,9\n"
+    )
+    code, out, err = broker(bring(again))
+    assert code == 0 and err == ""
+    (there,) = [line for line in out.splitlines() if line.startswith("Line 2")]
+    assert "This trade is already there." in there
+    assert there.endswith(
+        "Its fees, what was paid or its note are not as the stored trade has them. The "
+        "stored trade is kept as it is: to change it, edit it on the Holdings page."
+    )
+    assert count(tmp_path, Transaction) == 1
+
+
+def test_trade_import_of_a_file_no_row_of_which_can_be_read_exits_1(
+    broker: CliRunner, tmp_path: Path
+) -> None:
+    file = csv_file(tmp_path, "symbol,date,quantity,price\nFAKE:DEMO.A,2025-07-01,-5,80\n")
+    code, out, err = broker(bring(file))
+    assert code == 1
+    assert "1 cannot be read, and is left out." in out and "Line 2, FAKE:DEMO.A:" in out
+    assert err.strip() == "There is nothing to bring in: no row of this file will be added."
+    assert count(tmp_path, Transaction) == 0
+    # A dry run of it is a look, and no failure.
+    assert broker(bring(file, "--dry-run"))[0] == 0
+
+
+def test_trade_import_asks_how_the_dates_are_written_when_the_file_does_not_say(
+    broker: CliRunner, tmp_path: Path
+) -> None:
+    # H9: 04/03/2025 is 4 March or 3 April.
+    file = csv_file(tmp_path, "symbol,date,quantity,price\nFAKE:DEMO.A,04/03/2025,20,50\n")
+    code, out, err = broker(bring(file))
+    assert code == 1 and out == "" and "--date-form" in err and "--decimal" not in err
+    # Refused before anything is looked up or stored.
+    assert count(tmp_path, Transaction) == 0 and count(tmp_path, Instrument) == 0
+
+    assert broker(bring(file, "--date-form", "dmy"))[0] == 0
+    assert [row[1] for row in stored(tmp_path)] == [date(2025, 3, 4)]
+    # A file that can only be day first is not asked.
+    sure = csv_file(tmp_path, "symbol,date,quantity,price\nFAKE:DEMO.A,13/03/2025,20,50\n")
+    assert broker(bring(sure))[0] == 0
+    # What is not one of the forms is a slip in the command.
+    assert broker(bring(file, "--date-form", "ymd"))[0] == 2
+
+
+def test_trade_import_asks_how_the_numbers_are_written_when_the_file_does_not_say(
+    broker: CliRunner, tmp_path: Path
+) -> None:
+    # H10: 1,234 is 1234 with a point for the decimal sign and 1.234 with a comma.
+    file = csv_file(tmp_path, 'symbol,date,quantity,price\nFAKE:DEMO.A,2025-07-01,"1,234",50\n')
+    code, out, err = broker(bring(file))
+    assert code == 1 and out == "" and "--decimal" in err and "--date-form" not in err
+    assert count(tmp_path, Transaction) == 0
+
+    assert broker(bring(file, "--decimal", "comma"))[0] == 0
+    assert [row[2] for row in stored(tmp_path)] == [Decimal("1.234")]
+    assert broker(bring(file, "--decimal", "point"))[0] == 0
+    assert [row[2] for row in stored(tmp_path)] == [Decimal("1.234"), Decimal("1234")]
+
+
+def test_trade_import_asks_pounds_or_pence_for_a_share_quoted_in_pence(
+    broker: CliRunner, tmp_path: Path
+) -> None:
+    a_pence_share(tmp_path)
+    # H11: 20 at 74.2.
+    file = csv_file(tmp_path, "symbol,date,quantity,price\nFAKE:ZZZP,2025-07-01,20,74.2\n")
+    for dry in ([], ["--dry-run"]):
+        code, out, err = broker(bring(file, *dry))
+        assert code == 1 and out == ""
+        assert "--pence-in" in err and "FAKE:ZZZP" in err
+    assert count(tmp_path, Transaction) == 0
+
+    code, out, err = broker(bring(file, "--pence-in", "pence"))
+    assert code == 0 and "£0.742" in out
+    assert [row[3] for row in stored(tmp_path)] == [Decimal("0.742")]
+    code, out, err = broker(bring(file, "--pence-in", "pounds"))
+    assert code == 0 and "£74.20" in out
+    assert [row[3] for row in stored(tmp_path)] == [Decimal("0.742"), Decimal("74.2")]
+
+
+def test_trade_import_never_asks_pounds_or_pence_of_a_file_stocker_wrote(
+    broker: CliRunner, tmp_path: Path
+) -> None:
+    # Ruling 183: stocker's own file has every price in pounds.
+    a_pence_share(tmp_path)
+    own = ",".join(CSV_COLUMNS) + "\n"
+    row = {"symbol": "FAKE:ZZZP", "date": "2025-07-01", "side": "buy"}
+    row |= {"quantity": "20", "price": "0.742", "portfolio": "Broker A"}
+    file = csv_file(tmp_path, own + ",".join(row.get(column, "") for column in CSV_COLUMNS) + "\n")
+    code, _, err = broker(bring(file))
+    assert code == 0 and err == ""
+    assert [row[3] for row in stored(tmp_path)] == [Decimal("0.742")]
+    # And whatever is answered, nothing is divided.
+    assert broker(["trade", "delete", "1"])[0] == 0
+    assert broker(bring(file, "--pence-in", "pence"))[0] == 0
+    assert [row[3] for row in stored(tmp_path)] == [Decimal("0.742")]
+
+
+def test_trade_import_names_a_needed_column_the_file_does_not_have(
+    broker: CliRunner, tmp_path: Path
+) -> None:
+    # Ruling 166. ``amount`` is not taken for the quantity: it is as often the money.
+    file = csv_file(tmp_path, "symbol,when,amount,price\nFAKE:DEMO.A,2025-07-01,20,50\n")
+    code, out, err = broker(bring(file))
+    assert code == 1 and out == ""
+    said = err.splitlines()
+    assert len(said) == 2
+    assert "`date`" in said[0] and "`quantity`" in said[1]
+    assert all(line.endswith("Match it on the page, or rename the column.") for line in said)
+    assert count(tmp_path, Transaction) == 0 and count(tmp_path, Instrument) == 0
+
+
+def test_trade_import_takes_a_file_of_2_mb_and_not_a_byte_more(
+    broker: CliRunner, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # H8. The reader does not look at the size: the command does, and reads no further.
+    limit = 2 * 1024 * 1024
+    read: list[int] = []
+    real = cli_portfolio.read_table
+
+    def counted(raw: bytes) -> object:
+        read.append(len(raw))
+        return real(raw)
+
+    monkeypatch.setattr(cli_portfolio, "read_table", counted)
+    padded = H12.encode() + b"\n" * (limit - len(H12.encode()))
+    assert broker(bring(csv_file(tmp_path, padded), "--dry-run"))[0] == 0
+    assert read == [limit]
+
+    # However long the file, no more of it is taken into memory than tells it is too long.
+    taken: list[int] = []
+    opened = Path.open
+
+    class Measured:
+        def __init__(self, file: Any) -> None:
+            self.file = file
+
+        def __enter__(self) -> "Measured":
+            return self
+
+        def __exit__(self, *exc: object) -> None:
+            self.file.close()
+
+        def read(self, size: int = -1) -> bytes:
+            got: bytes = self.file.read(size)
+            taken.append(len(got))
+            return got
+
+    def measured(self: Path, *args: Any, **kwargs: Any) -> Any:
+        file = opened(self, *args, **kwargs)
+        return Measured(file) if self.name == "long.csv" else file
+
+    long = csv_file(tmp_path, padded + b"\n" * 4096, "long.csv")
+    monkeypatch.setattr(Path, "open", measured)
+    code, out, err = broker(bring(long))
+    assert code == 1 and out == ""
+    assert err.strip() == (
+        "That file is too large: a CSV of trades can be 2 MB at most. Nothing was brought in."
+    )
+    assert taken == [limit + 1]
+    assert read == [limit] and count(tmp_path, Transaction) == 0
+
+
+def test_trade_import_of_what_is_no_file_or_no_csv_or_for_no_portfolio_is_refused(
+    broker: CliRunner, tmp_path: Path
+) -> None:
+    code, out, err = broker(bring(str(tmp_path / "nothing.csv")))
+    assert code == 1 and out == "" and "could not be read" in err
+    code, out, err = broker(bring(csv_file(tmp_path, b"a,b\x00c\n1,2\n")))
+    assert code == 1 and out == "" and len(err.splitlines()) == 1
+    code, out, err = broker(bring(csv_file(tmp_path, "symbol,date,quantity,price\n")))
+    assert code == 1 and "no row under it" in err
+    # The portfolio is looked for before any stock is: a slip in its name stores nothing.
+    file = csv_file(tmp_path, H12)
+    code, out, err = broker(["trade", "import", file, "--portfolio", "Broker Z"])
+    assert code == 1 and out == "" and "There is no portfolio called Broker Z." in err
+    assert count(tmp_path, Instrument) == 0
+    # And it has to be named.
+    assert broker(["trade", "import", file])[0] == 2
+
+
+def test_trade_import_says_when_the_splits_could_not_be_fetched(
+    broker: CliRunner, tmp_path: Path
+) -> None:
+    async def down(symbol: str, since: date | None = None) -> list[object]:
+        raise ProviderUnavailable(SECRET)
+
+    def no_splits(data: DataLayer) -> None:
+        assert data.fake is not None
+        data.fake.get_splits = down  # type: ignore[method-assign,assignment]
+
+    broker.on_build.append(no_splits)
+    code, out, err = broker(bring(csv_file(tmp_path, H12)))
+    assert code == 0 and err == "" and SECRET not in out
+    assert (
+        "The splits of these stocks could not be fetched just now: FAKE:DEMO.A. Their rows "
+        "were judged on the splits stored here, and may come out differently once the "
+        "splits are fetched: a sell refused here may then be covered. Try again later to "
+        "be sure."
+    ) in out
+    assert count(tmp_path, Transaction) == 3
+
+
+def test_trade_import_says_in_words_when_something_changed_under_it(
+    broker: CliRunner, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Another stocker wrote between the preview and the write: nothing is brought in.
+    def changed(*args: object, **kwargs: object) -> list[Transaction]:
+        raise Changed(3, "refused", "quantity")
+
+    monkeypatch.setattr(cli_portfolio, "bring_in", changed)
+    code, out, err = broker(bring(csv_file(tmp_path, H12)))
+    assert code == 1 and "were brought in" not in out
+    assert "line 3 of the file would no longer fare as it says here" in err
+    assert "Nothing was brought in." in err and count(tmp_path, Transaction) == 0
+
+
+def test_trade_import_has_the_past_rates_before_the_command_ends(
+    broker: CliRunner, tmp_path: Path
+) -> None:
+    # Ruling 184: a command waits for what follows an import. Euros shown in US dollars:
+    # one past rate for each of the three days.
+    days = (date(2025, 7, 1), date(2025, 8, 1), date(2025, 9, 1))
+
+    def rates(data: DataLayer) -> None:
+        assert data.fake is not None
+        for day in days:
+            data.fake.set_historical_rate("EUR", "USD", day, Decimal("1.10"))
+
+    broker.on_build.append(rates)
+    file = csv_file(tmp_path, H12)
+    assert broker(bring(file, "--dry-run"))[0] == 0
+    assert count(tmp_path, FxRateRow) == 0
+    code, _, err = broker(bring(file))
+    assert code == 0 and err == ""
+    assert count(tmp_path, FxRateRow) == 3
+
+
+def test_trade_import_shows_nothing_of_a_file_that_moves_the_line(
+    broker: CliRunner, tmp_path: Path
+) -> None:
+    # Nothing a file holds is trusted: an escape in a heading or a cell is not printed.
+    file = csv_file(
+        tmp_path,
+        "symbol,Trade\x1bDate,quantity,price\n"
+        "FAKE:DE\x1b[2JMO,2025-07-01,1,1\n"
+        "FAKE:DEMO.A,some\x1b[2Jday,1,1\n",
+    )
+    code, out, err = broker(bring(file, "--dry-run"))
+    assert code == 0 and "\x1b" not in out + err
+    assert "Line 2, FAKE:DE [2JMO:" in out and "In the column Trade Date." in out

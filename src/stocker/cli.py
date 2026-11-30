@@ -32,7 +32,9 @@ from stocker.domain.minor_units import MINOR_UNITS, major_currency_or_none
 from stocker.domain.types import Capability, InstrumentKind, Interval
 from stocker.i18n import _
 from stocker.services import access, user_settings
+from stocker.services.csv_reader import DateForm, DecimalSign
 from stocker.services.instruments import parse_canonical
+from stocker.services.trade_import import PenceIn
 from stocker.web.pages import STATIC_DIR
 
 # Where scripts/fetch_tailwind.sh puts the Tailwind CLI, relative to the checkout.
@@ -962,6 +964,60 @@ def _trade_commands(
     delete = actions.add_parser("delete", help=_("Delete a trade."))
     delete.add_argument(
         "id", type=_at_least_one, metavar="ID", help=_("Its number, as `trade list` shows it.")
+    )
+
+    bring_in = actions.add_parser(
+        "import",
+        help=_("Bring in the trades of a CSV file."),
+        description=_(
+            "Brings the trades of FILE.csv into a portfolio, as the import page does. "
+            "The file's first line heads its columns: symbol, date, quantity and price "
+            "are needed; side, fees, fee currency, paid currency, paid total, fx rate, "
+            "note, exchange and portfolio are taken when they are there. A stock is "
+            "written with its exchange, like XLON:VOD. Every row is shown with what "
+            "becomes of it: a row equal to a trade already there is left out, and so is "
+            "one that cannot be read, with its line and why. The rest come in, all or "
+            "none. Where the file does not say how its dates or numbers are written, or "
+            "whether the prices of a share quoted in pence are in pounds or in pence, "
+            "the option that says it has to be given. A file of 2 MB and 2,000 rows at "
+            "most."
+        ),
+    )
+    bring_in.add_argument("file", metavar="FILE.csv", help=_("The file of trades."))
+    bring_in.add_argument(
+        "--portfolio",
+        required=True,
+        metavar="NAME",
+        help=_(
+            "The portfolio the trades go into. A row that names a portfolio of its own "
+            "goes into that one."
+        ),
+    )
+    bring_in.add_argument(
+        "--date-form",
+        choices=get_args(DateForm),
+        help=_(
+            "How the dates are written: iso for 2026-03-04, dmy for 04/03/2026 (the day "
+            "first), mdy for 03/04/2026 (the month first)."
+        ),
+    )
+    bring_in.add_argument(
+        "--decimal",
+        choices=get_args(DecimalSign),
+        help=_("The decimal sign of the numbers: point for 1,234.56, comma for 1.234,56."),
+    )
+    bring_in.add_argument(
+        "--pence-in",
+        choices=get_args(PenceIn),
+        help=_(
+            "For shares quoted in pence: whether the file's prices of them are in "
+            "pounds or in pence."
+        ),
+    )
+    bring_in.add_argument(
+        "--dry-run",
+        action="store_true",
+        help=_("Show what would become of every row, and bring nothing in."),
     )
 
 

@@ -34,6 +34,14 @@ printed. A gain and its two parts are rounded together, so that the parts printe
 add up to the total printed. A figure that could not be worked out is not printed as
 zero: it is left out, and a line under the totals says which and why.
 
+``trade import`` brings in a CSV file of trades as the import page does: the file is
+read, every row is shown with what will become of it, and the rows that can be added
+are, all or none. Where the file does not say how its dates or its numbers are written,
+or whether the prices of a share quoted in pence are in pounds or in pence, the command
+is told by an option or it stops: nothing is assumed. What follows the trades, the
+dividend estimates, the followed alert targets and the past exchange rates, is done
+before the command ends.
+
 ``trade add`` and ``trade delete`` bring the portfolio's dividend estimates for the
 instrument into line with its trades once the trade is stored or gone. ``dividend``
 lists the entries and takes what the user says of one: what was really received, that
@@ -49,12 +57,14 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from decimal import Decimal
 from fractions import Fraction
+from pathlib import Path
 from typing import TextIO
 
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from stocker.after_trade import (
+    after_import,
     alerts_follow,
     all_alerts_follow,
     dividends_follow,
@@ -98,6 +108,18 @@ from stocker.providers.router import InstrumentRef
 from stocker.scheduler.jobs import run_daily_once
 from stocker.services import user_settings
 from stocker.services.corporate_actions import applying_splits, exchange_day_of
+from stocker.services.csv_reader import (
+    FIELDS,
+    REQUIRED,
+    CsvRefused,
+    Field,
+    RowRefused,
+    Table,
+    TradeRow,
+    guess,
+    read_rows,
+    read_table,
+)
 from stocker.services.dividends import (
     DividendError,
     LeftOut,
@@ -126,6 +148,15 @@ from stocker.services.portfolios import (
     set_cost_method,
 )
 from stocker.services.splits import SPLITTABLE, SplitError
+from stocker.services.trade_import import (
+    MAX_ECHO,
+    Preview,
+    bring_in,
+    differing,
+    pence_answer,
+    preview,
+    readings,
+)
 from stocker.services.trades import (
     NewTrade,
     TradeError,
@@ -146,6 +177,7 @@ from stocker.services.watchlists import (
     rename_watchlist,
 )
 from stocker.stock_lookup import StockNotFound, problem, stored_or_described
+from stocker.web.uploads import MAX_CSV_BYTES
 
 _COLUMNS = "  "
 # What the lines of one holding, and of the totals, are set in by.
@@ -301,6 +333,8 @@ def _delete_portfolio(data: DataLayer, args: argparse.Namespace) -> list[str]:
 async def run_trade(data: DataLayer, args: argparse.Namespace, out: TextIO) -> int:
     # Said after the trade, or after its refusal, when the splits could not be fetched.
     unsynced: str | None = None
+    if args.action == "import":
+        return await _import_trades(data, args, out)
     try:
         if args.action == "add":
             # Before the instrument is looked for: a slip in the portfolio's name
@@ -488,6 +522,278 @@ def _trade_line(data: DataLayer, session: Session, row: Transaction, splits: lis
             _("now {quantity} at {price} each, after splits").format(
                 quantity=format_number(quantity, locale, MAX_PLACES),
                 price=format_money_in_full(price, quote, locale),
+            )
+        )
+    return _COLUMNS.join(parts)
+
+
+# --- trade import ------------------------------------------------------------------------
+
+
+def _one_line(text: str, most: int = MAX_ECHO) -> str:
+    """Text from a file as it is printed: nothing in it that moves the line or tells
+    the terminal anything, and no longer than ``most``."""
+    return "".join(char if char.isprintable() else " " for char in text)[:most]
+
+
+async def _import_trades(data: DataLayer, args: argparse.Namespace, out: TextIO) -> int:
+    """Bring the CSV file named into the portfolio named, and say what became of
+    every row.
+
+    The steps of the import page, in one go: the file is read, the rows are shown,
+    and the ones that can be added are written, all or none. With ``--dry-run`` they
+    are shown and nothing is written. Whatever the file leaves open is asked of the
+    options, and the command stops, naming the option, where one is not given.
+    """
+    locale = data.settings.locale
+    source = Path(args.file).expanduser()
+    try:
+        # One byte more than may be taken, to tell a file of the limit from a longer
+        # one. No more of it is read, however long it is: the reader does not look.
+        with source.open("rb") as file:
+            raw = file.read(MAX_CSV_BYTES + 1)
+    except OSError:
+        fail(_("The file {path} could not be read. Nothing was brought in.").format(path=source))
+        return FAILED
+    if len(raw) > MAX_CSV_BYTES:
+        fail(
+            _(
+                "That file is too large: a CSV of trades can be {megabytes} MB at most. "
+                "Nothing was brought in."
+            ).format(megabytes=MAX_CSV_BYTES // 1_048_576)
+        )
+        return FAILED
+    try:
+        # Before any stock is looked for: a slip in the portfolio's name stores nothing.
+        portfolio_id = await asyncio.to_thread(_portfolio_id, data, args.portfolio)
+        table = read_table(raw)
+    except (PortfolioError, CsvRefused) as error:
+        fail(error.message)
+        return FAILED
+
+    mapping = guess(table).mapping
+    missing = [field for field in FIELDS if field in REQUIRED and field not in mapping]
+    for field in missing:
+        fail(
+            _(
+                "No column of this file is headed `{field}`, and every trade needs "
+                "one. Match it on the page, or rename the column."
+            ).format(field=field)
+        )
+    if missing:
+        return FAILED
+    # The readings of these columns, and of no others. One the cells leave open is the
+    # option's to say.
+    read = readings(table, mapping, date_form=args.date_form, decimal_sign=args.decimal)
+    if read.asks_date:
+        fail(
+            _(
+                "This file does not say how its dates are written. Say it with "
+                "`--date-form`: `iso` for 2026-03-04, `dmy` for 04/03/2026 (the day "
+                "first) or `mdy` for 03/04/2026 (the month first)."
+            )
+        )
+    if read.asks_sign:
+        fail(
+            _(
+                "This file does not say how its numbers are written. Say it with "
+                "`--decimal`: `point` for 1,234.56 or `comma` for 1.234,56."
+            )
+        )
+    if read.choices is None:
+        return FAILED
+    try:
+        rows = read_rows(table, read.choices)
+        shown = await preview(
+            data,
+            rows,
+            portfolio_id=portfolio_id,
+            pence_in=pence_answer(table, args.pence_in),
+            locale=locale,
+        )
+    except CsvRefused as refused:
+        fail(refused.message)
+        return FAILED
+    if shown.asks_pence:
+        # Nothing judged is shown: every row of such a stock is refused for want of
+        # the answer.
+        fail(
+            _(
+                "These stocks are quoted in pence: {stocks}. Say whether their prices "
+                "in this file are in pounds or in pence, with `--pence-in pounds` or "
+                "`--pence-in pence`. Nothing was brought in."
+            ).format(stocks=", ".join(shown.in_pence))
+        )
+        return FAILED
+
+    for line in await asyncio.to_thread(_shown_lines, data, shown, table, mapping, rows):
+        print(line, file=out)
+    nothing = _("There is nothing to bring in: no row of this file will be added.")
+    if args.dry_run:
+        if not shown.adding:
+            print(nothing, file=out)
+        print(_("This was a dry run: nothing was brought in."), file=out)
+        return OK
+    if not shown.adding:
+        if not shown.there:
+            # No row of the file is a trade here, now or before: it could not be had.
+            fail(nothing)
+            return FAILED
+        # What could come in is there already: the file was brought in before.
+        print(nothing, file=out)
+        return OK
+    try:
+        count = await asyncio.to_thread(_bring_in, data, shown)
+    except TradeError as error:
+        # ``Changed``: something was written between the judging and the write, by a
+        # stocker that is running or another command. Nothing was written here.
+        fail(error.message)
+        return FAILED
+    print(
+        ngettext("{count} trade was brought in.", "{count} trades were brought in.", count).format(
+            count=_whole(count, data)
+        ),
+        file=out,
+    )
+    if shown.there:
+        print(
+            ngettext(
+                "{count} row was already there, and was left as it is.",
+                "{count} rows were already there, and were left as they are.",
+                shown.there,
+            ).format(count=_whole(shown.there, data)),
+            file=out,
+        )
+    if shown.refused:
+        print(
+            ngettext(
+                "{count} row could not be read, and was left out.",
+                "{count} rows could not be read, and were left out.",
+                shown.refused,
+            ).format(count=_whole(shown.refused, data)),
+            file=out,
+        )
+    out.flush()
+    # Waited for, and not begun in the background: closing the layer stops what is
+    # there after a few seconds, and a command ends as soon as it has said its piece
+    # (ruling 184). Never raises: the trades are stored already.
+    await after_import(data, shown.instrument_ids)
+    return OK
+
+
+def _bring_in(data: DataLayer, shown: Preview) -> int:
+    """Write what ``shown`` adds, in one transaction that holds the write lock. How
+    many came in."""
+    with _writing(data) as session:
+        return len(bring_in(session, shown, now=data.clock.now(), locale=data.settings.locale))
+
+
+def _shown_lines(
+    data: DataLayer,
+    shown: Preview,
+    table: Table,
+    mapping: dict[Field, int],
+    rows: list[TradeRow | RowRefused],
+) -> list[str]:
+    """What will become of the rows: the three counts, then every row with its line."""
+    lines = [
+        ngettext(
+            "{count} trade will be added.", "{count} trades will be added.", shown.adding
+        ).format(count=_whole(shown.adding, data)),
+        ngettext(
+            "{count} is already there, and is left as it is.",
+            "{count} are already there, and are left as they are.",
+            shown.there,
+        ).format(count=_whole(shown.there, data)),
+        ngettext(
+            "{count} cannot be read, and is left out.",
+            "{count} cannot be read, and are left out.",
+            shown.refused,
+        ).format(count=_whole(shown.refused, data)),
+    ]
+    if shown.unsynced:
+        lines.append(
+            _(
+                "The splits of these stocks could not be fetched just now: {stocks}. "
+                "Their rows were judged on the splits stored here, and may come out "
+                "differently once the splits are fetched: a sell refused here may then "
+                "be covered. Try again later to be sure."
+            ).format(stocks=", ".join(shown.unsynced))
+        )
+    # The heading of the column a row the reader refused could not be read from.
+    column = {
+        row.line: _one_line(table.header[mapping[row.field]])
+        for row in rows
+        if isinstance(row, RowRefused) and row.field is not None and row.field in mapping
+    }
+    with data.session_factory() as session:
+        differs = differing(session, shown)
+        left = [line for line in shown.lines if line.outcome != "add"]
+        if left:
+            lines.append(_("These rows are left out:"))
+        for line in left:
+            symbol = _one_line(line.symbol)
+            if symbol:
+                parts = [
+                    _("Line {line}, {symbol}: {why}").format(
+                        line=line.line, symbol=symbol, why=line.message
+                    )
+                ]
+            else:
+                parts = [_("Line {line}: {why}").format(line=line.line, why=line.message)]
+            if line.line in column:
+                parts.append(_("In the column {column}.").format(column=column[line.line]))
+            if line.line in differs:
+                parts.append(
+                    _(
+                        "Its fees, what was paid or its note are not as the stored trade "
+                        "has them. The stored trade is kept as it is: to change it, edit "
+                        "it on the Holdings page."
+                    )
+                )
+            lines.append(" ".join(parts))
+        if shown.adding:
+            lines.append(_("These rows will be added:"))
+        for line in shown.lines:
+            if line.outcome == "add" and line.new is not None:
+                lines.append(_added_line(data, session, line.line, line.new))
+    return lines
+
+
+def _added_line(data: DataLayer, session: Session, line: int, new: NewTrade) -> str:
+    """A row that will be added, as the trade it was read as: in pounds for a share
+    quoted in pence, as ``trade list`` shows a trade."""
+    locale = data.settings.locale
+    instrument = session.get(Instrument, new.instrument_id)
+    portfolio = session.get(Portfolio, new.portfolio_id)
+    # The preview found both, or the row would not be one that is added.
+    assert instrument is not None and portfolio is not None
+    quote = instrument.quote_currency
+    parts = [
+        _("Line {line}: {date}  {portfolio}  {instrument}  {side} {quantity} at {price}").format(
+            line=line,
+            date=format_date(new.trade_date, locale),
+            portfolio=portfolio.name,
+            instrument=instrument.canonical_id or instrument.ticker,
+            side=_side(new.side),
+            quantity=format_number(new.quantity, locale, MAX_PLACES),
+            price=format_money_in_full(new.price, quote, locale),
+        ),
+        _("fees {fees}").format(
+            fees=format_money_in_full(new.fees, new.fee_currency or quote, locale)
+        ),
+    ]
+    paid = new.paid_currency or quote
+    if new.paid_total is not None:
+        total = format_money_in_full(new.paid_total, paid, locale)
+        if new.side == "sell":
+            parts.append(_("received {total}").format(total=total))
+        else:
+            parts.append(_("paid {total}").format(total=total))
+    if new.fx_rate is not None:
+        parts.append(
+            _("at 1 {quote} = {rate} {paid}").format(
+                quote=quote, rate=format_number(new.fx_rate, locale), paid=paid
             )
         )
     return _COLUMNS.join(parts)
