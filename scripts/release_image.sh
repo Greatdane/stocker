@@ -26,6 +26,7 @@
 # (127.0.0.1:<port> or localhost:<port>), or this is the release workflow running for
 # a tag (GITHUB_ACTIONS=true and GITHUB_REF_TYPE=tag). Otherwise they refuse before
 # any Docker command. Logging in is the workflow's business, not this script's.
+# Nor do they replace a version already published: see not_yet_published below.
 #
 # What it was asked to do goes to standard error; push and join print their digests
 # on standard output and nothing else there. The exit code is 0 when it all worked,
@@ -85,6 +86,26 @@ may_send() {
     refuse "$IMAGE is not on a registry on this machine, and this is not a release: nothing is pushed."
 }
 
+# A version, once published, never changes: its digests are in the release notes, and
+# the README says so. push and join stop if IMAGE:VERSION is already in the registry,
+# as after a release that went through and is run again, or a tag pushed a second
+# time. The per-platform tags (:VERSION-amd64, :VERSION-arm64) do not stop them: one
+# left by a run that failed before the join is published nowhere, and a retry pushes
+# it again. A registry that cannot say whether the version is there stops them too.
+not_yet_published() {
+    local said
+    if said=$(docker buildx imagetools inspect --raw "$IMAGE:$VERSION" 2>&1 >/dev/null); then
+        echo "release_image: $IMAGE:$VERSION is already published, and a published version is never replaced: release a new version instead." >&2
+        exit 1
+    fi
+    case "$said" in
+        *"not found"* | *"manifest unknown"* | *"MANIFEST_UNKNOWN"*) return 0 ;;
+    esac
+    echo "release_image: the registry could not say whether $IMAGE:$VERSION is already published, so nothing is pushed." >&2
+    printf '%s\n' "$said" | tail -n 3 >&2
+    exit 1
+}
+
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 PYTHON=${PYTHON:-python3}
 
@@ -109,11 +130,13 @@ case "$COMMAND" in
         ;;
     push)
         may_send
+        not_yet_published
         docker push "$IMAGE:$VERSION-$ARCH" >&2
         digest_of "$IMAGE:$VERSION-$ARCH"
         ;;
     join)
         may_send
+        not_yet_published
         docker buildx imagetools create --tag "$IMAGE:$VERSION" --tag "$IMAGE:$MINOR" \
             "$IMAGE:$VERSION-amd64" "$IMAGE:$VERSION-arm64" >&2
         # Read back from the registry: both names are one index, of these two platforms.

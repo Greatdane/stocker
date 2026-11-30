@@ -349,16 +349,34 @@ IMAGE_ENVIRONMENT = {
 }
 
 
+# What the fake registry says when asked for an image by `docker buildx imagetools inspect`.
+INSPECT_SAYS = {
+    "absent": 'echo "ERROR: $5: not found" >&2; exit 1',
+    "published": "echo '{}'; exit 0",
+    "unreachable": 'echo "ERROR: dial tcp: connection refused" >&2; exit 1',
+}
+
+
 def release_image(
-    tmp_path: Path, *arguments: str, **environment: str | None
+    tmp_path: Path, *arguments: str, registry: str = "absent", **environment: str | None
 ) -> tuple[subprocess.CompletedProcess[str], list[str]]:
-    """Run the script with a ``docker`` first on PATH that only writes down what it is asked."""
+    """Run the script with a ``docker`` first on PATH that only writes down what it is asked.
+
+    It answers `imagetools inspect` as the registry is told to, and fails everything else.
+    """
     shims = tmp_path / "shims"
     shims.mkdir(exist_ok=True)
     calls = tmp_path / "calls"
     calls.write_text("")
     shim = shims / "docker"
-    shim.write_text(f'#!/bin/sh\necho "$*" >> "{calls}"\nexit 1\n')
+    shim.write_text(
+        "#!/bin/sh\n"
+        f'echo "$*" >> "{calls}"\n'
+        'case "$1 $2 $3" in\n'
+        f'    "buildx imagetools inspect") {INSPECT_SAYS[registry]} ;;\n'
+        "esac\n"
+        "exit 1\n"
+    )
     shim.chmod(0o755)
     given = {"PATH": f"{shims}:/usr/bin:/bin", "HOME": str(tmp_path), **IMAGE_ENVIRONMENT}
     for name, value in environment.items():
@@ -427,7 +445,56 @@ def test_the_image_script_pushes_inside_a_release(tmp_path: Path) -> None:
         GITHUB_REF_TYPE="tag",
     )
     assert done.returncode != 2, done.stderr
-    assert calls == ["push ghcr.io/greatdane/stocker:0.1.0-arm64"]
+    assert calls == [
+        "buildx imagetools inspect --raw ghcr.io/greatdane/stocker:0.1.0",
+        "push ghcr.io/greatdane/stocker:0.1.0-arm64",
+    ]
+
+
+@pytest.mark.parametrize("command", [("push", "amd64"), ("push", "arm64"), ("join",)])
+def test_a_version_already_published_is_never_pushed_again(
+    tmp_path: Path, command: tuple[str, ...]
+) -> None:
+    """A re-run of a release, or a tag pushed twice, must not replace what was published."""
+    done, calls = release_image(tmp_path, *command, registry="published")
+    assert done.returncode == 1
+    assert calls == ["buildx imagetools inspect --raw 127.0.0.1:5055/greatdane/stocker:0.1.0"]
+    lines = done.stderr.strip().splitlines()
+    assert len(lines) == 1 and "127.0.0.1:5055/greatdane/stocker:0.1.0" in lines[0]
+    assert "already published" in lines[0]
+
+
+@pytest.mark.parametrize("command", [("push", "amd64"), ("join",)])
+def test_a_version_not_yet_published_goes_on(tmp_path: Path, command: tuple[str, ...]) -> None:
+    done, calls = release_image(tmp_path, *command, registry="absent")
+    assert calls[0] == "buildx imagetools inspect --raw 127.0.0.1:5055/greatdane/stocker:0.1.0"
+    # The shim fails what comes next, so the script stops there, having tried it.
+    assert len(calls) == 2
+    if command[0] == "push":
+        assert calls[1] == "push 127.0.0.1:5055/greatdane/stocker:0.1.0-amd64"
+    else:
+        assert calls[1].startswith("buildx imagetools create --tag ")
+    assert "already published" not in done.stderr
+
+
+def test_a_platform_tag_left_by_a_failed_run_does_not_stop_a_retry(tmp_path: Path) -> None:
+    """Only the joined version is asked about: a lone :0.1.0-arm64 is published nowhere."""
+    done, calls = release_image(tmp_path, "push", "arm64", registry="absent")
+    assert "already published" not in done.stderr
+    assert [call for call in calls if "inspect" in call] == [
+        "buildx imagetools inspect --raw 127.0.0.1:5055/greatdane/stocker:0.1.0"
+    ]
+    assert "push 127.0.0.1:5055/greatdane/stocker:0.1.0-arm64" in calls
+
+
+@pytest.mark.parametrize("command", [("push", "arm64"), ("join",)])
+def test_a_registry_that_cannot_say_stops_the_push(
+    tmp_path: Path, command: tuple[str, ...]
+) -> None:
+    done, calls = release_image(tmp_path, *command, registry="unreachable")
+    assert done.returncode == 1
+    assert len(calls) == 1 and "inspect" in calls[0]
+    assert "could not say" in done.stderr
 
 
 @pytest.mark.parametrize("missing", ["IMAGE", "VERSION", "MINOR", "REVISION"])
