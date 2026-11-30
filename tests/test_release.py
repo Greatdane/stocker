@@ -101,7 +101,7 @@ def make_repository(
     changelog: str = CHANGELOG,
     readme_tag: str = "0.1.0",
     compose_tag: str = "0.1.0",
-    template_tag: str | None = None,
+    template_tag: str | None = "0.1",
 ) -> Path:
     """A repository shaped like stocker's, as far as the release check reads it, on `main`."""
     repository = tmp_path / "repository"
@@ -280,6 +280,13 @@ def test_the_template_is_checked_for_its_minor_tag(
     else:
         assert done.returncode == 1
         assert "unraid/stocker.xml" in done.stderr and "0.1" in done.stderr
+
+
+def test_a_release_without_the_template_is_refused(tmp_path: Path) -> None:
+    repository = make_repository(tmp_path, template_tag=None)
+    done = release_check(repository, "v0.1.0")
+    assert done.returncode == 1
+    assert "unraid/stocker.xml" in done.stderr and "0.1" in done.stderr
 
 
 # --- the notes -------------------------------------------------------------------

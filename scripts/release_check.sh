@@ -11,7 +11,7 @@
 #   - CHANGELOG.md has a section "## <version> — <YYYY-MM-DD>";
 #   - docker-compose.yml and every `docker run` of the README that runs the published
 #     image name ghcr.io/greatdane/stocker:<version>;
-#   - unraid/stocker.xml, if it is there, names ghcr.io/greatdane/stocker:<major.minor>;
+#   - unraid/stocker.xml is there and names ghcr.io/greatdane/stocker:<major.minor>;
 #   - this commit is on the branch named by RELEASE_BRANCH (origin/main unless told),
 #     and, if the tag is already there, it is the commit the tag names;
 #   - nothing is changed, added or left out of a commit.
@@ -89,7 +89,9 @@ elif printf '%s\n' "$RUNS" | grep --quiet --invert-match --extended-regexp "$PUB
 fi
 
 # The Unraid template follows the minor version, so it takes patch releases.
-if [ -e unraid/stocker.xml ]; then
+if [ ! -e unraid/stocker.xml ]; then
+    refuse "unraid/stocker.xml is not there to name $PUBLISHED:$MINOR."
+else
     NAMED=$(grep --only-matching --extended-regexp "$PUBLISHED[^<\"'[:space:]]*" unraid/stocker.xml || true)
     if [ -z "$NAMED" ] ||
         printf '%s\n' "$NAMED" | grep --quiet --invert-match --line-regexp --extended-regexp "$PUBLISHED:$M"; then

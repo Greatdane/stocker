@@ -1,0 +1,23 @@
+<?xml version="1.0"?>
+<Container version="2">
+  <Name>stocker</Name>
+  <Repository>ghcr.io/greatdane/stocker:0.1</Repository>
+  <Registry>https://github.com/Greatdane/stocker/pkgs/container/stocker</Registry>
+  <Network>bridge</Network>
+  <Privileged>false</Privileged>
+  <Support>https://github.com/Greatdane/stocker</Support>
+  <Project>https://github.com/Greatdane/stocker</Project>
+  <Overview>stocker is a stock dashboard you run yourself, on your own computer or home server. You tell it a share and a price, and it tells you when the price rises or falls to it: on the page, and on your phone or wherever else you choose, through any of the services Apprise supports. Run it only on your home network or behind a VPN; never forward its port.</Overview>
+  <Category>Tools: Productivity:</Category>
+  <WebUI>http://[IP]:[PORT:8080]/</WebUI>
+  <TemplateURL>https://raw.githubusercontent.com/Greatdane/stocker/main/unraid/stocker.xml</TemplateURL>
+  <Icon>https://raw.githubusercontent.com/Greatdane/stocker/main/unraid/stocker.png</Icon>
+  <ExtraParams>--user 99:100</ExtraParams>
+  <PostArgs/>
+  <Config Name="Web page port" Target="8080" Default="8080" Mode="tcp" Description="The port on the server that stocker's pages are opened at. Do not forward it on your router." Type="Port" Display="always" Required="true" Mask="false">8080</Config>
+  <Config Name="Data folder" Target="/data" Default="/mnt/user/appdata/stocker" Mode="rw" Description="Everything stocker stores. It must be writable by user 99 and group 100 (nobody:users), as Unraid's appdata folders are." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/stocker</Config>
+  <Config Name="Password" Target="STOCKER_PASSWORD" Default="" Mode="" Description="The one password for every page and the API. Without it there is no login, and anyone on your network can read and change everything in stocker." Type="Variable" Display="always" Required="false" Mask="true"></Config>
+  <Config Name="Other host names" Target="STOCKER_ALLOWED_HOSTS" Default="" Mode="" Description="Only if you open stocker by another name, such as a VPN's or a reverse proxy's: for example stocks.example.net. Separate several with commas. Names without a dot, names ending in .local and your network's own addresses need nothing here." Type="Variable" Display="always" Required="false" Mask="false"></Config>
+  <Config Name="Public address" Target="STOCKER_PUBLIC_URL" Default="" Mode="" Description="The address your browser reaches stocker at, for example http://192.168.1.20:8080. A link in a notification starts with it." Type="Variable" Display="always" Required="false" Mask="false"></Config>
+  <Config Name="Secret key" Target="STOCKER_SECRET_KEY" Default="" Mode="" Description="A passphrase stocker encrypts the notification addresses and API keys you save with. Keep it safe: if you change or lose it, you have to enter them again." Type="Variable" Display="advanced" Required="false" Mask="true"></Config>
+</Container>

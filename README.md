@@ -81,6 +81,36 @@ nothing. It offers two ways to publish the port. Use one:
 | `"8080:8080"` (the default) | A home server | Any device on your network |
 | `"127.0.0.1:8080:8080"` | A single machine | Only the computer it runs on |
 
+### On Unraid
+
+This repository carries a template for Unraid's Docker page,
+[`unraid/stocker.xml`](unraid/stocker.xml). Use it in one of two ways:
+
+- On the Docker tab, add `https://github.com/Greatdane/stocker` to "Template
+  repositories" and save; then press "Add Container" and choose `stocker` from
+  the list of templates.
+- Or copy the file to the flash drive as
+  `/boot/config/plugins/dockerMan/templates-user/my-stocker.xml`; it is then
+  among your own templates under "Add Container".
+
+Set a password in "Password" before you press "Apply", unless no one else can
+reach your network. Your data is kept in `/mnt/user/appdata/stocker`. The
+template runs `ghcr.io/greatdane/stocker:0.1`, so a `0.1.x` fix is taken when
+Unraid updates the container, and a version that changes the database is
+never taken without your say.
+
+The template runs stocker as Unraid's own user and group, 99:100, the owners of
+a folder Unraid creates in appdata. If the container stops at once and its log
+names `/data`, the folder belongs to someone else; give it to 99:100 from the
+Unraid terminal and start the container again:
+
+```bash
+chown -R 99:100 /mnt/user/appdata/stocker
+```
+
+The template and the image can be fetched only once this repository and its
+package are public.
+
 ### Building the image yourself
 
 From a checkout of this repository, on an amd64 or arm64 machine:
@@ -985,4 +1015,9 @@ cut down to Latin, and IBM Plex Sans JP in two weights, whole, which a browser
 fetches only for a page with Japanese in it; both are under the SIL Open Font
 License 1.1. The chart library is a cut-down
 build of Apache ECharts made by `scripts/echarts/build.sh`. Node is needed only
-to remake that file, never to build, test or run stocker.
+to remake that file, never to build, test or run stocker. No icon set is
+bundled: the few icons on the pages, and the Unraid icon in `unraid/`, are
+drawn for stocker and are under its own MIT licence.
+
+How to work on stocker, and what never goes into the repository, is in
+[CONTRIBUTING.md](CONTRIBUTING.md).

@@ -1,5 +1,6 @@
 """The files that ship beside the code: the licence list, the README and the vendored files."""
 
+import fnmatch
 import hashlib
 import json
 import re
@@ -242,8 +243,7 @@ def test_nothing_is_pinned_to_latest() -> None:
     names = ["Dockerfile", "docker-compose.yml", "README.md", "CHANGELOG.md"]
     names += [str(path.relative_to(ROOT)) for path in WORKFLOWS]
     names += [str(path.relative_to(ROOT)) for path in sorted((ROOT / "scripts").glob("*.*"))]
-    if (ROOT / "unraid/stocker.xml").exists():
-        names.append("unraid/stocker.xml")
+    names.append("unraid/stocker.xml")
     assert ".github/workflows/release.yml" in names and "scripts/release_image.sh" in names
     for name in names:
         assert ":latest" not in (ROOT / name).read_text(), name
@@ -892,3 +892,88 @@ def test_ci_runs_the_docker_check_and_never_port_8080() -> None:
     assert 'DOCKER_CHECK_ROWS="1 2 3 4 5 6 7 8 9" scripts/docker_check.sh stocker:ci 8765' in runs
     for path in WORKFLOWS:
         assert "8080" not in path.read_text(), path.name
+
+
+# --- the licences, complete --------------------------------------------------------------
+
+# The licence and notice files kept beside what they cover: covered by the entry they are in.
+LICENCE_FILE = re.compile(r"(LICEN[CS]E|NOTICE|OFL)")
+
+
+def test_every_file_stocker_serves_that_it_did_not_write_has_a_licence_entry() -> None:
+    tracked = subprocess.run(
+        ["git", "ls-files", "src/stocker/web/static/vendor", "src/stocker/web/static/fonts"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.split()
+    bundled = [
+        name
+        for name in tracked
+        if Path(name).name != "CHECKSUMS" and not LICENCE_FILE.search(Path(name).name)
+    ]
+    assert {"src/stocker/web/static/vendor/htmx.min.js"} <= set(bundled)
+    patterns = [
+        line.removeprefix("Files: ").split(" (", 1)[0]
+        for entry in bundled_entries().values()
+        for line in entry.splitlines()
+        if line.startswith("Files: ")
+    ]
+    for name in bundled:
+        assert any(fnmatch.fnmatchcase(name, pattern) for pattern in patterns), name
+    # And no entry names a file that is not there, but the stylesheet the image builds.
+    for pattern in patterns:
+        if pattern != "src/stocker/web/static/css/app.css":
+            assert any(fnmatch.fnmatchcase(name, pattern) for name in tracked), pattern
+
+
+def test_the_design_s_list_of_licences_is_all_there() -> None:
+    text = (ROOT / "THIRD_PARTY_LICENSES").read_text()
+    licences = {
+        name.lower(): licence.strip()
+        for name, licence in re.findall(
+            r"^Name: (.+)\nVersion: .+\nLicense: (.+)$", text, flags=re.MULTILINE
+        )
+    }
+    expected = {
+        "yfinance": "Apache-2.0",
+        "exchange-calendars": "Apache-2.0",
+        "apache echarts": "Apache-2.0",
+        "apprise": "BSD-2-Clause",
+        "fastapi": "MIT",
+        "sqlalchemy": "MIT",
+        "apscheduler": "MIT",
+        "alpine.js": "MIT",
+        "tailwind css": "MIT",
+        "htmx": "0BSD",
+        "ibm plex sans": "OFL-1.1",
+        "ibm plex sans jp": "OFL-1.1",
+    }
+    for name, licence in expected.items():
+        assert licences.get(name) == licence, name
+    # Every bundled entry is in the image: the Dockerfile copies the file whole.
+    assert re.search(r"^COPY .*THIRD_PARTY_LICENSES", (ROOT / "Dockerfile").read_text(), re.M)
+    # No icon set is bundled, Lucide's included: the icons are drawn here. So no entry for one.
+    tracked = subprocess.run(
+        ["git", "ls-files"], cwd=ROOT, capture_output=True, text=True, check=True
+    ).stdout
+    assert "lucide" not in tracked.lower()
+    for path in [*TEMPLATES.rglob("*.html"), *(ROOT / "src/stocker/web/static").rglob("*.js")]:
+        assert "lucide" not in path.read_text(encoding="utf-8").lower(), path.name
+    assert "lucide" not in text.lower()
+
+
+def test_contributing_says_how_to_run_every_check_and_what_never_goes_in() -> None:
+    contributing = (ROOT / "CONTRIBUTING.md").read_text()
+    flat = " ".join(contributing.split())
+    full_check = (
+        "uv run pytest -q && uv run ruff check . && uv run ruff format --check . "
+        "&& uv run mypy && uv run pybabel extract -F babel.cfg -o /tmp/stocker.pot src"
+    )
+    assert full_check in flat
+    assert "uv run pytest -m browser" in flat
+    assert "uv run pytest -m live" in flat and "opt-in" in flat
+    for words in ("real provider data", "secret", "fake provider", "screenshot", "MIT"):
+        assert words in flat, words
+    assert "(CONTRIBUTING.md)" in (ROOT / "README.md").read_text()
