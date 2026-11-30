@@ -4,23 +4,32 @@
 #
 #   scripts/audit.sh [TERMS_FILE]
 #
+# What is audited is what is committed, never the working folder: the tree of HEAD, and
+# every version of every file in every commit of every branch and tag. A fault in a
+# file's old version is reported with the commit it is in. Uncommitted changes are not
+# audited, and the first lines say so when there are any.
+#
 # TERMS_FILE is a private list of words kept outside the repository, one to a line: the
 # owner's names, employer, the names of home machines. Blank lines and lines starting
-# with # are skipped. A term is never printed: a hit is reported by file and line, or by
-# commit, and the term by its line number in the file ("term 3"). Everything the script
-# prints passes through the same mask.
+# with # are skipped; a file with no term in it is refused. A term is never printed: a
+# hit is reported by file and line, or by commit, and the term by its line number in
+# the file ("term 3"). Everything the script prints passes through the same mask.
 #
 #    1  every author and committer e-mail is the owner's noreply address; the names are
 #       printed for the gate, and a name other than the GitHub handle fails the row
 #    2  no commit message has a Co-Authored-By, a Signed-off-by of anyone else, or a
 #       "Generated with"
-#    3  gitleaks finds nothing in the history, nor in a copy of the tracked files only
-#       (folders git ignores are never scanned)
+#    3  gitleaks finds nothing in the history, nor in HEAD's files, under the default
+#       rules or the repository's own committed config: nothing in the working folder
+#       or the environment changes what it looks for
 #    4  nothing that stays untracked on purpose is tracked, or ever was
-#    5  no home folder, real e-mail address, Tailscale name or private term in a tracked
-#       file or a commit message (the private terms also in file names and pictures)
-#    6  no file but a test's source over 100 KB unless it is one known to be large; no
-#       test fixture with a real ticker; nothing recorded by the live tests is tracked
+#    5  no home folder, real e-mail address, Tailscale name or private term in any
+#       version of any file or in a commit message (the private terms also in file
+#       names and in the bytes of pictures)
+#    6  no file but a source file over 100 KB unless it is one known to be large; no
+#       data file (JSON, JSON lines, CSV, TSV) but a few named ones unless it holds the
+#       made-up stocks only; no Yahoo answer's shape outside named files; nothing
+#       recorded by the live tests
 #    7  the README, docs/*.md, the sample CSV and the pictures show made-up stocks or the
 #       README's example tickers only
 #    8  LICENSE is MIT with the holder Greatdane; pyproject.toml names no author; the
@@ -32,9 +41,10 @@
 # Each row prints "row N name: ok" or "row N name: FAILED" on standard output, with what
 # it found on the lines under it, indented; the last line is "audit: ok" or
 # "audit: FAILED (rows …)". The exit code is 0 only when every row passes, 1 when one
-# fails, 2 when the script was not given what it needs. Row 3 needs gitleaks and is
-# never skipped: without it the row fails. The script reads the repository and writes
-# only in a folder of its own under TMPDIR, which it removes.
+# fails, 2 when the script was not given what it needs or could not read what was
+# committed. A check that does not finish fails its row: nothing passes unchecked. Row 3
+# needs gitleaks and is never skipped: without it the row fails. The script reads the
+# repository and writes only in a folder of its own under TMPDIR, which it removes.
 
 set -uo pipefail
 
@@ -51,6 +61,7 @@ usage() {
 [ "$#" -le 1 ] || usage "give at most the terms file"
 REPO=$(git rev-parse --show-toplevel 2>/dev/null) || usage "run it from inside the repository"
 cd "$REPO" || exit 2
+git rev-parse --verify --quiet HEAD >/dev/null || usage "there is no commit to audit"
 
 TERMS=${1:-}
 if [ -n "$TERMS" ]; then
@@ -59,19 +70,23 @@ if [ -n "$TERMS" ]; then
 import os, sys
 terms, repo = (os.path.realpath(p) for p in sys.argv[1:3])
 print("yes" if terms.startswith(repo + os.sep) else "no")
-' "$TERMS" "$REPO")
+' "$TERMS" "$REPO") || usage "the terms file's place could not be read"
     [ "$inside" = no ] || usage "the terms file is kept outside the repository, never inside it"
+    grep -q -v -E '^[[:space:]]*(#|$)' "$TERMS" ||
+        usage "the terms file holds no term, so nothing private would be looked for"
 fi
 
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/stocker-audit.XXXXXX") || exit 2
 trap 'rm -rf "$WORK"' EXIT
-TREE="$WORK/tree"
-mkdir "$TREE"
 
 # The work the shell does badly, in one program: each command is named by its first
 # word. It runs on the python3 of the machine, so it keeps to what Python 3.9 has.
+# A command exits 0 when it found nothing, 1 when it printed what it found, and 3 when
+# it could not finish; a line it prints that starts "listed: " is a known exception.
 read -r -d '' HELPER <<'PY'
-import json, os, re, sys
+import json, os, re, subprocess, sys
+
+sys.stdout.reconfigure(errors="replace")
 
 def terms_of(path):
     """(number, term) for each line that is a term; the number is its line in the file."""
@@ -94,72 +109,100 @@ def mask():
         sys.stdout.write(text)
         sys.stdout.flush()
 
-def tracked(tree, listing):
-    with open(listing, "rb") as file:
-        names = [n.decode("utf-8", "surrogateescape") for n in file.read().split(b"\0") if n]
-    return [n for n in names if os.path.isfile(os.path.join(tree, n))]
+# --- what is committed ---------------------------------------------------------------
 
-# Quoted words that tests/test_docs.py and scripts/screenshots.py look for in a page;
-# they are the check, not a place on this machine.
-CHECK_STRINGS = {
-    "tests/test_docs.py": [b'"/User' + b's/"', b'"/hom' + b'e/"'],
-    "scripts/screenshots.py": [b'"/User' + b's/"', b'"/hom' + b'e/"'],
-}
+def git(*arguments):
+    return subprocess.run(["git", *arguments], check=True, capture_output=True).stdout
 
-def term_hits():
-    _, _, terms_path, tree, listing, messages = sys.argv
-    terms = terms_of(terms_path)
-    hits = 0
-    for name in tracked(tree, listing):
-        lowered_name = name.lower()
-        for number, term in terms:
-            if term.lower() in lowered_name:
-                print("term %d in the name of %s" % (number, name))
-                hits += 1
-        with open(os.path.join(tree, name), "rb") as file:
-            data = file.read()
-        for skip in CHECK_STRINGS.get(name, []):
-            data = data.replace(skip, b"")
-        lowered = data.lower()
-        for number, term in terms:
-            needle = term.lower().encode("utf-8")
-            start = lowered.find(needle)
-            lines = []
-            while start != -1:
-                lines.append(lowered.count(b"\n", 0, start) + 1)
-                start = lowered.find(needle, start + 1)
-            for line in sorted(set(lines)):
-                print("term %d in %s:%d" % (number, name, line))
-                hits += 1
-    with open(messages, "rb") as file:
-        commits = file.read().decode("utf-8", "replace").split("\0")
-    for entry in commits:
-        if not entry.strip():
+def tree_of(commit):
+    """(path, blob, mode) of every file in a commit's tree; links are blobs as well."""
+    files = []
+    for entry in git("ls-tree", "-r", "-z", "--full-tree", commit).split(b"\0"):
+        if not entry:
             continue
-        sha, _, body = entry.strip("\n").partition("\n")
-        for number, term in terms:
-            if term.lower() in body.lower():
-                print("term %d in the message of commit %s" % (number, sha))
-                hits += 1
-    sys.exit(1 if hits else 0)
+        info, _, path = entry.partition(b"\t")
+        mode, kind, sha = info.split(b" ")
+        if kind == b"blob":
+            files.append((os.fsdecode(path), sha.decode(), mode.decode()))
+    return files
 
-def leaks():
-    report, prefix = sys.argv[2], sys.argv[3]
-    try:
-        with open(report, encoding="utf-8") as file:
-            findings = json.load(file)
-    except (OSError, ValueError):
-        print("gitleaks wrote no report it could be read from")
-        sys.exit(1)
-    for finding in findings:
-        name = finding.get("File", "")
-        if prefix and name.startswith(prefix):
-            name = name[len(prefix):].lstrip("/")
-        commit = finding.get("Commit", "")[:12]
-        where = "%s:%s" % (name, finding.get("StartLine", "?"))
-        rule = finding.get("RuleID", "a rule")
-        print("%s (%s%s)" % (where, rule, ", commit " + commit if commit else ""))
-    sys.exit(1 if findings else 0)
+def materialise():
+    """Write every blob of every commit to WORK/blobs, HEAD's files to WORK/tree as plain
+    files (a link as the text it points to), and WORK/index.json listing each version of
+    a file once: its path, its blob, the earliest commit that has it, and whether HEAD
+    has it."""
+    work = sys.argv[2]
+    head = git("rev-parse", "HEAD").decode().strip()
+    commits = git("rev-list", "--all", "--reverse").decode().split()
+    if head not in commits:
+        commits.append(head)
+    versions = {}
+    trees = {}
+    for commit in commits:
+        tree = git("rev-parse", commit + "^{tree}").decode().strip()
+        if tree not in trees:
+            trees[tree] = tree_of(tree)
+        for path, sha, _ in trees[tree]:
+            versions.setdefault((path, sha), commit)
+    head_files = tree_of(head)
+    in_head = {(path, sha) for path, sha, _ in head_files}
+    blobs = sorted({sha for _, sha in versions})
+    os.makedirs(os.path.join(work, "blobs"))
+    batch = subprocess.run(
+        ["git", "cat-file", "--batch"],
+        input=("\n".join(blobs) + "\n").encode(),
+        check=True,
+        capture_output=True,
+    ).stdout
+    at = 0
+    for sha in blobs:
+        end = batch.index(b"\n", at)
+        header = batch[at:end].split(b" ")
+        if header[0].decode() != sha or header[1] != b"blob":
+            raise RuntimeError("git cat-file answered out of order")
+        size = int(header[2])
+        with open(os.path.join(work, "blobs", sha), "wb") as file:
+            file.write(batch[end + 1 : end + 1 + size])
+        at = end + 1 + size + 1
+    tree_dir = os.path.join(work, "tree")
+    for path, sha, _ in head_files:
+        target = os.path.join(tree_dir, path)
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        with open(os.path.join(work, "blobs", sha), "rb") as source, open(target, "wb") as out:
+            out.write(source.read())
+    index = [
+        {"path": path, "sha": sha, "commit": commit, "head": (path, sha) in in_head}
+        for (path, sha), commit in sorted(versions.items())
+    ]
+    with open(os.path.join(work, "index.json"), "w", encoding="utf-8") as file:
+        json.dump({"head": head, "versions": index}, file)
+
+def load(work):
+    with open(os.path.join(work, "index.json"), encoding="utf-8") as file:
+        return json.load(file)
+
+def versions(work):
+    """Each version of each file, once: (path, its bytes, where) where ``where`` is ""
+    for a version HEAD has and " in commit X, no longer in HEAD" for an old one."""
+    for version in load(work)["versions"]:
+        with open(os.path.join(work, "blobs", version["sha"]), "rb") as file:
+            data = file.read()
+        where = "" if version["head"] else " in commit %s, no longer in HEAD" % version["commit"][:10]
+        yield version["path"], data, where
+
+def head_names(work):
+    return {v["path"] for v in load(work)["versions"] if v["head"]}
+
+def is_text(data):
+    return b"\0" not in data[:8000]
+
+def lines_of(data):
+    return data.decode("utf-8", errors="replace").splitlines()
+
+def finish(found):
+    sys.exit(1 if found else 0)
+
+# --- rows 2 and 5: commit messages -----------------------------------------------------
 
 def commits():
     with open(sys.argv[2], "rb") as file:
@@ -171,71 +214,231 @@ def commits():
 
 def messages_2():
     noreply = sys.argv[3]
+    found = 0
     for sha, body in commits():
         for line in body.splitlines():
             lower = line.lower()
             if "co-authored-by" in lower:
                 print("commit %s has a Co-Authored-By line" % sha)
+                found += 1
             if "generated with" in lower:
                 print("commit %s says \"Generated with\"" % sha)
+                found += 1
             if "signed-off-by" in lower and noreply not in line:
                 print("commit %s is signed off by someone else" % sha)
+                found += 1
+    finish(found)
+
+EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+MADE_UP_DOMAIN = re.compile(r"@([A-Za-z0-9-]+\.)*example(\.(com|org|net))?$", re.I)
+# Written with a bracket so this file does not hold the words it looks for.
+HOME_FOLDER = re.compile(r"/User[s]/[A-Za-z0-9._-]|/hom[e]/[A-Za-z0-9._-]|[A-Za-z]:\\User[s]\\[A-Za-z0-9]")
+TAILSCALE = re.compile(r"[A-Za-z0-9-]\.ts\.net([^A-Za-z0-9-]|$)|tailscale\.net", re.I)
+
+def real_address(address, noreply):
+    return address != noreply and not MADE_UP_DOMAIN.search(address)
 
 def messages_5():
-    noreply, home, tail, email, made_up_domain = sys.argv[3:8]
+    noreply = sys.argv[3]
+    found = 0
     for sha, body in commits():
-        if re.search(home, body):
+        if HOME_FOLDER.search(body):
             print("the message of commit %s names a home folder" % sha)
-        if re.search(tail, body, flags=re.I):
+            found += 1
+        if TAILSCALE.search(body):
             print("the message of commit %s names a Tailscale machine" % sha)
-        for address in re.findall(email, body):
-            if address != noreply and not re.search(made_up_domain, address, flags=re.I):
-                print("the message of commit %s holds an e-mail address that is not made up" % sha)
-                break
+            found += 1
+        if any(real_address(a, noreply) for a in EMAIL.findall(body)):
+            print("the message of commit %s holds an e-mail address that is not made up" % sha)
+            found += 1
+    finish(found)
 
+# --- row 3 -------------------------------------------------------------------------------
+
+def leaks():
+    report, prefix = sys.argv[2], sys.argv[3]
+    with open(report, encoding="utf-8") as file:
+        findings = json.load(file)
+    for finding in findings:
+        name = finding.get("File", "")
+        if prefix and name.startswith(prefix):
+            name = name[len(prefix):].lstrip("/")
+        commit = finding.get("Commit", "")[:12]
+        where = "%s:%s" % (name, finding.get("StartLine", "?"))
+        rule = finding.get("RuleID", "a rule")
+        print("%s (%s%s)" % (where, rule, ", commit " + commit if commit else ""))
+    finish(findings)
+
+# --- row 5: personal details in files ----------------------------------------------------
+
+# The licence texts carry their authors' addresses word for word [R215].
+LICENCE_TEXTS = re.compile(
+    r"^THIRD_PARTY_LICENSES$|^scripts/licences/|(^|/)static/vendor/[^/]*(LICENSE|NOTICE)[^/]*$"
+    r"|(^|/)static/fonts/[^/]*\.txt$|^uv\.lock$"
+)
+# The userinfo of an ntfy address in a test: a made-up login, not someone's e-mail. Only
+# this line, word for word, and only the address at ntfy.sh on it.
+AT = "@"
+NTFY_LISTED = {
+    ("tests/web/test_notifier_pages.py", '        {"server": "https://user:pw%sntfy.sh"},' % AT),
+    # The first version of this audit's own test planted that line in a repository.
+    (
+        "tests/test_audit.py",
+        """    write(repo, "tests/web/test_notifier_pages.py", '{"server": "https://user:pw%sntfy.sh"},\\n')"""
+        % AT,
+    ),
+}
+# Quoted words that these files look for in a page; they are the check, not a place on
+# this machine, and one of them may be a term.
+CHECK_STRINGS = {
+    "tests/test_docs.py": [b'"/User' + b's/"', b'"/hom' + b'e/"'],
+    "scripts/screenshots.py": [b'"/User' + b's/"', b'"/hom' + b'e/"'],
+}
+
+def personal():
+    work, terms_path, noreply = sys.argv[2], sys.argv[3], sys.argv[4]
+    terms = terms_of(terms_path)
+    found = 0
+    seen_names = set()
+    for path, data, where in versions(work):
+        if path not in seen_names:
+            seen_names.add(path)
+            for number, term in terms:
+                if term.lower() in path.lower():
+                    print("term %d in the name of %s" % (number, path))
+                    found += 1
+        if is_text(data):
+            for number, line in enumerate(lines_of(data), 1):
+                at = "%s:%d%s" % (path, number, where)
+                if HOME_FOLDER.search(line):
+                    print("%s names a home folder" % at)
+                    found += 1
+                if TAILSCALE.search(line):
+                    print("%s names a Tailscale machine" % at)
+                    found += 1
+                if LICENCE_TEXTS.search(path):
+                    continue
+                for address in EMAIL.findall(line):
+                    if not real_address(address, noreply):
+                        continue
+                    if (path, line) in NTFY_LISTED and address.lower().endswith("@ntfy.sh"):
+                        print("listed: %s (the userinfo of an ntfy address)" % at)
+                        continue
+                    print("%s holds an e-mail address that is not made up" % at)
+                    found += 1
+        for skip in CHECK_STRINGS.get(path, []):
+            data = data.replace(skip, b"")
+        lowered = data.lower()
+        for number, term in terms:
+            needle = term.lower().encode("utf-8")
+            start = lowered.find(needle)
+            lines = set()
+            while start != -1:
+                lines.add(lowered.count(b"\n", 0, start) + 1)
+                start = lowered.find(needle, start + 1)
+            for line in sorted(lines):
+                print("term %d in %s:%d%s" % (number, path, line, where))
+                found += 1
+    finish(found)
+
+def message_terms():
+    terms = terms_of(sys.argv[3])
+    found = 0
+    for sha, body in commits():
+        for number, term in terms:
+            if term.lower() in body.lower():
+                print("term %d in the message of commit %s" % (number, sha))
+                found += 1
+    finish(found)
+
+# --- row 6: no source's data -------------------------------------------------------------
+
+LARGE_ALLOWED = re.compile(
+    r"\.py$|^uv\.lock$|^THIRD_PARTY_LICENSES$|(^|/)static/fonts/|(^|/)static/vendor/"
+    r"|^docs/screenshots/[^/]+\.png$|^unraid/[^/]+\.png$"
+)
+DATA_FILE = re.compile(r"\.(json|jsonl|ndjson|csv|tsv)$", re.I)
+# Data files that are what they are named, word for word: the chart build's package
+# files and the sample of trades (row 7 holds it to the made-up stocks).
+DATA_ALLOWED = {
+    "scripts/echarts/package.json",
+    "scripts/echarts/package-lock.json",
+    "src/stocker/web/static/sample-trades.csv",
+}
+# What only an answer from Yahoo looks like.
+# Written with brackets so this file does not hold the words it looks for.
+YAHOO_SHAPE = re.compile(
+    r'quote[R]esponse|regularMarket[P]rice|"chart"\s*:\s*\{\s*"result"|Adj[ ]Close|quote[S]ummary'
+)
+# The code that reads Yahoo's answers, and the tests that hand it made-up ones.
+YAHOO_SHAPE_ALLOWED = {
+    "src/stocker/providers/market/yfinance_provider.py",
+    "src/stocker/providers/market/yahoo_history.py",
+    "src/stocker/providers/market/yahoo_lookup.py",
+    "src/stocker/providers/market/yahoo_numbers.py",
+    "src/stocker/providers/market/yahoo_quotes.py",
+    "src/stocker/providers/market/yahoo_session.py",
+    "tests/live/test_fundamentals_live.py",
+    "tests/providers/contract.py",
+    "tests/providers/test_fx_providers.py",
+    "tests/providers/test_yfinance_history.py",
+    "tests/providers/test_yfinance_provider.py",
+    "tests/providers/yahoo_stubs.py",
+}
 SYMBOL = re.compile(r"\b([A-Z]{2,8}):([A-Z0-9][A-Z0-9.^=_-]*[A-Z0-9]|[A-Z0-9])")
 
 def made_up(ticker):
-    return ticker.startswith(("DEMO.", "DEMO-", "ZZZ")) or ticker in ("DEMO",)
+    return ticker.upper().startswith(("DEMO.", "DEMO-", "ZZZ")) or ticker.upper() == "DEMO"
 
-def proof_tickers(tree):
-    path = os.path.join(tree, "tests/live/proof_tickers.py")
-    known = set()
-    if os.path.isfile(path):
-        with open(path, encoding="utf-8") as file:
-            text = file.read()
-        for canonical, yahoo in re.findall(r'(?:_share|ProofTicker)\(\s*"([^"]+)",\s*"([^"]+)"', text):
-            known.update({canonical, canonical.split(":", 1)[-1], yahoo})
-    return known
-
-def fixture_symbols(path):
-    with open(path, encoding="utf-8", errors="replace") as file:
-        text = file.read()
-    found = {"%s:%s" % pair for pair in SYMBOL.findall(text)}
+def data_symbols(path, text):
+    """The symbols a data file names: written as EXCH:SYM anywhere, under a key or a column
+    called symbol or ticker, or in a row under the header that starts with one of those
+    words (how yfinance writes the prices of several tickers)."""
+    found = {ticker for _, ticker in SYMBOL.findall(text)}
     found.update(re.findall(r'"(?:symbol|ticker|yahoo)"\s*:\s*"([^"]+)"', text, flags=re.I))
-    if path.endswith(".csv"):
-        rows = [row.split(",") for row in text.splitlines() if row.strip()]
+    if re.search(r"\.(csv|tsv)$", path, re.I):
+        separator = "\t" if path.lower().endswith(".tsv") else ","
+        rows = [[c.strip().strip('"') for c in row.split(separator)] for row in text.splitlines()]
+        rows = [row for row in rows if any(row)]
         if rows:
-            header = [cell.strip().lower() for cell in rows[0]]
+            header = [cell.lower() for cell in rows[0]]
             for column in ("symbol", "ticker"):
                 if column in header:
                     at = header.index(column)
-                    found.update(row[at].strip() for row in rows[1:] if len(row) > at)
-    return {symbol for symbol in found if symbol}
+                    found.update(row[at] for row in rows[1:] if len(row) > at)
+        for row in rows[1:]:
+            if row[0].lower() in ("symbol", "ticker"):
+                found.update(cell for cell in row[1:] if cell)
+    return {symbol.split(":", 1)[-1] for symbol in found if symbol}
 
-def fixtures():
-    _, _, tree, listing = sys.argv
-    known = proof_tickers(tree)
-    bad = 0
-    for name in tracked(tree, listing):
-        if not (name.startswith("tests/") and name.endswith((".json", ".csv"))):
+def source_data():
+    work = sys.argv[2]
+    found = 0
+    for path, data, where in versions(work):
+        if len(data) > 102400 and not LARGE_ALLOWED.search(path):
+            print("%s%s is %d bytes, over 100 KB" % (path, where, len(data)))
+            found += 1
+        if path.startswith("tests/live/") and not path.endswith(".py"):
+            print("%s%s is tracked, and the live tests record nothing" % (path, where))
+            found += 1
+        if not is_text(data):
             continue
-        for symbol in sorted(fixture_symbols(os.path.join(tree, name))):
-            ticker = symbol.split(":", 1)[-1]
-            if not (made_up(ticker) or symbol in known or ticker in known):
-                print("%s names %s, which is neither made up nor in the proof's list" % (name, symbol))
-                bad += 1
-    sys.exit(1 if bad else 0)
+        text = data.decode("utf-8", errors="replace")
+        if YAHOO_SHAPE.search(text) and path not in YAHOO_SHAPE_ALLOWED:
+            print("%s%s has the shape of an answer from Yahoo" % (path, where))
+            found += 1
+        if DATA_FILE.search(path) and path not in DATA_ALLOWED:
+            symbols = data_symbols(path, text)
+            real = sorted(s for s in symbols if not made_up(s))
+            if not symbols:
+                print("%s%s is a data file that names none of the made-up stocks" % (path, where))
+                found += 1
+            elif real:
+                print("%s%s names %s, which is not made up" % (path, where, ", ".join(real)))
+                found += 1
+    finish(found)
+
+# --- row 7: no real portfolio --------------------------------------------------------------
 
 # The tickers the README uses to show how an instrument is written ("An instrument is
 # written as …") and in its command examples; nothing else real, and none in the sample.
@@ -243,34 +446,38 @@ EXAMPLES = {
     "XTKS:7203", "XLON:VOD", "CRYPTO:BTC-USD", "FX:GBPJPY", "INDEX:FTSE", "FUND:VFIAX",
     "YFINANCE:VOD.L", "XNAS:TSLA", "XNAS:AAPL", "XETR:SAP",
 }
+SAMPLE = "src/stocker/web/static/sample-trades.csv"
 
 def portfolio():
-    _, _, tree, listing = sys.argv
-    names = tracked(tree, listing)
-    bad = 0
-    sample = "src/stocker/web/static/sample-trades.csv"
-    shown = [n for n in names if n == "README.md" or re.fullmatch(r"docs/[^/]+\.md", n)]
-    for name in shown + ([sample] if sample in names else []):
-        with open(os.path.join(tree, name), encoding="utf-8", errors="replace") as file:
-            for number, line in enumerate(file, 1):
-                for exchange, ticker in SYMBOL.findall(line):
-                    symbol = "%s:%s" % (exchange, ticker.rstrip("."))
-                    allowed = made_up(ticker) or (name != sample and symbol in EXAMPLES)
-                    if not allowed:
-                        print("%s:%d names %s" % (name, number, symbol))
-                        bad += 1
-    pictures = [n for n in names if n.startswith("docs/screenshots/") and n.endswith(".png")]
-    if pictures:
+    work = sys.argv[2]
+    found = 0
+    for path, data, where in versions(work):
+        if not (path == "README.md" or path == SAMPLE or re.fullmatch(r"docs/[^/]+\.md", path)):
+            continue
+        for number, line in enumerate(lines_of(data), 1):
+            for exchange, ticker in SYMBOL.findall(line):
+                symbol = "%s:%s" % (exchange, ticker.rstrip("."))
+                if not (made_up(ticker) or (path != SAMPLE and symbol in EXAMPLES)):
+                    print("%s:%d%s names %s" % (path, number, where, symbol))
+                    found += 1
+    names = head_names(work)
+    tree = os.path.join(work, "tree")
+    if any(n.startswith("docs/screenshots/") and n.endswith(".png") for n in names):
         def read(name):
             path = os.path.join(tree, name)
-            return open(path, encoding="utf-8").read() if os.path.isfile(path) else ""
+            if not os.path.isfile(path):
+                return ""
+            with open(path, encoding="utf-8", errors="replace") as file:
+                return file.read()
         if "start_stocker" not in read("scripts/screenshots.py"):
             print("the pictures are not taken by scripts/screenshots.py on the harness's stocker")
-            bad += 1
+            found += 1
         if '"STOCKER_PROVIDER": "fake"' not in read("tests/browser/harness.py"):
             print("tests/browser/harness.py does not start its stocker on the made-up prices")
-            bad += 1
-    sys.exit(1 if bad else 0)
+            found += 1
+    finish(found)
+
+# --- row 8: licence and notices -------------------------------------------------------------
 
 NOTICES = [
     "Prices come from Yahoo Finance through the unofficial yfinance library. They are for "
@@ -281,73 +488,116 @@ NOTICES = [
 ]
 
 def licence():
-    _, _, tree, handle = sys.argv
-    bad = 0
+    tree, handle = os.path.join(sys.argv[2], "tree"), sys.argv[3]
+    found = 0
     def read(name):
         path = os.path.join(tree, name)
-        return open(path, encoding="utf-8").read() if os.path.isfile(path) else None
+        if not os.path.isfile(path):
+            return None
+        with open(path, encoding="utf-8", errors="replace") as file:
+            return file.read()
     text = read("LICENSE")
     if text is None or text.splitlines()[:1] != ["MIT License"]:
         print("LICENSE is not the MIT licence")
-        bad += 1
+        found += 1
     if text is not None:
         holders = re.findall(r"^Copyright \(c\) [0-9]{4}(?:-[0-9]{4})? (.+)$", text, flags=re.M)
         if holders != [handle]:
             print("LICENSE does not name %s, and only %s, as the holder" % (handle, handle))
-            bad += 1
+            found += 1
     project = read("pyproject.toml") or ""
     if re.search(r"^\s*(authors|maintainers)\s*=", project, flags=re.M):
         print("pyproject.toml names an author or maintainer")
-        bad += 1
-    if re.search(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", project):
+        found += 1
+    if EMAIL.search(project):
         print("pyproject.toml holds an e-mail address")
-        bad += 1
+        found += 1
     readme = " ".join((read("README.md") or "").split())
     for notice in NOTICES:
         if notice not in readme:
             print("the README does not say: %s" % notice)
-            bad += 1
-    sys.exit(1 if bad else 0)
+            found += 1
+    finish(found)
 
-def addresses():
-    _, _, tree, listing = sys.argv
-    names = tracked(tree, listing)
+# --- row 9: nothing points home ---------------------------------------------------------------
+
+# The tag and the port are written in pieces, so this file does not name them itself.
+LATEST = ":" + "latest"
+PORT = "80" + "80"
+# Lines that name what row 9 looks for and are a test of it, by file and their text.
+LISTED_9 = {
+    ("tests/test_docs.py", '    assert "%s" not in readme' % LATEST),
+    ("tests/test_packaging.py", '        assert "%s" not in (ROOT / name).read_text(), name' % LATEST),
+    ("tests/test_release.py", '        {"IMAGE": "127.0.0.1:5055/greatdane/stocker%s"},' % LATEST),
+    (
+        "tests/browser/test_browser_every_page.py",
+        '        next(start_stocker(tmp_path / "data", STOCKER_PORT="%s"))' % PORT,
+    ),
+}
+# Host port 8080 bound or asked for: never a header, a default or a container's port.
+PORT_BOUND = re.compile(
+    r"""STOCKER_PORT["']?\s*[=:]\s*["']?%(p)s(?![0-9])|--port[= ]+["']?%(p)s(?![0-9])"""
+    r"""|(?:127\.0\.0\.1|localhost|0\.0\.0\.0):%(p)s(?![0-9])|(?:^|[^0-9.:A-Za-z_])%(p)s:[0-9]"""
+    % {"p": PORT}
+)
+HOME = re.compile(r"github\.com/greatdane/stocker([A-Za-z0-9._/~#?=&-]*)", re.I)
+RAW = re.compile(r"raw\.githubusercontent\.com/greatdane/stocker/([A-Za-z0-9._/~-]*)", re.I)
+ALLOWED_HOME = re.compile(r"(|/|\.git|/(issues|releases)(/[A-Za-z0-9._/~#?=&-]*)?|/pkgs/container/stocker)")
+
+def pointing_home():
+    work = sys.argv[2]
+    names = head_names(work)
     folders = {n.rsplit("/", i)[0] + "/" for n in names for i in range(1, n.count("/") + 1)}
-    home = re.compile(r"github\.com/greatdane/stocker([A-Za-z0-9._/~#?=&-]*)", re.I)
-    raw = re.compile(r"raw\.githubusercontent\.com/greatdane/stocker/([A-Za-z0-9._/~-]*)", re.I)
-    allowed = re.compile(r"(|/|\.git|/(issues|releases)(/[A-Za-z0-9._/~#?=&-]*)?|/pkgs/container/stocker)")
-    bad = 0
-    for name in names:
-        with open(os.path.join(tree, name), "rb") as file:
-            data = file.read()
-        if b"\0" in data[:8000]:
+    found = 0
+    for path, data, where in versions(work):
+        if not is_text(data):
             continue
-        for number, line in enumerate(data.decode("utf-8", "replace").splitlines(), 1):
-            for rest in home.findall(line):
+        watched = path.startswith(("scripts/", ".github/", "tests/browser/"))
+        for number, line in enumerate(lines_of(data), 1):
+            at = "%s:%d%s" % (path, number, where)
+            if LATEST in line:
+                if (path, line) in LISTED_9:
+                    print("listed: %s (a test of it)" % at)
+                else:
+                    print("%s names an image's latest tag" % at)
+                    found += 1
+            if watched and PORT_BOUND.search(line):
+                if (path, line) in LISTED_9:
+                    print("listed: %s (a test of it)" % at)
+                else:
+                    print("%s binds or connects to host port %s" % (at, PORT))
+                    found += 1
+            for rest in HOME.findall(line):
                 rest = rest.rstrip(".")
                 blob = re.fullmatch(r"/(blob|tree)/main/(.+)", rest)
                 if blob:
                     ok = blob.group(2) in names or blob.group(2).rstrip("/") + "/" in folders
                 else:
-                    ok = allowed.fullmatch(rest) is not None
+                    ok = ALLOWED_HOME.fullmatch(rest) is not None
                 if not ok:
-                    print("%s:%d names an address the repository will not have" % (name, number))
-                    bad += 1
-            for path in raw.findall(line):
-                path = path.rstrip(".")
-                file_path = path[len("main/"):] if path.startswith("main/") else None
-                ok = file_path is not None and (file_path in names or file_path in folders)
-                if not ok:
-                    print("%s:%d names a raw file the repository will not have" % (name, number))
-                    bad += 1
-    sys.exit(1 if bad else 0)
+                    print("%s names an address the repository will not have" % at)
+                    found += 1
+            for raw in RAW.findall(line):
+                raw = raw.rstrip(".")
+                file_path = raw[len("main/"):] if raw.startswith("main/") else None
+                if file_path is None or not (file_path in names or file_path in folders):
+                    print("%s names a raw file the repository will not have" % at)
+                    found += 1
+    finish(found)
 
 COMMANDS = {
-    "mask": mask, "terms": term_hits, "leaks": leaks, "fixtures": fixtures,
-    "portfolio": portfolio, "licence": licence, "addresses": addresses,
-    "messages-2": messages_2, "messages-5": messages_5,
+    "mask": mask, "materialise": materialise, "leaks": leaks, "messages-2": messages_2,
+    "messages-5": messages_5, "message-terms": message_terms, "personal": personal,
+    "source-data": source_data, "portfolio": portfolio, "licence": licence,
+    "pointing-home": pointing_home,
 }
-COMMANDS[sys.argv[1]]()
+try:
+    COMMANDS[sys.argv[1]]()
+except SystemExit:
+    raise
+except BaseException as error:
+    sys.stderr.write("%s\n" % type(error).__name__)
+    sys.exit(3)
 PY
 
 helper() {
@@ -376,34 +626,51 @@ say() {
     ROW_LINES+=("  $1")
 }
 
-# Each line a command printed, as a finding.
+# Each line a check printed: a finding, or a known exception when it starts "listed: ".
 bad_lines() {
     local line
     while IFS= read -r line; do
-        [ -n "$line" ] && bad "$line"
+        case "$line" in
+            '') ;;
+            'listed: '*) say "$line" ;;
+            *) bad "$line" ;;
+        esac
     done
 }
 
-end() {
-    if [ "$ROW_BAD" = 0 ]; then
-        echo "row $ROW_NAME: ok"
+# Run one of the helper's checks and take what it found. A check that stops with
+# anything but "found nothing" (0) or "found something and said what" (1), or that
+# writes an error, fails the row: nothing passes because it was not looked at.
+CHECKS=0
+check() {
+    local name=$1 out err status prefix=${CHECK_PREFIX:-}
+    CHECKS=$((CHECKS + 1))
+    out="$WORK/check-$CHECKS.out"
+    err="$WORK/check-$CHECKS.err"
+    helper "$@" >"$out" 2>"$err"
+    status=$?
+    if [ -n "$prefix" ]; then
+        bad_lines < <(sed "s/^/$prefix/" "$out")
     else
-        echo "row $ROW_NAME: FAILED"
-        FAILED_ROWS+=("${ROW_NAME%% *}")
+        bad_lines <"$out"
     fi
-    [ "${#ROW_LINES[@]}" = 0 ] || printf '%s\n' "${ROW_LINES[@]}"
+    if [ "$status" -gt 1 ] || [ -s "$err" ]; then
+        bad "the check \"$name\" did not finish ($(head -c 200 "$err" | tr '\n' ' ')status $status)"
+    elif [ "$status" = 1 ] && ! grep -q -v '^listed: ' "$out"; then
+        bad "the check \"$name\" failed without saying why"
+    fi
 }
 
-# grep over the tracked files, as "path:line:match" with -o, from the copy of the tree.
-grep_tracked() {
-    (cd "$TREE" && xargs -0 grep -H -n "$@" /dev/null <"$WORK/files" 2>/dev/null) || true
+# What is committed, written out: every blob, and HEAD's files as a folder.
+if ! helper materialise "$WORK" 2>"$WORK/materialise.err"; then
+    echo "audit: what is committed could not be read ($(head -c 200 "$WORK/materialise.err" | tr '\n' ' '))" >&2
+    exit 2
+fi
+TREE="$WORK/tree"
+git log --all --format='%h%n%B%x00' >"$WORK/messages" || {
+    echo "audit: the commit messages could not be read" >&2
+    exit 2
 }
-
-# The tracked files, copied as they are now: the tree rows 3 and 5 to 9 read.
-git ls-files -z >"$WORK/files"
-rsync -a --from0 --ignore-missing-args --files-from="$WORK/files" ./ "$TREE/" 2>/dev/null ||
-    echo "audit: the tracked files could not all be copied" >&2
-git log --all --format='%h%n%B%x00' >"$WORK/messages"
 
 row1() {
     begin "1 authors"
@@ -420,7 +687,7 @@ row1() {
 
 row2() {
     begin "2 commit messages"
-    bad_lines < <(helper messages-2 "$WORK/messages" "$NOREPLY")
+    check messages-2 "$WORK/messages" "$NOREPLY"
     end
 }
 
@@ -428,15 +695,25 @@ row3() {
     begin "3 secrets"
     if ! command -v gitleaks >/dev/null 2>&1; then
         bad "gitleaks is not on the path, and this row is never skipped"
-    else
-        gitleaks git --no-banner --redact --log-level error --exit-code 0 \
-            --report-format json --report-path "$WORK/history.json" . >/dev/null 2>&1
-        bad_lines < <(helper leaks "$WORK/history.json" "" | sed 's/^/in the history: /')
-        gitleaks dir --no-banner --redact --log-level error --exit-code 0 \
-            --report-format json --report-path "$WORK/tree.json" "$TREE" >/dev/null 2>&1
-        bad_lines < <(helper leaks "$WORK/tree.json" "$TREE" | sed 's/^/in the tracked files: /')
-        say "gitleaks scanned the history and the tracked files; ignored folders are not scanned"
+        end
+        return
     fi
+    # The rules are gitleaks' own, or the repository's committed config: never a file in
+    # the working folder or a setting of this shell.
+    local config="$WORK/gitleaks.toml" ignore="$WORK/gitleaksignore"
+    printf '[extend]\nuseDefault = true\n' >"$config"
+    : >"$ignore"
+    [ -f "$TREE/.gitleaks.toml" ] && config="$TREE/.gitleaks.toml"
+    [ -f "$TREE/.gitleaksignore" ] && ignore="$TREE/.gitleaksignore"
+    env -u GITLEAKS_CONFIG -u GITLEAKS_CONFIG_TOML gitleaks git --no-banner --redact \
+        --log-level error --exit-code 0 --config "$config" --gitleaks-ignore-path "$ignore" \
+        --report-format json --report-path "$WORK/history.json" . >/dev/null 2>&1
+    CHECK_PREFIX="in the history: " check leaks "$WORK/history.json" ""
+    env -u GITLEAKS_CONFIG -u GITLEAKS_CONFIG_TOML gitleaks dir --no-banner --redact \
+        --log-level error --exit-code 0 --config "$config" --gitleaks-ignore-path "$ignore" \
+        --report-format json --report-path "$WORK/tree.json" "$TREE" >/dev/null 2>&1
+    CHECK_PREFIX="in HEAD's files: " check leaks "$WORK/tree.json" "$TREE"
+    say "gitleaks scanned the history and HEAD's files with $([ "$config" = "$WORK/gitleaks.toml" ] && echo "its default rules" || echo "the committed .gitleaks.toml")"
     end
 }
 
@@ -444,139 +721,64 @@ UNTRACKED='^(docs/superpowers|\.superpowers|\.claude|\.playwright-mcp|data)/|(^|
 
 row4() {
     begin "4 untracked on purpose"
-    bad_lines < <(git -c core.quotepath=off ls-files | grep -E "$UNTRACKED" | sed 's/^/tracked: /')
-    bad_lines < <(git -c core.quotepath=off log --all --diff-filter=A --name-only --format= |
-        sort -u | grep -E "$UNTRACKED" | sed 's/^/added in the history: /')
+    bad_lines < <(git -c core.quotepath=off ls-tree -r --name-only --full-tree HEAD |
+        grep -E "$UNTRACKED" | sed 's/^/in HEAD: /')
+    bad_lines < <(git -c core.quotepath=off log --all --no-renames --diff-filter=A \
+        --name-only --format= | sort -u | grep -E "$UNTRACKED" | sed 's/^/added in the history: /')
     end
-}
-
-EMAIL='[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}'
-MADE_UP='@([A-Za-z0-9-]+\.)*example(\.(com|org|net))?$'
-# Written with a bracket so this file does not hold the words it looks for.
-HOME_FOLDER='/User[s]/[A-Za-z0-9._-]|/hom[e]/[A-Za-z0-9._-]|[A-Za-z]:\\User[s]\\[A-Za-z0-9]'
-TAILSCALE='[A-Za-z0-9-]\.ts\.net([^A-Za-z0-9-]|$)|tailscale\.net'
-LICENCE_TEXTS='^THIRD_PARTY_LICENSES$|^scripts/licences/|(^|/)static/vendor/[^/]*(LICENSE|NOTICE)[^/]*$|(^|/)static/fonts/[^/]*\.txt$|^uv\.lock$'
-
-# The addresses found in what is passed on standard input as "where:match", less the
-# made-up ones and the owner's own.
-real_addresses() {
-    local where match
-    while IFS= read -r line; do
-        match=${line##*:}
-        where=${line%:*}
-        printf '%s\n' "$match" | grep -q -i -E "$MADE_UP" && continue
-        [ "$match" = "$NOREPLY" ] && continue
-        printf '%s\n' "$where"
-    done
 }
 
 row5() {
     begin "5 personal details"
-    bad_lines < <(grep_tracked -I -E "$HOME_FOLDER" | cut -d: -f1,2 | sed 's/$/ names a home folder/')
-    bad_lines < <(grep_tracked -I -i -E "$TAILSCALE" | cut -d: -f1,2 |
-        sed 's/$/ names a Tailscale machine/')
-
-    local line path number
-    grep_tracked -I -o -E "$EMAIL" >"$WORK/addresses"
-    : >"$WORK/kept"
-    while IFS= read -r line; do
-        path=${line%%:*}
-        number=$(printf '%s' "$line" | cut -d: -f2)
-        printf '%s\n' "$path" | grep -q -E "$LICENCE_TEXTS" && continue
-        # The userinfo of an ntfy address in a test is a made-up login, not someone's e-mail.
-        if [ "${path#tests/}" != "$path" ] &&
-            sed -n "${number}p" "$TREE/$path" | grep -q -E '://[^/@ ]+:[^/@ ]+@ntfy\.sh'; then
-            say "listed: $path:$number (the userinfo of an ntfy address)"
-            continue
-        fi
-        printf '%s\n' "$line" >>"$WORK/kept"
-    done <"$WORK/addresses"
-    bad_lines < <(real_addresses <"$WORK/kept" | sort -u |
-        sed 's/$/ holds an e-mail address that is not made up/')
-
-    bad_lines < <(helper messages-5 "$WORK/messages" "$NOREPLY" "$HOME_FOLDER" "$TAILSCALE" \
-        "$EMAIL" "$MADE_UP")
-
+    check personal "$WORK" "$TERMS" "$NOREPLY"
+    check messages-5 "$WORK/messages" "$NOREPLY"
     if [ -n "$TERMS" ]; then
-        bad_lines < <(helper terms "$TERMS" "$TREE" "$WORK/files" "$WORK/messages")
+        check message-terms "$WORK/messages" "$TERMS"
     else
         say "no terms file was given, so no private term was looked for"
     fi
     end
 }
 
-LARGE_ALLOWED='\.py$|^uv\.lock$|^THIRD_PARTY_LICENSES$|(^|/)static/fonts/|(^|/)static/vendor/|^docs/screenshots/[^/]+\.png$|^unraid/[^/]+\.png$'
-
 row6() {
     begin "6 no source's data"
-    local path size
-    while IFS= read -r -d '' path; do
-        [ -f "$TREE/$path" ] || continue
-        printf '%s\n' "$path" | grep -q -E "$LARGE_ALLOWED" && continue
-        size=$(wc -c <"$TREE/$path" | tr -d ' ')
-        [ "$size" -le 102400 ] || bad "$path is $size bytes, over 100 KB"
-    done <"$WORK/files"
-    bad_lines < <(helper fixtures "$TREE" "$WORK/files")
-    bad_lines < <(git -c core.quotepath=off ls-files tests/live | grep -v -E '\.py$' |
-        sed 's/$/ is tracked, and the live tests record nothing/')
+    check source-data "$WORK"
     end
 }
 
 row7() {
     begin "7 no real portfolio"
-    bad_lines < <(helper portfolio "$TREE" "$WORK/files")
+    check portfolio "$WORK"
     end
 }
 
 row8() {
     begin "8 licence and notices"
-    bad_lines < <(helper licence "$TREE" "$HANDLE")
+    check licence "$WORK" "$HANDLE"
     end
-}
-
-# Lines that name what row 9 looks for and are a test of it, by file and their text.
-# The tag and the port are written in pieces, so this file does not name them itself.
-LATEST=":""latest"
-LISTED_9='tests/test_docs.py:    assert "@LATEST@" not in readme
-tests/test_packaging.py:        assert "@LATEST@" not in (ROOT / name).read_text(), name
-tests/test_release.py:        {"IMAGE": "127.0.0.1:5055/greatdane/stocker@LATEST@"},
-tests/browser/test_browser_every_page.py:        next(start_stocker(tmp_path / "data", STOCKER_PORT="80@80"))'
-LISTED_9=${LISTED_9//@LATEST@/$LATEST}
-LISTED_9=${LISTED_9//80@80/8080}
-
-# Host port 8080 bound or asked for: never a header, a default or a container's port.
-PORT_8080='STOCKER_PORT["'"'"']?[[:space:]]*[=:][[:space:]]*["'"'"']?8080([^0-9]|$)|--port[= ]+["'"'"']?8080([^0-9]|$)|(127\.0\.0\.1|localhost|0\.0\.0\.0):8080([^0-9]|$)|(^|[^0-9.:A-Za-z_])8080:[0-9]'
-
-# Whether "path:line:text" is one of LISTED_9; says so when it is.
-listed_9() {
-    local path=${1%%:*} rest=${1#*:}
-    local text=${rest#*:}
-    printf '%s\n' "$LISTED_9" | grep -q -x -F "$path:$text"
 }
 
 row9() {
     begin "9 nothing points home"
-    local line
-    while IFS= read -r line; do
-        if listed_9 "$line"; then
-            say "listed: $(printf '%s' "$line" | cut -d: -f1,2) (a test of it)"
-        else
-            bad "$(printf '%s' "$line" | cut -d: -f1,2) names an image's latest tag"
-        fi
-    done < <(grep_tracked -I -F "$LATEST")
-    while IFS= read -r line; do
-        case "$line" in scripts/* | .github/* | tests/browser/*) ;; *) continue ;; esac
-        if listed_9 "$line"; then
-            say "listed: $(printf '%s' "$line" | cut -d: -f1,2) (a test of it)"
-        else
-            bad "$(printf '%s' "$line" | cut -d: -f1,2) binds or connects to host port 8080"
-        fi
-    done < <(grep_tracked -I -E "$PORT_8080")
-    bad_lines < <(helper addresses "$TREE" "$WORK/files")
+    check pointing-home "$WORK"
     end
 }
 
+end() {
+    if [ "$ROW_BAD" = 0 ]; then
+        echo "row $ROW_NAME: ok"
+    else
+        echo "row $ROW_NAME: FAILED"
+        FAILED_ROWS+=("${ROW_NAME%% *}")
+    fi
+    [ "${#ROW_LINES[@]}" = 0 ] || printf '%s\n' "${ROW_LINES[@]}"
+}
+
 main() {
+    echo "audit: what is committed, HEAD $(git rev-parse --short HEAD) and every commit of every branch and tag"
+    if [ -n "$(git status --porcelain --untracked-files=no 2>/dev/null)" ]; then
+        echo "audit: the working folder has changes that are not committed; they are not audited"
+    fi
     if [ -z "$TERMS" ]; then
         echo "audit: no terms file given; row 5 looks for no private term"
     fi

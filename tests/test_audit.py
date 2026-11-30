@@ -5,6 +5,7 @@ row and on no other. Each exception the repository rightly holds is planted the 
 and the audit must still pass.
 """
 
+import os
 import re
 import secrets
 import shutil
@@ -86,6 +87,8 @@ LATEST = ":" + "latest"
 TAILNET = ".ts" + ".net"
 GITHUB = "https://github.com/Greatdane" + "/stocker"
 RAW = "https://raw.githubusercontent.com/Greatdane" + "/stocker/main/"
+# The one line of a test whose ntfy address carries a made-up login [R215].
+NTFY_LINE = '        {"server": "https://user:pw' + AT + 'ntfy.sh"},'
 
 
 def made_up_token() -> str:
@@ -488,7 +491,7 @@ def made_up_addresses(repo: Path) -> None:
 
 
 def ntfy_userinfo(repo: Path) -> None:
-    write(repo, "tests/web/test_notifier_pages.py", '{"server": "https://user:pw@ntfy.sh"},\n')
+    write(repo, "tests/web/test_notifier_pages.py", NTFY_LINE + "\n")
     commit(repo)
 
 
@@ -569,3 +572,227 @@ def test_the_script_never_names_latest_or_binds_8080_itself() -> None:
     text = AUDIT.read_text()
     assert ":" + "latest" not in text
     assert "127.0.0.1:" + "8080" not in text
+
+
+# --- fix round 1: what is committed, every version of it, and nothing passes unchecked ---
+
+# Yahoo's words, in pieces, so the audit of this repository does not find them here.
+ADJ_CLOSE = "Adj" + " Close"
+MARKET_PRICE = "regularMarket" + "Price"
+QUOTE_RESPONSE = "quote" + "Response"
+CHART = '{"chart": {"res' + 'ult": '
+
+
+def test_an_uncommitted_change_does_not_hide_a_committed_fault(repo: Path) -> None:
+    write(repo, "src/a.py", f"PLACE = '{USERS}someone/a'\n")
+    write(repo, "src/b.py", f"PLACE = '{USERS}someone/b'\n")
+    commit(repo)
+    write(repo, "src/a.py", "PLACE = 'nowhere'\n")
+    (repo / "src/b.py").unlink()
+    done = audit(repo)
+    assert_fails_on(done, 5)
+    assert "src/a.py:1 names a home folder" in done.stdout
+    assert "src/b.py:1 names a home folder" in done.stdout
+    assert "changes that are not committed" in done.stdout
+
+
+def removed_later(repo: Path, name: str, text: str) -> None:
+    """Commit ``text`` as ``name``, then take it out again in the next commit."""
+    before = (repo / name).read_text() if (repo / name).exists() else None
+    write(repo, name, text)
+    commit(repo, "Put it in")
+    if before is None:
+        (repo / name).unlink()
+    else:
+        write(repo, name, before)
+    commit(repo, "Take it out")
+
+
+HISTORY_ONLY: list[tuple[int, str, str]] = [
+    (5, "docs/run.md", f"Run it from {USERS}someone/stocker.\n"),
+    (5, "docs/contact.md", f"Write to someone{AT}gmail.com.\n"),
+    (
+        6,
+        "tests/fixtures/vod.csv",
+        f"Date,Open,High,Low,Close,{ADJ_CLOSE},Volume\n2026-11-02,1,1,1,1,1,1\n",
+    ),
+    (6, "docs/big.txt", "x" * 150_000),
+    (7, "README.md", README + "\nI hold 120 XNAS:MSFT.\n"),
+    (9, "docs/run.md", f"docker run ghcr.io/greatdane/stocker{LATEST}\n"),
+    (9, "scripts/run.sh", "STOCKER_PORT=8080 stocker serve\n"),
+]
+
+
+@pytest.mark.parametrize(
+    ("row", "name", "text"), HISTORY_ONLY, ids=[f"row {r} {n}" for r, n, _ in HISTORY_ONLY]
+)
+def test_a_fault_in_an_old_version_only_fails_its_row(
+    repo: Path, row: int, name: str, text: str
+) -> None:
+    removed_later(repo, name, text)
+    done = audit(repo)
+    assert_fails_on(done, row)
+    assert "no longer in HEAD" in done.stdout
+
+
+def test_a_term_in_an_old_version_only_fails_row_5(repo: Path, terms: Path) -> None:
+    removed_later(repo, "docs/notes.md", "Made for acme-corp.\n")
+    done = audit(repo, str(terms))
+    assert_fails_on(done, 5)
+    assert "term 2 in docs/notes.md:1 in commit" in done.stdout
+    assert "acme" not in done.stdout.lower()
+
+
+def broken_python(tmp_path: Path, how: str) -> str:
+    """A python3 that runs the audit's own plumbing but breaks every check, ``how``."""
+    real = subprocess.run(
+        ["python3", "-c", "import sys; print(sys.executable)"], capture_output=True, text=True
+    ).stdout.strip()
+    broken = {
+        "crashes": 'echo "Traceback: KeyError" >&2; exit 3',
+        "says nothing": "exit 1",
+        "writes an error": 'echo "something went wrong" >&2; exit 0',
+    }[how]
+    wrapper = tmp_path / "python3"
+    wrapper.write_text(
+        f'#!/bin/sh\ncase "$3" in mask|materialise) exec "{real}" "$@" ;; esac\n{broken}\n'
+    )
+    wrapper.chmod(0o755)
+    return str(wrapper)
+
+
+@pytest.mark.parametrize("how", ["crashes", "says nothing", "writes an error"])
+def test_a_check_that_does_not_finish_fails_its_row(repo: Path, tmp_path: Path, how: str) -> None:
+    done = subprocess.run(
+        ["bash", str(AUDIT)],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        check=False,
+        env={**os.environ, "PYTHON": broken_python(tmp_path, how)},
+    )
+    assert failed_rows(done.stdout) >= {2, 3, 5, 6, 7, 8, 9}, done.stdout + done.stderr
+    assert 1 not in failed_rows(done.stdout) and 4 not in failed_rows(done.stdout)
+    assert done.returncode == 1
+
+
+def test_what_is_committed_that_cannot_be_read_stops_the_audit(repo: Path, tmp_path: Path) -> None:
+    wrapper = tmp_path / "python3"
+    wrapper.write_text('#!/bin/sh\necho "no" >&2\nexit 3\n')
+    wrapper.chmod(0o755)
+    done = subprocess.run(
+        ["bash", str(AUDIT)],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        check=False,
+        env={**os.environ, "PYTHON": str(wrapper)},
+    )
+    assert done.returncode == 2
+    assert "could not be read" in done.stderr
+
+
+def test_a_byte_that_is_not_utf_8_does_not_skip_a_file(repo: Path) -> None:
+    write(repo, "LICENSE", LICENSE.replace("Greatdane", "Someone Else").encode() + b"\xff\n")
+    write(repo, "README.md", README.encode() + b"\xff\nI hold 120 XNAS:MSFT.\n")
+    commit(repo)
+    done = audit(repo)
+    assert failed_rows(done.stdout) == {7, 8}, done.stdout + done.stderr
+
+
+YAHOO_DATA: list[tuple[str, str]] = [
+    (
+        "tests/fixtures/vod.csv",
+        f"Date,Open,High,Low,Close,{ADJ_CLOSE},Volume\n2026-11-02,72.1,73.0,71.9,72.5,72.5,100\n",
+    ),
+    (
+        "tests/fixtures/many.csv",
+        "Price,Close,Close\nTicker,AAPL,MSFT\nDate,,\n2026-11-02,230.1,410.2\n",
+    ),
+    (
+        "tests/fixtures/chart.json",
+        CHART + '[{"meta": {"symbol": "VOD.L", "' + MARKET_PRICE + '": 72.5}}]}}\n',
+    ),
+    (
+        "src/data/chart.json",
+        CHART + '[{"meta": {"symbol": "VOD.L", "' + MARKET_PRICE + '": 72.5}}]}}\n',
+    ),
+    (
+        "tests/fixtures/quotes.jsonl",
+        '{"' + QUOTE_RESPONSE + '": {"result": [{"symbol": "AAPL", "price": 230.1}]}}\n',
+    ),
+    ("tests/fixtures/prices.json", '{"symbol": "AAPL", "close": "230.10"}\n'),
+    ("data.tsv", "date\tclose\n2026-11-02\t230.10\n"),
+    ("tests/test_x.py", f'ANSWER = {{"{MARKET_PRICE}": 230.1}}\n'),
+]
+
+
+@pytest.mark.parametrize(("name", "text"), YAHOO_DATA, ids=[name for name, _ in YAHOO_DATA])
+def test_real_prices_in_any_shape_fail_row_6(repo: Path, name: str, text: str) -> None:
+    write(repo, name, text)
+    commit(repo)
+    assert_fails_on(audit(repo), 6)
+
+
+def test_made_up_prices_in_a_fixture_pass(repo: Path) -> None:
+    write(repo, "tests/fixtures/prices.json", '{"symbol": "DEMO.A", "close": "100.00"}\n')
+    write(repo, "tests/fixtures/trades.csv", "symbol,price\nXLON:ZZZA,50.00\n")
+    commit(repo)
+    assert_passes(audit(repo))
+
+
+@pytest.mark.parametrize("text", ["", "# only a comment\n\n"], ids=["empty", "comments only"])
+def test_a_terms_file_with_no_term_is_refused(repo: Path, tmp_path: Path, text: str) -> None:
+    path = tmp_path / "empty-terms.txt"
+    path.write_text(text)
+    done = audit(repo, str(path))
+    assert done.returncode == 2
+    assert "holds no term" in done.stderr
+
+
+GITLEAKS_ALLOW_ALL = "[extend]\nuseDefault = true\n\n[allowlist]\npaths = ['''.*''']\n"
+
+
+@pytest.mark.skipif(not HAS_GITLEAKS, reason="gitleaks is not on the path")
+@pytest.mark.parametrize("where", ["a file in the working folder", "GITLEAKS_CONFIG"])
+def test_nothing_outside_what_is_committed_quiets_row_3(
+    repo: Path, tmp_path: Path, where: str
+) -> None:
+    tracked_secret(repo)
+    (repo / "config.txt").unlink()
+    commit(repo, "Take it out")
+    environment = dict(os.environ)
+    if where == "GITLEAKS_CONFIG":
+        config = tmp_path / "allow-all.toml"
+        config.write_text(GITLEAKS_ALLOW_ALL)
+        environment["GITLEAKS_CONFIG"] = str(config)
+    else:
+        write(repo, ".gitleaks.toml", GITLEAKS_ALLOW_ALL)
+        write(repo, ".gitleaksignore", "")
+    done = subprocess.run(
+        ["bash", str(AUDIT)], cwd=repo, capture_output=True, text=True, check=False, env=environment
+    )
+    assert_fails_on(done, 3)
+
+
+def test_another_address_beside_an_ntfy_login_is_not_excused(repo: Path) -> None:
+    write(
+        repo,
+        "tests/x/t.py",
+        f'SERVER = "https://u:pw{AT}ntfy.sh/t"  # ask someone{AT}gmail.com\n',
+    )
+    commit(repo)
+    done = audit(repo)
+    assert_fails_on(done, 5)
+    assert "listed" not in done.stdout
+
+
+def test_a_file_moved_into_an_untracked_folder_fails_row_4(repo: Path) -> None:
+    write(repo, "notes.md", "notes\n")
+    commit(repo)
+    (repo / ".superpowers").mkdir()
+    git(repo, "mv", "-f", "notes.md", ".superpowers/notes.md")
+    commit(repo, "Move it")
+    git(repo, "rm", "--quiet", "-r", "--cached", ".superpowers")
+    commit(repo, "Untrack it")
+    assert_fails_on(audit(repo), 4)
