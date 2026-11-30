@@ -796,3 +796,34 @@ def test_a_file_moved_into_an_untracked_folder_fails_row_4(repo: Path) -> None:
     git(repo, "rm", "--quiet", "-r", "--cached", ".superpowers")
     commit(repo, "Untrack it")
     assert_fails_on(audit(repo), 4)
+
+
+# R231: the first CI job's lines, word for word, as commit 8e58a8b2e1 had them.
+OLD_CI = (
+    "            -p 127.0.0.1:{p}:{p} stocker:ci\n"
+    "            if curl --fail --silent http://127.0.0.1:{p}/healthz; then\n"
+    '          test "$(curl --fail --silent http://127.0.0.1:{p}/healthz)" = '
+    """'{{"status":"ok"}}'\n"""
+    "          curl --fail --silent --output /dev/null http://127.0.0.1:{p}/\n"
+    "          curl --fail --silent --output /dev/null http://127.0.0.1:{p}/static/css/app.css\n"
+).format(p="80" + "80")
+
+
+def test_the_first_ci_jobs_port_lines_are_listed(repo: Path) -> None:
+    removed_later(repo, ".github/workflows/ci.yml", OLD_CI)
+    done = audit(repo)
+    assert_passes(done)
+    assert done.stdout.count("(R231: ") == 5
+
+
+@pytest.mark.parametrize("where", ["in HEAD", "in history only"])
+def test_any_other_port_line_in_ci_still_fails(repo: Path, where: str) -> None:
+    text = OLD_CI + "          curl --fail http://127.0.0.1:" + "80" + "80/alerts\n"
+    if where == "in HEAD":
+        write(repo, ".github/workflows/ci.yml", text)
+        commit(repo)
+    else:
+        removed_later(repo, ".github/workflows/ci.yml", text)
+    done = audit(repo)
+    assert_fails_on(done, 9)
+    assert "ci.yml:6" in done.stdout

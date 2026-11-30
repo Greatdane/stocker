@@ -534,6 +534,19 @@ LISTED_9 = {
         '        next(start_stocker(tmp_path / "data", STOCKER_PORT="%s"))' % PORT,
     ),
 }
+# R231: the first CI job (commit 8e58a8b2e1, gone since cadf4e6) ran its container on
+# host port 8080 of a GitHub runner, not the owner's machine. Only these lines of that
+# file, word for word: any other line there that binds the port still fails.
+LISTED_9_R231 = {
+    (".github/workflows/ci.yml", line % {"p": PORT})
+    for line in (
+        "            -p 127.0.0.1:%(p)s:%(p)s stocker:ci",
+        "            if curl --fail --silent http://127.0.0.1:%(p)s/healthz; then",
+        """          test "$(curl --fail --silent http://127.0.0.1:%(p)s/healthz)" = '{"status":"ok"}'""",
+        "          curl --fail --silent --output /dev/null http://127.0.0.1:%(p)s/",
+        "          curl --fail --silent --output /dev/null http://127.0.0.1:%(p)s/static/css/app.css",
+    )
+}
 # Host port 8080 bound or asked for: never a header, a default or a container's port.
 PORT_BOUND = re.compile(
     r"""STOCKER_PORT["']?\s*[=:]\s*["']?%(p)s(?![0-9])|--port[= ]+["']?%(p)s(?![0-9])"""
@@ -564,6 +577,8 @@ def pointing_home():
             if watched and PORT_BOUND.search(line):
                 if (path, line) in LISTED_9:
                     print("listed: %s (a test of it)" % at)
+                elif (path, line) in LISTED_9_R231:
+                    print("listed: %s (R231: a CI runner's port, not this machine's)" % at)
                 else:
                     print("%s binds or connects to host port %s" % (at, PORT))
                     found += 1
