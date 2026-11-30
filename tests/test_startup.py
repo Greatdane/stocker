@@ -1,3 +1,4 @@
+import asyncio
 import dataclasses
 import logging
 import sys
@@ -23,8 +24,13 @@ from stocker.db.models import (
     QuoteCache,
     User,
 )
-from stocker.db.session import ensure_local_user, make_engine, run_migrations
-from stocker.main import create_app
+from stocker.db.session import (
+    ensure_local_user,
+    make_engine,
+    make_session_factory,
+    run_migrations,
+)
+from stocker.main import _read_calendars, create_app
 from stocker.providers.fake import FakeProvider, fake_spec
 from stocker.services import pins
 from stocker.services.calendars import CalendarService, ExchangeStatus
@@ -355,21 +361,138 @@ async def test_the_calendars_of_what_is_followed_are_read_in_the_background_at_s
             assert (await c.get("/healthz")).status_code == 200
         assert asked == []
         go_on.set()
+        # Stopping skips what is not yet read, so both are waited for before it.
+        for _ in range(1000):
+            if len(asked) == 2:
+                break
+            await asyncio.sleep(0.01)
     # Each followed exchange once, on a worker thread; no coin, and nothing unfollowed.
     assert sorted(asked) == [("XHAN", False), ("XMUN", False)]
+
+
+FIVE_EXCHANGES = ("XHAM", "XHAN", "XLON", "XMUN", "XNYS")
+
+
+def follow_five(settings: Settings) -> None:
+    """Store a pinned share on each of five exchanges."""
+    now = datetime.now(UTC)
+    engine = make_engine(settings)
+    try:
+        run_migrations(engine)
+        with Session(engine) as session, session.begin():
+            ensure_local_user(session)
+            for instrument_id, mic in enumerate(FIVE_EXCHANGES, start=1):
+                session.add(
+                    Instrument(
+                        id=instrument_id,
+                        kind="share",
+                        mic=mic,
+                        ticker=f"ZZZ{instrument_id}",
+                        name="Made-up",
+                        quote_currency="EUR",
+                        quote_unit_scale=1,
+                        created_at=now,
+                    )
+                )
+            session.flush()
+            for instrument_id in range(1, len(FIVE_EXCHANGES) + 1):
+                pins.add_pin(session, instrument_id)
+    finally:
+        engine.dispose()
+
+
+def test_the_warm_up_reads_no_further_exchange_once_told_to_stop(settings: Settings) -> None:
+    follow_five(settings)
+    stop = threading.Event()
+    asked: list[str] = []
+
+    class Calendars:
+        def status(self, mic: str, at: datetime | None = None) -> None:
+            asked.append(mic)
+            # Told to stop while the first is being read: that one is finished.
+            stop.set()
+
+    engine = make_engine(settings)
+    try:
+        data: Any = types.SimpleNamespace(
+            session_factory=make_session_factory(engine), calendars=Calendars()
+        )
+        _read_calendars(data, stop)
+    finally:
+        engine.dispose()
+
+    # One of five, and the other four are skipped.
+    assert asked == ["XHAM"]
+
+
+def test_a_warm_up_told_to_stop_before_it_began_reads_nothing(settings: Settings) -> None:
+    follow_five(settings)
+    stop = threading.Event()
+    stop.set()
+    asked: list[str] = []
+
+    class Calendars:
+        def status(self, mic: str, at: datetime | None = None) -> None:
+            asked.append(mic)
+
+    engine = make_engine(settings)
+    try:
+        data: Any = types.SimpleNamespace(
+            session_factory=make_session_factory(engine), calendars=Calendars()
+        )
+        _read_calendars(data, stop)
+    finally:
+        engine.dispose()
+
+    assert asked == []
+
+
+async def test_stopping_does_not_wait_for_calendars_nobody_will_read(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    follow_five(settings)
+    asked: list[str] = []
+    reading = threading.Event()
+    stops: list[threading.Event] = []
+
+    def read_calendars(data: Any, stop: threading.Event) -> None:
+        stops.append(stop)
+        _read_calendars(data, stop)
+
+    def status(self: CalendarService, mic: str, at: datetime | None = None) -> None:
+        asked.append(mic)
+        reading.set()
+        # As slow as a calendar's first reading can be: it is still being read when
+        # stocker is told to stop, and returns only once the warm-up has been told too.
+        assert stops[0].wait(timeout=10)
+
+    monkeypatch.setattr("stocker.main._read_calendars", read_calendars)
+    monkeypatch.setattr(CalendarService, "status", status)
+    app = create_app(settings)
+    async with app.router.lifespan_context(app):
+        assert await asyncio.to_thread(reading.wait, 10)
+        assert not stops[0].is_set()
+    # The one being read was finished, and the stop came before the wait for it: had it
+    # come after, the reading would have gone on to the other four.
+    assert asked == ["XHAM"]
+    assert stops[0].is_set()
 
 
 async def test_calendars_that_cannot_be_read_ahead_are_said_once_and_stop_nothing(
     settings: Settings, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     follow_some(settings)
+    asked = threading.Event()
 
     def status(self: CalendarService, mic: str, at: datetime | None = None) -> ExchangeStatus:
+        asked.set()
         raise OSError("disk says madeupmadeup5678")
 
     monkeypatch.setattr(CalendarService, "status", status)
     app = create_app(settings)
     async with app.router.lifespan_context(app):
         assert app.state.data is not None
+        # Stopping skips what is not yet read, so the reading is waited for before it.
+        assert await asyncio.to_thread(asked.wait, 10)
     (warning,) = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
     assert "OSError" in warning and "madeupmadeup5678" not in warning

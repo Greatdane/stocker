@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import threading
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime
@@ -85,25 +86,32 @@ async def _purge_quotes(data: DataLayer) -> None:
             logger.info("Stored %s: %d deleted, kept as long as their source allows", what, deleted)
 
 
-def _read_calendars(data: DataLayer) -> None:
+def _read_calendars(data: DataLayer, stop: threading.Event) -> None:
     """Ask for the state of every followed exchange, so that its calendar has been read.
 
     For a worker thread: it reads the database, and reading a calendar takes seconds.
+    ``stop`` is looked at before each exchange: once it is set, the exchange being read
+    is finished and the rest are skipped, since nobody is left to read them.
     """
+    if stop.is_set():
+        return
     with data.session_factory() as session:
         mics = exchanges_of(session, followed_instrument_ids(session))
     for mic in sorted(mics):
+        if stop.is_set():
+            return
         data.calendars.status(mic)
 
 
-async def _warm_calendars(data: DataLayer) -> None:
+async def _warm_calendars(data: DataLayer, stop: threading.Event) -> None:
     """Read the calendars of what is followed ahead of the first page that shows them.
 
-    Runs beside the application: nothing waits for it but the shutdown, and a page that
-    comes first reads what it needs itself. Never stops anything.
+    Runs beside the application: nothing waits for it but the shutdown, which sets
+    ``stop`` first and so waits for one calendar at most. A page that comes first reads
+    what it needs itself. Never stops anything.
     """
     try:
-        await asyncio.to_thread(_read_calendars, data)
+        await asyncio.to_thread(_read_calendars, data, stop)
     except Exception as error:
         # Only the class, as for the stored quotes.
         logger.warning(
@@ -181,10 +189,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                             )
                     # The first reading of a calendar takes seconds: it is done now, on a
                     # worker thread, and no request waits for it.
-                    warming = asyncio.create_task(_warm_calendars(data))
+                    stop_warming = threading.Event()
+                    warming = asyncio.create_task(_warm_calendars(data, stop_warming))
                     try:
                         yield
                     finally:
+                        # Told first, so the calendar being read is the last one read.
+                        stop_warming.set()
                         await stop_scheduler(app.state)
                         # Let the thread finish before what it reads from is closed.
                         await warming

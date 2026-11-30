@@ -777,6 +777,122 @@ async def test_every_sync_in_the_week_after_a_split_discards_history(
     assert history_rows(session_factory) == (0, 0)
 
 
+def count_discards(history: HistoryService, monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """Every instrument whose stored history is discarded from here on, in order."""
+    discarded: list[int] = []
+    real_discard = history.discard
+
+    async def discard(instrument_id: int) -> None:
+        discarded.append(instrument_id)
+        await real_discard(instrument_id)
+
+    monkeypatch.setattr(history, "discard", discard)
+    return discarded
+
+
+async def split_three_days_ago(
+    history: HistoryService,
+    fake: Breakable,
+    session_factory: sessionmaker[Session],
+    ref: InstrumentRef,
+) -> Split:
+    """A stored split of three days ago, and a price history fetched since."""
+    recent = Split(ex_date=NOON.date() - timedelta(days=3), ratio_from=1, ratio_to=2, source=MAIN)
+    store_split(session_factory, ref.instrument_id, recent)
+    await store_history(history, fake, ref)
+    return recent
+
+
+async def test_a_sync_whose_splits_failed_discards_no_history(
+    splits: SplitsService,
+    fake: Breakable,
+    history: HistoryService,
+    session_factory: sessionmaker[Session],
+    ref: InstrumentRef,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await split_three_days_ago(history, fake, session_factory, ref)
+    discarded = count_discards(history, monkeypatch)
+    fake.broken["get_splits"] = ProviderUnavailable("down")
+
+    for _ in range(3):
+        synced = await splits.sync(ref)
+        # The dividends answered: the sync is one, with no answer about splits.
+        assert isinstance(synced.result.splits_error, ProviderUnavailable)
+        assert synced.result.dividends_error is None
+        assert synced.history_discarded is False
+
+    assert discarded == []
+    assert history_rows(session_factory) == (2, 1)
+
+
+async def test_the_next_sync_that_gets_an_answer_discards_it_once(
+    splits: SplitsService,
+    fake: Breakable,
+    history: HistoryService,
+    session_factory: sessionmaker[Session],
+    ref: InstrumentRef,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    recent = await split_three_days_ago(history, fake, session_factory, ref)
+    discarded = count_discards(history, monkeypatch)
+    fake.broken["get_splits"] = ProviderUnavailable("down")
+    for _ in range(3):
+        await splits.sync(ref)
+    assert discarded == []
+
+    del fake.broken["get_splits"]
+    fake.set_splits(SYMBOL, [recent])
+    synced = await splits.sync(ref)
+
+    assert synced.result.splits_error is None and synced.result.new_splits == ()
+    assert synced.history_discarded is True
+    assert discarded == [ref.instrument_id]
+    assert history_rows(session_factory) == (0, 0)
+
+
+async def test_a_sync_whose_splits_answered_and_dividends_failed_still_discards(
+    splits: SplitsService,
+    fake: Breakable,
+    history: HistoryService,
+    session_factory: sessionmaker[Session],
+    ref: InstrumentRef,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    recent = await split_three_days_ago(history, fake, session_factory, ref)
+    discarded = count_discards(history, monkeypatch)
+    fake.set_splits(SYMBOL, [recent])
+    fake.broken["get_dividends"] = ProviderUnavailable("down")
+
+    synced = await splits.sync(ref)
+
+    assert synced.result.splits_error is None
+    assert isinstance(synced.result.dividends_error, ProviderUnavailable)
+    assert synced.history_discarded is True
+    assert discarded == [ref.instrument_id]
+    assert history_rows(session_factory) == (0, 0)
+
+
+async def test_asking_to_refetch_a_recent_split_by_itself_is_unchanged(
+    splits: SplitsService,
+    fake: Breakable,
+    history: HistoryService,
+    session_factory: sessionmaker[Session],
+    ref: InstrumentRef,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await split_three_days_ago(history, fake, session_factory, ref)
+    discarded = count_discards(history, monkeypatch)
+    fake.broken["get_splits"] = ProviderUnavailable("down")
+    await splits.sync(ref)
+    assert discarded == []
+
+    # Asked for by itself it fetches nothing, so no answer about splits is wanted.
+    assert await splits.refetch_recently_split(ref.instrument_id) is True
+    assert discarded == [ref.instrument_id]
+    assert history_rows(session_factory) == (0, 0)
+
+
 async def test_an_ignored_split_discards_no_history(
     splits: SplitsService, session_factory: sessionmaker[Session], ref: InstrumentRef
 ) -> None:

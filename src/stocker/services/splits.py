@@ -356,7 +356,9 @@ class SplitsService:
         when the splits could not be fetched but the dividends could.
 
         The stored price history is discarded when a split was new and when one is
-        recent (see ``refetch_recently_split``).
+        recent (see ``refetch_recently_split``), but never by a sync whose splits could
+        not be fetched: a source that gave no answer about splits gave no reason to
+        fetch the prices again, and the next sync that gets one discards them.
 
         A split a source reported that no sync has announced or judged yet, new to
         this sync or not, is announced if it took effect within ``SPLIT_NOTICE_DAYS``
@@ -380,7 +382,11 @@ class SplitsService:
             # the old share basis. A sync whose scaling raised is not one either.
             if result.splits_error is None:
                 self._synced_at[ref.instrument_id] = self._clock.now()
-            recent = await self._refetch_recently_split(ref.instrument_id)
+            # With no answer about splits there is nothing new to act on: what is
+            # stored is kept, and the next sync that gets an answer discards it.
+            recent = result.splits_error is None and await self._refetch_recently_split(
+                ref.instrument_id
+            )
             return SplitSync(
                 result=result,
                 alerts_rescaled=rescaled,
