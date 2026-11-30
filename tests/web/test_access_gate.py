@@ -174,7 +174,10 @@ def test_what_is_open_is_what_was_decided() -> None:
     assert ACCESS_KEY == "stocker.access"
 
 
-@pytest.mark.parametrize("path", ["/healthz", "/login", "/static/css/app.css", "/chrome/look.css"])
+# A file of /static that is in the repository: app.css is built, and a fresh clone has none.
+@pytest.mark.parametrize(
+    "path", ["/healthz", "/login", "/static/vendor/htmx.min.js", "/chrome/look.css"]
+)
 async def test_what_is_open_without_signing_in(locked: AsyncClient, path: str) -> None:
     r = await locked.get(path)
     assert r.status_code == 200
@@ -859,7 +862,7 @@ async def test_nothing_is_looked_up_for_a_request_that_shows_nothing(
     # Nor for what is open, whatever it shows.
     signed_in = {"Cookie": f"{access.SESSION_COOKIE}={'v' * 43}"}
     assert (await locked.get("/healthz", headers=signed_in)).status_code == 200
-    assert (await locked.get("/static/css/app.css", headers=signed_in)).status_code == 200
+    assert (await locked.get("/static/vendor/htmx.min.js", headers=signed_in)).status_code == 200
 
 
 async def test_a_session_past_its_days_is_good_no_longer(
