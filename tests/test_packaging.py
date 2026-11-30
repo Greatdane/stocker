@@ -922,9 +922,10 @@ def test_every_file_stocker_serves_that_it_did_not_write_has_a_licence_entry() -
     ]
     for name in bundled:
         assert any(fnmatch.fnmatchcase(name, pattern) for pattern in patterns), name
-    # And no entry names a file that is not there, but the stylesheet the image builds.
+    # And no entry names a file of this repository that is not there, but the stylesheet
+    # the image builds. (The others name a file inside a wheel.)
     for pattern in patterns:
-        if pattern != "src/stocker/web/static/css/app.css":
+        if pattern.startswith("src/") and pattern != "src/stocker/web/static/css/app.css":
             assert any(fnmatch.fnmatchcase(name, pattern) for name in tracked), pattern
 
 
@@ -977,3 +978,167 @@ def test_contributing_says_how_to_run_every_check_and_what_never_goes_in() -> No
     for words in ("real provider data", "secret", "fake provider", "screenshot", "MIT"):
         assert words in flat, words
     assert "(CONTRIBUTING.md)" in (ROOT / "README.md").read_text()
+
+
+def without_file_lines(text: str) -> str:
+    """The text with its "Files:" lines left out and its whitespace made single spaces.
+
+    A wheel names where it keeps a library it carries, which is not the same place on
+    every platform (numpy.libs/ on Linux, numpy/.dylibs/ on macOS); the licence is.
+    """
+    kept = [line for line in text.splitlines() if not line.startswith("Files:")]
+    return " ".join(" ".join(kept).split())
+
+
+def test_every_licence_file_a_runtime_wheel_ships_is_in_the_list() -> None:
+    # The wheels installed here are this machine's, not the image's Linux ones; each
+    # ships the same licence files, which scripts/third_party_licenses.py copies in.
+    from importlib.metadata import PackageNotFoundError, distribution
+
+    listed = without_file_lines((ROOT / "THIRD_PARTY_LICENSES").read_text())
+    checked = 0
+    for name, version in locked_runtime_packages().items():
+        try:
+            installed = distribution(name)
+        except PackageNotFoundError:
+            continue
+        if installed.version != version:
+            continue
+        for file in installed.files or []:
+            if not file.parts[0].endswith(".dist-info") or file.parts[1:2] != ("licenses",):
+                continue
+            text = Path(str(installed.locate_file(file))).read_text(errors="replace")
+            assert without_file_lines(text) in listed, f"{name}: {'/'.join(file.parts[2:])}"
+            checked += 1
+    # Most of what the image installs is installed here too, extra licence files included.
+    assert checked > 60
+
+
+# The libraries compiled into a runtime wheel that ships no licence text for them: the
+# entry's name, its licence, the file of the wheel it is in, and words of its licence text.
+COMPILED_IN = (
+    (
+        "curl-impersonate (inside the curl-cffi package)",
+        "MIT",
+        "curl_cffi/_wrapper.abi3.so",
+        "Permission is hereby granted, free of charge",
+    ),
+    (
+        "curl (inside the curl-cffi package)",
+        "curl",
+        "curl_cffi/_wrapper.abi3.so",
+        "Copyright (c) 1996 - 2026, Daniel Stenberg",
+    ),
+    (
+        "BoringSSL (inside the curl-cffi package)",
+        "Apache-2.0",
+        "curl_cffi/_wrapper.abi3.so",
+        "END OF TERMS AND CONDITIONS",
+    ),
+    (
+        "nghttp2 (inside the curl-cffi package)",
+        "MIT",
+        "curl_cffi/_wrapper.abi3.so",
+        "nghttp2 contributors",
+    ),
+    (
+        "ngtcp2 (inside the curl-cffi package)",
+        "MIT",
+        "curl_cffi/_wrapper.abi3.so",
+        "ngtcp2 contributors",
+    ),
+    (
+        "nghttp3 (inside the curl-cffi package)",
+        "MIT",
+        "curl_cffi/_wrapper.abi3.so",
+        "nghttp3 contributors",
+    ),
+    (
+        "brotli (inside the curl-cffi package)",
+        "MIT",
+        "curl_cffi/_wrapper.abi3.so",
+        "Copyright (c) 2009, 2010, 2013-2016 by the Brotli Authors.",
+    ),
+    (
+        "zstd (inside the curl-cffi package)",
+        "BSD-3-Clause",
+        "curl_cffi/_wrapper.abi3.so",
+        "Copyright (c) Meta Platforms, Inc. and affiliates.",
+    ),
+    (
+        "zlib (inside the curl-cffi package)",
+        "Zlib",
+        "curl_cffi/_wrapper.abi3.so",
+        "Jean-loup Gailly and Mark Adler",
+    ),
+    (
+        "c-ares (inside the curl-cffi package)",
+        "MIT",
+        "curl_cffi/_wrapper.abi3.so",
+        "Daniel Stenberg with many contributors",
+    ),
+    (
+        "libidn2 (inside the curl-cffi package)",
+        "LGPL-3.0-or-later OR GPL-2.0-or-later",
+        "curl_cffi/_wrapper.abi3.so",
+        "GNU LESSER GENERAL PUBLIC LICENSE",
+    ),
+    (
+        "libuv (inside the uvloop package)",
+        "MIT",
+        "uvloop/loop.cpython-312-*.so",
+        "Copyright (c) 2015-present libuv project contributors.",
+    ),
+    ("libyaml (inside the pyyaml package)", "MIT", "yaml/_yaml.cpython-312-*.so", "Kirill Simonov"),
+    (
+        "libffi (inside the cffi package)",
+        "MIT",
+        "_cffi_backend.cpython-312-*.so",
+        "Anthony Green, Red Hat, Inc and others.",
+    ),
+    (
+        "OpenSSL (inside the cryptography package)",
+        "Apache-2.0",
+        "cryptography/hazmat/bindings/_rust.abi3.so",
+        "END OF TERMS AND CONDITIONS",
+    ),
+    (
+        "utf8_range (inside the protobuf package)",
+        "MIT",
+        "google/_upb/_message.abi3.so",
+        "Permission is hereby granted, free of charge",
+    ),
+    (
+        "zlib (inside the lxml package)",
+        "Zlib",
+        "lxml/etree.cpython-312-*.so",
+        "Jean-loup Gailly and Mark Adler",
+    ),
+    (
+        "libiconv (inside the lxml package)",
+        "LGPL-2.1-or-later",
+        "lxml/etree.cpython-312-*.so",
+        "GNU LESSER GENERAL PUBLIC LICENSE\n                       Version 2.1, February 1999",
+    ),
+)
+
+
+def test_every_library_compiled_into_a_runtime_wheel_has_its_licence_text() -> None:
+    entries = bundled_entries()
+    for name, licence, file, words in COMPILED_IN:
+        assert name in entries, name
+        entry = entries[name]
+        assert f"License: {licence}\n" in entry, name
+        assert f"Files: {file} (" in entry, name
+        assert words in entry, name
+        # The text itself, not only the address it can be read at.
+        assert len(entry.splitlines()) > 20, name
+    # libidn2 may be taken under either licence: both texts, and the Unicode data's.
+    libidn2 = entries["libidn2 (inside the curl-cffi package)"]
+    assert "GNU GENERAL PUBLIC LICENSE\n                       Version 2, June 1991" in libidn2
+    assert "UNICODE LICENSE V3" in libidn2.upper() or "Unicode, Inc." in libidn2
+    # libuv's parts that came from Joyent's repository.
+    assert (
+        "Copyright Joyent, Inc. and other Node contributors."
+        in entries["libuv (inside the uvloop package)"]
+    )

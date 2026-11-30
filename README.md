@@ -84,14 +84,16 @@ nothing. It offers two ways to publish the port. Use one:
 ### On Unraid
 
 This repository carries a template for Unraid's Docker page,
-[`unraid/stocker.xml`](unraid/stocker.xml). Use it in one of two ways:
+[`unraid/stocker.xml`](unraid/stocker.xml). Copy it to the flash drive among
+your own templates, from the Unraid terminal:
 
-- On the Docker tab, add `https://github.com/Greatdane/stocker` to "Template
-  repositories" and save; then press "Add Container" and choose `stocker` from
-  the list of templates.
-- Or copy the file to the flash drive as
-  `/boot/config/plugins/dockerMan/templates-user/my-stocker.xml`; it is then
-  among your own templates under "Add Container".
+```bash
+wget -O /boot/config/plugins/dockerMan/templates-user/my-stocker.xml \
+  https://raw.githubusercontent.com/Greatdane/stocker/main/unraid/stocker.xml
+```
+
+Then, on the Docker tab, press "Add Container" and choose `stocker` under
+"User templates" in the "Template" list.
 
 Set a password in "Password" before you press "Apply", unless no one else can
 reach your network. Your data is kept in `/mnt/user/appdata/stocker`. The

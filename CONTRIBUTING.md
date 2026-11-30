@@ -9,6 +9,7 @@ You need [uv](https://docs.astral.sh/uv/). From a checkout:
 
 ```bash
 uv sync
+uvx pre-commit install
 STOCKER_PROVIDER=fake STOCKER_DATA_DIR=/tmp/stocker-dev uv run stocker serve
 ```
 
@@ -38,8 +39,10 @@ expects.
   test, a fixture or anywhere else. Tests use the fake provider or numbers
   written by hand.
 - No secret: no password, token, key or notification address that works.
-  Name a made-up one plainly in a test (`SAMPLE_VALUE`); the commit hook looks
-  for anything that seems like a secret, and is never skipped.
+  Name a made-up one plainly in a test (`SAMPLE_VALUE`). The commit hook that
+  `uvx pre-commit install` sets up runs gitleaks on each commit and refuses
+  anything that seems like a secret; never skip it with `--no-verify`. A
+  release runs gitleaks again over the whole history.
 - No personal details, home-directory paths or real portfolios, in code, docs
   or screenshots. A screenshot is taken on the fake provider.
 

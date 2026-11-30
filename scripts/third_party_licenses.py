@@ -38,8 +38,9 @@ version, licence and project address, then every licence, notice and authors
 file the package ships. It is written by scripts/third_party_licenses.py from
 the Linux wheels named in uv.lock; do not edit it by hand.
 
-The second part, "Bundled assets", lists the files kept in this repository or
-built into the stylesheet, and is written by hand.
+The second part, "Bundled assets", is written by hand. It lists the files kept
+in this repository or built into the stylesheet, then the libraries compiled
+into the packages above whose wheels carry no licence text for them.
 
 The image is built on the Docker Official Image for Python on Debian. The
 licences of that software are inside the image under /usr/share/doc/*/copyright

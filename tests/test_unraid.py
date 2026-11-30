@@ -203,3 +203,13 @@ def test_the_icon_is_a_512_pixel_png_and_matches_its_drawing() -> None:
     # The sheet in the middle of the top edge; the line through the middle.
     assert pixels[24][256] == rgb(sheet)
     assert rgb(up) in pixels[256]
+
+
+def test_the_readme_adds_the_template_the_way_unraid_still_offers() -> None:
+    readme = (ROOT / "README.md").read_text()
+    section = readme.split("### On Unraid", 1)[1].split("\n### ", 1)[0]
+    # The "Template repositories" box left the Docker tab in Unraid 6.10.
+    assert "Template repositories" not in section
+    assert "/boot/config/plugins/dockerMan/templates-user/my-stocker.xml" in section
+    assert text_of("TemplateURL") in section
+    assert "chown -R 99:100 /mnt/user/appdata/stocker" in section
