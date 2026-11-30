@@ -239,17 +239,14 @@ def test_readme_documents_every_setting() -> None:
 
 
 def test_nothing_is_pinned_to_latest() -> None:
-    for name in ("Dockerfile", "docker-compose.yml", "README.md", ".github/workflows/ci.yml"):
+    names = ["Dockerfile", "docker-compose.yml", "README.md", "CHANGELOG.md"]
+    names += [str(path.relative_to(ROOT)) for path in WORKFLOWS]
+    names += [str(path.relative_to(ROOT)) for path in sorted((ROOT / "scripts").glob("*.*"))]
+    if (ROOT / "unraid/stocker.xml").exists():
+        names.append("unraid/stocker.xml")
+    assert ".github/workflows/release.yml" in names and "scripts/release_image.sh" in names
+    for name in names:
         assert ":latest" not in (ROOT / name).read_text(), name
-
-
-def test_ci_pins_every_action_to_a_full_commit() -> None:
-    workflow = (ROOT / ".github/workflows/ci.yml").read_text()
-    uses = re.findall(r"^\s*-?\s*uses:\s*(\S+)(.*)$", workflow, flags=re.MULTILINE)
-    assert uses
-    for action, rest in uses:
-        assert re.fullmatch(r"[\w.-]+/[\w./-]+@[0-9a-f]{40}", action), action
-        assert re.search(r"#\s*v\d+\.\d+\.\d+", rest), action
 
 
 def test_readme_names_the_made_up_stocks_of_the_fake_provider() -> None:
@@ -683,6 +680,215 @@ def test_the_docker_check_never_publishes_port_8080_or_asks_a_real_source() -> N
 
 
 def test_ci_never_pushes_or_logs_in() -> None:
-    workflow = (ROOT / ".github/workflows/ci.yml").read_text()
-    for word in ("docker push", "docker login", "packages:"):
-        assert word not in workflow, word
+    for path in (CI, DOCKER_CHECK):
+        text = path.read_text()
+        for word in ("docker push", "docker login", "packages:", "imagetools create"):
+            assert word not in text, (path.name, word)
+
+
+def test_the_docker_check_never_pulls_the_image_it_is_given() -> None:
+    """A missing image is an error, never a reason to fetch one from a registry."""
+    script = DOCKER_CHECK.read_text()
+    code = [line for line in script.splitlines() if not line.lstrip().startswith("#")]
+    runs = [line for line in code if re.search(r"\bdocker run -", line)]
+    assert len(runs) >= 6
+    for line in runs:
+        assert "--pull=never" in line, line
+    assert "pull_policy: never" in script
+
+
+# --- the workflows -----------------------------------------------------------------
+
+WORKFLOW_DIR = ROOT / ".github/workflows"
+WORKFLOWS = sorted(WORKFLOW_DIR.glob("*.yml")) + sorted(WORKFLOW_DIR.glob("*.yaml"))
+CI = WORKFLOW_DIR / "ci.yml"
+RELEASE = WORKFLOW_DIR / "release.yml"
+KNOWN_ACTIONS = {"actions/checkout", "astral-sh/setup-uv"}
+
+
+def workflow(path: Path) -> dict[Any, Any]:
+    import yaml
+
+    loaded: dict[Any, Any] = yaml.safe_load(path.read_text())
+    return loaded
+
+
+def triggers(path: Path) -> Any:
+    # YAML 1.1 reads a bare `on` as true.
+    loaded = workflow(path)
+    return loaded["on"] if "on" in loaded else loaded[True]
+
+
+def every_step(path: Path) -> list[tuple[str, dict[str, Any]]]:
+    return [
+        (name, step)
+        for name, job in workflow(path)["jobs"].items()
+        for step in job.get("steps", [])
+    ]
+
+
+def test_both_workflows_are_there() -> None:
+    assert [path.name for path in WORKFLOWS] == ["ci.yml", "release.yml"]
+
+
+def test_every_workflow_pins_every_action_to_a_full_commit() -> None:
+    for path in WORKFLOWS:
+        uses = re.findall(r"^\s*-?\s*uses:\s*(\S+)(.*)$", path.read_text(), flags=re.MULTILINE)
+        assert uses, path.name
+        for action, rest in uses:
+            assert re.fullmatch(r"[\w.-]+/[\w./-]+@[0-9a-f]{40}", action), (path.name, action)
+            assert re.search(r"#\s*v\d+\.\d+\.\d+", rest), (path.name, action)
+        # Every step that uses an action is found by the line search above.
+        steps = [step["uses"] for _, step in every_step(path) if "uses" in step]
+        assert sorted(steps) == sorted(action for action, _ in uses), path.name
+
+
+def test_only_the_two_known_actions_are_used() -> None:
+    pins: dict[str, set[str]] = {}
+    for path in WORKFLOWS:
+        for _, step in every_step(path):
+            if "uses" in step:
+                action, _, sha = step["uses"].partition("@")
+                pins.setdefault(action, set()).add(sha)
+        # A job may also use a workflow or an action of its own: none does.
+        for name, job in workflow(path)["jobs"].items():
+            assert "uses" not in job, (path.name, name)
+    assert set(pins) == KNOWN_ACTIONS
+    for action, shas in pins.items():
+        assert len(shas) == 1, (action, shas)
+
+
+def test_every_workflow_starts_with_read_only_permissions() -> None:
+    for path in WORKFLOWS:
+        assert workflow(path)["permissions"] == {"contents": "read"}, path.name
+
+
+def test_only_the_jobs_that_push_or_release_may_write() -> None:
+    written = {
+        (path.name, name): job["permissions"]
+        for path in WORKFLOWS
+        for name, job in workflow(path)["jobs"].items()
+        if "permissions" in job
+    }
+    assert written == {
+        ("release.yml", "image"): {"contents": "read", "packages": "write"},
+        ("release.yml", "publish"): {"contents": "write", "packages": "write"},
+    }
+
+
+def test_no_run_line_holds_a_value_from_the_event() -> None:
+    """Whatever comes from outside reaches a shell through `env:`, never as its text."""
+    for path in WORKFLOWS:
+        steps = every_step(path)
+        assert [step for _, step in steps if "run" in step], path.name
+        for job, step in steps:
+            if "run" in step:
+                assert "${{" not in step["run"], (path.name, job, step["run"])
+        # And no shell is given its text some other way.
+        for job, step in steps:
+            assert "shell" not in step or step["shell"] == "bash", (path.name, job)
+
+
+def test_no_workflow_is_triggered_by_pull_request_target_or_by_hand_with_inputs() -> None:
+    for path in WORKFLOWS:
+        on = triggers(path)
+        events = set(on) if isinstance(on, dict | list) else {on}
+        assert "pull_request_target" not in events, path.name
+        assert "workflow_run" not in events, path.name
+        assert "workflow_call" not in events, path.name
+        if isinstance(on, dict) and "workflow_dispatch" in on:
+            assert not (on["workflow_dispatch"] or {}).get("inputs"), path.name
+        text = path.read_text()
+        assert "${{ inputs." not in text and "github.event.inputs" not in text, path.name
+
+
+def test_the_release_runs_only_for_a_version_tag() -> None:
+    assert triggers(RELEASE) == {"push": {"tags": ["v[0-9]+.[0-9]+.[0-9]+"]}}
+    release = workflow(RELEASE)
+    # Two pushes of one tag never run at once, and a release is never cut off half-way.
+    assert release["concurrency"]["group"] == "release-${{ github.ref }}"
+    assert release["concurrency"]["cancel-in-progress"] is False
+    assert list(release["jobs"]) == ["check", "image", "publish"]
+    assert release["jobs"]["image"]["needs"] == "check"
+    assert release["jobs"]["publish"]["needs"] == "image"
+    # Nothing is handed from one job to the next but what the registry holds.
+    for name, job in release["jobs"].items():
+        assert "outputs" not in job, name
+
+
+def test_ci_cancels_an_older_run_of_the_same_ref() -> None:
+    ci = workflow(CI)
+    assert ci["concurrency"] == {"group": "ci-${{ github.ref }}", "cancel-in-progress": True}
+
+
+def test_every_checkout_drops_its_credentials() -> None:
+    for path in WORKFLOWS:
+        checkouts = [
+            step
+            for _, step in every_step(path)
+            if step.get("uses", "").startswith("actions/checkout@")
+        ]
+        assert checkouts, path.name
+        for step in checkouts:
+            assert step.get("with", {}).get("persist-credentials") is False, path.name
+
+
+def test_every_job_has_a_timeout() -> None:
+    for path in WORKFLOWS:
+        for name, job in workflow(path)["jobs"].items():
+            minutes = job.get("timeout-minutes")
+            assert isinstance(minutes, int) and 0 < minutes <= 90, (path.name, name)
+
+
+def test_ci_runs_the_browser_tests_with_the_stylesheet_built() -> None:
+    job = workflow(CI)["jobs"]["browser"]
+    # The suite takes about 11 minutes on a laptop.
+    assert job["timeout-minutes"] >= 20
+    runs = [step["run"] for step in job["steps"] if "run" in step]
+    commands = [line.strip() for run in runs for line in run.splitlines() if line.strip()]
+
+    def at(command: str) -> int:
+        found = [index for index, line in enumerate(commands) if line.startswith(command)]
+        assert found, command
+        return found[0]
+
+    order = [
+        at("uv sync --frozen"),
+        at("scripts/fetch_tailwind.sh"),
+        at("bin/tailwindcss -i src/stocker/web/static/css/input.css"),
+        at("uv run playwright install --with-deps chromium"),
+        at("uv run pytest -m browser"),
+    ]
+    assert order == sorted(order)
+    assert "-o src/stocker/web/static/css/app.css --minify" in " ".join(commands)
+
+
+def test_no_workflow_prints_what_a_failing_test_held() -> None:
+    """A test's locals can hold the made-up secrets it signs in with."""
+    for path in WORKFLOWS:
+        for job, step in every_step(path):
+            for line in step.get("run", "").splitlines():
+                if "pytest" in line:
+                    words = line.split()
+                    assert "-l" not in words and "--showlocals" not in words, (path.name, job)
+
+
+def test_every_translatable_string_is_extracted_with_its_note_for_translators() -> None:
+    extracts = [
+        line.strip()
+        for path in WORKFLOWS
+        for _, step in every_step(path)
+        for line in step.get("run", "").splitlines()
+        if "pybabel extract" in line
+    ]
+    assert len(extracts) == 2
+    for line in extracts:
+        assert '-c "Translators:"' in line, line
+
+
+def test_ci_runs_the_docker_check_and_never_port_8080() -> None:
+    job = workflow(CI)["jobs"]["image"]
+    runs = "\n".join(step["run"] for step in job["steps"] if "run" in step)
+    assert 'DOCKER_CHECK_ROWS="1 2 3 4 5 6 7 8 9" scripts/docker_check.sh stocker:ci 8765' in runs
+    for path in WORKFLOWS:
+        assert "8080" not in path.read_text(), path.name

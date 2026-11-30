@@ -1,0 +1,168 @@
+name: Release
+
+# A release is made by pushing a tag v<version>, and only so. Each job's work is a
+# script in scripts/ that runs the same way on a laptop, where it was rehearsed
+# against a registry on 127.0.0.1 before this workflow ever ran.
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+
+permissions:
+  contents: read
+
+# Two pushes of one tag never run at once, and a release is never cut off half-way.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  # Everything that comes from the event reaches a shell here, as a variable, and
+  # never as the text of a command.
+  TAG: ${{ github.ref_name }}
+  REVISION: ${{ github.sha }}
+  # Versioned tags only: :<version>, :<major.minor>, and :<version>-<platform>.
+  IMAGE: ghcr.io/greatdane/stocker
+
+jobs:
+  check:
+    name: Check the tag, the code and the history
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      # The same release as ci.yml and .pre-commit-config.yaml.
+      GITLEAKS_VERSION: "8.30.1"
+      GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # The whole history: the tag's commit has to be on main, and every commit
+          # is scanned for secrets.
+          fetch-depth: 0
+      - name: Check that the tag is the version, dated in the changelog, on main
+        run: scripts/release_check.sh "$TAG"
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: "0.9.13"
+      - run: uv sync --frozen
+      - run: uv run ruff check
+      - run: uv run ruff format --check
+      - run: uv run mypy
+      - run: uv run pytest
+      - name: Check that every translatable string can be extracted
+        run: uv run pybabel extract -F babel.cfg -c "Translators:" -o "$RUNNER_TEMP/messages.pot" src
+      - name: Download gitleaks and check it against its pinned sha256
+        run: |
+          archive="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl --fail --silent --show-error --location --output "$RUNNER_TEMP/$archive" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/$archive"
+          echo "${GITLEAKS_SHA256}  $RUNNER_TEMP/$archive" | sha256sum --check --strict
+          tar --extract --gzip --file "$RUNNER_TEMP/$archive" --directory "$RUNNER_TEMP" gitleaks
+      - name: Scan every commit for secrets
+        run: '"$RUNNER_TEMP/gitleaks" git --no-banner --redact .'
+
+  image:
+    name: Build, start and push the image (${{ matrix.arch }})
+    needs: check
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    env:
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Take the version from the tag
+        run: |
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "The tag is not of the form v1.2.3." >&2
+            exit 1
+          fi
+          version=${TAG#v}
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          echo "MINOR=${version%.*}" >> "$GITHUB_ENV"
+      # Built on this platform's own runner, then started and checked (rows 1 to 4
+      # of scripts/docker_check.sh) before anything is logged in to.
+      - name: Build the image for this platform and run it
+        run: scripts/release_image.sh build "$ARCH"
+      - name: Log in to the GitHub container registry
+        env:
+          ACTOR: ${{ github.actor }}
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: printf '%s\n' "$REGISTRY_TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin
+      - name: Push this platform's image
+        run: scripts/release_image.sh push "$ARCH"
+      - name: Log out of the registry
+        if: always()
+        run: docker logout ghcr.io
+
+  publish:
+    name: Join the platforms and make the GitHub release
+    needs: image
+    permissions:
+      contents: write
+      packages: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Take the version from the tag
+        run: |
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "The tag is not of the form v1.2.3." >&2
+            exit 1
+          fi
+          version=${TAG#v}
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          echo "MINOR=${version%.*}" >> "$GITHUB_ENV"
+      - name: Log in to the GitHub container registry
+        env:
+          ACTOR: ${{ github.actor }}
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: printf '%s\n' "$REGISTRY_TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin
+      # :<version> and :<major.minor> name both platforms' images; each platform's
+      # digest is read back from the registry, one line each.
+      - name: Join the two platforms under the version
+        id: join
+        run: |
+          scripts/release_image.sh join > "$RUNNER_TEMP/digests"
+          {
+            echo "lines<<END_OF_DIGESTS"
+            cat "$RUNNER_TEMP/digests"
+            echo "END_OF_DIGESTS"
+          } >> "$GITHUB_OUTPUT"
+      - name: Log out of the registry
+        if: always()
+        run: docker logout ghcr.io
+      - name: Write the release notes
+        env:
+          DIGESTS: ${{ steps.join.outputs.lines }}
+        run: |
+          {
+            python3 scripts/release_notes.py "$VERSION"
+            echo
+            echo "### The image"
+            echo
+            echo "\`$IMAGE:$VERSION\` and \`$IMAGE:$MINOR\`. Each platform's image, by its digest:"
+            echo
+            echo '```'
+            printf '%s\n' "$DIGESTS"
+            echo '```'
+          } > "$RUNNER_TEMP/notes.md"
+      - name: Make the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release create "$TAG" --verify-tag --title "stocker $VERSION" --notes-file "$RUNNER_TEMP/notes.md"

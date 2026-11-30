@@ -8,8 +8,10 @@
 #   scripts/docker_check.sh IMAGE [PORT]
 #
 # IMAGE is an image that is already on this machine: nothing is pulled, pushed or
-# logged in to. PORT is the port on 127.0.0.1 that stocker is published on (8765
-# unless told). 8080 is refused: it is the port a stocker in use is on.
+# logged in to. Every container is started with --pull=never, and Compose with
+# pull_policy: never, so an image that is not here is an error, never a download.
+# PORT is the port on 127.0.0.1 that stocker is published on (8765 unless told).
+# 8080 is refused: it is the port a stocker in use is on.
 #
 # DOCKER_CHECK_ROWS names the rows to run, separated by spaces: "1 2 3 4". Left
 # unset, all ten run. They run in order, whatever order they are named in.
@@ -132,7 +134,7 @@ cleanup() {
         # On Linux the data folders were given to user 1000, and only root can take
         # them back: a container does it, as a container gave them.
         if [ -n "$FOLDERS_GIVEN" ]; then
-            docker run --rm --name "$HELPER" --user 0:0 -v "$WORK":/work "$IMAGE" \
+            docker run --rm --pull=never --name "$HELPER" --user 0:0 -v "$WORK":/work "$IMAGE" \
                 chown -R "$(id -u):$(id -g)" /work || true
         fi
     } >/dev/null 2>&1
@@ -211,7 +213,7 @@ page_says() {
 # The README's `sudo chown 1000:1000 data`, by a root container instead of sudo.
 give_folder() {
     FOLDERS_GIVEN=yes
-    quiet docker run --rm --name "$HELPER" --user 0:0 -v "$1":/data "$IMAGE" chown "$2" /data
+    quiet docker run --rm --pull=never --name "$HELPER" --user 0:0 -v "$1":/data "$IMAGE" chown "$2" /data
 }
 
 # A named volume whose /data belongs to the user given, closed to everyone else, as
@@ -221,7 +223,7 @@ give_folder() {
 make_volume() {
     MADE_VOLUMES="$MADE_VOLUMES $1"
     quiet docker volume create "$1" || return 1
-    quiet docker run --rm --name "$HELPER" --user 0:0 -v "$1":/data:nocopy "$IMAGE" \
+    quiet docker run --rm --pull=never --name "$HELPER" --user 0:0 -v "$1":/data:nocopy "$IMAGE" \
         sh -c "chown $2 /data && chmod 700 /data"
 }
 
@@ -239,7 +241,7 @@ start_main() {
     mkdir -p data && chmod 700 data
     give_folder "$PWD/data" 1000:1000 || return 1
     MADE_CONTAINERS="$MADE_CONTAINERS $MAIN"
-    quiet docker run -d --name "$MAIN" --restart unless-stopped \
+    quiet docker run -d --pull=never --name "$MAIN" --restart unless-stopped \
         -e STOCKER_PROVIDER=fake \
         -p "127.0.0.1:$PORT:8080" -v "$PWD/data":/data "$IMAGE" || return 1
     MAIN_STATE=up
@@ -296,6 +298,7 @@ start_compose() {
     cat >compose.override.yml <<EOF
 services:
   stocker:
+    pull_policy: never
     ports: !override ["127.0.0.1:$PORT:8080"]
     environment: {STOCKER_PROVIDER: fake}
 EOF
@@ -482,7 +485,7 @@ row_5() {
 row_6() {
     make_volume "$OWNED_VOLUME" 99:100 || fail "the volume could not be made" || return 1
     MADE_CONTAINERS="$MADE_CONTAINERS $OWNED"
-    quiet docker run -d --name "$OWNED" --user 99:100 -e STOCKER_PROVIDER=fake \
+    quiet docker run -d --pull=never --name "$OWNED" --user 99:100 -e STOCKER_PROVIDER=fake \
         -v "$OWNED_VOLUME":/data:nocopy "$IMAGE" || fail "the container could not be started" || return 1
     wait_until 90 is_healthy "$OWNED" || fail "Docker did not call it healthy within 90 s" || return 1
     local mode
@@ -493,7 +496,7 @@ row_6() {
 row_7() {
     make_volume "$CLOSED_VOLUME" 0:0 || fail "the volume could not be made" || return 1
     MADE_CONTAINERS="$MADE_CONTAINERS $CLOSED"
-    quiet docker run -d --name "$CLOSED" --user 99:100 -e STOCKER_PROVIDER=fake \
+    quiet docker run -d --pull=never --name "$CLOSED" --user 99:100 -e STOCKER_PROVIDER=fake \
         -v "$CLOSED_VOLUME":/data:nocopy "$IMAGE" || fail "the container could not be started" || return 1
     wait_until 30 has_exited "$CLOSED" || fail "it had not exited after 30 s" || return 1
     local code said
@@ -510,7 +513,7 @@ row_7() {
     esac
     # Told to restart, as the README's commands tell it, it goes round and never looks well.
     MADE_CONTAINERS="$MADE_CONTAINERS $LOOPING"
-    quiet docker run -d --name "$LOOPING" --restart unless-stopped --user 99:100 \
+    quiet docker run -d --pull=never --name "$LOOPING" --restart unless-stopped --user 99:100 \
         -e STOCKER_PROVIDER=fake -v "$CLOSED_VOLUME":/data:nocopy "$IMAGE" ||
         fail "the container could not be started with --restart" || return 1
     if wait_until 60 is_healthy "$LOOPING"; then

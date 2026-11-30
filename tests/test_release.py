@@ -1,0 +1,525 @@
+"""The release's scripts, each run in a git repository the test makes: no Docker, no network."""
+
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).parent.parent
+SCRIPTS = ROOT / "scripts"
+RELEASE_CHECK = "scripts/release_check.sh"
+RELEASE_IMAGE = SCRIPTS / "release_image.sh"
+RELEASE_NOTES = SCRIPTS / "release_notes.py"
+WORKFLOW = ROOT / ".github/workflows/release.yml"
+
+# CI has no git identity, and a signing setting of this machine must not reach the test.
+GIT = [
+    "git",
+    "-c",
+    "user.name=Test",
+    "-c",
+    "user.email=test@example.org",
+    "-c",
+    "commit.gpgsign=false",
+    "-c",
+    "tag.gpgsign=false",
+]
+
+CHANGELOG = """\
+# Changelog
+
+## 0.2.0 — 2027-03-01
+
+### Added
+
+- Something of the second release.
+
+## 0.1.0 — 2026-12-01
+
+The first release.
+
+### Added
+
+- Something of the first release.
+
+### Known limits
+
+- Something it does not do yet.
+"""
+
+README = """\
+# stocker
+
+```bash
+docker run -d --name stocker --restart unless-stopped \\
+  -p 8080:8080 -v "$PWD/data":/data ghcr.io/greatdane/stocker:{tag}
+```
+
+On one machine:
+
+```bash
+docker run -d --name stocker --restart unless-stopped \\
+  -p 127.0.0.1:8080:8080 -v "$PWD/data":/data ghcr.io/greatdane/stocker:{tag}
+```
+"""
+
+COMPOSE = """\
+services:
+  stocker:
+    image: ${{STOCKER_IMAGE:-ghcr.io/greatdane/stocker:{tag}}}
+"""
+
+TEMPLATE = """\
+<?xml version="1.0"?>
+<Container version="2">
+  <Name>stocker</Name>
+  <Repository>ghcr.io/greatdane/stocker:{tag}</Repository>
+</Container>
+"""
+
+
+def git(repository: Path, *arguments: str) -> str:
+    done = subprocess.run(
+        [*GIT, *arguments], cwd=repository, capture_output=True, text=True, check=True
+    )
+    return done.stdout
+
+
+def commit_all(repository: Path, message: str) -> None:
+    git(repository, "add", "--all")
+    git(repository, "commit", "--quiet", "-m", message)
+
+
+def make_repository(
+    tmp_path: Path,
+    *,
+    version: str = "0.1.0",
+    changelog: str = CHANGELOG,
+    readme_tag: str = "0.1.0",
+    compose_tag: str = "0.1.0",
+    template_tag: str | None = None,
+) -> Path:
+    """A repository shaped like stocker's, as far as the release check reads it, on `main`."""
+    repository = tmp_path / "repository"
+    (repository / "scripts").mkdir(parents=True)
+    shutil.copy2(ROOT / RELEASE_CHECK, repository / RELEASE_CHECK)
+    shutil.copy2(RELEASE_NOTES, repository / "scripts/release_notes.py")
+    (repository / "pyproject.toml").write_text(
+        f'[project]\nname = "stocker"\nversion = "{version}"\n'
+    )
+    (repository / "CHANGELOG.md").write_text(changelog)
+    (repository / "README.md").write_text(README.format(tag=readme_tag))
+    (repository / "docker-compose.yml").write_text(COMPOSE.format(tag=compose_tag))
+    if template_tag is not None:
+        (repository / "unraid").mkdir()
+        (repository / "unraid/stocker.xml").write_text(TEMPLATE.format(tag=template_tag))
+    git(repository, "init", "--quiet", "--initial-branch=main")
+    commit_all(repository, "the first commit")
+    return repository
+
+
+def release_check(repository: Path, tag: str) -> subprocess.CompletedProcess[str]:
+    environment = {
+        "PATH": os.environ["PATH"],
+        "HOME": str(repository.parent),
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "RELEASE_BRANCH": "main",
+        "PYTHON": sys.executable,
+    }
+    return subprocess.run(
+        ["/bin/bash", RELEASE_CHECK, tag],
+        cwd=repository,
+        capture_output=True,
+        text=True,
+        env=environment,
+        timeout=60,
+        check=False,
+    )
+
+
+def test_the_tag_of_the_version_on_main_with_a_changelog_section_passes(tmp_path: Path) -> None:
+    repository = make_repository(tmp_path)
+    done = release_check(repository, "v0.1.0")
+    assert done.returncode == 0, done.stderr
+    assert done.stderr == ""
+
+
+def test_the_check_reads_the_repository_it_is_in_wherever_it_is_run_from(tmp_path: Path) -> None:
+    repository = make_repository(tmp_path)
+    done = subprocess.run(
+        ["/bin/bash", str(repository / RELEASE_CHECK), "v0.1.0"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        env={**os.environ, "RELEASE_BRANCH": "main", "PYTHON": sys.executable},
+        timeout=60,
+        check=False,
+    )
+    assert done.returncode == 0, done.stderr
+
+
+def test_a_tag_that_is_not_the_version_is_refused(tmp_path: Path) -> None:
+    repository = make_repository(tmp_path)
+    done = release_check(repository, "v0.1.1")
+    assert done.returncode == 1
+    assert "v0.1.1" in done.stderr and "0.1.0" in done.stderr
+
+
+@pytest.mark.parametrize("tag", ["0.1.0", "v0.1", "v0.1.0-rc1", "release", "v0.1.0\nv0.1.0"])
+def test_a_tag_that_is_not_a_version_tag_is_refused(tmp_path: Path, tag: str) -> None:
+    repository = make_repository(tmp_path)
+    done = release_check(repository, tag)
+    assert done.returncode == 1
+    assert done.stderr.strip()
+
+
+def test_a_tag_on_a_commit_that_is_not_on_main_is_refused(tmp_path: Path) -> None:
+    repository = make_repository(tmp_path)
+    git(repository, "switch", "--quiet", "--create", "elsewhere")
+    (repository / "another.txt").write_text("a change main does not have\n")
+    commit_all(repository, "a commit off main")
+    done = release_check(repository, "v0.1.0")
+    assert done.returncode == 1
+    assert "main" in done.stderr
+
+
+def test_a_branch_to_release_from_that_is_not_there_is_refused(tmp_path: Path) -> None:
+    repository = make_repository(tmp_path)
+    done = subprocess.run(
+        ["/bin/bash", RELEASE_CHECK, "v0.1.0"],
+        cwd=repository,
+        capture_output=True,
+        text=True,
+        env={**os.environ, "PYTHON": sys.executable},  # origin/main, which is not there
+        timeout=60,
+        check=False,
+    )
+    assert done.returncode == 1
+    assert "origin/main" in done.stderr
+
+
+def test_a_tag_that_names_another_commit_is_refused(tmp_path: Path) -> None:
+    repository = make_repository(tmp_path)
+    git(repository, "tag", "--annotate", "--message", "stocker 0.1.0", "v0.1.0")
+    (repository / "another.txt").write_text("a later commit\n")
+    commit_all(repository, "a later commit")
+    done = release_check(repository, "v0.1.0")
+    assert done.returncode == 1
+    assert "v0.1.0" in done.stderr
+
+
+def test_a_version_with_no_changelog_section_is_refused(tmp_path: Path) -> None:
+    repository = make_repository(tmp_path, version="0.3.0", readme_tag="0.3.0", compose_tag="0.3.0")
+    done = release_check(repository, "v0.3.0")
+    assert done.returncode == 1
+    assert "CHANGELOG.md" in done.stderr and "0.3.0" in done.stderr
+
+
+def test_a_changelog_section_with_no_date_is_refused(tmp_path: Path) -> None:
+    changelog = CHANGELOG.replace("## 0.1.0 — 2026-12-01", "## 0.1.0 — unreleased")
+    repository = make_repository(tmp_path, changelog=changelog)
+    done = release_check(repository, "v0.1.0")
+    assert done.returncode == 1
+    assert "CHANGELOG.md" in done.stderr and "date" in done.stderr
+
+
+def test_a_tree_with_uncommitted_changes_is_refused(tmp_path: Path) -> None:
+    repository = make_repository(tmp_path)
+    with (repository / "README.md").open("a") as readme:
+        readme.write("A line not committed.\n")
+    done = release_check(repository, "v0.1.0")
+    assert done.returncode == 1
+    assert "commit" in done.stderr
+
+
+def test_a_file_not_committed_is_refused(tmp_path: Path) -> None:
+    repository = make_repository(tmp_path)
+    (repository / "stray.txt").write_text("never added\n")
+    done = release_check(repository, "v0.1.0")
+    assert done.returncode == 1
+
+
+@pytest.mark.parametrize(
+    ("readme_tag", "compose_tag"), [("0.0.9", "0.1.0"), ("0.1.0", "0.0.9"), ("0.1", "0.1.0")]
+)
+def test_the_readme_and_the_compose_file_must_name_the_version(
+    tmp_path: Path, readme_tag: str, compose_tag: str
+) -> None:
+    repository = make_repository(tmp_path, readme_tag=readme_tag, compose_tag=compose_tag)
+    done = release_check(repository, "v0.1.0")
+    assert done.returncode == 1
+    named = "README.md" if readme_tag != "0.1.0" else "docker-compose.yml"
+    assert named in done.stderr
+
+
+def test_every_failure_is_said_once_in_one_sentence(tmp_path: Path) -> None:
+    repository = make_repository(tmp_path, readme_tag="0.0.9", compose_tag="0.0.9")
+    (repository / "stray.txt").write_text("never added\n")
+    done = release_check(repository, "v0.1.1")
+    assert done.returncode == 1
+    lines = done.stderr.strip().splitlines()
+    assert len(lines) == 4, lines
+    for line in lines:
+        assert line.startswith("release_check: ") and line.endswith("."), line
+
+
+@pytest.mark.parametrize(
+    ("template_tag", "passes"), [("0.1", True), ("0.1.0", False), ("0.2", False)]
+)
+def test_the_template_is_checked_for_its_minor_tag(
+    tmp_path: Path, template_tag: str, passes: bool
+) -> None:
+    repository = make_repository(tmp_path, template_tag=template_tag)
+    done = release_check(repository, "v0.1.0")
+    if passes:
+        assert done.returncode == 0, done.stderr
+    else:
+        assert done.returncode == 1
+        assert "unraid/stocker.xml" in done.stderr and "0.1" in done.stderr
+
+
+# --- the notes -------------------------------------------------------------------
+
+
+def release_notes(directory: Path, version: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, "-I", str(RELEASE_NOTES), version],
+        cwd=directory,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+
+
+def test_the_notes_are_that_versions_section_and_no_other(tmp_path: Path) -> None:
+    (tmp_path / "CHANGELOG.md").write_text(CHANGELOG)
+    done = release_notes(tmp_path, "0.1.0")
+    assert done.returncode == 0, done.stderr
+    assert done.stdout == (
+        "The first release.\n"
+        "\n"
+        "### Added\n"
+        "\n"
+        "- Something of the first release.\n"
+        "\n"
+        "### Known limits\n"
+        "\n"
+        "- Something it does not do yet.\n"
+    )
+    later = release_notes(tmp_path, "0.2.0")
+    assert later.stdout == "### Added\n\n- Something of the second release.\n"
+
+
+@pytest.mark.parametrize("version", ["0.3.0", "0.1", "0.1.0.1", "", "0.1.0 — 2026-12-01"])
+def test_a_version_the_changelog_does_not_have_has_no_notes(tmp_path: Path, version: str) -> None:
+    (tmp_path / "CHANGELOG.md").write_text(CHANGELOG)
+    done = release_notes(tmp_path, version)
+    assert done.returncode == 1
+    assert done.stdout == ""
+
+
+def test_the_changelog_has_the_first_release_and_its_known_limits() -> None:
+    changelog = (ROOT / "CHANGELOG.md").read_text()
+    headings = re.findall(r"^## (.*)$", changelog, flags=re.MULTILINE)
+    assert len(headings) == 1 and headings[0].startswith("0.1.0 — ")
+    notes = release_notes(ROOT, "0.1.0")
+    assert notes.returncode == 0
+    limits = " ".join(notes.stdout.split("### Known limits", 1)[1].split())
+    assert "average cost" in limits and "Holdings" in limits and "0.2" in limits
+    for exchange in ("Bombay", "NSE", "Singapore", "Shanghai", "Shenzhen", "Dubai"):
+        assert exchange in limits, exchange
+    assert "2026-12-31" in limits and "exchange-calendars" in limits and "4.13.4" in limits
+    assert "opening hours unknown" in limits
+    # Dubai is left out for its calendar, not for how its symbols are written.
+    assert "symbol" not in limits.lower()
+
+
+# --- the image -------------------------------------------------------------------
+
+IMAGE_ENVIRONMENT = {
+    "IMAGE": "127.0.0.1:5055/greatdane/stocker",
+    "VERSION": "0.1.0",
+    "MINOR": "0.1",
+    "REVISION": "0123456789abcdef0123456789abcdef01234567",
+}
+
+
+def release_image(
+    tmp_path: Path, *arguments: str, **environment: str | None
+) -> tuple[subprocess.CompletedProcess[str], list[str]]:
+    """Run the script with a ``docker`` first on PATH that only writes down what it is asked."""
+    shims = tmp_path / "shims"
+    shims.mkdir(exist_ok=True)
+    calls = tmp_path / "calls"
+    calls.write_text("")
+    shim = shims / "docker"
+    shim.write_text(f'#!/bin/sh\necho "$*" >> "{calls}"\nexit 1\n')
+    shim.chmod(0o755)
+    given = {"PATH": f"{shims}:/usr/bin:/bin", "HOME": str(tmp_path), **IMAGE_ENVIRONMENT}
+    for name, value in environment.items():
+        if value is None:
+            given.pop(name, None)
+        else:
+            given[name] = value
+    done = subprocess.run(
+        ["/bin/bash", str(RELEASE_IMAGE), *arguments],
+        capture_output=True,
+        text=True,
+        env=given,
+        cwd=tmp_path,
+        timeout=60,
+        check=False,
+    )
+    return done, calls.read_text().splitlines()
+
+
+@pytest.mark.parametrize("command", [("push", "amd64"), ("push", "arm64"), ("join",)])
+@pytest.mark.parametrize(
+    "outside",
+    [
+        {"IMAGE": "ghcr.io/greatdane/stocker"},
+        {"IMAGE": "docker.io/greatdane/stocker"},
+        {"IMAGE": "greatdane/stocker"},
+        {"IMAGE": "127.0.0.1.example.org:5055/greatdane/stocker"},
+        {"IMAGE": "localhost.example.org/greatdane/stocker"},
+        {"IMAGE": "127.0.0.1/greatdane/stocker"},
+        {"IMAGE": "ghcr.io/greatdane/stocker", "GITHUB_ACTIONS": "true"},
+        {"IMAGE": "ghcr.io/greatdane/stocker", "GITHUB_REF_TYPE": "tag"},
+        {
+            "IMAGE": "ghcr.io/greatdane/stocker",
+            "GITHUB_ACTIONS": "true",
+            "GITHUB_REF_TYPE": "branch",
+        },
+    ],
+)
+def test_the_image_script_pushes_nowhere_but_this_machine_outside_a_release(
+    tmp_path: Path, command: tuple[str, ...], outside: dict[str, str]
+) -> None:
+    done, calls = release_image(tmp_path, *command, **outside)
+    assert done.returncode == 2
+    assert calls == []
+    assert "push" in done.stderr or "registry" in done.stderr
+
+
+@pytest.mark.parametrize("command", [("push", "amd64"), ("join",)])
+def test_the_image_script_may_push_to_a_registry_on_this_machine(
+    tmp_path: Path, command: tuple[str, ...]
+) -> None:
+    for image in ("127.0.0.1:5055/greatdane/stocker", "localhost:5055/greatdane/stocker"):
+        done, calls = release_image(tmp_path, *command, IMAGE=image)
+        # The shim refuses everything, so the script stops at its first Docker command.
+        assert done.returncode != 2, done.stderr
+        assert calls and image in calls[0], calls
+
+
+def test_the_image_script_pushes_inside_a_release(tmp_path: Path) -> None:
+    done, calls = release_image(
+        tmp_path,
+        "push",
+        "arm64",
+        IMAGE="ghcr.io/greatdane/stocker",
+        GITHUB_ACTIONS="true",
+        GITHUB_REF_TYPE="tag",
+    )
+    assert done.returncode != 2, done.stderr
+    assert calls == ["push ghcr.io/greatdane/stocker:0.1.0-arm64"]
+
+
+@pytest.mark.parametrize("missing", ["IMAGE", "VERSION", "MINOR", "REVISION"])
+@pytest.mark.parametrize("command", [("build", "arm64"), ("push", "arm64"), ("join",)])
+def test_the_image_script_has_no_default_image(
+    tmp_path: Path, missing: str, command: tuple[str, ...]
+) -> None:
+    for value in (None, ""):
+        done, calls = release_image(tmp_path, *command, **{missing: value})
+        assert done.returncode == 2
+        assert missing in done.stderr
+        assert calls == []
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        (),
+        ("build",),
+        ("build", "386"),
+        ("build", "linux/amd64"),
+        ("push", "x"),
+        ("tag", "amd64"),
+        ("join", "amd64"),
+        ("build", "amd64", "more"),
+    ],
+)
+def test_the_image_script_refuses_what_it_does_not_know(
+    tmp_path: Path, arguments: tuple[str, ...]
+) -> None:
+    done, calls = release_image(tmp_path, *arguments)
+    assert done.returncode == 2 and calls == []
+
+
+@pytest.mark.parametrize(
+    "wrong",
+    [
+        {"VERSION": "v0.1.0"},
+        {"VERSION": "latest"},
+        {"MINOR": "0.2"},
+        {"MINOR": "latest"},
+        {"IMAGE": "127.0.0.1:5055/greatdane/stocker:latest"},
+        {"IMAGE": "127.0.0.1:5055/greatdane/stocker@sha256:00"},
+        {"IMAGE": "127.0.0.1:5055/Greatdane/stocker"},
+        {"REVISION": "main"},
+    ],
+)
+def test_the_image_script_refuses_a_name_that_is_not_a_version(
+    tmp_path: Path, wrong: dict[str, str]
+) -> None:
+    done, calls = release_image(tmp_path, "build", "arm64", **wrong)
+    assert done.returncode == 2 and calls == []
+
+
+def test_the_image_script_builds_for_the_platform_it_is_asked_for(tmp_path: Path) -> None:
+    done, calls = release_image(tmp_path, "build", "amd64")
+    assert done.returncode == 1
+    assert len(calls) == 1
+    build = calls[0].split()
+    assert build[:3] == ["build", "--platform", "linux/amd64"]
+    assert "--provenance=false" in build and "--sbom=false" in build
+    assert "VERSION=0.1.0" in build and f"REVISION={IMAGE_ENVIRONMENT['REVISION']}" in build
+    assert build[build.index("--tag") + 1] == "127.0.0.1:5055/greatdane/stocker:0.1.0-amd64"
+    assert build[-1] == str(ROOT)
+
+
+def test_the_image_script_never_names_latest_and_never_prints_a_token() -> None:
+    script = RELEASE_IMAGE.read_text()
+    assert "latest" not in script
+    for word in ("docker login", "TOKEN", "password", "set -x", "xtrace"):
+        assert word not in script, word
+    # The only login is the release's, and it reads its token from standard input.
+    logins = [
+        line
+        for path in (ROOT / ".github/workflows").iterdir()
+        for line in path.read_text().splitlines()
+        if "docker login" in line
+    ]
+    assert len(logins) == 2
+    for line in logins:
+        assert "--password-stdin" in line and "--password " not in line and " -p " not in line
+    assert all(line in WORKFLOW.read_text() for line in logins)
+
+
+def test_the_image_script_joins_with_imagetools_and_checks_both_platforms() -> None:
+    script = RELEASE_IMAGE.read_text()
+    code = "\n".join(line for line in script.splitlines() if not line.lstrip().startswith("#"))
+    assert "docker manifest" not in code
+    assert re.search(
+        r'docker buildx imagetools create\s+(\\\s+)?--tag "\$IMAGE:\$VERSION"\s+(\\\s+)?'
+        r'--tag "\$IMAGE:\$MINOR"\s+(\\\s+)?"\$IMAGE:\$VERSION-amd64"\s+(\\\s+)?'
+        r'"\$IMAGE:\$VERSION-arm64"',
+        code,
+    ), "join"
+    assert 'DOCKER_CHECK_ROWS="1 2 3 4"' in code

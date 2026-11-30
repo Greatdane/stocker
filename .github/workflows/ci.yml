@@ -7,10 +7,16 @@ on:
 permissions:
   contents: read
 
+# A newer push to the same branch or pull request makes an older run pointless.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   checks:
     name: Lint, types and tests
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -24,11 +30,34 @@ jobs:
       - run: uv run mypy
       - run: uv run pytest
       - name: Check that every translatable string can be extracted
-        run: uv run pybabel extract -F babel.cfg -o "$RUNNER_TEMP/messages.pot" src
+        run: uv run pybabel extract -F babel.cfg -c "Translators:" -o "$RUNNER_TEMP/messages.pot" src
+
+  browser:
+    name: Every page in a real browser
+    runs-on: ubuntu-24.04
+    # The suite takes about 11 minutes on a laptop.
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: "0.9.13"
+      - run: uv sync --frozen
+      - name: Fetch Tailwind and build the stylesheet the pages load
+        run: |
+          scripts/fetch_tailwind.sh
+          bin/tailwindcss -i src/stocker/web/static/css/input.css \
+            -o src/stocker/web/static/css/app.css --minify
+      - name: Install Chromium, the browser the tests drive
+        run: uv run playwright install --with-deps chromium
+      - run: uv run pytest -m browser
 
   secrets:
     name: Scan for secrets
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     env:
       # The same release as .pre-commit-config.yaml. The sha256 is the one for
       # gitleaks_<version>_linux_x64.tar.gz in the release's checksums file.
@@ -60,27 +89,16 @@ jobs:
           - platform: arm64
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - run: docker build -t stocker:ci .
-      - name: Start it and wait for it to report healthy
-        run: |
-          # Made-up prices: this run must not depend on a market data provider.
-          docker run --detach --name stocker-ci -e STOCKER_PROVIDER=fake \
-            -p 127.0.0.1:8080:8080 stocker:ci
-          for _ in $(seq 1 30); do
-            if curl --fail --silent http://127.0.0.1:8080/healthz; then
-              break
-            fi
-            sleep 2
-          done
-          test "$(curl --fail --silent http://127.0.0.1:8080/healthz)" = '{"status":"ok"}'
-          curl --fail --silent --output /dev/null http://127.0.0.1:8080/
-          curl --fail --silent --output /dev/null http://127.0.0.1:8080/static/css/app.css
-      - name: Check that it does not run as root
-        run: test "$(docker exec stocker-ci id -u)" = "1000"
-      - name: Show the log if anything failed
-        if: failure()
-        run: docker logs stocker-ci
+      # Rows 1 to 9: it answers and is healthy, runs as user 1000, serves every file,
+      # holds nothing for building or testing, the README's Compose and restore
+      # commands, another user on Unraid's terms, and a clean stop, all on made-up
+      # prices and on 127.0.0.1:8765. Row 10, both platforms, is this matrix itself.
+      # It pushes nothing and logs in to nothing.
+      - name: Run the image the way the README tells its reader to
+        run: DOCKER_CHECK_ROWS="1 2 3 4 5 6 7 8 9" scripts/docker_check.sh stocker:ci 8765
