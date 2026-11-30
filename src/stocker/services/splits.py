@@ -53,11 +53,13 @@ from stocker.domain.dividend_maths import shares_on
 from stocker.domain.errors import CapabilityNotSupported, ProviderError, SymbolNotSupported
 from stocker.domain.exact import divide, maths
 from stocker.domain.exchanges import ExchangeTable
+from stocker.domain.lots import Trade
 from stocker.domain.types import InstrumentKind, Quote, Split
 from stocker.i18n import _, format_date, format_number, ngettext
 from stocker.providers.router import InstrumentRef, nobody_to_ask
 from stocker.services.alert_dispatch import (
     IN_APP_CHANNEL,
+    Channel,
     enqueue,
     saved_channels,
     stock_link,
@@ -493,6 +495,9 @@ class SplitsService:
         """Announce the splits of the instrument that are waiting for it (see
         ``_write_notices``). Returns how many notices were written. Never raises: what
         could not be written is left for the next sync, which finds it as this one did.
+        One split that could not be judged or written holds back no other: only what
+        fails before any split is looked at, or when all of it is committed, leaves
+        every one of them for the next sync.
         """
         try:
             return await asyncio.to_thread(self._write_notices, instrument_id)
@@ -530,9 +535,13 @@ class SplitsService:
         Announced or not, each split looked at gets ``announced_at``: it is judged
         once, and what is typed in later (a trade from before it, say) announces nothing.
 
-        One transaction that holds the write lock from the start: the entry, its
-        waiting rows and ``announced_at`` are written together or not at all, and of
-        two processes the second finds nothing left to announce. Returns how many
+        One transaction that holds the write lock from the start, and within it each
+        split in a savepoint of its own: a split's entry, its waiting rows and its
+        ``announced_at`` are written together or not at all, and of two processes the
+        second finds nothing left to announce. A split whose judging or writing raises
+        is rolled back alone, with whatever of its notice was written, and logged once
+        by the class of its error. It keeps no ``announced_at``, so the next sync looks
+        at it again, and the other splits are announced all the same. Returns how many
         notices were written.
         """
         now = self._clock.now()
@@ -557,45 +566,83 @@ class SplitsService:
             ]
             channels = saved_channels(session)
             for row in waiting:
-                row.announced_at = now
-                # The table's CHECK keeps both present on a split.
-                split = Split(
-                    ex_date=row.ex_date,
-                    ratio_from=row.ratio_from or 0,
-                    ratio_to=row.ratio_to or 0,
-                    source=row.source,
-                )
-                if (today - split.ex_date).days > SPLIT_NOTICE_DAYS:
-                    continue
-                others = [other for other in applying if other.ex_date != split.ex_date]
-                with maths():
-                    before = sum(
-                        (shares_on(trades, others, split.ex_date) for trades in held),
-                        Decimal(0),
+                try:
+                    # Left with nothing raised, the savepoint is kept; left by an
+                    # error, everything written since it began is undone.
+                    with session.begin_nested():
+                        noticed = self._look_at(
+                            session, instrument, row, today, now, applying, held, typed, channels
+                        )
+                except Exception as error:
+                    # Only the class: a database error's text repeats the row it could
+                    # not write.
+                    logger.warning(
+                        "A split of instrument %d could not be announced (%s)",
+                        instrument_id,
+                        type(error).__name__,
                     )
-                    turned_into = before * Decimal(split.ratio_to)
-                alerts = sum(1 for day in typed if day < split.ex_date)
-                if before.is_zero() and alerts == 0:
                     continue
-                after = divide(turned_into, Decimal(split.ratio_from))
-                title, body = self._notice(instrument, split, before, after, alerts)
-                if _announced(session, title, body):
-                    continue
-                entry = NotificationLog(
-                    alert_id=None,
-                    instrument_id=instrument_id,
-                    sent_at=now,
-                    cause=SPLIT_CAUSE,
-                    price=None,
-                    channel=IN_APP_CHANNEL,
-                    title=title,
-                    body=body,
-                    delivered=True,
-                )
-                session.add(entry)
-                enqueue(session, entry, channels, self._payload(instrument, entry))
-                written += 1
+                if noticed:
+                    written += 1
         return written
+
+    def _look_at(
+        self,
+        session: Session,
+        instrument: Instrument,
+        row: CorporateAction,
+        today: date,
+        now: datetime,
+        applying: Sequence[Split],
+        held: Sequence[Sequence[Trade]],
+        typed: Sequence[date],
+        channels: Sequence[Channel],
+    ) -> bool:
+        """Judge the waiting split ``row`` and, if it is worth announcing, write its notice.
+
+        Whatever it comes to, ``row`` is marked as looked at. True when a notice was
+        written: one entry in the app and a waiting row for each of ``channels``.
+        Nothing is committed, and the caller undoes all of it if this raises. The other
+        arguments are what ``_write_notices`` read once for all the splits.
+        """
+        row.announced_at = now
+        # The table's CHECK keeps both present on a split.
+        split = Split(
+            ex_date=row.ex_date,
+            ratio_from=row.ratio_from or 0,
+            ratio_to=row.ratio_to or 0,
+            source=row.source,
+        )
+        if (today - split.ex_date).days > SPLIT_NOTICE_DAYS:
+            return False
+        others = [other for other in applying if other.ex_date != split.ex_date]
+        with maths():
+            before = sum(
+                (shares_on(trades, others, split.ex_date) for trades in held),
+                Decimal(0),
+            )
+            turned_into = before * Decimal(split.ratio_to)
+        alerts = sum(1 for day in typed if day < split.ex_date)
+        if before.is_zero() and alerts == 0:
+            return False
+        after = divide(turned_into, Decimal(split.ratio_from))
+        title, body = self._notice(instrument, split, before, after, alerts)
+        if _announced(session, title, body):
+            return False
+        entry = NotificationLog(
+            alert_id=None,
+            instrument_id=instrument.id,
+            sent_at=now,
+            cause=SPLIT_CAUSE,
+            price=None,
+            channel=IN_APP_CHANNEL,
+            title=title,
+            body=body,
+            delivered=True,
+        )
+        session.add(entry)
+        enqueue(session, entry, channels, self._payload(instrument, entry))
+        return True
 
     def _payload(self, instrument: Instrument, entry: NotificationLog) -> dict[str, Any]:
         """What a webhook is sent for the notice ``entry``, in the shape an alert's
@@ -909,8 +956,9 @@ class SplitsService:
 class SplitGuard:
     """Decides whether an instrument's splits must be fetched before an alert on it fires.
 
-    The alert check asks ``wanted`` only once a price has met an alert's target, so an
-    alert that is not due costs no request.
+    The alert check asks ``wanted`` only once a price has met an alert's target, or is
+    back across the target of one that waits, so an alert that is not due costs no
+    request.
     """
 
     def __init__(
@@ -925,10 +973,19 @@ class SplitGuard:
         # the wait starts again.
         self._held: dict[int, tuple[datetime, datetime]] = {}
 
-    def wanted(self, ref: InstrumentRef, quote: Quote) -> bool:
+    def wanted(self, ref: InstrumentRef, quote: Quote, *, rearming: bool = False) -> bool:
         """Whether the splits of ``ref`` are to be fetched before an alert fires on ``quote``.
 
-        Never for what cannot split. Otherwise, when either is so:
+        ``rearming`` says that what is due is not a firing: an alert that has fired and
+        waits is about to be armed again on ``quote``.
+
+        Never for what cannot split. Always, for what can, when ``rearming``: a price
+        from after a split is far back across a target still on the old share basis,
+        and an alert armed by it fires a second time for one crossing. That is not left
+        to the previous close or to how lately the splits were fetched. It costs one
+        fetch for a re-arm, and an alert is armed again once for each time it fires.
+
+        Otherwise, when either is so:
 
         * the splits have not been fetched, with an answer, since the day began at the
           instrument's exchange (in UTC for one that has no exchange). So no alert
@@ -941,6 +998,8 @@ class SplitGuard:
         """
         if ref.kind not in SPLITTABLE:
             return False
+        if rearming:
+            return True
         synced = self._splits.synced_at(ref.instrument_id)
         if synced is None:
             return True
@@ -968,7 +1027,10 @@ class SplitGuard:
 
         ``gave_up`` in place of ``try_later`` once that has been the answer for
         ``Settings.split_guard_hold_minutes``, counted from the first of them: an alert
-        that never fires is worse than one that fires without this check. The wait is
+        that never fires is worse than one that fires without this check. That is for
+        a firing only. The caller does not arm a waiting alert on ``gave_up``: armed
+        wrongly it fires a second time, so it waits for as long as this is the answer,
+        and asks again at each run. The wait is
         one of being held without a break, so that an old failure does not let a later
         alert through at once. The count starts again:
 

@@ -3050,3 +3050,155 @@ async def test_a_fault_that_is_no_providers_answer_gets_out_of_the_check(
 ) -> None:
     with pytest.raises(ValueError, match="stored instruments only"):
         await guard.check(InstrumentRef(0, "share", None, ref.symbols))
+
+
+async def test_a_re_arm_wants_the_splits_whatever_the_thirty_minutes_say(
+    guard: SplitGuard, clock: ManualClock, ref: InstrumentRef
+) -> None:
+    # R-F3: fetched a minute ago and a small move, which asks nothing before a fire.
+    await guard.check(ref)
+    clock.advance(minutes=1)
+    small = quote(ref, "101")
+    assert not guard.wanted(ref, small)
+    assert not guard.wanted(ref, small, rearming=False)
+    assert guard.wanted(ref, small, rearming=True)
+
+
+@pytest.mark.parametrize("kind", ["crypto", "index", "fx"])
+def test_a_re_arm_of_what_cannot_split_wants_nothing(
+    guard: SplitGuard, ref: InstrumentRef, kind: Literal["crypto", "index", "fx"]
+) -> None:
+    coin = InstrumentRef(ref.instrument_id, kind, None, ref.symbols)
+    assert not guard.wanted(coin, quote(ref, "50"), rearming=True)
+
+
+# --- one split's notice at a time (plan 6, task 15: T9-m2, ruling 148) ---------------------
+
+# Nine days before NEW_SPLIT: the 100 shares are 200 after it, and 600 after both.
+EARLIER_SPLIT = Split(ex_date=date(2026, 3, 2), ratio_from=1, ratio_to=2, source=MAIN)
+EARLIER_BODY = "ZZZT split 2 for 1 on 2 Mar 2026. Your 100 shares are now 200."
+LATER_BODY = "ZZZT split 3 for 1 on 11 Mar 2026. Your 200 shares are now 600."
+
+
+def judged_all_but(splits: SplitsService, ex_date: date) -> Callable[..., tuple[str, str]]:
+    """The service's own wording of a notice, which raises for the split on ``ex_date``."""
+    real = splits._notice
+
+    def notice(instrument: Instrument, split: Split, *rest: Any) -> tuple[str, str]:
+        if split.ex_date == ex_date:
+            raise RuntimeError("the row with ZZZT in it")
+        return real(instrument, split, *rest)
+
+    return notice
+
+
+async def test_one_split_that_cannot_be_judged_does_not_hold_back_another(
+    splits: SplitsService,
+    fake: Breakable,
+    session_factory: sessionmaker[Session],
+    ref: InstrumentRef,
+    phone: FakeNotifier,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    buy(session_factory, ref, 100)
+    fake.set_splits(SYMBOL, [EARLIER_SPLIT, NEW_SPLIT])
+    monkeypatch.setattr(splits, "_notice", judged_all_but(splits, EARLIER_SPLIT.ex_date))
+
+    with caplog.at_level(logging.WARNING, logger="stocker.services.splits"):
+        synced = await splits.sync(ref)
+
+    # The count is of the notices written.
+    assert synced.notices == 1
+    assert bodies(session_factory) == [LATER_BODY]
+    assert [row.body for row in log_rows(session_factory, phone.channel)] == [LATER_BODY]
+    assert announced_at(session_factory, ref.instrument_id) == [None, NOON]
+    # Said once, by the class of the error alone: its text may repeat what it worked on.
+    said = [record.getMessage() for record in caplog.records]
+    assert said == [
+        f"A split of instrument {ref.instrument_id} could not be announced (RuntimeError)"
+    ]
+    # The sync is one all the same: the targets are scaled by both splits.
+    assert splits.synced_at(ref.instrument_id) == NOON
+
+
+async def test_the_one_held_back_is_announced_by_a_later_sync(
+    splits: SplitsService,
+    fake: Breakable,
+    session_factory: sessionmaker[Session],
+    ref: InstrumentRef,
+    phone: FakeNotifier,
+    send_due: SendDue,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    buy(session_factory, ref, 100)
+    fake.set_splits(SYMBOL, [EARLIER_SPLIT, NEW_SPLIT])
+    with monkeypatch.context() as patched:
+        patched.setattr(splits, "_notice", judged_all_but(splits, EARLIER_SPLIT.ex_date))
+        assert (await splits.sync(ref)).notices == 1
+        # As long as it cannot be judged it is left, and the other is not written again.
+        assert (await splits.sync(ref)).notices == 0
+    assert bodies(session_factory) == [LATER_BODY]
+
+    synced = await splits.sync(ref)
+
+    assert synced.notices == 1
+    assert bodies(session_factory) == [LATER_BODY, EARLIER_BODY]
+    assert announced_at(session_factory, ref.instrument_id) == [NOON, NOON]
+    assert (await splits.sync(ref)).notices == 0
+    await send_due(phone)
+    assert [body for _title, body, _url in phone.sent] == [LATER_BODY, EARLIER_BODY]
+    assert len(log_rows(session_factory)) == 4
+
+
+async def test_a_notice_that_fails_halfway_leaves_nothing_of_itself(
+    splits: SplitsService,
+    fake: Breakable,
+    session_factory: sessionmaker[Session],
+    settings: Settings,
+    ref: InstrumentRef,
+    phone: FakeNotifier,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Ruling 148, on the real engine: a notice and its waiting rows are one unit."""
+    save_notifier(
+        session_factory, settings, "house", "https://ha.example/api/webhook/s3cr3t", "webhook"
+    )
+    buy(session_factory, ref, 100)
+    fake.set_splits(SYMBOL, [EARLIER_SPLIT, NEW_SPLIT])
+    real = splits_module.enqueue
+    written: list[int] = []
+
+    def enqueue_then_fail(session: Session, entry: NotificationLog, *rest: Any) -> int:
+        """The entry and every waiting row are in the database, and then it fails."""
+        added: int = real(session, entry, *rest)
+        session.flush()
+        if entry.body == EARLIER_BODY:
+            written.append(len(session.scalars(select(NotificationLog)).all()))
+            raise RuntimeError("after the rows were written")
+        return added
+
+    with monkeypatch.context() as patched:
+        patched.setattr(splits_module, "enqueue", enqueue_then_fail)
+        synced = await splits.sync(ref)
+
+    # The entry, and a row for the phone and for the house, were there when it failed.
+    assert written == [3]
+    assert synced.notices == 1
+    # Nothing of the first is left: no entry, no waiting row, and it is not judged.
+    rows = log_rows(session_factory)
+    assert [(row.channel, row.body) for row in rows] == [
+        (IN_APP_CHANNEL, LATER_BODY),
+        (phone.channel, LATER_BODY),
+        ("house", LATER_BODY),
+    ]
+    assert announced_at(session_factory, ref.instrument_id) == [None, NOON]
+
+    # The next sync writes it whole.
+    assert (await splits.sync(ref)).notices == 1
+    assert [(row.channel, row.body) for row in log_rows(session_factory)[3:]] == [
+        (IN_APP_CHANNEL, EARLIER_BODY),
+        (phone.channel, EARLIER_BODY),
+        ("house", EARLIER_BODY),
+    ]
+    assert announced_at(session_factory, ref.instrument_id) == [NOON, NOON]

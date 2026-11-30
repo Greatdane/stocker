@@ -262,7 +262,12 @@ And as an alert's can, it can reach a notifier twice, when stocker stops
 between sending it and writing down that it arrived ("Sending, and sending
 again" below). The notice in the app is written once.
 Each stored split is looked at once for this, by the sync that stored it or,
-if stocker stopped before it got that far, by the next one. So a trade from
+if stocker stopped before it got that far, by the next one. Each split is
+looked at on its own: its notice in the app, the entries that wait for each
+notifier and the mark that it was looked at are written together or not at
+all. If one split cannot be looked at, because something goes wrong while it
+is, nothing of it is written, the log says so, and the next sync looks at it
+again. The other splits of the stock are announced all the same. So a trade from
 before a split that you type in afterwards announces nothing. A split more
 than 30 days old when it is looked at is not announced, and neither is one you
 typed, corrected, ignored or restored yourself, since the page or the command
@@ -303,14 +308,32 @@ and one above nothing never becomes less than 0.000001.
 
 On the day a split takes effect the price falls to a fraction of what it was,
 which would set off an alert that waits for a fall. So before an alert of any
-kind on a share or a fund fires, and before one that has fired and waits is
-armed again, stocker fetches its splits if it has not yet done so
-that day at the share's exchange. Later that day it fetches them again only
-when both of these are so: the price is more than 40% away from the previous
-close, or the previous close is not known; and the splits were last fetched
-more than 30 minutes ago (`STOCKER_SPLIT_GUARD_MINUTES`). The target is moved
-first, and the alert fires only if the price still meets it. What happens
-when the splits cannot be fetched is under "The split check's hour" below.
+kind on a share or a fund fires, stocker fetches its splits if it has not yet
+done so that day at the share's exchange. Later that day it fetches them again
+before a firing only when both of these are so: the price is more than 40%
+away from the previous close, or the previous close is not known; and the
+splits were last fetched more than 30 minutes ago
+(`STOCKER_SPLIT_GUARD_MINUTES`). The target is moved first, and the alert
+fires only if the price still meets it.
+
+Before an alert that has fired and waits is armed again, stocker fetches the
+splits every time, however lately it fetched them. A price from after a split
+is far back across a target that is still counted in the old shares, and an
+alert armed by it would fire a second time for one crossing. That is one
+request for a stock in a check, however many of its alerts wait, and only in a
+check whose price is back across a waiting alert's target: an alert is armed
+again once for each time it fires. A coin, an index and a currency do not
+split, and nothing is fetched for them.
+
+An alert for a rise to 300.00 that keeps alerting, with a margin of 2%, has
+fired and waits: it is armed again at or below 300 × 0.98 = 294.00. The
+splits are fetched at 14:40 and there is none. Then a 3-for-1 takes effect.
+At 14:50 the price is 99.00, which is below 294.00. The splits are fetched
+first: the target becomes 300 ÷ 3 = 100.00, armed again at or below 98.00,
+and 99.00 is above that, so the alert still waits. A price of 97.99 arms it.
+
+What happens when the splits cannot be fetched is under "The split check's
+hour" below.
 
 ## Alerts
 
@@ -495,6 +518,14 @@ adds: "Its splits could not be checked first, so a split may be behind this."
 
 An alert first held at 14:40 is still held at 15:38, which is 58 minutes. At
 15:40 it is 60, and the alert fires, with that sentence.
+
+That is for an alert that is due to fire. An alert that has fired and waits is
+not armed again on the price alone, not after the 60 minutes either: armed
+wrongly, it would fire a second time. It waits for as long as its splits
+cannot be fetched, each check asks again, and the first check that has them
+arms it if the price is still back across its target. How often the source is
+really asked in that time is for the source's own limits and waiting times to
+say. The log says once that the splits could not be fetched.
 
 The count is of being held without a break. It starts again when a check has a
 price for the stock and no alert is due on it, when the stock's alerts were

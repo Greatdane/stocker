@@ -230,7 +230,8 @@ def _splits_subject(symbol: str) -> str:
 class _SplitChecks:
     """The split guard of one run: each instrument's splits are asked for once at most.
 
-    However many alerts on it are due, and whatever the answer was.
+    However many alerts on it are due, to fire or to be armed again, and whatever the
+    answer was.
     """
 
     def __init__(self, guard: SplitGuard | None, failure_log: FailureLog) -> None:
@@ -241,14 +242,22 @@ class _SplitChecks:
         self._asked: set[int] = set()
 
     async def before_firing(
-        self, ref: InstrumentRef, quote: Quote, symbol: str
+        self, ref: InstrumentRef, quote: Quote, symbol: str, *, rearming: bool = False
     ) -> SplitCheck | None:
         """What came of asking for the splits of ``ref`` in this run.
 
         None when they were not asked for: there is no guard, or it did not want them.
+        ``rearming`` says that the alert is due to be armed again, not to fire: the
+        guard then wants the splits of whatever can split, however lately they were
+        fetched. An answer this run already has is the answer, so that too is one
+        request for an instrument in a run, however many of its alerts wait.
         """
         answer = self._answers.get(ref.instrument_id)
-        if answer is not None or self._guard is None or not self._guard.wanted(ref, quote):
+        if (
+            answer is not None
+            or self._guard is None
+            or not self._guard.wanted(ref, quote, rearming=rearming)
+        ):
             return answer
         self._asked.add(ref.instrument_id)
         answer = self._answers[ref.instrument_id] = await self._guard.check(ref)
@@ -261,7 +270,7 @@ class _SplitChecks:
             self._failure_log.failing(
                 _splits_subject(symbol),
                 "could not be fetched for as long as an alert waits for them; "
-                "alerts fire without that check",
+                "alerts fire without that check, and none is armed again",
             )
         elif answer == "checked":
             self._failure_log.working(_splits_subject(symbol))
@@ -471,15 +480,22 @@ async def check_alerts_once(
     With a ``guard``, an alert of any kind that is due is not fired at once, and one
     that waits is not armed at once, when the guard wants the stock's splits fetched
     first: on the day a split takes effect the price falls to a fraction, and the
-    target has to be scaled before the two are compared. Then the alert and today's
+    target has to be scaled before the two are compared. Before a firing the guard
+    wants them once a day, and again after a large move. Before an alert that waits
+    is armed again it wants them every time, for whatever can split: once for a stock
+    in a run, and only in a run whose price is back across a waiting alert's target.
+    Then the alert and today's
     splits are read again and the alert is judged again on the same price, with what
     was known of the session, and fires, or is armed, only if that is still due. If
     the splits cannot be fetched this time, the alert is held back, counted as not
     checked, and the next run tries again; once it has been held at every run for
     ``Settings.split_guard_hold_minutes``, it is judged on the price alone, and if it
-    fires its message says that its splits could not be checked. If no provider in use
-    has the stock's splits at all, the alert is judged on the price alone, and that is
-    logged once for the stock. Without a guard, nothing asks about splits.
+    fires its message says that its splits could not be checked. Only a firing is let
+    through like that: an alert that waits stays held, and is armed again by the first
+    run that has its splits, since one armed on a price from after a split fires a
+    second time. If no provider in use has the stock's splits at all, the alert is
+    judged on the price alone, to fire or to be armed, and that is logged once for
+    the stock. Without a guard, nothing asks about splits.
 
     Whatever cannot be checked is logged through ``failure_log``. Pass the same
     one to every run and a lasting failure is logged once; without one, each
@@ -657,8 +673,11 @@ async def check_alerts_once(
                 # the day of a split a price that is a fraction of the last one has not
                 # come back across a target that is still on the old share basis.
                 symbol = symbols[alert.instrument_id]
-                splits = await split_checks.before_firing(ref, quote, symbol)
-                if splits == "try_later":
+                rearming = isinstance(result, Rearm)
+                splits = await split_checks.before_firing(ref, quote, symbol, rearming=rearming)
+                # Given up on, a firing goes ahead and says so. An arming does not: a
+                # wrong one is a second fire, so it waits for as long as a fire is held.
+                if splits == "try_later" or (splits == "gave_up" and rearming):
                     failures += 1
                     failure_log.failing(
                         subject, f"held back, the splits of {symbol} could not be checked"

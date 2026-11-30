@@ -2134,8 +2134,8 @@ class MeddlingGuard(SplitGuard):
         self._guard = guard
         self._meanwhile = meanwhile
 
-    def wanted(self, ref: InstrumentRef, quote: Quote) -> bool:
-        return self._guard.wanted(ref, quote)
+    def wanted(self, ref: InstrumentRef, quote: Quote, *, rearming: bool = False) -> bool:
+        return self._guard.wanted(ref, quote, rearming=rearming)
 
     async def check(self, ref: InstrumentRef) -> SplitCheck:
         self._meanwhile()
@@ -3207,7 +3207,7 @@ async def test_the_guard_gives_up_after_an_hour(
     assert job_messages(caplog, logging.WARNING) == [
         f"Alert {alert_id}: held back, the splits of ZZZN could not be checked",
         "Splits of ZZZN: could not be fetched for as long as an alert waits for them; "
-        "alerts fire without that check",
+        "alerts fire without that check, and none is armed again",
     ]
 
 
@@ -4307,3 +4307,147 @@ def test_what_is_stored_of_a_run_and_is_no_time_reads_as_no_run(
 
     # Not a time, and a time without a zone: neither says when.
     assert daily_runs(session_factory) == DailyRuns(started=None, completed=None)
+
+
+# --- a re-arm fetches the splits first (plan 6, task 15: R-F3, golden number H20) -----------
+
+
+async def fired_at_300_and_waiting(market: Market) -> int:
+    """H20 as far as 14:40: ZZZS rises to 300 and keeps alerting, with a margin of 2%.
+
+    It fires at 14:40, which fetches the splits: none. Then the source reports a
+    3-for-1 that takes effect today.
+    """
+    alert_id = market.alert(
+        market.stock("ZZZS"), "300", after_fire="keep", rearm_margin_pct=Decimal("2")
+    )
+    fired = await market.check_at("14:40", "ZZZS", "300", prev="295", guarded=True)
+    assert fired == CheckResult(checked=1, fired=1, failures=0)
+    assert market.provider.asked_for_splits() == 1
+    assert market.guard._splits.synced_at(market.alert_row(alert_id).instrument_id) == at("14:40")
+    market.provider.set_splits("ZZZS", [SPLIT_ON_THE_DAY])
+    return alert_id
+
+
+async def test_a_waiting_alert_is_not_armed_again_by_a_price_on_the_old_share_basis(
+    market: Market,
+) -> None:
+    # H20. On the old basis it is armed again at or below 300 x 0.98 = 294, and 99 is.
+    # Ten minutes after a clean fetch nothing was asked before a re-arm, and it was armed.
+    alert_id = await fired_at_300_and_waiting(market)
+
+    result = await market.check_at("14:50", "ZZZS", "99", prev="295", guarded=True)
+
+    # The splits were fetched first: the target is 300 / 3 = 100, armed again at or
+    # below 98, and 99 is above that.
+    assert market.provider.asked_for_splits() == 2
+    assert result == CheckResult(checked=1, fired=0, failures=0)
+    alert = market.alert_row(alert_id)
+    assert (alert.threshold, alert.armed, alert.status) == (Decimal("100"), False, "active")
+    assert len(market.phone.sent) == 1
+
+
+async def test_it_is_armed_again_once_the_price_is_back_across_the_new_target(
+    market: Market,
+) -> None:
+    alert_id = await fired_at_300_and_waiting(market)
+    await market.check_at("14:50", "ZZZS", "99", prev="295", guarded=True)
+
+    above = await market.check_at("14:52", "ZZZS", "98.01", prev="295", guarded=True)
+    back = await market.check_at("14:54", "ZZZS", "97.99", prev="295", guarded=True)
+
+    assert (above.armed, back.armed) == (0, 1)
+    assert market.alert_row(alert_id).armed is True
+    # One fire for one crossing: it fires next when the price rises to the new target.
+    under = await market.check_at("15:40", "ZZZS", "99.99", prev="98", guarded=True)
+    met = await market.check_at("15:42", "ZZZS", "100", prev="98", guarded=True)
+    assert (under.fired, met.fired) == (0, 1)
+    first, second = market.bodies()
+    assert first.startswith("ZZZS opened at US$300.00, past your US$300.00 target.")
+    assert second.startswith("ZZZS rose to US$100.00, at or above your target of US$100.00.")
+
+
+async def test_a_re_arm_fetches_the_splits_once_a_check_not_once_an_alert(
+    market: Market,
+) -> None:
+    stock = market.stock("ZZZS")
+    first = market.alert(stock, "300", after_fire="keep")
+    second = market.alert(stock, "310", after_fire="keep")
+    fired = await market.check_at("14:40", "ZZZS", "311", prev="295", guarded=True)
+    assert fired.fired == 2 and market.provider.asked_for_splits() == 1
+
+    # Both are back across: 290 is below 294 and below 303.80.
+    result = await market.check_at("14:50", "ZZZS", "290", prev="295", guarded=True)
+
+    assert result == CheckResult(checked=2, fired=0, failures=0, armed=2)
+    assert market.provider.asked_for_splits() == 2
+    assert market.alert_row(first).armed and market.alert_row(second).armed
+    # Armed, they wait for nothing: the next checks ask for no splits.
+    await market.check_at("14:52", "ZZZS", "290", prev="295", guarded=True)
+    assert market.provider.asked_for_splits() == 2
+
+
+async def test_a_fire_inside_the_thirty_minutes_still_asks_for_nothing(market: Market) -> None:
+    stock = market.stock("ZZZS")
+    market.alert(stock, "300")
+    market.alert(stock, "320")
+    first = await market.check_at("14:40", "ZZZS", "301", prev="295", guarded=True)
+    assert first.fired == 1 and market.provider.asked_for_splits() == 1
+
+    second = await market.check_at("14:50", "ZZZS", "321", prev="295", guarded=True)
+
+    assert second.fired == 1
+    assert market.provider.asked_for_splits() == 1
+
+
+async def test_a_re_arm_whose_splits_cannot_be_checked_waits_even_after_the_hour(
+    market: Market, caplog: pytest.LogCaptureFixture
+) -> None:
+    # Ruling 148: a fire that was held for the hour fires and says so. A re-arm does
+    # not go by the price alone: armed wrongly, the alert fires a second time.
+    alert_id = market.alert(
+        market.stock("ZZZN"), "400", after_fire="keep", armed=False, last_fired_at=DAY_BEFORE
+    )
+    market.provider.splits_error = ProviderUnavailable("no answer")
+    failure_log = FailureLog()
+
+    async def check(when: str) -> CheckResult:
+        # 390 is back across: at or below 392.
+        return await market.check_at(
+            when, "ZZZN", "390", prev="395", guarded=True, failure_log=failure_log
+        )
+
+    with caplog.at_level(logging.WARNING, logger="stocker.scheduler.jobs"):
+        # First held at 14:40: the hour is over at 15:40, and it is held after it too.
+        await held_at_every_run(check, "14:40", "16:00")
+    assert market.alert_row(alert_id).armed is False
+    # Asked once at every run, and no more.
+    assert market.provider.asked_for_splits() == 41
+    assert job_messages(caplog, logging.WARNING) == [
+        f"Alert {alert_id}: held back, the splits of ZZZN could not be checked",
+        "Splits of ZZZN: could not be fetched for as long as an alert waits for them; "
+        "alerts fire without that check, and none is armed again",
+    ]
+
+    # Once the splits are answered, the price arms it.
+    market.provider.splits_error = None
+    assert await check("16:02") == CheckResult(checked=1, fired=0, failures=0, armed=1)
+    assert market.alert_row(alert_id).armed is True
+    assert market.phone.sent == []
+
+
+async def test_a_coin_is_armed_again_with_nothing_fetched(market: Market) -> None:
+    alert_id = market.alert(
+        market.stock("ZZZC", mic=None, kind="crypto"),
+        "400",
+        after_fire="keep",
+        armed=False,
+        last_fired_at=DAY_BEFORE,
+    )
+
+    result = await market.check_at("14:50", "ZZZC", "390", prev="395", guarded=True)
+
+    assert result == CheckResult(checked=1, fired=0, failures=0, armed=1)
+    assert market.alert_row(alert_id).armed is True
+    assert market.provider.asked_for_splits() == 0
+    assert not any(method == "get_dividends" for method, _args in market.provider.calls)

@@ -523,6 +523,9 @@ held back and tried again at the next check, for about an hour
 (`STOCKER_SPLIT_GUARD_HOLD_MINUTES`): after that it fires on the price alone,
 and its message says that its splits could not be checked. If no source in use has the
 stock's splits at all, the alert fires on the price alone, and the log says so.
+An alert that has fired and waits to be armed again has its splits fetched every
+time before it is armed, and is not armed while they cannot be fetched, however
+long that lasts: armed on a price from after a split, it would fire twice.
 
 A split is announced too. When stocker first hears of a split that took effect
 in the last 30 days, and you held the stock when it did or had an alert on it
