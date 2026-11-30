@@ -25,7 +25,7 @@
       <label class="check"><input type="checkbox" name="exchange" value="{{ mic }}"{% if shown %} checked{% endif %}> {{ name }}</label>
       <input type="hidden" name="listed" value="{{ mic }}">
       {% endfor %}
-      {% if not shows.exchanges %}<p class="hint">{{ _("Nothing is held, watched or pinned yet, so there is no exchange to show.") }}</p>{% endif %}
+      {% if not shows.exchanges %}<p class="hint">{{ _("Nothing held, watched or pinned here trades on an exchange, so there is no exchange to show.") }}</p>{% endif %}
     </fieldset>
 
     <button class="btn">{{ _("Save") }}</button>

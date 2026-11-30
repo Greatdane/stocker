@@ -373,6 +373,31 @@ async def test_a_hidden_exchange_is_still_listed_to_be_shown_again(
     assert "Munich" in (await client.get("/chrome/markets")).text
 
 
+async def test_with_only_a_coin_followed_the_page_does_not_say_nothing_is_followed(
+    client: AsyncClient, db: sessionmaker[Session]
+) -> None:
+    # A coin is pinned: something is followed, and it trades on no exchange.
+    with db.begin() as session:
+        coin = Instrument(
+            kind="crypto",
+            mic="CRYPTO",
+            ticker="ZZZ-USD",
+            name="Made-up",
+            quote_currency="USD",
+            quote_unit_scale=1,
+            created_at=NOW,
+        )
+        session.add(coin)
+        session.flush()
+        pins.add_pin(session, coin.id)
+    said = text_of(section((await client.get("/settings")).text, "shows"))
+    assert "Nothing is held, watched or pinned yet" not in said
+    assert (
+        "Nothing held, watched or pinned here trades on an exchange, so there is no "
+        "exchange to show."
+    ) in said
+
+
 async def test_an_exchange_followed_no_longer_is_dropped_on_the_next_save(
     client: AsyncClient, db: sessionmaker[Session], pin: Pin
 ) -> None:

@@ -794,11 +794,11 @@ def test_the_readme_states_the_limits_of_a_file_as_the_code_has_them() -> None:
     assert "**In an export they are plain text**" in part
     assert "only a stocker started with the same key can read them" in part
     assert "`stocker restore` refuses while one runs" in part
-    # A restore brings deleted access tokens back, and the command says which.
+    # A restore can bring deleted access tokens back, and the command says which.
     assert (
         "A restore from a backup made with secrets brings back every access token the "
-        "backup held, and each works again, one you deleted since included; `stocker "
-        "restore` lists them by name and last four characters"
+        "backup held, and each works again, also any you deleted after the backup was "
+        "made. `stocker restore` lists them by name and last four characters"
     ) in part
     for name in (
         "stocker-backup-2026-03-04-1440.db",
@@ -952,3 +952,34 @@ def test_the_docker_check_runs_the_commands_the_readme_gives() -> None:
     assert "docker compose exec -T stocker stocker backup /data/stocker-backup.db" in script
     # The single-machine run, with its name, its port and its image changed.
     assert "--restart unless-stopped" in script and '-v "$PWD/data":/data' in script
+
+
+# --- the top of the README, read as a stranger would -------------------------------------
+
+
+def _status() -> str:
+    return " ".join(README.read_text().split("## Status", 1)[1].split("\n## ", 1)[0].split())
+
+
+def test_the_status_no_longer_says_images_are_not_published() -> None:
+    status = _status()
+    for stale in ("not published", "no image", "Early."):
+        assert stale not in status, stale
+    # What is still set only from the command line is named.
+    assert "set only from the command line" in status
+
+
+def test_the_readme_names_the_version_the_package_has() -> None:
+    version = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["version"]
+    assert f"stocker {version}" in _status()
+
+
+def test_the_readme_says_of_restored_tokens_what_a_restore_says() -> None:
+    flowing = _flowing(README)
+    restore = (SOURCE / "cli_admin.py").read_text()
+    # Ruling 203: none may have been deleted, so none is said to have been.
+    assert "deleted since included" not in flowing
+    assert "any you deleted after the backup was made" in restore
+    assert "also any you deleted after the backup was made" in flowing
+    assert "Delete any you no longer use, under Access in Settings." in restore
+    assert "delete any you no longer use, under Access in Settings" in flowing

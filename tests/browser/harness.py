@@ -283,13 +283,15 @@ def open_page(
     width: int,
     height: int = 900,
     dialogs: Literal["accept", "dismiss"] = "accept",
+    scale: int = 1,
 ) -> Page:
     """Open ``path`` of ``stocker`` in a browser window of its own, ``width`` wide.
 
     The device says it prefers the theme the stocker was last given here, so
     that a page which only followed the device could never pass for one that was told.
     Every question the page asks ("Delete this alert?") is answered yes, or no with
-    ``dialogs="dismiss"``. The page is handed back once it has stopped asking for
+    ``dialogs="dismiss"``. ``scale`` is the device's pixels to a CSS pixel: 2 for the
+    README's pictures. The page is handed back once it has stopped asking for
     things, with:
 
     - ``page.problems``: every console error, script error and failed request, and
@@ -307,6 +309,7 @@ def open_page(
         viewport={"width": width, "height": height},
         color_scheme="dark" if theme == "dark" else "light",
         locale="en-GB",
+        device_scale_factor=scale,
     )
     page = context.new_page()
     problems: list[str] = []

@@ -1,30 +1,46 @@
 # stocker
 
 stocker is a stock dashboard you run yourself, on your own computer or home
-server. You tell it a share and a price, and it tells you when the price rises
-or falls to it: on the page, and on your phone or wherever else you choose,
-through any of the services [Apprise](https://github.com/caronc/apprise)
-supports (ntfy, Pushover, email and many more). Everything it knows stays in
-one folder on your machine.
+server. You type in the shares you bought, and it shows what they are worth,
+what they did today and since you bought them, in your own currency. You tell
+it a share and a price, and it tells you when the price rises or falls to it:
+on the page, and on your phone or wherever else you choose, through any of the
+services [Apprise](https://github.com/caronc/apprise) supports (ntfy,
+Pushover, email and many more). Everything it knows stays in one folder on
+your machine. Its prices come from Yahoo Finance unless you choose otherwise:
+[Data sources](#data-sources) says on what terms.
+
+![The dashboard: what two made-up holdings are worth, what they did today and since they were bought, a pinned stock, the nearest alert and a watchlist](docs/screenshots/dashboard.png)
+
+![A stock's own page on a phone: its price in euros and in pounds, and its chart with an alert's target and the cost drawn on it](docs/screenshots/stock-phone.png)
+
+The pictures in this README show made-up stocks, with made-up prices and
+made-up trades: they are taken from stocker's fake provider, as
+[The pages](#the-pages) describes, and nothing in them is anyone's real
+portfolio.
 
 The code lives at <https://github.com/Greatdane/stocker>.
 
 ## Status
 
-Early. The main screens are built: a dashboard, a stock's own page with its
-chart, the holdings of your portfolios, watchlists, price alerts and a Settings
-page, described in "The pages" below. A new stocker opens on four short steps.
-Your portfolios and their trades, splits and dividends can be kept from the
-pages or from the command line, and what you keep can be taken out and brought
-in: a backup, a JSON export and a CSV file of trades, under
-[Your data](#your-data). The order data sources are asked in, how often each
-may be asked, and the opening hours of exchanges are set from the command line
-or a file: pages for them are not built yet.
+This is stocker 0.1.0, the first release. It holds a dashboard, a stock's own
+page with its chart, the holdings of your portfolios, watchlists, price alerts
+with a notification log, and a Settings page, described in "The pages" below,
+at phone and laptop width and in a light and a dark look. A new stocker opens
+on four short steps. Your portfolios and their trades, splits and dividends
+can be kept from the pages or from the command line, and what you keep can be
+taken out and brought in: a backup, a JSON export and a CSV file of trades,
+under [Your data](#your-data).
+
+Three things are still set only from the command line or a file, because the
+pages for them are not built yet: the order data sources are asked in, how
+often each may be asked, and the opening hours of exchanges.
 
 ## Run it
 
-You need Docker. stocker is published as an image for amd64 and arm64
-machines:
+You need Docker. Each release of stocker is made into an image for amd64 and
+arm64 machines by this repository's release workflow, and put on GitHub's
+container registry under two tags:
 
 | Image | What it is |
 |---|---|
@@ -111,7 +127,9 @@ chown -R 99:100 /mnt/user/appdata/stocker
 ```
 
 The template and the image can be fetched only once this repository and its
-package are public.
+package are public. The template has not yet been tried on a real Unraid
+server: if a step here is not what your Unraid shows, please say so in an
+issue.
 
 ### Building the image yourself
 
@@ -230,6 +248,8 @@ gained, its alerts, your trades in it, its splits and its dividends. Trades
 are added, changed and deleted here, and a split or a dividend is confirmed,
 corrected or ignored here.
 
+![A made-up stock's own page: its price, its chart over six months with the cost and an alert's target, what is held of it and its key figures](docs/screenshots/stock.png)
+
 **Holdings** (`/holdings`) is every holding of one portfolio or of all of them:
 what each cost, what it is worth, and its gain, divided into what the share
 price and what the exchange rate did, with its gain in the currency you paid in
@@ -237,6 +257,8 @@ if you ask for that column. Beside the table is the allocation, by market or by
 currency. Portfolios are added, renamed, deleted and given their way of working
 out cost here. [docs/money.md](docs/money.md) says how every figure comes
 about.
+
+![Holdings of a made-up portfolio: two made-up stocks with their cost, price, value and gain, divided into share price and exchange rate](docs/screenshots/holdings.png)
 
 **Watchlists** (`/watchlists`) are named lists of stocks you follow without
 holding them, each with its price, its change today, a small chart and how
@@ -251,6 +273,8 @@ fired, changed and deleted, and several can be ticked and deleted at once.
 "Add an alert" offers the stocks you already hold, watch, pin or have an alert
 on, and a link to the search for any other. A stock's own page has the same
 form and the same buttons for its alerts.
+
+![The Alerts page with one alert on a made-up stock: its target, the price now, how far away it is and its buttons](docs/screenshots/alerts.png)
 
 The form asks what to wait for: the price rising to a target, falling to one,
 or moving by a percentage within a day, up or down. For a rise or a fall it
@@ -315,7 +339,9 @@ To try them without your own data or a real price source, start stocker with
 `docker-compose.yml`, or `-e STOCKER_PROVIDER=fake` for plain Docker), search
 for `demo`, and open one of the three made-up stocks it
 finds. Each has a made-up price that never moves and a made-up previous close,
-so the day's change it shows is made up as well, and the same every day. Any screenshots of stocker are made this way: from the fake provider,
+so the day's change it shows is made up as well, and the same every day. The
+pictures in this README are made this way, by `scripts/screenshots.py` (a
+tool for working on stocker, not part of the image): from the fake provider,
 with made-up stocks and made-up trades only.
 
 The look of the pages is set under "Look and times" on the Settings page, or
@@ -323,6 +349,8 @@ from the command line: `stocker settings theme`, `stocker settings colours`
 (red for a rise, as some markets show it) and `stocker settings time-zone`. An
 open page asks for its prices again every `STOCKER_PAGE_REFRESH_SECONDS` while
 a market it shows is open, or may be.
+
+![The dashboard in the dark look, with the same made-up holdings](docs/screenshots/dashboard-dark.png)
 
 ## Notifications for a script
 
@@ -379,7 +407,7 @@ and nothing more. The fields of both:
 | `cause` | `cause` | `cause` | Why: `"target_reached"`, `"opened_past"` (the day opened past the target), `"moved_in_a_day"` or `"split_applied"`. |
 | `title`, `body` | `title`, `body` | `title`, `body` | The notification in words, as the bell shows it. |
 | `price` | `price` | `price` | The price that fired the alert, as a string, in the major unit of the currency: `"0.69"` for 69p. Null for a split. |
-| `target` | `target` | `target` | The target price, written as `price` is. It is only ever a price: null for an alert on a move within a day, whose threshold is a percentage, and for a split. |
+| `target` | `target` | `target` | The target price, as a string in the major unit of the currency as `price` is, with the decimals stocker holds for it: `"95"` for a target typed as 95, beside a `price` of `"100.00"`. It is only ever a price: null for an alert on a move within a day, whose threshold is a percentage, and for a split. |
 | `percent` | not given | `alert.percent` | The percentage of an alert on a move within a day, or how far from your cost an alert that follows it is set, as a string. Null for an alert on a price. |
 | `currency` | `currency` | `stock.currency` | The currency the stock is priced in, for example `"USD"`. |
 | `symbol` | `symbol` | `stock.symbol` | The stock's ticker, as the pages show it. |
@@ -387,7 +415,7 @@ and nothing more. The fields of both:
 | `instrument_id` | `instrument_id` | not sent | The number of the stock in stocker, as in the address of its page. |
 | `alert_id` | `alert_id` | `alert.id` | The number of the alert. In the list it is null for a split, and once the alert is deleted. |
 | `kind`, `direction` | not given | `alert.kind`, `alert.direction` | `"price"`, `"pct_day"` (a move within a day) or `"pct_cost"` (a distance from your cost); and `"rises_to"`, `"falls_to"` or `"moves"`. |
-| `sent_at` | `sent_at` | `time` | When it happened, in UTC: `"2026-03-04T14:40:00+00:00"`. |
+| `sent_at` | `sent_at` | `time` | When it happened, in UTC, in ISO 8601: `"2026-03-04T14:40:00.186598+00:00"`, with the fraction of a second when there is one. |
 | `note` | not given | `note` | The note you gave the alert. Empty when there is none. |
 | `link` | `link` | `link` | The stock's page. A whole address when `STOCKER_PUBLIC_URL` is set, otherwise a path such as `/stocks/1`. |
 | `read` | `read` | not sent | Whether it has been marked as read in the bell. |
@@ -595,9 +623,9 @@ notification that was still waiting to be sent when the backup was made is
 not sent after a restore: the log shows it as not delivered, and says why.
 
 A restore from a backup made with secrets brings back every access token the
-backup held, and each works again, one you deleted since included; `stocker
-restore` lists them by name and last four characters, so delete any you no
-longer use under Access in Settings.
+backup held, and each works again, also any you deleted after the backup was
+made. `stocker restore` lists them by name and last four characters: delete
+any you no longer use, under Access in Settings.
 
 ### A JSON export
 
@@ -657,6 +685,9 @@ XLON:ZZZA,2026-02-02,buy,20,70.00,1.50,
 XLON:ZZZA,2026-03-02,sell,10,80.00,1.50,
 XNAS:ZZZB,2026-01-12,buy,5,120.25,0,
 ```
+
+Its stocks are made up, so no data source knows them, and the preview leaves
+every row out until you put your own trades in their place.
 
 The file may be separated by commas, semicolons or tabs, and be written in
 UTF-8 or as Windows writes it. It can be 2 MB at most, with 2,000 rows, 40
