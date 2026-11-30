@@ -429,15 +429,26 @@ def format_credit(credit: str, url: str) -> str:
     return _("{credit} ({url})").format(credit=credit, url=url)
 
 
+# The digits of a typed number.
+_DIGITS = "0123456789"
+
+
 def _typed_number(text: str, locale: str) -> Decimal | None:
     """The number a user typed, written the way ``locale`` writes numbers. None for what
     is not one, and for one too long to be stored exactly.
 
-    Currency symbols and surrounding whitespace are ignored.
+    Currency symbols and surrounding whitespace are ignored. Its digits are 0 to 9 and
+    no others, in every locale: those are the digits stocker writes.
     """
     cleaned = "".join(ch for ch in text if unicodedata.category(ch) != "Sc").strip()
     # Babel would read "1e3", "NaN" and "Infinity" as numbers; a typed number has no letters.
     if any(ch.isalpha() for ch in cleaned):
+        return None
+    # It would read the digits of any script too (full-width "1234" as 1234), and an underscore
+    # among them ("1_000" as 1000).
+    if "_" in cleaned:
+        return None
+    if any(unicodedata.category(ch) == "Nd" and ch not in _DIGITS for ch in cleaned):
         return None
     try:
         value = numbers.parse_decimal(cleaned, locale=locale, strict=True)

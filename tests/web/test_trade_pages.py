@@ -342,6 +342,24 @@ async def test_without_scripts_a_saved_trade_goes_back_to_the_stocks_page(
     assert len(trades(db)) == 1
 
 
+async def test_one_web_form_refuses_them_with_its_fields_sentence(
+    client: AsyncClient, db: sessionmaker[Session], euro: Instrument
+) -> None:
+    a = account(db)
+    # Ten, typed with full-width digits, and a thousand with an underscore in it.
+    for quantity in ("\uff11\uff10", "1_000"):
+        r = await client.post("/trades", data=typed(a, euro.id, quantity=quantity), headers=HX)
+        assert r.status_code == 422
+        assert '-quantity-error">Enter an amount above zero, like 21.93.</p>' in r.text
+        assert f'value="{quantity}"' in r.text
+        assert trades(db) == []
+    r = await client.post("/trades", data=typed(a, euro.id, price="\uff11\uff10\uff10"), headers=HX)
+    assert r.status_code == 422
+    # A price may be nothing, for shares that were received: its sentence says so.
+    assert '-price-error">Enter an amount, like 21.93.</p>' in r.text
+    assert trades(db) == []
+
+
 async def test_a_trade_added_from_a_holdings_row_is_answered_with_the_holdings(
     client: AsyncClient, db: sessionmaker[Session], euro: Instrument
 ) -> None:

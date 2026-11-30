@@ -520,6 +520,64 @@ def test_parse_amount_refuses_a_number_too_long_to_be_stored() -> None:
             parse_amount(text, "en_GB")
 
 
+@pytest.mark.parametrize(
+    "typed",
+    [
+        "\uff11\uff12\uff13\uff14",
+        "\u0661\u0662\u0663",
+        "\u0ae7\u0ae8",
+        "1_000",
+        "_1",
+        "1__0",
+        "\uff11.5",
+    ],
+)
+def test_digits_that_are_not_ascii_are_not_a_number(typed: str) -> None:
+    # Full-width, Arabic-Indic and Gujarati digits, and underscores.
+    # Each was read before: as 1234, 123, 12, 1000, 1, 10 and 1.5.
+    with pytest.raises(PriceError) as price:
+        parse_price(typed, "en_GB")
+    assert price.value.message == "Enter a price above zero, like 76.50."
+    with pytest.raises(AmountError) as amount:
+        parse_amount(typed, "en_GB")
+    assert amount.value.message == "Enter an amount, like 21.93."
+    with pytest.raises(AmountError) as above_zero:
+        parse_amount(typed, "en_GB", allow_zero=False)
+    assert above_zero.value.message == "Enter an amount above zero, like 21.93."
+
+
+def test_digits_of_a_locales_own_script_are_not_a_number_either() -> None:
+    # stocker writes the digits 0 to 9 in every locale, so it reads only those.
+    for typed in ("\u0663", "\u0663 \u00a3", "1\u0663"):
+        with pytest.raises(AmountError):
+            parse_amount(typed, "ar")
+    assert parse_amount("3", "ar") == Decimal("3")
+
+
+def test_a_locales_own_separators_are_still_read() -> None:
+    for parse in (parse_price, parse_amount):
+        assert parse("1,234.5", "en_GB") == Decimal("1234.5")
+        assert parse("1\u2019234.5", "de_CH") == Decimal("1234.5")
+        assert parse("1\u202f234,5", "fr_FR") == Decimal("1234.5")
+        assert parse("1.234,5", "de_DE") == Decimal("1234.5")
+
+
+def test_a_no_break_space_is_still_not_a_french_group_sign() -> None:
+    # Only the narrow one (U+202F) is French's group sign; neither of these was ever read.
+    for typed in ("1\u00a0234,5", "1 234,5"):
+        with pytest.raises(PriceError):
+            parse_price(typed, "fr_FR")
+        with pytest.raises(AmountError):
+            parse_amount(typed, "fr_FR")
+
+
+def test_a_currency_sign_is_still_ignored() -> None:
+    for parse in (parse_price, parse_amount):
+        assert parse("\u00a376.50", "en_GB") == Decimal("76.50")
+        assert parse("76,50 \u20ac", "de_DE") == Decimal("76.50")
+        assert parse("76,50\u00a0\u20ac", "de_DE") == Decimal("76.50")
+
+
 def test_parse_amount_is_never_a_float() -> None:
     assert isinstance(parse_amount("0.1", "en_GB"), Decimal)
     assert parse_amount("0.1", "en_GB") + parse_amount("0.2", "en_GB") == Decimal("0.3")
