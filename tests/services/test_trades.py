@@ -9,25 +9,28 @@ import time
 from dataclasses import replace
 from datetime import date, timedelta
 from decimal import Decimal
+from fractions import Fraction
 from typing import Any
 
 import money_data
 import pytest
 from money_data import LOCALE, NOW, TODAY, new_trade
+from sqlalchemy import text
 from sqlalchemy.orm import Session, sessionmaker
 
 from stocker.db.models import Instrument, Portfolio, Transaction, User
 from stocker.db.session import LOCAL_USER_ID
 from stocker.domain import gains
-from stocker.domain.exact import MAX_PLACES
-from stocker.domain.lots import Trade, build_position
-from stocker.domain.types import InstrumentKind
+from stocker.domain.exact import MAX_PLACES, from_fraction, maths
+from stocker.domain.lots import CostMethod, Oversold, Trade, build_position, split_factor
+from stocker.domain.types import InstrumentKind, Split
 from stocker.services.corporate_actions import applying_splits
 from stocker.services.trades import (
     HOLDABLE,
     MAX_WHOLE_DIGITS,
     NewTrade,
     TradeError,
+    _first_short,
     add_trade,
     add_trades,
     as_trade,
@@ -954,3 +957,282 @@ def test_a_sell_that_a_stored_later_sell_needs_is_refused_with_its_number(
     assert second is None and third is None
     # And nothing after it.
     assert fourth is not None and "holds 0 of them" in fourth.message
+
+
+# --- one pass over what is held ----------------------------------------------------------
+
+# The smallest amount a quantity can be more by.
+A_HAIR = D(1).scaleb(-MAX_PLACES)
+FIRST_OF_MANY = date(2015, 1, 1)
+HOW_MANY = 4000
+DAY_AFTER_THE_MANY = FIRST_OF_MANY + timedelta(days=HOW_MANY)
+
+
+def four_thousand(session: Session, p: Portfolio, share: Instrument) -> list[Transaction]:
+    """One trade a day from 1 January 2015, every fourth a sell of 0.7, the rest buys of
+    1.5: 3,000 x 1.5 less 1,000 x 0.7 leaves 3,800 held."""
+    rows = add_trades(
+        session,
+        [
+            new_trade(p, share, "sell", FIRST_OF_MANY + timedelta(days=n), "0.7", 20)
+            if n % 4 == 3
+            else new_trade(p, share, "buy", FIRST_OF_MANY + timedelta(days=n), "1.5", 20)
+            for n in range(HOW_MANY)
+        ],
+        now=NOW,
+        locale=LOCALE,
+    )
+    session.commit()
+    return rows
+
+
+def test_a_typed_trade_among_four_thousand_is_judged_quickly(
+    session: Session, share: Instrument
+) -> None:
+    # Average cost is the way that was slow: the position was built for every check.
+    averaged = money_data.portfolio(session, "Broker B", "average")
+    rows = four_thousand(session, averaged, share)
+
+    began = time.monotonic()
+    add_trade(
+        session,
+        new_trade(averaged, share, "sell", DAY_AFTER_THE_MANY, 3800, 25),
+        now=NOW,
+        locale=LOCALE,
+    )
+    session.commit()
+    adding = time.monotonic() - began
+
+    began = time.monotonic()
+    edit_trade(
+        session,
+        rows[0].id,
+        new_trade(averaged, share, "buy", FIRST_OF_MANY, "1.6", 20),
+        now=NOW,
+        locale=LOCALE,
+    )
+    session.commit()
+    editing = time.monotonic() - began
+
+    began = time.monotonic()
+    delete_trade(session, rows[3].id, locale=LOCALE)
+    session.commit()
+    deleting = time.monotonic() - began
+
+    print(
+        f"among 4,000 by average cost: added in {adding:.2f} s, "
+        f"edited in {editing:.2f} s, deleted in {deleting:.2f} s"
+    )
+    assert adding < 2 and editing < 2 and deleting < 2
+    assert len(trades_of(session)) == HOW_MANY
+    assert trades_of(session)[0].quantity == D("1.6")
+
+
+def test_selling_all_that_is_held_is_taken_and_a_hair_more_is_not(
+    session: Session, p: Portfolio, share: Instrument
+) -> None:
+    four_thousand(session, p, share)
+    error = refused(
+        session, new_trade(p, share, "sell", DAY_AFTER_THE_MANY, D(3800) + A_HAIR, 25), "quantity"
+    )
+    assert error.message == (
+        "That sells more than there is: this portfolio holds 3,800 of them "
+        "on that date, counted in the shares of that day."
+    )
+    money_data.trade(session, p, share, "sell", DAY_AFTER_THE_MANY, 3800, 25)
+
+
+def test_deleting_a_buy_a_later_sell_needs_names_what_would_be_left(
+    session: Session, p: Portfolio, share: Instrument
+) -> None:
+    rows = four_thousand(session, p, share)
+    last = money_data.trade(session, p, share, "sell", DAY_AFTER_THE_MANY, 3800, 25)
+    session.commit()
+    with pytest.raises(TradeError) as error:
+        delete_trade(session, rows[0].id, locale=LOCALE)
+    assert (error.value.field, error.value.message) == (
+        "quantity",
+        f"That would leave trade {last.id}, a sell, with more to sell than there is: "
+        "this portfolio would hold 3,798.5 of them on its date, counted in the "
+        "shares of that day.",
+    )
+    session.commit()
+    assert len(trades_of(session)) == HOW_MANY + 1
+
+
+def test_making_a_buy_smaller_than_a_later_sell_needs_is_refused(
+    session: Session, p: Portfolio, share: Instrument
+) -> None:
+    rows = four_thousand(session, p, share)
+    last = money_data.trade(session, p, share, "sell", DAY_AFTER_THE_MANY, 3800, 25)
+    session.commit()
+    first = new_trade(p, share, "buy", FIRST_OF_MANY, "1.4", 20)
+    with pytest.raises(TradeError) as error:
+        edit_trade(session, rows[0].id, first, now=NOW, locale=LOCALE)
+    assert (error.value.field, error.value.message) == (
+        "quantity",
+        f"That would leave trade {last.id}, a sell, with more to sell than there is: "
+        "this portfolio would hold 3,799.9 of them on its date, counted in the "
+        "shares of that day.",
+    )
+    session.commit()
+    session.expire_all()
+    assert trades_of(session)[0].quantity == D("1.5")
+    # Larger is no trouble.
+    edit_trade(session, rows[0].id, replace(first, quantity=D("1.6")), now=NOW, locale=LOCALE)
+    session.commit()
+    session.expire_all()
+    assert trades_of(session)[0].quantity == D("1.6")
+
+
+def test_what_is_held_is_counted_in_the_shares_of_the_sells_own_day(
+    session: Session, p: Portfolio, share: Instrument
+) -> None:
+    # Ten bought on 5 January, two for each one from 2 February, and today is 4 March.
+    today = NOW.replace(month=3, day=4)
+    money_data.trade(session, p, share, "buy", date(2026, 1, 5), 10, 20)
+    money_data.stored_split(session, share, date(2026, 2, 2), 1, 2)
+    session.commit()
+
+    def said_of(new: NewTrade) -> str:
+        with pytest.raises(TradeError) as error:
+            add_trade(session, new, now=today, locale=LOCALE)
+        assert error.value.field == "quantity"
+        return error.value.message
+
+    after = date(2026, 3, 2)
+    before = date(2026, 1, 20)
+    assert "holds 20 of them" in said_of(new_trade(p, share, "sell", after, D(20) + A_HAIR, 25))
+    # Before the split there were ten, and they are counted as they were then.
+    assert "holds 10 of them" in said_of(new_trade(p, share, "sell", before, 11, 25))
+    sell = add_trade(session, new_trade(p, share, "sell", after, 20, 25), now=today, locale=LOCALE)
+    session.commit()
+    # One sold before the split is two that the later sell does not have: nine then, 18 now.
+    assert said_of(new_trade(p, share, "sell", before, 1, 25)) == (
+        f"That would leave trade {sell.id}, a sell, with more to sell than there is: "
+        "this portfolio would hold 18 of them on its date, counted in the shares of that day."
+    )
+    assert len(trades_of(session)) == 2
+
+
+def by_building_the_position(
+    trades: list[Trade], splits: list[Split], method: CostMethod
+) -> tuple[Trade, Decimal] | None:
+    """The first short sell and what is held before it, as it was found before the one
+    pass: by building the position, and building it again of the trades before the sell."""
+    try:
+        build_position(trades, splits, method)
+    except Oversold as oversold:
+        short = next(trade for trade in trades if trade.id == oversold.trade_id)
+
+        def place(trade: Trade) -> tuple[date, bool, int]:
+            return (trade.trade_date, trade.side == "sell", trade.id)
+
+        earlier = [trade for trade in trades if place(trade) < place(short)]
+        with maths():
+            position = build_position(earlier, splits, "fifo")
+            today = sum((held.units for held in position.open), Fraction(0))
+            return short, from_fraction(today / split_factor(splits, short.trade_date))
+    return None
+
+
+def test_the_one_pass_rule_says_what_building_the_position_said() -> None:
+    pick = random.Random(7)
+    ratios = [(1, 2), (2, 3), (10, 1)]
+    short = covered = short_across_a_split = 0
+    for _ in range(300):
+        days = [DAY + timedelta(days=pick.randrange(12)) for _ in range(pick.randrange(1, 9))]
+        splits = [
+            Split(
+                ex_date=DAY + timedelta(days=pick.randrange(-2, 15)),
+                ratio_from=ratio_from,
+                ratio_to=ratio_to,
+                source="made-up",
+            )
+            for ratio_from, ratio_to in pick.sample(ratios, pick.randrange(4))
+        ]
+        # Some histories sell little and are covered throughout; some sell much.
+        sells = pick.choice([["0.1", "0.25"], ["0.5", "1", "2"], ["1", "5", "7.25"]])
+        count = pick.randrange(1, 41)
+        ids = pick.sample(range(1, 1000), count)
+        trades = []
+        for trade_id in ids:
+            side = pick.choice(["buy", "buy", "sell", "sell", "received"])
+            quantity = pick.choice(sells if side == "sell" else ["1", "2", "5", "10", "0.5"])
+            trades.append(
+                Trade(
+                    id=trade_id,
+                    side=side,  # type: ignore[arg-type]
+                    trade_date=pick.choice(days),
+                    quantity=D(quantity),
+                    price=D(3),
+                    fee_currency="USD",
+                    paid_currency="USD",
+                )
+            )
+        method: CostMethod = pick.choice(["fifo", "average"])
+        expected = by_building_the_position(trades, splits, method)
+        assert _first_short(trades, splits) == expected, (trades, splits)
+        if expected is None:
+            covered += 1
+        else:
+            short += 1
+            first, _held = expected
+            short_across_a_split += any(split.ex_date > first.trade_date for split in splits)
+    # The made-up histories reach each answer there is, many times.
+    assert short > 60 and covered > 60 and short_across_a_split > 30
+
+
+def test_a_stored_split_without_a_ratio_is_still_an_error_not_a_refusal(
+    session: Session, p: Portfolio, share: Instrument
+) -> None:
+    buy = money_data.trade(session, p, share, "buy", DAY, 10, 20)
+    split = money_data.stored_split(session, share, date(2024, 6, 3), 1, 2)
+    session.commit()
+    # The table refuses such a split, so it is put there with the table's rule set aside,
+    # as a file edited by hand might hold it.
+    session.execute(text("PRAGMA ignore_check_constraints = ON"))
+    session.execute(
+        text("UPDATE corporate_actions SET ratio_from = 0 WHERE id = :id"), {"id": split.id}
+    )
+    session.execute(text("PRAGMA ignore_check_constraints = OFF"))
+    session.commit()
+    session.expire_all()
+
+    covered = new_trade(p, share, "sell", DAY, 1, 25)
+    with pytest.raises(ValueError, match="has no ratio") as error:
+        add_trade(session, covered, now=NOW, locale=LOCALE)
+    assert not isinstance(error.value, TradeError)
+    with pytest.raises(ValueError, match="has no ratio") as error:
+        edit_trade(session, buy.id, new_trade(p, share, "buy", DAY, 11, 20), now=NOW, locale=LOCALE)
+    assert not isinstance(error.value, TradeError)
+    with pytest.raises(ValueError, match="has no ratio") as error:
+        delete_trade(session, buy.id, locale=LOCALE)
+    assert not isinstance(error.value, TradeError)
+    session.rollback()
+    assert len(trades_of(session)) == 1
+    # And with no trade at all, as the position's own maths has it.
+    with pytest.raises(ValueError, match="has no ratio"):
+        _first_short([], [Split(ex_date=DAY, ratio_from=1, ratio_to=0, source="made-up")])
+
+
+def test_a_stored_quantity_that_is_not_above_zero_is_still_an_error_not_a_refusal() -> None:
+    # Nothing stores one: a file edited by hand might hold it. The position's own maths
+    # says the same of it, in the same words.
+    trades = [
+        Trade(
+            id=number,
+            side="buy",
+            trade_date=DAY,
+            quantity=D(quantity),
+            price=D(3),
+            fee_currency="USD",
+            paid_currency="USD",
+        )
+        for number, quantity in ((1, "10"), (2, "0"))
+    ]
+    with pytest.raises(ValueError, match="the quantity of trade 2 is not above zero: 0") as error:
+        _first_short(trades, [])
+    assert not isinstance(error.value, TradeError)
+    with pytest.raises(ValueError, match="the quantity of trade 2 is not above zero: 0"):
+        build_position(trades, [], "fifo")

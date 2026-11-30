@@ -38,7 +38,7 @@ from sqlalchemy.orm import Session
 from stocker.db.models import Instrument, Portfolio, Transaction
 from stocker.db.session import LOCAL_USER_ID, ensure_local_user
 from stocker.domain.exact import MAX_PLACES, from_fraction, maths, places
-from stocker.domain.lots import Oversold, Side, Trade, build_position, split_factor
+from stocker.domain.lots import Side, Trade, split_factor
 from stocker.domain.minor_units import MINOR_UNITS, major_currency_or_none
 from stocker.domain.types import InstrumentKind, Split
 from stocker.i18n import _, format_number
@@ -115,9 +115,7 @@ def add_trade(session: Session, new: NewTrade, *, now: datetime, locale: str) ->
     candidate = _as_trade(
         max((other.id for other in others), default=0) + 1, new, fee_currency, paid_currency
     )
-    _refuse_if_uncovered(
-        session, portfolio, instrument.id, [*others, candidate], candidate.id, locale
-    )
+    _refuse_if_uncovered(session, instrument.id, [*others, candidate], candidate.id, locale)
     row = Transaction(
         user_id=LOCAL_USER_ID,
         portfolio_id=portfolio.id,
@@ -204,7 +202,7 @@ def edit_trade(
                 "and add the right one."
             ),
         )
-    portfolio, instrument = _where(session, new)
+    _portfolio, instrument = _where(session, new)
     fee_currency, paid_currency = _checked(new, instrument, now)
     others = [
         other
@@ -212,9 +210,7 @@ def edit_trade(
         if other.id != row.id
     ]
     candidate = _as_trade(row.id, new, fee_currency, paid_currency)
-    _refuse_if_uncovered(
-        session, portfolio, instrument.id, [*others, candidate], candidate.id, locale
-    )
+    _refuse_if_uncovered(session, instrument.id, [*others, candidate], candidate.id, locale)
     for name, value in _values(new, fee_currency, paid_currency).items():
         setattr(row, name, value)
     session.flush()
@@ -228,15 +224,12 @@ def delete_trade(session: Session, trade_id: int, *, locale: str) -> None:
     sell needs, and for a trade that is not there.
     """
     row = _stored(session, trade_id)
-    portfolio = session.get(Portfolio, row.portfolio_id)
-    # The table keeps a trade's portfolio there as long as the trade is.
-    assert portfolio is not None
     left = [
         other
         for other in _trades(session, row.portfolio_id, row.instrument_id)
         if other.id != row.id
     ]
-    _refuse_if_uncovered(session, portfolio, row.instrument_id, left, None, locale)
+    _refuse_if_uncovered(session, row.instrument_id, left, None, locale)
     session.delete(row)
     session.flush()
 
@@ -510,7 +503,6 @@ def _values(new: NewTrade, fee_currency: str, paid_currency: str) -> dict[str, o
 
 def _refuse_if_uncovered(
     session: Session,
-    portfolio: Portfolio,
     instrument_id: int,
     trades: Sequence[Trade],
     subject_id: int | None,
@@ -521,20 +513,56 @@ def _refuse_if_uncovered(
     ``trades`` are all those the portfolio would have in the instrument. ``subject_id``
     is the one being added or changed, None when one is being deleted: it decides
     whether the sentence is about that trade or about another that it would leave short.
+
+    Whether a sell is covered does not depend on the way cost is worked out, so no
+    position is built: the trades are gone through once.
     """
     # Every stored split, also one that has not begun (``date.max``): each trade is
     # dated before such a one, so it multiplies what was bought and what was sold
     # alike, and whether a sell is covered, and by how much, is the same without it.
     splits = applying_splits(session, instrument_id, date.max)
-    try:
-        # Whether a sell is covered does not depend on the way cost is worked out.
-        build_position(trades, splits, portfolio.cost_method)
-    except Oversold as oversold:
-        short = next(trade for trade in trades if trade.id == oversold.trade_id)
-        held = _held_before(trades, splits, short)
-        if short.id == subject_id:
-            raise _sells_too_many(held, locale) from None
-        raise _leaves_short(short.id, held, locale) from None
+    found = _first_short(trades, splits)
+    if found is None:
+        return
+    short, held = found
+    if short.id == subject_id:
+        raise _sells_too_many(held, locale)
+    raise _leaves_short(short.id, held, locale)
+
+
+def _first_short(trades: Sequence[Trade], splits: Sequence[Split]) -> tuple[Trade, Decimal] | None:
+    """The first sell of ``trades`` for more than is held when it is applied, with what
+    is held then in shares as they were counted on its date. None: every sell is covered.
+
+    First in the order ``build_position`` applies trades in: by day, a day's sells
+    last, then by id. One pass, as ``_uncovered`` counts: every quantity is brought to
+    today's shares, so that one running sum goes across the splits, and what is held
+    is exact. Raises ``ValueError`` for a split without a ratio and for a trade whose
+    quantity is not above zero, as ``build_position`` does: either is an error in what
+    is stored, not a refusal.
+    """
+    with maths():
+        # Every split is looked at, the ones no trade comes before as well.
+        split_factor(splits, date.min)
+        for trade in trades:
+            if not trade.quantity > 0:
+                raise ValueError(
+                    f"the quantity of trade {trade.id} is not above zero: {trade.quantity}"
+                )
+        factors: dict[date, Fraction] = {}
+        held = Fraction(0)
+        for trade in sorted(trades, key=lambda t: (t.trade_date, t.side == "sell", t.id)):
+            if trade.trade_date not in factors:
+                factors[trade.trade_date] = split_factor(splits, trade.trade_date)
+            factor = factors[trade.trade_date]
+            units = Fraction(trade.quantity) * factor
+            if trade.side != "sell":
+                held += units
+            elif units > held:
+                return trade, from_fraction(held / factor)
+            else:
+                held -= units
+    return None
 
 
 def _sells_too_many(held: Decimal, locale: str) -> TradeError:
@@ -559,21 +587,6 @@ def _leaves_short(trade_id: int, held: Decimal, locale: str) -> TradeError:
             "shares of that day."
         ).format(id=trade_id, held=_number(held, locale)),
     )
-
-
-def _held_before(trades: Sequence[Trade], splits: Sequence[Split], sell: Trade) -> Decimal:
-    """What is held when ``sell`` is applied, in shares as they were counted on its date."""
-
-    def place(trade: Trade) -> tuple[date, bool, int]:
-        # The order ``build_position`` applies trades in.
-        return (trade.trade_date, trade.side == "sell", trade.id)
-
-    earlier = [trade for trade in trades if place(trade) < place(sell)]
-    with maths():
-        # None of these is short: ``sell`` is the first that is.
-        position = build_position(earlier, splits, "fifo")
-        today = sum((held.units for held in position.open), Fraction(0))
-        return from_fraction(today / split_factor(splits, sell.trade_date))
 
 
 def _number(value: Decimal, locale: str) -> str:
