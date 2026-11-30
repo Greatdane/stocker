@@ -8,8 +8,11 @@ is, with a warning if others can get into it.
 
 import logging
 import os
+import secrets
 import stat
 from pathlib import Path
+
+from stocker.i18n import _
 
 logger = logging.getLogger(__name__)
 
@@ -57,3 +60,25 @@ def create_private_file(path: Path) -> None:
     except FileExistsError:
         return
     os.close(descriptor)
+
+
+def check_writable(data_dir: Path) -> str | None:
+    """Whether stocker can keep its files in ``data_dir``: ``None``, or a sentence saying not.
+
+    The folder is made if it is missing, as ``ensure_data_dir`` makes it. A file is then
+    created in it for its owner alone and removed again, so nothing is left behind and
+    nothing that was there is touched. It is asked before the web application starts, so
+    that a folder given to another user is said in a sentence and not in a traceback.
+    """
+    probe = data_dir / f".stocker-write-check-{secrets.token_hex(8)}"
+    try:
+        ensure_data_dir(data_dir)
+        descriptor = os.open(probe, os.O_CREAT | os.O_EXCL | os.O_WRONLY, PRIVATE_FILE_MODE)
+        os.close(descriptor)
+        probe.unlink()
+    except OSError:
+        return _(
+            "stocker cannot write in its data folder {folder}: it runs as user number "
+            "{user}, so give that user the folder, or run stocker as the user that owns it."
+        ).format(folder=data_dir, user=os.geteuid())
+    return None

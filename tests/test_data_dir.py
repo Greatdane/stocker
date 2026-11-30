@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from stocker.config import Settings
-from stocker.data_dir import create_private_file, ensure_data_dir
+from stocker.data_dir import check_writable, create_private_file, ensure_data_dir
 from stocker.main import create_app
 
 
@@ -112,3 +112,36 @@ def test_private_file_is_created_once_and_an_existing_one_is_left_as_it_is(tmp_p
     create_private_file(existing)
     assert existing.read_text() == "kept"
     assert mode(existing) == 0o644
+
+
+def test_a_folder_that_can_be_written_in_is_said_to_be_so_and_keeps_nothing(
+    tmp_path: Path,
+) -> None:
+    folder = tmp_path / "data"
+    assert check_writable(folder) is None
+    assert mode(folder) == 0o700
+    assert list(folder.iterdir()) == []
+    (folder / "stocker.db").write_text("kept")
+    assert check_writable(folder) is None
+    assert [path.name for path in folder.iterdir()] == ["stocker.db"]
+
+
+def test_a_folder_that_cannot_be_made_is_said_in_a_sentence(tmp_path: Path) -> None:
+    if os.geteuid() == 0:
+        pytest.skip("root writes in any folder")
+    parent = tmp_path / "closed"
+    parent.mkdir()
+    parent.chmod(0o500)
+    try:
+        said = check_writable(parent / "data")
+    finally:
+        parent.chmod(0o700)
+    assert said is not None and str(parent / "data") in said
+    assert f"user number {os.geteuid()}" in said and "\n" not in said
+
+
+def test_a_path_that_is_a_file_is_said_in_a_sentence(tmp_path: Path) -> None:
+    file = tmp_path / "data"
+    file.write_text("")
+    said = check_writable(file)
+    assert said is not None and str(file) in said

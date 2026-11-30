@@ -23,8 +23,19 @@ or a file: pages for them are not built yet.
 
 ## Run it
 
-You need Docker. There are no published images yet, so you build the image on
-your own machine; published, versioned images will come later.
+You need Docker. stocker is published as an image for amd64 and arm64
+machines:
+
+| Image | What it is |
+|---|---|
+| `ghcr.io/greatdane/stocker:0.1.0` | Exactly this version. It never changes. |
+| `ghcr.io/greatdane/stocker:0.1` | The newest `0.1.x`, so it moves when a fix is released. |
+
+There is no `latest` tag, on purpose: a newer stocker changes its database
+when it first starts, so moving to one is something you decide, by writing the
+new version yourself, after making a backup. `0.1.0-amd64` and `0.1.0-arm64`
+are the same version for one kind of machine; Docker picks the right one from
+`0.1.0` without being told.
 
 **stocker has no login unless you set a password.** Without one, anyone who
 can reach its port can read and change everything in it. With one
@@ -33,6 +44,25 @@ are closed to whoever has not typed it. Either way, run it only on a home
 network or behind a VPN, and never expose the port to the internet: do not
 forward it on your router, and do not put it behind a public address.
 
+### With Docker
+
+```bash
+mkdir -p data && chmod 700 data
+sudo chown 1000:1000 data    # Linux only, see "The data folder" below
+docker run -d --name stocker --restart unless-stopped \
+  -p 8080:8080 -v "$PWD/data":/data ghcr.io/greatdane/stocker:0.1.0
+```
+
+Then open <http://localhost:8080>, or `http://<your server's address>:8080`
+from another device. That is the command for a home server: any device on
+your network can open stocker. On a single machine, where only the computer
+it runs on should reach it, publish the port on that computer alone:
+
+```bash
+docker run -d --name stocker --restart unless-stopped \
+  -p 127.0.0.1:8080:8080 -v "$PWD/data":/data ghcr.io/greatdane/stocker:0.1.0
+```
+
 ### With Docker Compose
 
 ```bash
@@ -40,32 +70,32 @@ git clone https://github.com/Greatdane/stocker.git
 cd stocker
 mkdir -p data && chmod 700 data
 sudo chown 1000:1000 data    # Linux only, see "The data folder" below
-docker compose up -d --build
+docker compose up -d
 ```
 
-Then open <http://localhost:8080>, or `http://<your server's address>:8080`
-from another device.
-
-`docker-compose.yml` offers two ways to publish the port. Use one:
+`docker-compose.yml` runs the published image by its version and builds
+nothing. It offers two ways to publish the port. Use one:
 
 | Line in `docker-compose.yml` | Use it for | Who can open stocker |
 |---|---|---|
 | `"8080:8080"` (the default) | A home server | Any device on your network |
 | `"127.0.0.1:8080:8080"` | A single machine | Only the computer it runs on |
 
-### With plain Docker
+### Building the image yourself
+
+From a checkout of this repository, on an amd64 or arm64 machine:
 
 ```bash
 docker build -t stocker:dev .
-mkdir -p data && chmod 700 data
-sudo chown 1000:1000 data    # Linux only
-docker run -d --name stocker --restart unless-stopped \
-  -p 8080:8080 -v "$PWD/data":/data stocker:dev
 ```
 
-Write `-p 127.0.0.1:8080:8080` instead if only this computer should reach it.
+Then write `stocker:dev` where the commands above have
+`ghcr.io/greatdane/stocker:0.1.0`. Compose takes the image's name from
+`STOCKER_IMAGE`:
 
-The image builds and runs on both amd64 and arm64 machines.
+```bash
+STOCKER_IMAGE=stocker:dev docker compose up -d
+```
 
 ### The data folder
 
@@ -94,6 +124,10 @@ and run the container as yourself instead: add `--user "$(id -u):$(id -g)"`
 to `docker run`, or a `user:` line holding your own two numbers (shown by
 `id -u` and `id -g`) to the service in `docker-compose.yml`. Docker Desktop on
 macOS and Windows needs neither.
+
+When stocker cannot write in the folder it does not start: it stops at once
+and says so in one line of its log, which names the folder and the number of
+the user it runs as.
 
 ### Which addresses it answers to
 
@@ -423,7 +457,8 @@ docker compose exec stocker stocker password hash
 The first line it prints is the hash, and starts `scrypt:16384:8:1:`. Put that
 line after `STOCKER_PASSWORD_HASH=` exactly as it is printed, in `.env`, in a compose file
 or in a shell: it has no `$` in it, so nothing in it needs escaping or
-doubling. Then start stocker again. A plain `STOCKER_PASSWORD` that has a `$`
+doubling. Then start stocker again; with Compose that is `docker compose up -d`
+once more. A plain `STOCKER_PASSWORD` that has a `$`
 in it is another matter: Compose reads `$` as the start of a variable's name,
 and stocker is then given a different password from the one you wrote. Use
 the hash for such a password.
@@ -496,6 +531,13 @@ access tokens" or give `--with-secrets`; the download is then named
 backup, so everybody signs in again after a restore. When `STOCKER_SECRET_KEY`
 is set, the saved places and keys in a backup are encrypted with it, and only
 a stocker started with the same key can read them.
+
+In the container, write the backup into the data folder, which is the folder
+you mounted:
+
+```bash
+docker compose exec stocker stocker backup /data/stocker-backup.db
+```
 
 Restoring is a command, never a page, because the database cannot be changed
 under a stocker that is running:

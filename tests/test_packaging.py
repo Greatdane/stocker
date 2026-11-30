@@ -13,6 +13,8 @@ from datetime import date
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 ROOT = Path(__file__).parent.parent
 PROJECT = "stocker"
 VENDOR = ROOT / "src/stocker/web/static/vendor"
@@ -518,3 +520,169 @@ def test_readme_says_how_the_chart_file_is_made() -> None:
     readme = " ".join((ROOT / "README.md").read_text().split())
     assert "scripts/echarts/build.sh" in readme
     assert "Node is needed only to remake that file" in readme
+
+
+DOCKER_CHECK = ROOT / "scripts/docker_check.sh"
+PUBLISHED_IMAGE = "ghcr.io/greatdane/stocker"
+LOCAL_IMAGE = "stocker:dev"
+
+
+def project_version() -> str:
+    version: str = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["version"]
+    return version
+
+
+def test_the_compose_file_runs_a_versioned_image_and_builds_nothing() -> None:
+    compose = (ROOT / "docker-compose.yml").read_text()
+    settings = [line.strip() for line in compose.splitlines() if not line.strip().startswith("#")]
+    assert f"image: ${{STOCKER_IMAGE:-{PUBLISHED_IMAGE}:{project_version()}}}" in settings
+    assert len([line for line in settings if line.startswith("image:")]) == 1
+    assert not [line for line in settings if line.startswith("build")]
+    assert "--build" not in compose
+
+
+def test_the_image_is_labelled_with_its_source_and_licence() -> None:
+    dockerfile = (ROOT / "Dockerfile").read_text()
+    runtime = dockerfile[dockerfile.rindex("\nFROM ") :]
+    labels = dict(
+        re.findall(r'^\s*(?:LABEL )?org\.opencontainers\.image\.(\w+)="([^"]*)"', runtime, re.M)
+    )
+    assert set(labels) == {"title", "description", "licenses", "source", "version", "revision"}
+    assert labels["title"] == "stocker"
+    assert labels["source"] == "https://github.com/Greatdane/stocker"
+    pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]
+    assert labels["licenses"] == pyproject["license"] == "MIT"
+    assert labels["description"] == pyproject["description"]
+    # What the image is of is told to the build, and a build told nothing says so.
+    assert labels["version"] == "${VERSION}" and labels["revision"] == "${REVISION}"
+    assert re.search(r"^ARG VERSION=dev$", runtime, re.M)
+    assert re.search(r"^ARG REVISION=$", runtime, re.M)
+
+
+def test_the_stylesheet_is_built_on_the_machine_that_builds() -> None:
+    """Tailwind crashes under emulation, and its output is the same for every processor."""
+    dockerfile = (ROOT / "Dockerfile").read_text()
+    stages = re.split(r"^(?=FROM )", dockerfile, flags=re.M)[1:]
+    stylesheet = [stage for stage in stages if " AS stylesheet" in stage.splitlines()[0]]
+    assert len(stylesheet) == 1
+    assert stylesheet[0].startswith("FROM --platform=$BUILDPLATFORM ")
+    assert "bin/tailwindcss" in stylesheet[0] and "fetch_tailwind.sh" in stylesheet[0]
+    for stage in stages:
+        if stage is not stylesheet[0]:
+            assert "tailwindcss" not in stage and "curl" not in stage, stage.splitlines()[0]
+    assert "COPY --from=stylesheet " in dockerfile
+
+
+def run_docker_check(
+    tmp_path: Path, *arguments: str, rows: str | None = None
+) -> tuple[subprocess.CompletedProcess[str], list[str]]:
+    """Run the script with a ``docker`` first on PATH that only writes down what it is asked.
+
+    That ``docker`` starts nothing: ``run``, ``compose`` and ``buildx`` fail at once, so
+    every row fails without waiting, and everything else answers nothing.
+    """
+    shims = tmp_path / "shims"
+    shims.mkdir()
+    calls = tmp_path / "calls"
+    calls.touch()
+    shim = shims / "docker"
+    shim.write_text(
+        "#!/bin/sh\n"
+        f'echo "$*" >> "{calls}"\n'
+        'case "$1" in run|compose|buildx) exit 1 ;; esac\n'
+        "exit 0\n"
+    )
+    shim.chmod(0o755)
+    environment = {
+        "PATH": f"{shims}:/usr/bin:/bin",
+        "TMPDIR": str(tmp_path),
+        "HOME": str(tmp_path),
+    }
+    if rows is not None:
+        environment["DOCKER_CHECK_ROWS"] = rows
+    done = subprocess.run(
+        ["/bin/bash", str(DOCKER_CHECK), *arguments],
+        capture_output=True,
+        text=True,
+        env=environment,
+        cwd=tmp_path,
+        timeout=60,
+        check=False,
+    )
+    return done, calls.read_text().splitlines()
+
+
+@pytest.mark.parametrize("arguments", [("stocker:check", "8080"), ("stocker:check", "08080")])
+def test_the_docker_check_refuses_port_8080(tmp_path: Path, arguments: tuple[str, ...]) -> None:
+    done, calls = run_docker_check(tmp_path, *arguments)
+    assert done.returncode == 2
+    assert "8080" in done.stderr and done.stdout == ""
+    assert calls == []
+
+
+@pytest.mark.parametrize(
+    "arguments", [(), ("stocker:check", "http"), ("stocker:check", "0"), ("a", "8765", "b")]
+)
+def test_the_docker_check_refuses_what_it_cannot_run(
+    tmp_path: Path, arguments: tuple[str, ...]
+) -> None:
+    done, calls = run_docker_check(tmp_path, *arguments)
+    assert done.returncode == 2 and done.stdout == "" and calls == []
+
+
+@pytest.mark.parametrize("rows", ["0", "11", "1 two", "1;2", ""])
+def test_the_docker_check_refuses_a_row_it_does_not_have(tmp_path: Path, rows: str) -> None:
+    done, calls = run_docker_check(tmp_path, "stocker:check", "8765", rows=rows)
+    assert done.returncode == 2 and done.stdout == "" and calls == []
+
+
+def test_the_docker_check_runs_only_the_rows_it_is_given(tmp_path: Path) -> None:
+    done, calls = run_docker_check(tmp_path, "stocker:check", "8765", rows="1 2")
+    assert done.returncode == 1
+    assert [line.split()[:2] for line in done.stdout.splitlines()] == [
+        ["FAILED", "1"],
+        ["FAILED", "2"],
+    ]
+    asked = [call.split()[0] for call in calls]
+    assert "run" in asked
+    # Compose belongs to rows 5 and 8, volumes to 6 and 7, and a build to 10.
+    assert not {"compose", "volume", "buildx", "build"} & set(asked)
+
+
+def test_the_docker_check_runs_the_tenth_row_only_when_it_is_named(tmp_path: Path) -> None:
+    done, calls = run_docker_check(tmp_path, "stocker:check", "8765", rows="10")
+    assert done.returncode == 1
+    assert [line.split()[:2] for line in done.stdout.splitlines()] == [["FAILED", "10"]]
+    assert calls[0].startswith("buildx build --platform linux/amd64,linux/arm64 ")
+
+
+def test_the_docker_check_leaves_nothing_behind_and_touches_only_what_it_named(
+    tmp_path: Path,
+) -> None:
+    done, calls = run_docker_check(tmp_path, "stocker:check", "8765", rows="1 5 6 7")
+    assert done.returncode == 1
+    # The temp folder it made is gone: only the shim and its record are left.
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["calls", "shims"]
+    for call in calls:
+        words = call.split()
+        if words[0] in ("rm", "rmi") or words[:2] in (["volume", "rm"], ["network", "rm"]):
+            named = [word for word in words[1:] if not word.startswith("-") and word != "rm"]
+            assert named and all(name.startswith("stocker-check-") for name in named), call
+        assert "prune" not in words and "push" not in words and "login" not in words, call
+        assert "pull" not in words, call
+
+
+def test_the_docker_check_never_publishes_port_8080_or_asks_a_real_source() -> None:
+    script = DOCKER_CHECK.read_text()
+    code = "\n".join(line for line in script.splitlines() if not line.lstrip().startswith("#"))
+    assert not re.search(r"(^|[\s\"':])8080:", code)
+    for word in ("docker push", "docker login", "docker pull", "system prune", "yfinance"):
+        assert word not in code, word
+    # Every container it starts is on the made-up prices.
+    assert "STOCKER_PROVIDER=fake" in code and "STOCKER_PROVIDER: fake" in code
+
+
+def test_ci_never_pushes_or_logs_in() -> None:
+    workflow = (ROOT / ".github/workflows/ci.yml").read_text()
+    for word in ("docker push", "docker login", "packages:"):
+        assert word not in workflow, word

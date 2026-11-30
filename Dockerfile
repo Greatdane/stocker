@@ -9,12 +9,31 @@ ARG UV_IMAGE=ghcr.io/astral-sh/uv:0.9.13@sha256:f07d1bf7b1fb4b983eed2b31320e25a2
 
 FROM ${UV_IMAGE} AS uv
 
-FROM ${PYTHON_IMAGE} AS build
+# The stylesheet is the same file for every processor, so it is built on the machine
+# that builds, never under emulation: the Tailwind program crashes under QEMU when an
+# arm64 machine builds the amd64 image.
+FROM --platform=$BUILDPLATFORM ${PYTHON_IMAGE} AS stylesheet
 
 # curl is needed by scripts/fetch_tailwind.sh, and only in this stage.
 RUN apt-get update \
     && apt-get install --yes --no-install-recommends ca-certificates curl \
     && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+# The Tailwind program for this machine's processor, checked against its pinned sha256.
+COPY scripts/fetch_tailwind.sh scripts/fetch_tailwind.sh
+RUN scripts/fetch_tailwind.sh
+
+# The stylesheet is not in the repository: Tailwind reads the pages for the classes
+# they use, and writes it.
+COPY src/ src/
+RUN bin/tailwindcss -i src/stocker/web/static/css/input.css \
+        -o src/stocker/web/static/css/app.css --minify \
+    && test -s src/stocker/web/static/css/app.css
+
+
+FROM ${PYTHON_IMAGE} AS build
 
 COPY --from=uv /uv /usr/local/bin/uv
 
@@ -30,16 +49,10 @@ WORKDIR /app
 COPY pyproject.toml uv.lock ./
 RUN uv sync --frozen --no-dev --no-install-project
 
-# The Tailwind program for this machine's processor, checked against its pinned sha256.
-COPY scripts/fetch_tailwind.sh scripts/fetch_tailwind.sh
-RUN scripts/fetch_tailwind.sh
-
-# The stylesheet is not in the repository: build it, then install stocker with it inside.
+# Then stocker itself, with the stylesheet inside.
 COPY LICENSE ./
 COPY src/ src/
-RUN bin/tailwindcss -i src/stocker/web/static/css/input.css \
-        -o src/stocker/web/static/css/app.css --minify \
-    && test -s src/stocker/web/static/css/app.css
+COPY --from=stylesheet /app/src/stocker/web/static/css/app.css src/stocker/web/static/css/app.css
 RUN uv sync --frozen --no-dev --no-editable
 
 
@@ -49,6 +62,17 @@ RUN groupadd --gid 1000 stocker \
     && useradd --uid 1000 --gid 1000 --create-home --shell /usr/sbin/nologin stocker \
     && mkdir --mode=0700 /data \
     && chown stocker:stocker /data
+
+# What this image is, for whoever finds it in a registry or on a machine. A release
+# says which version and which commit it was built from; a build told neither is "dev".
+ARG VERSION=dev
+ARG REVISION=
+LABEL org.opencontainers.image.title="stocker" \
+      org.opencontainers.image.description="A self-hosted stock dashboard with price alerts." \
+      org.opencontainers.image.licenses="MIT" \
+      org.opencontainers.image.source="https://github.com/Greatdane/stocker" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.revision="${REVISION}"
 
 # The virtualenv holds every dependency and stocker itself, with its pages,
 # stylesheet and database migrations.

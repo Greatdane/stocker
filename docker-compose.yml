@@ -1,6 +1,10 @@
-# Runs stocker from an image built on this machine:
+# Runs the published stocker image, by its version:
 #
-#   docker compose up -d --build
+#   docker compose up -d
+#
+# To run an image you built yourself (`docker build -t stocker:dev .`), name it:
+#
+#   STOCKER_IMAGE=stocker:dev docker compose up -d
 #
 # stocker has no login unless you set a password (STOCKER_PASSWORD or
 # STOCKER_PASSWORD_HASH below). Either way, run it only on a home network or
@@ -8,8 +12,8 @@
 
 services:
   stocker:
-    build: .
-    image: stocker:dev
+    # A version, never "latest": moving to a newer stocker is a change you make here.
+    image: ${STOCKER_IMAGE:-ghcr.io/greatdane/stocker:0.1.0}
     restart: unless-stopped
     ports:
       # Home server: other devices on your network can open it.

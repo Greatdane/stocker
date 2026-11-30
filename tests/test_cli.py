@@ -1,3 +1,6 @@
+import os
+import stat
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -199,3 +202,65 @@ def test_a_password_that_is_taken_or_blank_starts_stocker(
     cli.main([command])
     assert len(uvicorn_calls) == 1
     assert capsys.readouterr().err == ""
+
+
+@pytest.fixture
+def closed_folder(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
+    """A data folder that is there and that stocker may read but not write in."""
+    if os.geteuid() == 0:
+        pytest.skip("root writes in any folder")
+    folder = tmp_path / "closed"
+    folder.mkdir()
+    folder.chmod(0o500)
+    monkeypatch.setenv("STOCKER_DATA_DIR", str(folder))
+    yield folder
+    folder.chmod(0o700)
+
+
+@pytest.mark.usefixtures("no_password_in_the_environment")
+@pytest.mark.parametrize("command", ["serve", "dev"])
+def test_serve_refuses_a_data_folder_it_cannot_write_in_one_sentence(
+    uvicorn_calls: list[tuple[tuple[Any, ...], dict[str, Any]]],
+    capsys: pytest.CaptureFixture[str],
+    closed_folder: Path,
+    command: str,
+) -> None:
+    with pytest.raises(SystemExit) as exit_:
+        cli.main([command])
+    assert exit_.value.code == 1
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert len(err.splitlines()) == 1 and "Traceback" not in err
+    assert str(closed_folder) in err
+    assert f"user number {os.geteuid()}" in err
+    assert list(closed_folder.iterdir()) == []
+
+
+@pytest.mark.usefixtures("no_password_in_the_environment")
+@pytest.mark.parametrize("command", ["serve", "dev"])
+def test_serve_starts_nothing_when_the_folder_is_refused(
+    uvicorn_calls: list[tuple[tuple[Any, ...], dict[str, Any]]],
+    tailwind_calls: list[list[str]],
+    empty_checkout: Path,
+    closed_folder: Path,
+    command: str,
+) -> None:
+    (empty_checkout / "bin").mkdir()
+    (empty_checkout / "bin" / "tailwindcss").touch()
+    with pytest.raises(SystemExit):
+        cli.main([command])
+    assert uvicorn_calls == [] and tailwind_calls == []
+
+
+@pytest.mark.usefixtures("no_password_in_the_environment")
+def test_serve_makes_a_missing_data_folder_and_leaves_no_probe_in_it(
+    uvicorn_calls: list[tuple[tuple[Any, ...], dict[str, Any]]],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    folder = tmp_path / "not" / "there"
+    monkeypatch.setenv("STOCKER_DATA_DIR", str(folder))
+    cli.main(["serve"])
+    assert len(uvicorn_calls) == 1
+    assert stat.S_IMODE(folder.stat().st_mode) == 0o700
+    assert list(folder.iterdir()) == []

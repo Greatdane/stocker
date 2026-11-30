@@ -22,7 +22,7 @@ from typing import NoReturn, TextIO, get_args
 
 import uvicorn
 
-from stocker import cli_admin, cli_data, cli_portfolio
+from stocker import cli_admin, cli_data, cli_portfolio, data_dir
 from stocker.clock import SystemClock
 from stocker.config import Settings
 from stocker.datalayer import DataLayer
@@ -1103,6 +1103,13 @@ def main(argv: Sequence[str] | None = None) -> None:
         access.configured_hash(settings)
     except access.AccessError as error:
         cli_data.fail(error.message)
+        sys.exit(cli_data.FAILED)
+
+    # The same for the data folder: one that cannot be written in fails inside the
+    # application's start, with a traceback, and a container then restarts for ever.
+    refused = data_dir.check_writable(settings.data_dir)
+    if refused is not None:
+        cli_data.fail(refused)
         sys.exit(cli_data.FAILED)
 
     if args.command == "dev":

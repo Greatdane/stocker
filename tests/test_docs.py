@@ -4,6 +4,7 @@ import dataclasses
 import io
 import re
 import tokenize
+import tomllib
 from datetime import timedelta
 from pathlib import Path
 
@@ -870,3 +871,84 @@ def test_the_money_doc_says_what_bringing_trades_in_does() -> None:
     steps = (SOURCE / "web" / "templates" / "_setup_step.html").read_text()
     assert "Average cost: a sell takes the same part of every purchase you still hold." in steps
     assert "a sell takes the same part of every purchase you still hold" in said
+
+
+def _commands(readme: str) -> list[str]:
+    """Every command in the README's ``bash`` blocks, a continued one joined into one line."""
+    found: list[str] = []
+    for block in re.findall(r"^```bash\n(.*?)^```$", readme, flags=re.MULTILINE | re.DOTALL):
+        found.extend(
+            " ".join(line.split()) for line in block.replace("\\\n", " ").splitlines() if line
+        )
+    return found
+
+
+def test_every_docker_command_in_the_readme_names_the_version_or_the_local_tag() -> None:
+    readme = README.read_text()
+    version = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["version"]
+    published = f"ghcr.io/greatdane/stocker:{version}"
+    assert ":latest" not in readme
+    # Every image named anywhere in the README carries a tag, and a tag that exists.
+    minor = version.rsplit(".", 1)[0]
+    tags = {version, minor, f"{version}-amd64", f"{version}-arm64"}
+    for tag in re.findall(r"ghcr\.io/greatdane/stocker(\S*)", readme):
+        assert tag.rstrip("`.,)") in {f":{known}" for known in tags}, tag
+    for tag in re.findall(r"(?<![/\w.-])stocker:([\w.-]+)", readme):
+        assert tag == "dev", tag
+    commands = _commands(readme)
+    runs = [command for command in commands if command.startswith("docker run ")]
+    builds = [command for command in commands if command.startswith("docker build ")]
+    assert runs and builds
+    for command in runs:
+        assert command.split()[-1] in (published, "stocker:dev"), command
+    for command in builds:
+        assert "-t stocker:dev " in command, command
+    # Compose is given the image by the compose file, or by STOCKER_IMAGE for a local build.
+    assert "STOCKER_IMAGE=stocker:dev docker compose up -d" in commands
+    assert not [command for command in commands if "--build" in command]
+    flowing = _flowing(README)
+    assert f"`{published}`" in flowing and f"`ghcr.io/greatdane/stocker:{minor}`" in flowing
+    assert "There is no `latest` tag" in flowing
+
+
+def test_the_readme_has_both_run_commands_and_the_warning() -> None:
+    readme = README.read_text()
+    commands = _commands(readme)
+    image = "ghcr.io/greatdane/stocker:0.1.0"
+    assert (
+        "docker run -d --name stocker --restart unless-stopped "
+        f'-p 8080:8080 -v "$PWD/data":/data {image}'
+    ) in commands
+    assert (
+        "docker run -d --name stocker --restart unless-stopped "
+        f'-p 127.0.0.1:8080:8080 -v "$PWD/data":/data {image}'
+    ) in commands
+    assert "never expose the port to the internet" in _flowing(README)
+    # The published image comes first, then Compose, then building it yourself.
+    order = [
+        readme.index("### With Docker\n"),
+        readme.index("### With Docker Compose\n"),
+        readme.index("### Building the image yourself\n"),
+        readme.index("### The data folder\n"),
+    ]
+    assert order == sorted(order)
+
+
+def test_the_docker_check_runs_the_commands_the_readme_gives() -> None:
+    """What `scripts/docker_check.sh` runs is what the README tells its reader to type."""
+    script = (ROOT / "scripts" / "docker_check.sh").read_text()
+    commands = _commands(README.read_text())
+    for command in (
+        "mkdir -p data && chmod 700 data",
+        "docker compose up -d",
+        "docker compose stop stocker",
+        "docker compose run --rm stocker stocker restore /data/stocker-backup.db",
+    ):
+        assert command in commands, command
+        assert command in script, command
+    assert "docker compose exec stocker stocker password hash" in commands
+    assert "docker compose exec -T stocker stocker password hash" in script
+    assert "docker compose exec stocker stocker backup /data/stocker-backup.db" in commands
+    assert "docker compose exec -T stocker stocker backup /data/stocker-backup.db" in script
+    # The single-machine run, with its name, its port and its image changed.
+    assert "--restart unless-stopped" in script and '-v "$PWD/data":/data' in script
