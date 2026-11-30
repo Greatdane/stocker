@@ -248,7 +248,8 @@ To try them without your own data or a real price source, start stocker with
 `STOCKER_PROVIDER=fake` (a line `STOCKER_PROVIDER: fake` under `environment:` in
 `docker-compose.yml`, or `-e STOCKER_PROVIDER=fake` for plain Docker), search
 for `demo`, and open one of the three made-up stocks it
-finds. Any screenshots of stocker are made this way: from the fake provider,
+finds. Each has a made-up price that never moves and a made-up previous close,
+so the day's change it shows is made up as well, and the same every day. Any screenshots of stocker are made this way: from the fake provider,
 with made-up stocks and made-up trades only.
 
 The look of the pages is set under "Look and times" on the Settings page, or
@@ -362,7 +363,7 @@ All of them are optional.
 | `STOCKER_SECRET_KEY` | none | A passphrase used to encrypt the notification addresses you save. See below. |
 | `STOCKER_ALERT_INTERVAL_SECONDS` | `120` | How often, in seconds, prices are checked against your alerts. The least it can be is `30`. |
 | `STOCKER_LOCALE` | `en_GB` | How numbers, money and dates are written, for example `en_US` or `de_DE`. |
-| `STOCKER_PROVIDER` | `yfinance` | Where prices come from. `fake` is for trying stocker out without Yahoo Finance: it knows three made-up stocks and nothing else, `DEMO.A` (always 100 euros), `DEMO.B` (always 2.50 pounds) and `DEMO-USD` (always 25,000 dollars). |
+| `STOCKER_PROVIDER` | `yfinance` | Where prices come from. `fake` is for trying stocker out without Yahoo Finance: it knows three made-up stocks and nothing else, `DEMO.A` (always 100 euros), `DEMO.B` (always 2.50 pounds) and `DEMO-USD` (always 25,000 dollars). Each has a made-up previous close as well (98 euros, 2.55 pounds and 24,750 dollars), so every day shows the same day's change. |
 | `STOCKER_SCHEDULER_ENABLED` | `true` | Set to `false` to stop checking alerts, and to stop the fetching of splits, dividends and price history that stocker otherwise does by itself once a day. Notifications waiting to be sent, the notice of a split that a page fetched among them, are sent only while it is `true`. The pages still work. |
 | `STOCKER_HOST` | `127.0.0.1` (`0.0.0.0` in the image) | The address stocker listens on. Outside Docker the default lets only the computer it runs on reach it; `0.0.0.0` lets other devices in. In Docker leave it alone, and choose who can reach stocker where you publish the port. |
 | `STOCKER_PORT` | `8080` | The port stocker listens on. In Docker leave it alone and change the first number of the published port instead, for example `-p 9000:8080`. |
@@ -912,6 +913,21 @@ each source you use.
   worked out.
 
 stocker is not financial or tax advice and never places trades.
+
+## Tests
+
+`uv run pytest` runs the tests that need nothing but this checkout. Two kinds
+are left out unless asked for by name:
+
+- `uv run pytest -m browser` opens every page in a real browser, at phone and
+  laptop width and in both themes, against a stocker started on the fake
+  provider's made-up prices. It needs the stylesheet built
+  (`scripts/fetch_tailwind.sh`, then the `bin/tailwindcss` command written at
+  the top of that script) and Chromium fetched once: `uv run playwright install
+  chromium`. The browser is a tool for these tests only and is not in the
+  image.
+- `uv run pytest -m live` asks a real price source, and is for checking that
+  a source still answers as stocker expects.
 
 ## Licence
 

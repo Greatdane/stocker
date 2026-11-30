@@ -32,6 +32,7 @@ dev = [
     "time-machine",
     "ruff",
     "mypy",
+    "playwright",
 ]
 
 [build-system]
@@ -49,9 +50,10 @@ testpaths = ["tests"]
 pythonpath = ["tests/services"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
-addopts = "-m 'not live'"
+addopts = "-m 'not live and not browser'"
 markers = [
     "live: talks to a real market data provider; opt in with `pytest -m live`",
+    "browser: drives a real Chromium against a stocker on made-up prices; run `uv run playwright install chromium` once, then `uv run pytest -m browser`",
 ]
 filterwarnings = [
     "error",

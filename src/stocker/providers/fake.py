@@ -73,6 +73,14 @@ DEMO_STOCKS: tuple[tuple[str, str, InstrumentKind, str, Decimal], ...] = (
     ("DEMO-USD", "Made-up Coin", "crypto", "USD", Decimal("25000.00")),
 )
 
+# What each closed at the day before, as invented as its price: without one a page has
+# no day's change to show. The bars below know nothing of it: they climb to the price.
+DEMO_PREVIOUS_CLOSES: dict[str, Decimal] = {
+    "DEMO.A": Decimal("98.00"),
+    "DEMO.B": Decimal("2.55"),
+    "DEMO-USD": Decimal("24750.00"),
+}
+
 # The rest of the demo data, as invented as the prices. ``add_demo_stocks`` dates the
 # bars and rates from the clock; everything else is fixed here.
 DEMO_BAR_COUNT = 30
@@ -184,7 +192,8 @@ class FakeProvider:
     def add_demo_stocks(self) -> None:
         """Make the provider know ``DEMO_STOCKS`` and the demo data that goes with them.
 
-        Each stock quotes at a fixed price that never goes stale. The bars and
+        Each stock quotes at a fixed price that never goes stale, against a fixed
+        previous close. The bars and
         the rates are dated from the clock's time when this is called.
         """
         today = self._today()
@@ -201,7 +210,10 @@ class FakeProvider:
                 source=self.id,
             )
             self._quotes[symbol] = _StoredQuote(
-                price=price, currency=currency, as_of=None, prev_close=None
+                price=price,
+                currency=currency,
+                as_of=None,
+                prev_close=DEMO_PREVIOUS_CLOSES[symbol],
             )
             self.set_history(
                 symbol,

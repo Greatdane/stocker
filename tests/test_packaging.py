@@ -5,6 +5,7 @@ import json
 import re
 import shutil
 import subprocess
+import sys
 import tomllib
 import warnings
 import zipfile
@@ -123,6 +124,43 @@ def test_every_installed_package_has_a_licence_entry_at_its_locked_version() -> 
     entries = licence_entries()
     for name, version in locked_runtime_packages().items():
         assert entries.get(name) == version, f"{name} {version}"
+
+
+def test_the_browser_the_tests_drive_is_not_installed_in_the_image() -> None:
+    pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text())
+    assert "playwright" in pyproject["dependency-groups"]["dev"]
+    assert "playwright" not in runtime_dependency_names()
+    # The image installs what uv.lock names without the dev group, and nothing else.
+    installed = locked_runtime_packages()
+    assert "playwright" not in installed
+
+
+def test_the_default_run_selects_no_browser_test() -> None:
+    pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text())
+    assert pyproject["tool"]["pytest"]["ini_options"]["addopts"] == "-m 'not live and not browser'"
+
+    collected = subprocess.run(
+        [sys.executable, "-m", "pytest", "--collect-only", "-q", "tests/browser"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    # 5 is pytest's "no tests were collected".
+    assert collected.returncode == 5, collected.stdout + collected.stderr
+    summary = collected.stdout.strip().splitlines()[-1]
+    found = re.fullmatch(r"no tests collected \((\d+) deselected\) in .*", summary)
+    assert found is not None, summary
+    # Every page in four looks, at the least: the folder is not simply empty.
+    assert int(found[1]) >= 48
+
+
+def test_readme_says_how_the_browser_tests_are_run() -> None:
+    readme = " ".join((ROOT / "README.md").read_text().split())
+    assert "`uv run pytest -m browser`" in readme
+    assert "`uv run playwright install chromium`" in readme
+    assert "made-up previous close" in readme
 
 
 def test_the_calendar_library_ships_with_the_app() -> None:

@@ -29,6 +29,7 @@ from stocker.providers.base import (
     SymbolNotSupported,
 )
 from stocker.providers.fake import DEMO_STOCKS, FakeNotifier, FakeProvider
+from stocker.web import figures
 
 NOON = datetime(2026, 3, 4, 12, 0, tzinfo=UTC)
 
@@ -643,3 +644,53 @@ def test_fake_refuses_a_market_value_without_its_currency() -> None:
         p.set_fundamentals("AAA", market_cap=Decimal("1"), currency=None, trailing_pe=None)
     with pytest.raises(ValueError):
         p.set_fundamentals("AAA", market_cap=None, currency="EUR", trailing_pe=None)
+
+
+# --- the demo stocks' previous closes ------------------------------------------------
+
+
+async def test_each_demo_stock_has_a_made_up_previous_close() -> None:
+    p = FakeProvider(FixedClock(NOON))
+    p.add_demo_stocks()
+    requests = [
+        QuoteRequest(instrument_id=i, symbol=symbol)
+        for i, (symbol, *_) in enumerate(DEMO_STOCKS, start=1)
+    ]
+
+    batch = await p.get_quotes(requests)
+
+    assert [(batch.quotes[i].price, batch.quotes[i].prev_close) for i in (1, 2, 3)] == [
+        (Decimal("100.00"), Decimal("98.00")),
+        (Decimal("2.50"), Decimal("2.55")),
+        (Decimal("25000.00"), Decimal("24750.00")),
+    ]
+
+
+async def test_a_demo_stocks_day_change_is_the_one_its_previous_close_gives() -> None:
+    p = FakeProvider(FixedClock(NOON))
+    p.add_demo_stocks()
+    requests = [
+        QuoteRequest(instrument_id=i, symbol=symbol)
+        for i, (symbol, *_) in enumerate(DEMO_STOCKS, start=1)
+    ]
+    batch = await p.get_quotes(requests)
+
+    shown = []
+    for i in (1, 2, 3):
+        quote = batch.quotes[i]
+        assert quote.prev_close is not None
+        change = figures.price_change(
+            quote.price - quote.prev_close,
+            quote.currency,
+            1,
+            of=quote.prev_close,
+            locale="en_GB",
+        )
+        shown.append((change.direction, change.money.text, change.percent))
+
+    assert shown == [
+        ("up", "€2.00", "2.04%"),
+        ("down", "£0.05", "1.96%"),
+        # As en_GB writes dollars.
+        ("up", "US$250.00", "1.01%"),
+    ]
