@@ -454,6 +454,7 @@ async def test_stopping_does_not_wait_for_calendars_nobody_will_read(
     asked: list[str] = []
     reading = threading.Event()
     stops: list[threading.Event] = []
+    told: list[bool] = []
 
     def read_calendars(data: Any, stop: threading.Event) -> None:
         stops.append(stop)
@@ -463,8 +464,9 @@ async def test_stopping_does_not_wait_for_calendars_nobody_will_read(
         asked.append(mic)
         reading.set()
         # As slow as a calendar's first reading can be: it is still being read when
-        # stocker is told to stop, and returns only once the warm-up has been told too.
-        assert stops[0].wait(timeout=10)
+        # stocker is told to stop, and returns once the warm-up has been told too. What
+        # the wait came to is kept: nothing raised on this thread reaches the test.
+        told.append(stops[0].wait(timeout=3))
 
     monkeypatch.setattr("stocker.main._read_calendars", read_calendars)
     monkeypatch.setattr(CalendarService, "status", status)
@@ -472,10 +474,11 @@ async def test_stopping_does_not_wait_for_calendars_nobody_will_read(
     async with app.router.lifespan_context(app):
         assert await asyncio.to_thread(reading.wait, 10)
         assert not stops[0].is_set()
-    # The one being read was finished, and the stop came before the wait for it: had it
-    # come after, the reading would have gone on to the other four.
+    # The one being read was finished and the other four skipped. The stop came before
+    # the wait for the reading: had it come after, the reading would have waited in
+    # vain, each of the five in turn.
+    assert told == [True]
     assert asked == ["XHAM"]
-    assert stops[0].is_set()
 
 
 async def test_calendars_that_cannot_be_read_ahead_are_said_once_and_stop_nothing(

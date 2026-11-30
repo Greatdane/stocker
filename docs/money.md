@@ -324,11 +324,11 @@ one the daily sync makes for a stock: its splits and its dividends, which is
 two requests or more, and when it finds a new split, or the stock split in the
 last 7 days (`STOCKER_HISTORY_REFETCH_DAYS`), the stock's stored price history
 is discarded, to be fetched again when it is next wanted. A fetch that gets
-no answer about the splits discards nothing: the history is kept until a
-fetch that does get one. The fetch is made once for a stock in a check,
-however many of its alerts wait, and only in a check that would arm a waiting
-alert again. For an alert on a target, that is a check whose price is back
-across the target. For an alert on a move within a day it
+no answer about the splits discards nothing; the next fetch that gets one
+discards it if the split is still that recent. The fetch is made once for a
+stock in a check, however many of its alerts wait, and only in a check that
+would arm a waiting alert again. For an alert on a target, that is a check
+whose price is back across the target. For an alert on a move within a day it
 is the first check with a price from a later day at the share's exchange than
 the day it fired, so such an alert that keeps alerting has the fetch made on
 each day after one it fired on. An alert is armed again once for each time it
