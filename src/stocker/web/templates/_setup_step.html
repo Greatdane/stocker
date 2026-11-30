@@ -71,7 +71,7 @@
       <label><input type="radio" name="cost_method" value="average"{% if cost_method == "average" %} checked{% endif %}><span>{{ _("Average cost") }}</span></label>
     </div>
     <p class="hint">{{ _("First in, first out: the shares you bought first count as the first you sold.") }}</p>
-    <p class="hint">{{ _("Average cost: every share you hold counts as bought at the average of what you paid.") }}</p>
+    <p class="hint">{{ _("Average cost: a sell takes the same part of every purchase you still hold.") }}</p>
     {% if errors.cost_method %}<p class="error" role="alert">{{ errors.cost_method }}</p>{% endif %}
   </fieldset>
   <button class="btn">{{ _("Save and go on") }}</button>

@@ -577,7 +577,8 @@ async def _import_trades(data: DataLayer, args: argparse.Namespace, out: TextIO)
         fail(
             _(
                 "No column of this file is headed `{field}`, and every trade needs "
-                "one. Match it on the page, or rename the column."
+                "one. Rename the column in the file, or bring the file in on the "
+                "import page, where you say which column is which."
             ).format(field=field)
         )
     if missing:

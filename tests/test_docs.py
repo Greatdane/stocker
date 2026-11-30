@@ -7,6 +7,7 @@ import tokenize
 from datetime import timedelta
 from pathlib import Path
 
+from stocker import after_trade
 from stocker.config import Settings
 from stocker.domain import dividend_maths, exact
 from stocker.domain.exchanges import load_exchange_table
@@ -14,15 +15,20 @@ from stocker.providers.market import finnhub_provider
 from stocker.providers.registry import ProviderSpec, load_registry
 from stocker.scheduler import runner
 from stocker.services import (
+    access,
     alert_eval,
     alerts,
     calendars,
+    csv_reader,
     dividends,
     outbox,
     splits,
+    trade_import,
     user_settings,
 )
-from stocker.web import alert_form
+from stocker.services.corporate_actions import SAME_SPLIT_DAYS
+from stocker.web import access as gate
+from stocker.web import alert_form, routes_import, settings_view, uploads
 
 ROOT = Path(__file__).parent.parent
 SOURCE = ROOT / "src" / "stocker"
@@ -598,7 +604,8 @@ def test_the_readme_describes_alerts_as_the_code_has_them() -> None:
     for known in (
         "(`/alerts`)",
         "(`/notifications/log`",
-        "`/settings/notifications`",
+        "**Settings** (`/settings`)",
+        "Its **Notifications** section is where you say where a notification is sent",
         "Follow my cost if I buy or sell more",
         "After it fires",
         "Telegram",
@@ -659,3 +666,201 @@ def test_the_readme_describes_the_pages_and_the_new_settings() -> None:
     # Nothing of anybody's own machine or money.
     for private in ("/Users/", "/home/", "C:\\"):
         assert private not in readme, private
+
+
+# --- settings, the password, and what is taken out and brought in ---------------------------
+
+_MEGABYTE = 1_048_576
+
+
+def _flowing(path: Path) -> str:
+    return " ".join(path.read_text().split())
+
+
+def _grouped(number: int) -> str:
+    """A whole number as both documents write one: 2,000."""
+    return f"{number:,}"
+
+
+def test_the_settings_page_is_described_by_its_own_sections() -> None:
+    readme = README.read_text()
+    flowing = _flowing(README)
+    titles = [section.title for section in settings_view.SECTIONS]
+    assert len(titles) == 8 and "one page of eight sections" in flowing
+    # Named in the page's order where the page is described, and each has its row.
+    assert ", ".join(titles[:-2]) + f", {titles[-2]} and {titles[-1]}" in flowing
+    for title in titles:
+        assert f"\n| {title} | " in readme, title
+    # The old address of the notifications is named nowhere: it only sends on.
+    assert "/settings/notifications" not in readme
+    assert "/settings/notifications" not in MONEY.read_text()
+    # What only a variable sets is said to be shown and not changed.
+    assert 'the page shows the main ones under "This install" and cannot change them' in flowing
+    # The first steps and the import page are pages too.
+    pages = " ".join(readme.split("\n## The pages\n", 1)[1].split("\n## ", 1)[0].split())
+    assert "**The first steps** (`/setup`)" in pages and "four short steps" in pages
+    assert "**Import** (`/import`" in pages
+    # Where a webhook is added, now that the panel is a section of the page.
+    assert ('Add one on the Settings page (`/settings`), in its "Notifications" section') in flowing
+
+
+def test_the_readme_states_the_numbers_of_a_password_as_the_code_has_them() -> None:
+    flowing = _flowing(README)
+    fields = Settings.model_fields
+    assert f"At least {access.MIN_PASSWORD_LENGTH} characters" in flowing
+    days = fields["session_days"].default
+    assert f"| `STOCKER_SESSION_DAYS` | `{days}` |" in flowing
+    assert f"stays signed in for {days} days (`STOCKER_SESSION_DAYS`)" in flowing
+    window = _minutes(gate.TRIES_WINDOW)
+    wrong = f"After {gate.MAX_TRIES} wrong passwords from one address within {window} minutes"
+    assert (gate.MAX_TRIES, window) == (5, 5) and flowing.count(wrong) == 2
+    assert "every browser has the proxy's address" in flowing
+    # What opens without it: the gate's own list.
+    for path in sorted(gate.OPEN_PATHS) + sorted(gate.OPEN_PREFIXES):
+        shown = "sign-in page" if path == "/login" else f"`{path}`"
+        assert flowing.count(shown) >= 2, path
+    # A token: how it is written, and how many there can be.
+    assert access.TOKEN_PREFIX == "stk_" and access._RANDOM_CHARACTERS == 43
+    assert "a real one is `stk_` and 43 letters, digits, `-` and `_`" in flowing
+    assert f"There can be {access.MAX_TOKENS} tokens." in flowing
+    # The hash is pasted as it is: it is written with no ``$`` (ruling 149).
+    assert "$" not in access.hash_password("a made-up phrase")
+    assert access.hash_password("a made-up phrase").startswith("scrypt:16384:8:1:")
+    assert "starts `scrypt:16384:8:1:`" in flowing and "it has no `$` in it" in flowing
+    # What a password is not.
+    part = flowing.split("### A password", 1)[1].split(" ### ", 1)[0]
+    for known in (
+        "It does not make stocker safe on the open internet.",
+        "It does not encrypt anything.",
+        "without it they rely on the permissions of the data folder",
+        "It does not protect a file you take out.",
+    ):
+        assert known in part, known
+
+
+def test_the_compose_file_hands_on_what_the_readme_says_it_does() -> None:
+    compose = (ROOT / "docker-compose.yml").read_text()
+    handed_on = re.findall(r"^\s+(STOCKER_[A-Z_]+): \$\{\1:-\}$", compose, flags=re.MULTILINE)
+    assert handed_on == [
+        "STOCKER_ALLOWED_HOSTS",
+        "STOCKER_SECRET_KEY",
+        "STOCKER_PASSWORD",
+        "STOCKER_PASSWORD_HASH",
+    ]
+    flowing = _flowing(README)
+    named = ", ".join(f"`{name}`" for name in handed_on[:-1]) + f" and `{handed_on[-1]}`"
+    assert f"With Docker Compose, put {named} in a file named `.env`" in flowing
+    assert "in `.env` alone it never reaches stocker" in flowing
+    # A variable left empty there is one that is not set.
+    assert access.configured_hash(Settings(password="", password_hash="  ")) is None
+
+
+def test_the_readme_states_the_limits_of_a_file_as_the_code_has_them() -> None:
+    readme = README.read_text()
+    flowing = _flowing(README)
+    part = flowing.split("## Your data", 1)[1].split(" ## Command line", 1)[0]
+    megabytes = uploads.MAX_CSV_BYTES // _MEGABYTE
+    assert uploads.MAX_CSV_BYTES == megabytes * _MEGABYTE == 2_097_152
+    assert (
+        f"It can be {megabytes} MB at most, with {_grouped(csv_reader.MAX_ROWS)} rows, "
+        f"{csv_reader.MAX_COLUMNS} columns, {_grouped(csv_reader.MAX_CELL)} characters in a "
+        f"cell and {trade_import.MAX_STOCKS} different stocks"
+    ) in part
+    assert f"A file of {megabytes} MB and {_grouped(csv_reader.MAX_ROWS)} rows at most" in flowing
+    json_megabytes = uploads.MAX_JSON_BYTES // _MEGABYTE
+    assert uploads.MAX_JSON_BYTES == json_megabytes * _MEGABYTE == 20_971_520
+    assert flowing.count(f"A file of {json_megabytes} MB at most") == 2
+    hours = routes_import.STAGED_FOR // timedelta(hours=1)
+    assert f"or for {hours} hours; no more than {routes_import.MAX_STAGED} are kept" in part
+    assert f"under `{routes_import.IMPORTS}/`" in part
+    # Every column a file can have is in the table, and the needed ones are said to be.
+    for name in csv_reader.FIELDS:
+        row = re.search(rf"^\|[^|]*`{name.replace('_', ' ')}`[^|]*\| (Yes|No) \|", readme, re.M)
+        assert row is not None, name
+        assert (row[1] == "Yes") == (name in csv_reader.REQUIRED), name
+    # The sample is the file the page offers.
+    sample = (SOURCE / "web" / "static" / "sample-trades.csv").read_text()
+    assert routes_import.SAMPLE_PATH == "/static/sample-trades.csv"
+    assert f"```\n{sample.strip()}\n```" in readme
+    # How the command ends, and that a dry run is not without effect.
+    for code in ("| `0` |", "| `1` |", "| `2` |"):
+        assert code in part, code
+    assert "every row was refused" in part
+    assert "`--dry-run` writes no trade, and is not without effect" in part
+    said_by_help = " ".join((SOURCE / "cli.py").read_text().split())
+    assert "is still stored" in said_by_help
+    # A secret in an export is as it was typed; in a backup it is as it is stored.
+    assert "**In an export they are plain text**" in part
+    assert "only a stocker started with the same key can read them" in part
+    assert "`stocker restore` refuses while one runs" in part
+    for name in (
+        "stocker-backup-2026-03-04-1440.db",
+        "stocker-export-2026-03-04-1440.json",
+        "stocker.db.before-restore-20260304-144000",
+    ):
+        assert name in part, name
+
+
+def test_the_money_doc_says_what_bringing_trades_in_does() -> None:
+    text = MONEY.read_text()
+    assert "\n## Bringing trades in\n" in text
+    said = _flowing(MONEY)
+    part = said.split(" ## Bringing trades in ", 1)[1].split(" ## ", 1)[0]
+    fields = Settings.model_fields
+    # H12 and H13, by both ways of working out cost; H11; H15.
+    for figure in (
+        "€1,900.00",
+        "€300.00",
+        "€1,800.00",
+        "€200.00",
+        "1.20 = €76.00 where the portfolio is first in, first out",
+        "1.20 = €72.00 where it is average cost",
+        "100 = £0.742",
+        "£14.84",
+        "£1,484.00",
+        "1 = 1 row is added",
+    ):
+        assert figure in part, figure
+    # Once for a stock, and the rates a few at a time.
+    assert f"{after_trade.RATES_AT_ONCE} at a time" in part
+    guard = fields["split_guard_minutes"].default
+    assert f"in the last {guard} minutes (`STOCKER_SPLIT_GUARD_MINUTES`)" in part
+    assert f"within {SAME_SPLIT_DAYS} days of a stored one of the same ratio" in part
+    for known in (
+        "A row is judged as a typed trade is.",
+        "by day, a day's sells last",
+        "What is shown is what is written.",
+        "is asked, never assumed",
+        "Bringing trades in fires no alert and arms none.",
+        "Every alert comes in paused",
+        "Bringing a file in arms nothing",
+        "the file's come in switched off",
+        "Reading and writing the file asks no source for anything.",
+    ):
+        assert known in part, known
+    # A re-arm fetches what a sync fetches, and is no longer said to be one request.
+    splits_part = said.split("## Splits", 1)[1].split(" ## ", 1)[0]
+    assert "That is one request" not in said
+    assert "its splits and its dividends, which is two requests or more" in splits_part
+    refetch = fields["history_refetch_days"].default
+    assert f"in the last {refetch} days (`STOCKER_HISTORY_REFETCH_DAYS`)" in splits_part
+    assert "The other splits of the stock are announced all the same." in splits_part
+    # In the README too, where the hour an alert is held for is set.
+    row = _flowing(README).split("| `STOCKER_SPLIT_GUARD_HOLD_MINUTES` |", 1)[1]
+    held = row.split(" | | `STOCKER_", 1)[0]
+    assert "is not armed on the price alone after any number of minutes" in held
+    # H6, on the pages.
+    pages = said.split("## On the pages", 1)[1].split(" ## ", 1)[0]
+    for time in ("14:40 UTC", "15:40 in Berlin", "23:40 in Tokyo", "09:40 in New York", "08:30"):
+        assert time in pages, time
+    # Where what a new alert starts with is set.
+    alerts_part = said.split(" ## Alerts ", 1)[1].split(" ## ", 1)[0]
+    assert 'under "New alerts" on the Settings page' in alerts_part
+    # What is known to go wrong with a file.
+    wrong = said.split("## What can go wrong", 1)[1]
+    assert "A CSV file read the wrong way gives wrong trades." in wrong
+    assert "A backup with secrets needs the same `STOCKER_SECRET_KEY`." in wrong
+    # The first steps say of average cost what this document says of it.
+    steps = (SOURCE / "web" / "templates" / "_setup_step.html").read_text()
+    assert "Average cost: a sell takes the same part of every purchase you still hold." in steps
+    assert "a sell takes the same part of every purchase you still hold" in said

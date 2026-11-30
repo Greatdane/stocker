@@ -1017,7 +1017,12 @@ def _trade_commands(
     bring_in.add_argument(
         "--dry-run",
         action="store_true",
-        help=_("Show what would become of every row, and bring nothing in."),
+        help=_(
+            "Show what would become of every row, and bring no trade in. A stock the "
+            "file names that is not stored yet is still stored, and the splits and "
+            "dividends of its stocks are still fetched and stored: each row is "
+            "judged by them."
+        ),
     )
 
 

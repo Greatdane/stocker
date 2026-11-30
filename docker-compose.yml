@@ -2,8 +2,9 @@
 #
 #   docker compose up -d --build
 #
-# stocker has no login. Run it only on a home network or behind a VPN, and
-# never make this port reachable from the internet.
+# stocker has no login unless you set a password (STOCKER_PASSWORD or
+# STOCKER_PASSWORD_HASH below). Either way, run it only on a home network or
+# behind a VPN, and never make this port reachable from the internet.
 
 services:
   stocker:
@@ -23,6 +24,10 @@ services:
       - ./data:/data
     environment:
       # Set these in a file named .env beside this one, or in your shell.
-      # Both may be left unset. The README explains each setting.
+      # Each may be left unset. The README explains each setting.
       STOCKER_ALLOWED_HOSTS: ${STOCKER_ALLOWED_HOSTS:-}
       STOCKER_SECRET_KEY: ${STOCKER_SECRET_KEY:-}
+      # One of these two at most: the password every page then asks for, or
+      # what `stocker password hash` prints for it. Left unset, there is none.
+      STOCKER_PASSWORD: ${STOCKER_PASSWORD:-}
+      STOCKER_PASSWORD_HASH: ${STOCKER_PASSWORD_HASH:-}

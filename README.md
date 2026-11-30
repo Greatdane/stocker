@@ -12,12 +12,14 @@ The code lives at <https://github.com/Greatdane/stocker>.
 ## Status
 
 Early. The main screens are built: a dashboard, a stock's own page with its
-chart, the holdings of your portfolios, watchlists and price alerts, described
-in "The pages" below. Your portfolios and their trades, splits and dividends
-can be kept from the pages or from the command line. The rest of the settings
-(the theme, the colours, the time zone, the data sources, the opening hours of
-exchanges) are set from the command line, and the pages for them are planned
-and not built yet.
+chart, the holdings of your portfolios, watchlists, price alerts and a Settings
+page, described in "The pages" below. A new stocker opens on four short steps.
+Your portfolios and their trades, splits and dividends can be kept from the
+pages or from the command line, and what you keep can be taken out and brought
+in: a backup, a JSON export and a CSV file of trades, under
+[Your data](#your-data). The order data sources are asked in, how often each
+may be asked, and the opening hours of exchanges are set from the command line
+or a file: pages for them are not built yet.
 
 ## Run it
 
@@ -26,10 +28,10 @@ your own machine; published, versioned images will come later.
 
 **stocker has no login unless you set a password.** Without one, anyone who
 can reach its port can read and change everything in it. With one
-(`STOCKER_PASSWORD`, under [Settings](#settings)), every page and the API are
-closed to whoever has not typed it. Either way, run it only on a home network
-or behind a VPN, and never expose the port to the internet: do not forward it
-on your router, and do not put it behind a public address.
+(`STOCKER_PASSWORD`, under [A password](#a-password)), every page and the API
+are closed to whoever has not typed it. Either way, run it only on a home
+network or behind a VPN, and never expose the port to the internet: do not
+forward it on your router, and do not put it behind a public address.
 
 ### With Docker Compose
 
@@ -67,8 +69,10 @@ The image builds and runs on both amd64 and arm64 machines.
 
 ### The data folder
 
-Everything stocker stores is in the folder mounted at `/data`: back up that
-folder and you have backed up stocker.
+Everything stocker stores is in the folder mounted at `/data`. With stocker
+stopped, a copy of that folder is a backup of all of it. While stocker runs,
+make a backup as [Your data](#your-data) describes instead: a copy of the
+folder taken while stocker is writing can be a database that does not open.
 
 The folder holds your alerts and the notification addresses you save, so keep
 it closed to the other users of the machine: that is what `chmod 700 data`
@@ -206,9 +210,12 @@ deleted there, which never deletes an alert. A notification that could not be
 sent is tried again 1, 5, 30, 120 and 360 minutes after the try before, and
 then given up.
 
-`/settings/notifications` is where you say where a notification is sent
-beside the app.
+**Settings** (`/settings`) is one page of eight sections: Look and times, What
+the pages show, New alerts, Notifications, Data sources, Access, Your data and
+This install. [Settings](#settings) below says what each one holds.
 
+Its **Notifications** section is where you say where a notification is sent
+beside the app.
 Under "Add a place to send alerts" there is a short form for each of ntfy,
 email, Telegram and a webhook, and one that takes any other address in the
 form Apprise uses. For Telegram, give the token BotFather gave your bot and
@@ -221,17 +228,34 @@ token or an address is a secret: once saved it is stored as
 starts, such as `tgram://…` or `https://…`. To change one, delete the place
 and add it again.
 
+**The first steps** (`/setup`). A stocker with nothing in it yet opens on four
+short steps, not on an empty dashboard: the currency totals are shown in; your
+time zone, which is the one your device reports unless you write another;
+light or dark, and a first portfolio with its way of working out cost; and
+where alerts are sent, with a key for each data source that needs one. Each
+step can be skipped, "Skip the rest" ends them, and whatever they ask can be
+changed later in Settings. They are offered once, from the first page alone,
+and only while nothing is stored that you made or set; `/setup` itself can be
+opened at any time. With a password set, they come after signing in.
+
+**Import** (`/import`, linked from Holdings and from "Your data" in Settings)
+brings in the trades of a CSV file in three steps: the file, which of its
+columns is which, and every row with what would become of it, before anything
+is written. [Trades from a CSV file](#trades-from-a-csv-file) has the columns
+and the limits.
+
 To try them without your own data or a real price source, start stocker with
-`STOCKER_PROVIDER=fake` (in `.env` beside `docker-compose.yml`, or with `-e` for
-plain Docker), search for `demo`, and open one of the three made-up stocks it
+`STOCKER_PROVIDER=fake` (a line `STOCKER_PROVIDER: fake` under `environment:` in
+`docker-compose.yml`, or `-e STOCKER_PROVIDER=fake` for plain Docker), search
+for `demo`, and open one of the three made-up stocks it
 finds. Any screenshots of stocker are made this way: from the fake provider,
 with made-up stocks and made-up trades only.
 
-The look of the pages is set from the command line until it has a page of its
-own: `stocker settings theme`, `stocker settings colours` (red for a rise, as
-some markets show it) and `stocker settings time-zone`. An open page asks for
-its prices again every `STOCKER_PAGE_REFRESH_SECONDS` while a market it shows
-is open, or may be.
+The look of the pages is set under "Look and times" on the Settings page, or
+from the command line: `stocker settings theme`, `stocker settings colours`
+(red for a rise, as some markets show it) and `stocker settings time-zone`. An
+open page asks for its prices again every `STOCKER_PAGE_REFRESH_SECONDS` while
+a market it shows is open, or may be.
 
 ## Notifications for a script
 
@@ -262,7 +286,10 @@ That token is made up (a real one is `stk_` and 43 letters, digits, `-` and
 Afterwards the page lists only its name, its last four characters, when it
 was made and when it was last used. "Delete" there ends it at once: the next
 request that shows it is refused. A token made before a password is set is
-ready for when one is. There can be twenty.
+ready for when one is. There can be 20 tokens. stocker stores only a
+fingerprint of each, so a token is in no backup that was made without
+secrets and in no JSON export at all, and one that is lost cannot be shown
+again: delete it and make another.
 
 A token is sent in the `Authorization` header and nowhere else: one in the
 address (`?token=…`) is not read, because addresses end up in logs. It reads
@@ -270,8 +297,9 @@ the API and opens no page. A browser that is signed in can read the address
 without one.
 
 A webhook is sent the same facts when an alert fires or a split is applied,
-as one JSON document in a `POST`. Add one at `/settings/notifications`:
-choose "Webhook" under "Add a place to send alerts" and give its address.
+as one JSON document in a `POST`. Add one on the Settings page (`/settings`),
+in its "Notifications" section: choose "Webhook" under "Add a place to send
+alerts" and give its address.
 Any answer from 200 to 299 counts as delivered; anything else, a redirect
 included, is tried again later. "Send a test" posts
 `{"event": "test", "title": "Test from stocker", "body": "This is a test from stocker.", "link": null}`
@@ -303,7 +331,29 @@ still knows. In a webhook, `alert` is null for a split.
 
 ## Settings
 
-stocker is set up with environment variables. All of them are optional.
+What you might change while stocker runs is on the Settings page (`/settings`)
+and is kept in the database. What says where and how stocker runs is an
+environment variable, read when stocker starts: the page shows the main ones
+under "This install" and cannot change them.
+
+| Section of the page | What is set there | The same from the command line |
+|---|---|---|
+| Look and times | Light, dark or as the device has it. Red for a rise. The time zone times are shown in. The currency totals are shown in. | `stocker settings theme`, `colours`, `time-zone` and `display-currency` |
+| What the pages show | Whether dividends count in the gains. The line for shares you sold. Each holding's gain in the currency you paid in. Which parts the dashboard has. Which exchanges the markets row shows. | `stocker settings count-dividends`, `sold-line` and `exchanges`. The gain in the currency paid and the parts of the dashboard have no command: they are also set on Holdings and on the dashboard. |
+| New alerts | What the form for a new alert starts with: fires once or keeps alerting, how far back before it can fire again, and the least minutes between two firings. | `stocker settings alert-defaults` |
+| Notifications | The places an alert is sent to beside the app, each with "Send a test". | None |
+| Data sources | Each source switched on or off. Its key saved, tried and forgotten. Whether it is answering, and its credit while it is on. The order the sources are asked in is shown, not changed. | `stocker providers`, and there alone the order (`providers chain`) and how often a source may be asked (`providers limits`) |
+| Access | Whether a password is set, and how to set one. Access tokens for the API, made and deleted. | None: the password is a variable, below |
+| Your data | A backup, a JSON export and the trades as CSV, downloaded. A CSV file of trades or a JSON export, brought in. | `stocker backup`, `stocker restore`, `stocker import` and `stocker trade import` |
+| This install | Nothing: it shows the address a browser reaches stocker at, the further host names answered, how often alerts are checked and an open page refreshed, whether a secret key and a password are set, the data folder and the version. | The variables below |
+
+A change made on the page is in force at once. A change made to a data source
+with `stocker providers` beside a running stocker is read when that stocker
+next starts.
+
+### Environment variables
+
+All of them are optional.
 
 | Variable | Default | What it does |
 |---|---|---|
@@ -329,7 +379,7 @@ stocker is set up with environment variables. All of them are optional.
 | `STOCKER_HISTORY_RECHECK_MINUTES` | `30` | Stored 30-minute and 5-minute prices whose newest bar is older than this many minutes are brought up to date before they are used. No stored price history, daily prices included, is asked for more often than this. `0` asks every time. |
 | `STOCKER_DAILY_SYNC_HOURS` | `24` | How often, in hours, stocker fetches the splits and dividends of every instrument you hold, watch, pin or have an alert on, and then brings its stored daily prices up to date. It remembers when it last did, so a restart does not make it do so again before that many hours have passed; when it never has, it does so two minutes after it starts. A coin, an index or a currency pair has no splits or dividends: only its prices are fetched. The least it can be is `1`. |
 | `STOCKER_SPLIT_GUARD_MINUTES` | `30` | Before an alert fires on a price more than 40% away from the previous close, or on one whose previous close is not known, the stock's splits are fetched again if they were last fetched more than this many minutes ago. Whatever this is, they are fetched before the first alert of each day at the stock's exchange fires. The least it can be is `1`. |
-| `STOCKER_SPLIT_GUARD_HOLD_MINUTES` | `60` | An alert is held back while its stock's splits cannot be fetched for the check above. It is held for about this many minutes, counted from the first time it was held, and no more than one check longer: after that the alert fires on the price alone, and its message says the splits could not be checked. The count starts again when a check has a price for the stock and no alert is due on it, when the stock's alerts were last held more than three checks and more than ten minutes ago, as after a night, and when stocker is restarted. A check that has no price for the stock leaves the count running. The least it can be is `1`. |
+| `STOCKER_SPLIT_GUARD_HOLD_MINUTES` | `60` | An alert is held back while its stock's splits cannot be fetched for the check above. It is held for about this many minutes, counted from the first time it was held, and no more than one check longer: after that the alert fires on the price alone, and its message says the splits could not be checked. The count starts again when a check has a price for the stock and no alert is due on it, when the stock's alerts were last held more than three checks and more than ten minutes ago, as after a night, and when stocker is restarted. A check that has no price for the stock leaves the count running. This is for an alert that is due to fire. One that has fired and waits to be armed again is not armed on the price alone after any number of minutes: it waits until its splits can be fetched. The least it can be is `1`. |
 | `STOCKER_PAGE_REFRESH_SECONDS` | `120` | How often, in seconds, a page left open asks for its prices again. Asking again does not by itself send a request to a price source: a price younger than `STOCKER_QUOTE_CACHE_SECONDS` is used as it is. The least it can be is `30`. |
 | `STOCKER_FUNDAMENTALS_REFRESH_HOURS` | `24` | How long, in hours, a stock's market value and price to earnings are kept before their source is asked for them again. They are asked for only when the stock's page is opened: at most one request in that many hours for each stock whose page you open, and none for a stock you never open. The least it can be is `1`. |
 | `STOCKER_NOTIFY_TIMEOUT_SECONDS` | `30` | How long, in seconds, one try at sending a notification may take before it counts as failed and is tried again later. From `1` to `50`: the first new try comes about a minute after a failed one, two at most, and a try must be over by then. What is waiting is sent every minute, and at the end of each check of the alerts. |
@@ -338,16 +388,74 @@ stocker is set up with environment variables. All of them are optional.
 | `STOCKER_PASSWORD_HASH` | none | The same, without the password itself being written down: set it to exactly what `stocker password hash` prints. That command reads the password from standard input, never from the command line. The hash has no `$` in it, so a compose file takes it as it is. |
 | `STOCKER_SESSION_DAYS` | `30` | How many days a browser stays signed in once the password is typed. From `1` to `365`. Changing the password signs every browser out; "Sign out" signs out the one browser it is pressed in. The cookie that keeps a browser signed in is sent only over https when the page was reached over https, or through an `https://` `STOCKER_PUBLIC_URL`; reached at another address over plain http, it is sent over that. |
 
-With Docker Compose, put `STOCKER_ALLOWED_HOSTS` and `STOCKER_SECRET_KEY` in a
-file named `.env` beside `docker-compose.yml`:
+With Docker Compose, put `STOCKER_ALLOWED_HOSTS`, `STOCKER_SECRET_KEY`,
+`STOCKER_PASSWORD` and `STOCKER_PASSWORD_HASH` in a file named `.env` beside
+`docker-compose.yml`:
 
 ```
 STOCKER_ALLOWED_HOSTS=stocks.example.net
 STOCKER_SECRET_KEY=a long passphrase of your own
 ```
 
+Those four are the ones `docker-compose.yml` hands on to stocker. Any other
+variable of the table needs a line of its own under `environment:` in that
+file, for example `STOCKER_PUBLIC_URL: http://192.168.1.20:8080`: in `.env`
+alone it never reaches stocker.
+
 With plain Docker, pass each one with `-e`, for example
 `-e STOCKER_ALLOWED_HOSTS=stocks.example.net`.
+
+### A password
+
+stocker asks for no password until you set one, with `STOCKER_PASSWORD` or
+`STOCKER_PASSWORD_HASH`. It is set where stocker is started and never on a
+page; the "Access" section of Settings says whether one is set.
+
+`STOCKER_PASSWORD_HASH` keeps the password itself out of your compose file.
+Have stocker make the hash, which asks for the password twice without showing
+it, or reads it from a pipe:
+
+```bash
+docker compose exec stocker stocker password hash
+```
+
+The first line it prints is the hash, and starts `scrypt:16384:8:1:`. Put that
+line after `STOCKER_PASSWORD_HASH=` exactly as it is printed, in `.env`, in a compose file
+or in a shell: it has no `$` in it, so nothing in it needs escaping or
+doubling. Then start stocker again. A plain `STOCKER_PASSWORD` that has a `$`
+in it is another matter: Compose reads `$` as the start of a variable's name,
+and stocker is then given a different password from the one you wrote. Use
+the hash for such a password.
+
+What a password does:
+
+- Every page and the API are closed to a browser that has not typed it. Only
+  the sign-in page, `/static/`, `/chrome/look.css` and `/healthz` answer
+  without it. A script reads the API with an access token
+  ("Notifications for a script" above).
+- A browser stays signed in for 30 days (`STOCKER_SESSION_DAYS`). "Sign out"
+  ends that for the one browser, and changing the password ends it for all of
+  them.
+- After 5 wrong passwords from one address within 5 minutes, that address is
+  made to wait. Behind a reverse proxy every browser has the proxy's address
+  and they wait together.
+
+What it does not do:
+
+- It does not make stocker safe on the open internet. It is one password with
+  no second step, the count of wrong tries is kept in memory and is forgotten
+  when stocker restarts, and over plain `http://` the password and the cookie
+  cross your network unencrypted. Keep stocker on a home network or behind a
+  VPN all the same.
+- It does not encrypt anything. Whoever can read the data folder can read
+  everything in it without the password. The addresses and keys you save are
+  encrypted only when `STOCKER_SECRET_KEY` is set, as the next part says;
+  without it they rely on the permissions of the data folder.
+- It does not protect a file you take out. A backup or an export is as open
+  as the place you keep it in.
+- It does not change which addresses stocker answers to
+  ("Which addresses it answers to" above), or what the command line can do:
+  whoever can run `stocker` on the machine needs no password.
 
 A data source that needs an API key can be given it in a variable named
 `STOCKER_<SOURCE>_API_KEY`, with the source's name in capital letters; a key
@@ -365,6 +473,141 @@ folder.
 Keep the key somewhere safe. If you change or lose it, stocker can no longer
 read the addresses and API keys it encrypted, and you will have to enter them
 again.
+
+## Your data
+
+Under "Your data" on the Settings page, and from the command line, what you
+keep in stocker can be taken out and brought in. No secret is in any file
+unless you ask for it, and the stored password and the sign-ins never are.
+
+### A backup, and restoring one
+
+A backup is one file with everything stocker has stored: portfolios and
+trades, dividends, watchlists, alerts, settings and the price history. It is
+made while stocker runs. "Download a backup" saves it as
+`stocker-backup-2026-03-04-1440.db`, named for the day and time in UTC, and
+`stocker backup FILE` writes it to a file on the machine stocker runs on.
+
+Your saved places for notifications, the keys of your data sources and your
+access tokens are left out unless you tick "Include saved places, keys and
+access tokens" or give `--with-secrets`; the download is then named
+`stocker-backup-with-secrets-…`. Sign-ins and the password are never in a
+backup, so everybody signs in again after a restore. When `STOCKER_SECRET_KEY`
+is set, the saved places and keys in a backup are encrypted with it, and only
+a stocker started with the same key can read them.
+
+Restoring is a command, never a page, because the database cannot be changed
+under a stocker that is running:
+
+```bash
+docker compose stop stocker
+docker compose run --rm stocker stocker restore /data/stocker-backup.db
+docker compose up -d
+```
+
+The container reads the backup from the data folder, so put the file there
+first; it is only read. Stop every stocker that uses the data folder, one
+started with `STOCKER_SCHEDULER_ENABLED=false` included: `stocker restore`
+refuses while one runs. It checks the file before it touches anything, and refuses one that is
+not a whole stocker database or that a newer stocker made; a backup from an
+older stocker is brought up to date. The database that was there is kept
+beside the new one, as `stocker.db.before-restore-20260304-144000`. Restored
+into an empty data folder, there is none to keep.
+
+### A JSON export
+
+"Download an export" saves what you made and set as one JSON file, named like
+`stocker-export-2026-03-04-1440.json`: portfolios and trades, the dividends
+you added, confirmed or ignored, the splits of your stocks, watchlists, pinned
+stocks, alerts and settings. It holds no prices, no history and no exchange
+rates. Every amount in it is text, with every digit you typed.
+
+The addresses of your saved places and the saved keys of your data sources are
+left out unless you tick the box. **In an export they are plain text**, as you
+typed them, whether or not `STOCKER_SECRET_KEY` is set: anyone who has that
+file can read and use them. Access tokens, sign-ins, the password and a key
+given in an environment variable are never in an export.
+
+An export is brought in on the same page ("Bring in an export") or with
+`stocker import FILE.json`, and only into a stocker that has no portfolio,
+trade, watchlist, pinned stock or alert yet: whole or not at all. In the first
+steps of a new stocker, leave the portfolio's name empty if you mean to bring
+one in. A file of 20 MB at most. Its settings take the place of the ones there.
+Every alert comes in paused, for you to switch on the ones you still want. A
+saved place comes in only when the file has its address, and switched off when
+that stocker has a saved place already. No data source is asked for anything
+while the file is read and written. [docs/money.md](docs/money.md) says what
+an import does to trades, splits and alerts, under "Bringing trades in".
+
+### Trades from a CSV file
+
+"Export trades as CSV" on Holdings and in Settings saves your trades as a table
+a spreadsheet opens, one row a trade, of one portfolio or of all. A text cell
+that a spreadsheet would run as a formula is written with a `'` before it.
+
+"Import trades from a CSV file" (`/import`) adds the trades of a file to a
+portfolio. The file's first line heads its columns, and you say which column
+is which, so a file from a broker or a spreadsheet will usually do as it is:
+
+| Column | Needed | What it holds |
+|---|---|---|
+| `symbol` | Yes | The stock with its exchange, `XLON:VOD`; or its ticker alone, with the exchange in a column of its own or when exactly one stored stock has that ticker. Nothing is guessed from a search. |
+| `date` | Yes | The day of the trade: `2026-03-04`, or day or month first with `/`, `.` or `-`. |
+| `quantity` | Yes | How many. |
+| `price` | Yes | The price of one, in the stock's own currency. |
+| `side` | No | `buy`, `sell` or `received`. Without the column, a row is a buy, or a sell when its quantity is below zero. |
+| `exchange` | No | The exchange's market identifier code, for a file that has only tickers. |
+| `fees`, `fee currency` | No | The fees, and their currency when it is not the stock's. |
+| `paid currency`, `paid total`, `fx rate` | No | What you really paid in another currency, as the trade form takes it. |
+| `note` | No | A note to yourself. |
+| `portfolio` | No | The name of the portfolio a row goes into, when it is not the one you chose. It must be there already. |
+
+A file to start from, with made-up stocks, is on the first step ("Download a
+sample file"):
+
+```
+symbol,date,side,quantity,price,fees,note
+XLON:ZZZA,2026-01-05,buy,20,50.00,1.50,A made-up stock: put your own trades in place of these rows
+XLON:ZZZA,2026-02-02,buy,20,70.00,1.50,
+XLON:ZZZA,2026-03-02,sell,10,80.00,1.50,
+XNAS:ZZZB,2026-01-12,buy,5,120.25,0,
+```
+
+The file may be separated by commas, semicolons or tabs, and be written in
+UTF-8 or as Windows writes it. It can be 2 MB at most, with 2,000 rows, 40
+columns, 1,000 characters in a cell and 100 different stocks. A file that was
+sent is kept in the data folder, under `imports/`, until it is brought in,
+until you choose "Start again", or for 24 hours; no more than 20 are kept.
+
+Three things are asked and never assumed. Whether the dates are day first or
+month first, and whether the decimal sign is a point or a comma, are each
+asked when the file can be read two ways. Whether prices are in pounds or in
+pence is asked when one of the file's stocks is quoted in pence, unless the
+file has exactly the columns stocker writes its own CSV with, which is in
+pounds. Then every row is shown with what would
+become of it. A row equal to a trade that is already there is left out, so the
+same file brought in twice adds nothing the second time. A row that cannot be
+read, or that no typed trade could be (a sell of more than is held), is left
+out with its line and the reason. The rest come in together, or none does.
+Bringing trades in fires no alert and arms none.
+
+`stocker trade import FILE.csv --portfolio NAME` does the same from the command
+line, with `--date-form`, `--decimal` and `--pence-in` for the three questions:
+where the file leaves one open and its option is not given, the command stops
+and names the option. It reads the columns by their headings and cannot be
+told which is which: a file whose headings it does not know is brought in on
+the page, or has its headings renamed. It ends with:
+
+| Exit code | When |
+|---|---|
+| `0` | A row came in. Or none did because every row that could was already there: the file was brought in before. Or it was a `--dry-run`, whatever it showed, rows that cannot be read included. |
+| `1` | Nothing could come in and nothing was already there: every row was refused. Or the file, the portfolio or an option was at fault, and no row was looked at. |
+| `2` | The command was mistyped. |
+
+`--dry-run` writes no trade, and is not without effect: a stock the file names
+that stocker has not stored yet is stored, and the splits and dividends of the
+file's stocks are fetched and stored, since each row is judged by them. The
+import page does the same when it shows the rows.
 
 ## Command line
 
@@ -405,7 +648,7 @@ exactly as one provider writes it goes under that provider's name in capitals:
 | `stocker trade add PORTFOLIO CANONICAL buy\|sell\|received YYYY-MM-DD QUANTITY PRICE [--fees N] [--fee-currency CCY] [--paid-currency CCY] [--paid-total N \| --fx-rate N] [--note TEXT]` | Add a trade, storing the instrument if it is new and fetching the splits of a share or fund first | `stocker trade add "Broker A" XLON:VOD buy 2026-11-06 100 0.7256 --fees 5` |
 | `stocker trade list [PORTFOLIO] [CANONICAL]` | Trades as they were traded, with what each is now after any split | `stocker trade list "Broker A"` |
 | `stocker trade delete ID` | Delete a trade, unless a sell needs the shares it bought | `stocker trade delete 12` |
-| `stocker trade import FILE.csv --portfolio NAME [--date-form iso\|dmy\|mdy] [--decimal point\|comma] [--pence-in pounds\|pence] [--dry-run]` | Bring in the trades of a CSV file, as the import page does: every row is shown with what becomes of it, a row equal to a trade already there or one that cannot be read is left out with its line and why, and the rest come in, all or none. Where the file does not say how its dates or numbers are written, or whether the prices of a share quoted in pence are in pounds or in pence, the option has to be given: nothing is assumed. `--dry-run` shows it all and brings nothing in. A file of 2 MB and 2,000 rows at most | `stocker trade import ~/trades.csv --portfolio "Broker A" --dry-run` |
+| `stocker trade import FILE.csv --portfolio NAME [--date-form iso\|dmy\|mdy] [--decimal point\|comma] [--pence-in pounds\|pence] [--dry-run]` | Bring in the trades of a CSV file, as the import page does: every row is shown with what becomes of it, a row equal to a trade already there or one that cannot be read is left out with its line and why, and the rest come in, all or none. Where the file does not say how its dates or numbers are written, or whether the prices of a share quoted in pence are in pounds or in pence, the option has to be given: nothing is assumed. `--dry-run` shows it all and brings no trade in. A file of 2 MB and 2,000 rows at most. The exit codes are under [Trades from a CSV file](#trades-from-a-csv-file) | `stocker trade import ~/trades.csv --portfolio "Broker A" --dry-run` |
 | `stocker holdings [PORTFOLIO] [--in CCY]` | What is held, what it cost and what it has gained, for one portfolio or all, with the totals | `stocker holdings "Broker A" --in GBP` |
 | `stocker settings` | Every setting below, as it is now | `stocker settings` |
 | `stocker settings display-currency CCY` | Choose the currency holdings and gains are shown in (US dollars until told) | `stocker settings display-currency GBP` |
@@ -437,6 +680,7 @@ exactly as one provider writes it goes under that provider's name in capitals:
 | `stocker watchlist show [NAME]` | What is on one watchlist, or on any of them (each instrument once), each with its price now | `stocker watchlist show Tech` |
 | `stocker backup FILE [--with-secrets]` | Write a backup of the database to a file, while stocker runs or not. Saved places for notifications, keys of data sources and access tokens are left out unless `--with-secrets` is given; sign-ins and the password are never in it | `stocker backup ~/stocker-backup.db` |
 | `stocker restore FILE` | Put a backup in the place of the database. **Stop every stocker that uses this data folder first**, one run with `STOCKER_SCHEDULER_ENABLED=false` included; it refuses while one runs. The database that was there is kept beside the new one as `stocker.db.before-restore-<date>-<time>` | `stocker restore ~/stocker-backup.db` |
+| `stocker password hash` | Print what `STOCKER_PASSWORD_HASH` takes for a password, which is asked for twice without being shown, or read from a pipe. It is never given on the command line. Nothing is stored | `stocker password hash` |
 | `stocker import FILE.json` | Bring a JSON export that stocker wrote into a stocker with nothing in it yet (no portfolio, trade, watchlist, pinned stock or alert): whole or not at all. Its settings take the place of the ones here, every alert comes in paused, and no data source is asked for anything. A file of 20 MB at most | `stocker import ~/stocker-export.json` |
 
 ### Portfolios and trades
@@ -549,7 +793,8 @@ A search that finds nothing is not proof that there is nothing: providers
 sometimes come back empty. Try again, or another spelling.
 
 Where a source's terms ask for a credit, it is printed under the figures that
-source gave. A running stocker reads a changed setting when it next starts.
+source gave. A running stocker reads what `stocker providers` changed when it
+next starts; the same change made on the Settings page is in force at once.
 
 ## Opening hours of exchanges
 

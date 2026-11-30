@@ -319,11 +319,15 @@ fires only if the price still meets it.
 Before an alert that has fired and waits is armed again, stocker fetches the
 splits every time, however lately it fetched them. A price from after a split
 is far back across a target that is still counted in the old shares, and an
-alert armed by it would fire a second time for one crossing. That is one
-request for a stock in a check, however many of its alerts wait, and only in a
-check whose price is back across a waiting alert's target: an alert is armed
-again once for each time it fires. A coin, an index and a currency do not
-split, and nothing is fetched for them.
+alert armed by it would fire a second time for one crossing. The fetch is the
+one the daily sync makes for a stock: its splits and its dividends, which is
+two requests or more, and when it finds a new split, or the stock split in the
+last 7 days (`STOCKER_HISTORY_REFETCH_DAYS`), the stock's stored price history
+is discarded, to be fetched again when it is next wanted. It is made once for
+a stock in a check, however many of its alerts wait, and only in a check whose
+price is back across a waiting alert's target: an alert is armed again once
+for each time it fires. A coin, an index and a currency do not split, and
+nothing is fetched for them.
 
 An alert for a rise to 300.00 that keeps alerting, with a margin of 2%, has
 fired and waits: it is armed again at or below 300 × 0.98 = 294.00. The
@@ -387,8 +391,10 @@ target is met:
   target. That arms it again, and can happen at any time after the firing;
 - a number of minutes, the cooldown, has passed since it last fired.
 
-Both are 2% and 60 minutes unless you say otherwise, in the form or for every
-new alert with `stocker settings alert-defaults`.
+Both are 2% and 60 minutes unless you say otherwise: in the form, for that
+alert, or for every new alert under "New alerts" on the Settings page or with
+`stocker settings alert-defaults`. What is set there is what the form for a new
+alert starts with, and changes no alert you already have.
 
 For a rise to 400.00 with a margin of 2%, the alert is armed again by a price
 at or below 400 × (1 − 0.02) = 392.00. For a fall to 300.00 it is a price at or
@@ -695,6 +701,160 @@ no source in use can answer for is skipped, not counted as a failure.
 `stocker sync` does the same at once, whenever it was last done. Coins have no
 splits and no dividends: only their prices are fetched.
 
+## Bringing trades in
+
+Trades can come from a file as well as from the form: a CSV file of trades, on
+the import page (`/import`) or with `stocker trade import`, and a JSON export
+that stocker wrote, brought into a stocker with nothing in it. Neither changes
+how any figure is worked out. This is what each does to your trades, your
+splits and your alerts.
+
+### A CSV file of trades
+
+**A row is judged as a typed trade is.** Every rule a trade typed into the form
+is held to holds for a row, and a sell for more shares than were held on its
+day is refused, as it is when you type it. The rows are judged in the order of
+their days, not of the file: by day, a day's sells last, and otherwise as the
+file has them. So a file that lists the newest trade first, as many brokers
+write it, comes in as one that lists the oldest first does, and a sell listed
+before the buy of the same day that covers it comes in too. Of two buys on
+one day, the one the file has first is the one sold first. A row that is
+refused is left out, named by its line with the reason, and the rest come in.
+A refused row covers no later sell.
+
+An example. A file has three rows of ZZZE: buy 20 at €50.00 on 5 January, buy
+20 at €70.00 on 2 February, sell 10 at €80.00 on 2 March, with no fees.
+
+| | First in, first out | Average cost |
+|---|---|---|
+| The sell took | 10 of those bought at 50.00: cost 500.00 | 10 at 2,400.00 ÷ 40 = 60.00: cost 600.00 |
+| Still held | 30 shares, cost 10 × 50.00 + 20 × 70.00 = **€1,900.00** | 30 shares, cost 30 × 60.00 = **€1,800.00** |
+| From shares you sold | (80.00 − 50.00) × 10 = **€300.00** | (80.00 − 60.00) × 10 = **€200.00** |
+
+With a fourth row, sell 50 on 3 March, that row is refused, since 30 are held
+that day, and the three come in. The result is the same when the file has its
+rows in the order sell, buy, buy.
+
+**What is shown is what is written.** The rows are first shown with what would
+become of each, and nothing is written. Bringing them in then writes every row
+shown as added, together, or none. If something changed in between so that
+any row would now fare differently (a trade typed in another tab, the same
+file sent twice), nothing is written, and what would come in now is shown.
+
+**A row equal to a stored trade is left out.** Two trades are equal when their
+portfolio, stock, side, day, quantity and price are. Such a row is counted as
+already there and not written, so the same file brought in twice adds nothing
+the second time. Equal rows are counted one against one. With "buy 20 at 50.00
+on 5 January" stored and the three rows above in the file, 2 rows are added
+and 1 is already there. With that trade stored and a file that has that row
+twice, 2 − 1 = 1 row is added: two equal buys on one day do happen. The fees,
+what was paid and the note do not count in this. Where a row that is left out
+says something else of them than the stored trade does, that is said beside
+it, and the stored trade stays as it is: change it on the Holdings page. Of
+two equal rows against one stored trade, the one left out is the one that
+agrees with the stored trade in everything, so the fees and the note of the
+other are what comes in.
+
+**How dates and numbers are written is asked, never assumed.** `04/03/2026` is
+4 March with the day first and 3 April with the month first. `1,234` is 1234
+when a point is the decimal sign and 1.234 when a comma is. Where the cells of
+a file can be read one way only (a file that also has `13/03/2026` can only
+be day first), that way is chosen for you. Where they cannot, you are asked,
+and nothing is judged until you answer.
+
+**Pounds or pence is asked too.** The price of a share quoted in pence may be
+written in pounds or in pence, and nothing in a file says which. For a cell of
+`74.2` and 20 shares: told "pence", the price stored is 74.2 ÷ 100 = £0.742 and
+the cost 20 × 0.742 = £14.84; told "pounds", the price stored is £74.20 and the
+cost £1,484.00. Only the price is divided: fees and what was paid are taken as
+written. A file with exactly the columns of stocker's own CSV of trades is not
+asked, since stocker writes every price in pounds.
+
+**The stock is never guessed.** A row names its stock with its exchange, as
+`XLON:VOD`, or as a ticker with the exchange in a column of its own, or as a
+bare ticker that exactly one stored stock has. Nothing is taken from a search:
+the wrong stock would be a wrong number in every total.
+
+**What follows a trade is done once for a stock, not once for a row.** Before
+the rows are judged, the splits of each stock in the file are fetched, unless
+they were in the last 30 minutes (`STOCKER_SPLIT_GUARD_MINUTES`): a sell of
+shares that a split made is covered only once the split is stored. That fetch
+is a sync of the stock like any other: it stores its splits and dividends,
+moves the alert targets a new split moves, and announces such a split. It is
+made when the rows are shown, so also when you then bring nothing in. If the
+splits cannot be fetched, the rows are judged on the splits already stored,
+and the stock is named with the warning that its rows may come out differently
+once they are fetched. After the rows are written, the dividend estimates of
+each stock are brought into line with its trades, and the targets of the
+alerts that follow its cost are worked out again. For the three rows above
+that is one fetch of splits, one pass over the dividends and one over the
+targets; for 5 rows over two stocks it is two of each.
+
+Then the past exchange rates the new trades need, to be shown in your display
+currency, are fetched: each pair and day once, 4 at a time. Three trades of a
+share priced and paid for in US dollars, on 5 January, 5 January and 2
+February, shown in pounds, need 2 rates: dollars to pounds on each of the two
+days. Shown in dollars they need none. A rate that could not be fetched then
+is fetched when a page next needs it.
+
+The import page answers as soon as the rows are written, and what comes after
+is done behind it: a followed target is right a moment later, and by the next
+check of the alerts at the latest. The command waits for it all.
+
+**Bringing trades in fires no alert and arms none.** It writes nothing of an
+alert but what a typed trade also moves: a target typed as a price, when the
+fetch finds a new split, and a target that follows your cost. An alert 20%
+above your cost of ZZZE, in all portfolios, with nothing held says "No cost to
+follow just now". After the three rows above its target is 1,900.00 ÷ 30 ×
+1.20 = €76.00 where the portfolio is first in, first out, and 60.00 × 1.20 =
+€72.00 where it is average cost. It was armed before and is armed after; had
+it fired and been waiting, it would still wait. Whether it fires is for the
+next check of the alerts, on a price, as ever.
+
+### A JSON export
+
+A JSON export holds what you made and set, every amount as text, digit for
+digit: a quantity of 0.000000000000000001 and a price of 13.333333 come back as
+exactly those. It is brought in only into a stocker that has no portfolio,
+trade, watchlist, pinned stock or alert, and whole or not at all: one thing in
+it that is refused refuses the file, and says where. Putting two sets of
+trades together cannot be told from doubling them, so it is not tried. The
+settings in the file take the place of the ones set here.
+
+Its trades are judged as typed trades are. Its splits come in with them, so
+that the holdings are the ones that were exported. A split already stored
+here for one of its stocks, and in the file under the same day with the same
+ratio, is one split when both apply or both are ignored. The whole file is
+refused, naming the split, when the two have the same day and different
+ratios, when one applies and the other is ignored, or when a split of the
+file is within 7 days of a stored one of the same ratio that applies: set the
+split the same way here, or start from an empty stocker. A stored split that
+the file lacks stays, and the file's sells are judged with it.
+
+**Every alert comes in paused**, whatever it was, so nothing fires because a
+file was brought in: you switch on the ones you still want. Its target, the
+target as you typed it and the day you typed it come with it, so ignoring a
+split afterwards moves the target back as it would have where the file was
+made. Bringing a file in arms nothing: an alert that had fired and was waiting
+for the price to go back still waits once you switch it on. An alert that had
+fired once and stopped comes in paused like the rest, and waits for its target
+again when you switch it on.
+
+A saved place for notifications comes in only from a file made with the
+addresses in it. If this stocker has a saved place already, the file's come in
+switched off: two places that reach the same phone would send every alert
+twice. A key of a data source that is saved here is kept, and the file's for
+that source is left out.
+
+Reading and writing the file asks no source for anything. Once it is in, the
+targets that follow a cost are worked out again, and then, as after a CSV, the
+dividend estimates are brought into line and the past exchange rates are
+fetched behind the page.
+
+Export it again from the new stocker and the file is the first one, but for
+when it was written, the status of each alert, which is now paused, and any
+saved place whose address the first file did not hold.
+
 ## On the pages
 
 The pages in the browser show the figures of `stocker holdings`, worked out by
@@ -704,6 +864,17 @@ printed adds up as printed on every page, as in "Rounding": the value shown
 less the cost shown is the gain shown. A figure that cannot be worked out is
 left out and said to be, never shown as zero. The pages also show some figures
 the command does not, and they are these.
+
+A time on a page that says when something happened here is in the time zone
+chosen under "Look and times" on the Settings page, UTC until one is, and names
+it: when an alert fired, a notification under the bell or in the notification
+log, when an access token was last used. An alert that fired at 14:40 UTC on 4
+March 2026 reads 15:40 in Berlin and 23:40 in Tokyo, and 09:40 in New York,
+where summer time began four days later. One that fired at 23:30 UTC that day
+reads 08:30 on 5 March in Tokyo. The time a price is from can be in its
+exchange's own time, and says so. The words of a notification are kept as they
+were sent, with the time of their price in UTC, and the API gives every time
+in UTC.
 
 ### Today
 
@@ -919,6 +1090,23 @@ These are known, and stated so that you can allow for them.
   Athens and Bucharest cannot be read at all. A dividend's ex-date and an
   alert's day are still worked out in the exchange's own time zone, which does
   not depend on the calendar.
+- **A CSV file read the wrong way gives wrong trades.** `1,234` read with a
+  comma as the decimal sign is 1.234 shares, and `04/03/2026` read with the
+  month first is 3 April. stocker asks whenever a file can be read two ways,
+  and then believes the answer: a file whose days are all 12 or less, said to
+  be month first when it is day first, comes in with its dates wrong and
+  nothing refused, unless a sell then has no shares to cover it. The same goes
+  for pounds and pence, where a wrong answer is a price a hundred times out.
+  Read the dates, quantities and prices of the rows that are shown before you
+  bring them in.
+- **A backup with secrets needs the same `STOCKER_SECRET_KEY`.** The saved
+  places and keys in a backup are as stocker stores them: encrypted with
+  `STOCKER_SECRET_KEY` when that is set. Restored into a stocker started with
+  another key, or with none, they cannot be read, and each has to be deleted
+  and typed again. Everything else in the backup is as it was. A JSON export
+  made with addresses and keys is the opposite: they are in it as you typed
+  them, whether a key is set or not, and anyone who has the file can read
+  them.
 - **On one day, the order of a sell and a buy is a guess.** No time of day is
   stored, so buys are taken first. With average cost, selling and buying back
   on one day can come out differently from what really happened.

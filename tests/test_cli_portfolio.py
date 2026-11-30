@@ -2433,7 +2433,13 @@ def test_trade_import_names_a_needed_column_the_file_does_not_have(
     said = err.splitlines()
     assert len(said) == 2
     assert "`date`" in said[0] and "`quantity`" in said[1]
-    assert all(line.endswith("Match it on the page, or rename the column.") for line in said)
+    assert all(
+        line.endswith(
+            "Rename the column in the file, or bring the file in on the import page, "
+            "where you say which column is which."
+        )
+        for line in said
+    )
     assert count(tmp_path, Transaction) == 0 and count(tmp_path, Instrument) == 0
 
 
