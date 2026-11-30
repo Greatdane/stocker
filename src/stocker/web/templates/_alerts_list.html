@@ -1,0 +1,37 @@
+{#
+  The rows of the Alerts page and what deletes those that are ticked, or the sentence
+  saying there is no alert (_alerts_table.html, which this is a part of). It is what
+  the last alert, deleted from its row, is answered with (web/routes_alerts.py), for
+  this place alone: the form that adds an alert stands before it, and is not touched.
+#}
+<div id="alerts-list">
+  {% if alerts %}
+  <div class="wide">
+    <table class="held">
+      <thead>
+        <tr>
+          <th scope="col">{{ _("Stock") }}</th>
+          <th scope="col">{{ _("Alert") }}</th>
+          <th scope="col">{{ _("Price now") }}</th>
+          <th scope="col">{{ _("Gap") }}</th>
+          <th scope="col">{{ _("Created") }}</th>
+          <th scope="col">{{ _("Last fired") }}</th>
+          <th scope="col">{{ _("Note") }}</th>
+          <th scope="col"><span class="sr-only">{{ _("Change the alert") }}</span></th>
+        </tr>
+      </thead>
+      {% for alert in alerts %}
+      <tbody id="alert-{{ alert.id }}">
+        {% include "_alert_row.html" %}
+        <tr class="under">
+          <td colspan="8"><div class="alert-form"></div></td>
+        </tr>
+      </tbody>
+      {% endfor %}
+    </table>
+  </div>
+  {% include "_alerts_bulk.html" %}
+  {% else %}
+  <p class="empty">{{ _("No alerts yet.") }}</p>
+  {% endif %}
+</div>

@@ -4,13 +4,16 @@ No pytest in here, so that ``scripts/screenshots.py`` can use it as the tests do
 """
 
 import re
+import time
+from collections.abc import Callable, Iterable
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import TYPE_CHECKING
+from urllib.parse import urljoin, urlsplit
 
-from playwright.sync_api import Page
+from playwright.sync_api import Locator, Page, Response
 
 from stocker.domain.exact import divide, maths
 
@@ -22,6 +25,8 @@ WATCHLIST = "Watching"
 DEMO_A = "Made-up Company A"
 DEMO_B = "Made-up Company B"
 COIN = "Made-up Coin"
+# Where every notification that went anywhere is listed.
+LOG = "/notifications/log"
 # How long ago the seed's two buys were, in days.
 BOUGHT_DAYS_AGO = 10
 
@@ -155,6 +160,202 @@ def _number_in(url: str, pattern: str) -> int:
     if found is None:
         raise AssertionError(f"{url} does not say which one it is")
     return int(found[1])
+
+
+def add_alert(
+    page: Page,
+    stock_id: int,
+    *,
+    direction: str,
+    price: str,
+    keep: bool = False,
+    confirm: bool = False,
+) -> None:
+    """Add an alert on a stock from its own page, as a person does.
+
+    ``direction`` is the page's own word for it, "Rises to" or "Falls to", and ``price``
+    is typed as it is given, in the stock's currency. ``keep`` chooses "Keep alerting"
+    in place of stopping after one firing. ``page`` is taken to the stock's page unless
+    it is on it already, and left there.
+
+    A target the price has met already is asked about before it is saved. With
+    ``confirm`` the question is answered "Save it anyway"; without, the form is left
+    open on its question and nothing is stored. Otherwise this returns once the form
+    has closed, which it does only when the alert was saved.
+    """
+    where = f"/stocks/{stock_id}"
+    if urlsplit(page.url).path != where:
+        page.goto(urljoin(page.url, where))
+        page.wait_for_load_state("networkidle")
+    alerts = page.locator("#stock-alerts")
+    form = open_alert_form(page)
+    chosen = form.get_by_label(direction, exact=True)
+    if not chosen.is_checked():
+        # Choosing a direction asks for the price's field again: typed into only after.
+        with page.expect_response(_the_alert_form):
+            chosen.check()
+        answered(page)
+    type_alert_price(page, form, price)
+    if keep:
+        form.get_by_label("Keep alerting", exact=True).check()
+    form.get_by_role("button", name="Save alert", exact=True).click()
+    asked = form.get_by_role("button", name="Save it anyway", exact=True)
+    closed = alerts.locator("> .alert-form:empty")
+    asked.or_(closed).first.wait_for(state="attached")
+    if confirm and asked.count():
+        asked.click()
+        closed.wait_for(state="attached")
+    answered(page)
+
+
+def open_alert_form(page: Page) -> Locator:
+    """Click "Add an alert" on the stock's page ``page`` is on, and hand back the form
+    once it has opened in its place under the stock's alerts."""
+    alerts = page.locator("#stock-alerts")
+    alerts.get_by_role("link", name="Add an alert", exact=True).click()
+    form = alerts.locator("> .alert-form form")
+    form.wait_for()
+    return form
+
+
+def type_alert_price(page: Page, form: Locator, price: str) -> None:
+    """Type ``price`` into an alert's form and leave the field, then wait for what
+    stands beside it to have come: the price in your own currency."""
+    type_into(page, form.get_by_label(re.compile("^Price, in ")), price, _the_alert_form)
+
+
+def add_webhook(page: Page, name: str, address: str) -> None:
+    """On Settings, add a place to send alerts: a webhook called ``name`` at ``address``.
+
+    ``page`` is taken to Settings unless it is there, and left there once the place is
+    in the list. Nothing is sent to the address by this.
+    """
+    if urlsplit(page.url).path != "/settings":
+        page.goto(urljoin(page.url, "/settings"))
+        page.wait_for_load_state("networkidle")
+    panel = page.locator("#notifiers-panel")
+    panel.get_by_text("Add a place to send alerts", exact=True).click()
+    form = panel.locator("form.form")
+    form.get_by_label("Name", exact=True).fill(name)
+    form.get_by_label("Webhook", exact=True).check()
+    form.get_by_label("Address", exact=True).fill(address)
+    form.get_by_role("button", name="Save", exact=True).click()
+    panel.locator(".notifier-row .who").get_by_text(name, exact=True).wait_for()
+    answered(page)
+
+
+def type_into(
+    page: Page, field: Locator, text: str, asks: Callable[[Response], bool] | None = None
+) -> None:
+    """Type ``text`` into ``field`` key by key in place of what it holds, and leave it.
+
+    As a person does, so that the browser says the field was changed when it is left;
+    a value that is only set is not said to have changed. ``asks`` is given for a field
+    that asks the server for something when it is left: this waits for that answer,
+    and for it to be put in its place.
+    """
+    field.click()
+    field.press("ControlOrMeta+a")
+    field.press("Delete")
+    field.press_sequentially(text)
+    if asks is None:
+        field.press("Tab")
+        return
+    with page.expect_response(asks):
+        field.press("Tab")
+    answered(page)
+
+
+def _the_alert_form(response: Response) -> bool:
+    return urlsplit(response.url).path == "/alerts/form"
+
+
+def answered(page: Page) -> None:
+    """Wait until nothing on the page is waiting for an answer it asked for, and what
+    came has been put in its place. For after a click or a field left: a page that
+    was idle before is "idle" at once, whatever it has just been made to ask."""
+    page.wait_for_function(
+        "() => !document.querySelector('.htmx-request, .htmx-swapping, .htmx-settling')"
+    )
+
+
+def log_rows(page: Page, stocker: "Stocker") -> int:
+    """How many rows the notification log has now. ``page`` is not taken anywhere:
+    the log is asked for beside it, as the same browser."""
+    answer = page.request.get(f"{stocker.url}{LOG}")
+    if answer.status != 200:
+        raise AssertionError(f"the notification log answered {answer.status}")
+    return len(re.findall(r'<tr id="log-row-\d+"', answer.text()))
+
+
+def wait_for_fire(
+    page: Page, stocker: "Stocker", *, seconds: int = 120, more_than: int | None = None
+) -> None:
+    """Wait until an alert has fired: until the notification log has a row more.
+
+    More than ``more_than`` rows, or than it has when this is called: give the count
+    read before the alert was saved (``log_rows``) when the alert may fire before this
+    is called. The alert check runs every 30 seconds and the bell asks for itself only
+    every 60, so it is the log that is asked, every two seconds, beside ``page``:
+    ``page`` itself is not reloaded and goes on asking as it does.
+
+    Raises ``AssertionError`` when nothing fired within ``seconds``.
+    """
+    before = log_rows(page, stocker) if more_than is None else more_than
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if log_rows(page, stocker) > before:
+            return
+        # The page's own clock: its polling goes on while this waits.
+        page.wait_for_timeout(2000)
+    raise AssertionError(f"no alert fired within {seconds} seconds")
+
+
+def unread(page: Page) -> int:
+    """How many notifications the bell at the top of ``page`` says are unread."""
+    said = page.locator("#bell .bell-button").get_attribute("data-unread")
+    if said is None:
+        raise AssertionError("the bell does not say how many are unread")
+    return int(said)
+
+
+def inside(page: Page, part: Locator) -> bool:
+    """Whether the first element of ``part`` is shown, and all of it between the left
+    and right edges of the window: nothing of it is off to one side."""
+    box = part.first.bounding_box()
+    if box is None or box["width"] <= 0 or box["height"] <= 0:
+        return False
+    width: int = page.evaluate("document.documentElement.clientWidth")
+    return box["x"] >= 0 and box["x"] + box["width"] <= width + 0.5
+
+
+# Each token as the browser works it out: a probe is given the token as its colour.
+_TOKENS = """
+names => {
+  const probe = document.createElement("span");
+  document.body.append(probe);
+  const found = {};
+  for (const name of names) {
+    probe.style.color = `var(--color-${name})`;
+    found[name] = getComputedStyle(probe).color;
+  }
+  probe.remove();
+  return found;
+}
+"""
+
+
+def tokens_of(page: Page, names: Iterable[str]) -> dict[str, str]:
+    """What each ``--color-<name>`` token of the page comes to, as the browser writes a
+    colour: ``{"up": "rgb(23, 121, 76)"}``."""
+    found: dict[str, str] = page.evaluate(_TOKENS, list(names))
+    return found
+
+
+def as_the_browser_writes(colour: str) -> str:
+    """``#f4f6f8`` as ``rgb(244, 246, 248)``."""
+    red, green, blue = (int(colour[at : at + 2], 16) for at in (1, 3, 5))
+    return f"rgb({red}, {green}, {blue})"
 
 
 def scrolls_sideways(page: Page) -> bool:

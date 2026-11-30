@@ -474,6 +474,8 @@ def _whole(text: str) -> int | None:
 Where = Literal["stock", "alerts"]
 # The part of a stock's page its alerts are in.
 STOCK_ALERTS_ID = "stock-alerts"
+# Of that part, the track and the rows: all but what adds an alert.
+STOCK_ALERTS_LIST_ID = "stock-alerts-list"
 ALERTS_PATH = "/alerts"
 
 

@@ -1749,7 +1749,8 @@ async def test_deleting_from_the_stock_page_answers_with_its_alerts(
     with time_machine.travel(NOW, tick=False):
         r = await client.delete(f"/alerts/{one}?where=stock", headers=HX)
         assert r.status_code == 200 and r.headers["HX-Trigger"] == "alerts-changed"
-        assert r.headers["HX-Retarget"] == "#stock-alerts"
+        # The track and the rows, not the section: what adds an alert is left alone.
+        assert r.headers["HX-Retarget"] == "#stock-alerts-list"
         text = words(r.text)
         assert "rises to €76.00" not in text and "Buy when it falls to €60.00" in text
         assert alert_lines_of((await client.get(chart)).json()) == [("60", "Buy €60.00")]

@@ -56,7 +56,7 @@ from stocker.services.portfolios import PortfolioError
 from stocker.services.splits import SPLITTABLE, NearbySplit, SplitError
 from stocker.services.trades import as_trade, held_instrument_ids, trades_of
 from stocker.web import stock_view
-from stocker.web.alert_form import STOCK_ALERTS_ID
+from stocker.web.alert_form import STOCK_ALERTS_ID, STOCK_ALERTS_LIST_ID
 from stocker.web.chart_data import DEFAULT_RANGE, ChartData, Kind, Range, chart_data, chart_view
 from stocker.web.pages import data_of, is_htmx, locale_of, render, see_other, stock_url, writing
 from stocker.web.prices import price_view, quote_and_rate, remembered_quote_and_rate
@@ -753,10 +753,15 @@ def _only_alerts(
         return _alerts(request, session, instrument, quote, holdings)
 
 
-async def alerts_changed(request: Request, instrument_id: int) -> HTMLResponse:
+async def alerts_changed(
+    request: Request, instrument_id: int, *, list_only: bool = False
+) -> HTMLResponse:
     """What a change to the alerts of a stock is answered with on its own page, with
     scripts on: its alerts, read after the change was written, for the place of the
     old ones. A 404 for a stock that is not stored.
+
+    ``list_only`` is for an alert that was deleted: the track and the rows alone, for
+    their own place, so that a form open under them to add an alert is left as it is.
 
     Each target's distance is measured from the price the page asked for last, as it
     is remembered: no source is asked for a price for this. The answer names what
@@ -774,9 +779,13 @@ async def alerts_changed(request: Request, instrument_id: int) -> HTMLResponse:
     alerts = await asyncio.to_thread(
         _only_alerts, request, asked.instrument, data.quotes.remembered(instrument_id), holdings
     )
-    page = render(request, "_stock_alerts.html", alerts=alerts)
-    # The form asked for its own place, for what is refused. This is all the alerts.
-    page.headers["HX-Retarget"] = f"#{STOCK_ALERTS_ID}"
+    if list_only:
+        page = render(request, "_stock_alerts_list.html", alerts=alerts)
+        page.headers["HX-Retarget"] = f"#{STOCK_ALERTS_LIST_ID}"
+    else:
+        page = render(request, "_stock_alerts.html", alerts=alerts)
+        # The form asked for its own place, for what is refused. This is all the alerts.
+        page.headers["HX-Retarget"] = f"#{STOCK_ALERTS_ID}"
     page.headers["HX-Reswap"] = "outerHTML"
     page.headers["HX-Trigger"] = ALERTS_CHANGED
     return page

@@ -8,40 +8,13 @@
   "Add an alert" under the list; without scripts each is a page of its own. Whatever
   changes an alert is answered with this whole part, read again (web/routes_alerts.py,
   ``where``), and the chart, which draws the same targets, then asks for itself again.
-  Nothing here asks for itself: a form that is open is closed by nothing but its own
-  answer. All of the alerts are listed on the alerts page.
+  Nothing here asks for itself. An alert that is deleted is answered with the list
+  alone (_stock_alerts_list.html), so that a form open under it to add another stays
+  open, with what was typed. All of the alerts are listed on the alerts page.
 #}
-{% import "_macros.html" as m %}
 <section id="stock-alerts" class="alerts-of"{% if oob %} hx-swap-oob="true"{% endif %}>
   <h2>{{ _("Alerts") }}</h2>
-  {% if alerts.notice %}
-  <p class="left-out">{{ alerts.notice }}</p>
-  {% endif %}
-  {% if alerts.track %}
-  {% include "_alert_track.html" %}
-  {% endif %}
-  {% if alerts.rows %}
-  <ul class="targets">
-    {% for alert in alerts.rows %}
-    {%- set one = "/alerts/%d"|format(alert.id) -%}
-    {%- set editing = "/alerts/form?alert_id=%d&where=stock"|format(alert.id) %}
-    <li id="stock-alert-{{ alert.id }}">
-      <p><span class="what">{{ alert.said }}</span> <span class="away">{{ alert.progress }}</span> <span class="status">{{ alert.status }}</span></p>
-      <div class="acts">
-        <form method="post" action="{{ one }}/{{ alert.action }}" hx-post="{{ one }}/{{ alert.action }}" hx-target="#stock-alerts" hx-swap="outerHTML">
-          <input type="hidden" name="where" value="stock">
-          <button class="act">{% if alert.action == "pause" %}{{ _("Pause") }}{% elif alert.action == "resume" %}{{ _("Resume") }}{% else %}{{ _("Switch back on") }}{% endif %}</button>
-        </form>
-        <a class="act" href="{{ editing }}" hx-get="{{ editing }}" hx-target="#stock-alert-{{ alert.id }} .alert-form" hx-swap="outerHTML">{{ _("Edit") }}</a>
-        <button type="button" class="act" hx-delete="{{ one }}?where=stock" hx-target="#stock-alerts" hx-swap="outerHTML" hx-confirm="{{ _('Delete this alert?') }}">{{ _("Delete") }}</button>
-      </div>
-      <div class="alert-form"></div>
-    </li>
-    {% endfor %}
-  </ul>
-  {% else %}
-  {{ m.empty(_("There are no alerts on this.")) }}
-  {% endif %}
+  {% include "_stock_alerts_list.html" %}
   {% set adding = "/alerts/form?instrument_id=%d&where=stock"|format(alerts.instrument_id) %}
   <p class="more"><a class="act add" href="{{ adding }}" hx-get="{{ adding }}" hx-target="next .alert-form" hx-swap="outerHTML">{{ _("Add an alert") }}</a> <a class="act" href="/alerts">{{ _("Manage alerts") }}</a></p>
   <div class="alert-form"></div>

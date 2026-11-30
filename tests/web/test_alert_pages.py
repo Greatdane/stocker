@@ -548,16 +548,54 @@ async def test_deleting_deletes_and_the_log_stays(
     # Another alert is left: nothing takes the row's place.
     assert r.status_code == 200 and r.text == "" and "HX-Retarget" not in r.headers
     r = await client.delete(f"/alerts/{alert_id}", headers=HTMX)
-    # The last one: the whole list is answered, which says there is none, in place of
+    # The last one: the list is answered, which says there is none, in place of
     # a table with a heading, no rows and a button that deletes what is ticked.
     assert r.status_code == 200
-    assert (r.headers["HX-Retarget"], r.headers["HX-Reswap"]) == ("#alerts-panel", "outerHTML")
-    assert 'id="alerts-panel"' in r.text and "No alerts yet." in r.text
+    assert (r.headers["HX-Retarget"], r.headers["HX-Reswap"]) == ("#alerts-list", "outerHTML")
+    assert 'id="alerts-list"' in r.text and "No alerts yet." in r.text
     assert "<table" not in r.text and "Delete the selected alerts" not in r.text
     assert stored_alerts(db) == []
     with db() as session:
         kept = session.get_one(NotificationLog, entry)
         assert kept.alert_id is None and kept.title == "Volkswagen AG reached €76.40"
+
+
+async def test_deleting_the_last_alert_answers_without_the_add_form(
+    client: AsyncClient, db: sessionmaker[Session], wagen: Instrument
+) -> None:
+    # On the stock's own page: the list and the track, and nothing of what adds an alert.
+    alert_id = stored(db, wagen)
+    page = unescape((await client.get(f"/stocks/{wagen.id}")).text)
+    assert f'hx-delete="/alerts/{alert_id}?where=stock" hx-target="#stock-alerts-list"' in page
+    section = page[page.index('<section id="stock-alerts"') :]
+    section = section[: section.index("</section>")]
+    # The place the form opens in comes after the list, inside the section and outside the list.
+    held = section[section.index('<div id="stock-alerts-list"') :]
+    assert "<svg" in held and held.index("</ul>") < held.index("Add an alert")
+    assert section.count('<div id="stock-alerts-list"') == 1
+    r = await client.delete(f"/alerts/{alert_id}?where=stock", headers=HTMX)
+    assert r.status_code == 200 and r.headers["HX-Trigger"] == "alerts-changed"
+    assert (r.headers["HX-Retarget"], r.headers["HX-Reswap"]) == (
+        "#stock-alerts-list",
+        "outerHTML",
+    )
+    assert r.text.lstrip().startswith('<div id="stock-alerts-list"')
+    assert "There are no alerts on this." in r.text and "<svg" not in r.text
+    assert 'class="alert-form"' not in r.text and 'id="stock-alerts"' not in r.text
+    assert "Add an alert" not in r.text and "<form" not in r.text
+    assert stored_alerts(db) == []
+
+    # On the Alerts page: the list, which says there is none, and nothing of what adds one.
+    alert_id = stored(db, wagen)
+    page = (await client.get("/alerts")).text
+    assert page.index('<div class="adder">') < page.index('<div id="alerts-list"')
+    r = await client.delete(f"/alerts/{alert_id}", headers=HTMX)
+    assert r.status_code == 200
+    assert (r.headers["HX-Retarget"], r.headers["HX-Reswap"]) == ("#alerts-list", "outerHTML")
+    assert r.text.lstrip().startswith('<div id="alerts-list"') and "No alerts yet." in r.text
+    assert 'class="alert-form"' not in r.text and 'id="alerts-panel"' not in r.text
+    assert "Add an alert" not in r.text and "<select" not in r.text
+    assert stored_alerts(db) == []
 
 
 async def test_deleting_several_at_once(

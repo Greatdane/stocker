@@ -115,6 +115,8 @@ router = APIRouter()
 
 # The ``id`` of the list's part of the Alerts page, which asks for its rows again.
 PANEL_ID = "alerts-panel"
+# The ``id`` of its rows and what deletes the ticked ones: all but what adds an alert.
+LIST_ID = "alerts-list"
 # The ``id`` of the form that deletes the alerts that are ticked.
 BULK_ID = "alerts-bulk"
 # A field of a form, as it was typed. One that was not sent is empty.
@@ -927,9 +929,11 @@ async def delete_alert(request: Request, alert_id: str, where: str = "") -> Resp
     brings nothing back. What it sent stays in the log.
 
     From a stock's own page (``where``, in the address: a delete carries no form) the
-    answer is all the alerts of that stock, read again. On the Alerts page nothing
-    takes the row's place, until the last alert goes: then the answer is the whole
-    list, which says there is none, in place of a table with no rows.
+    answer is the track and the rows of that stock's alerts, read again. On the Alerts
+    page nothing takes the row's place, until the last alert goes: then the answer is
+    the list, which says there is none, in place of a table with no rows. Neither
+    answer holds the form that adds an alert: one that is open stays open, with what
+    was typed into it.
     """
     deleted = _id(alert_id)
     gone = None
@@ -939,7 +943,10 @@ async def delete_alert(request: Request, alert_id: str, where: str = "") -> Resp
         raise HTTPException(status_code=404)
     instrument_id, left = gone
     if _where(where) == "stock" and is_htmx(request):
-        return await routes_stock.alerts_changed(request, instrument_id)
+        return await routes_stock.alerts_changed(request, instrument_id, list_only=True)
     if not left and is_htmx(request):
-        return await _panel(request)
+        page = render(request, "_alerts_list.html", **_shown(await _listed(request)))
+        page.headers["HX-Retarget"] = f"#{LIST_ID}"
+        page.headers["HX-Reswap"] = "outerHTML"
+        return page
     return Response(status_code=200)
