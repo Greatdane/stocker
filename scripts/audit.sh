@@ -2,7 +2,7 @@
 # The audit before a first push: says row by row whether the repository holds anything
 # that must not be published. Run it from inside the repository:
 #
-#   scripts/audit.sh [TERMS_FILE]
+#   scripts/audit.sh [--allow-author-term N]... [TERMS_FILE]
 #
 # What is audited is what is committed, never the working folder: the tree of HEAD, and
 # every version of every file in every commit of every branch and tag. A fault in a
@@ -15,8 +15,15 @@
 # hit is reported by file and line, or by commit, and the term by its line number in
 # the file ("term 3"). Everything the script prints passes through the same mask.
 #
+# --allow-author-term N accepts, in row 1, an author or committer name that is exactly
+# term N of the terms file (N is its line number, as above), besides the GitHub handle:
+# the owner chose to keep their own name on the commits [R232]. The name stays in the
+# private file only; it is printed as "[term N]", like every term. It may be given more
+# than once, needs the terms file, and N must be the line of a term.
+#
 #    1  every author and committer e-mail is the owner's noreply address; the names are
-#       printed for the gate, and a name other than the GitHub handle fails the row
+#       printed for the gate, and a name other than the GitHub handle, or a term allowed
+#       by --allow-author-term, fails the row
 #    2  no commit message has a Co-Authored-By, a Signed-off-by of anyone else, or a
 #       "Generated with"
 #    3  gitleaks finds nothing in the history (a mirror of every ref), nor in HEAD's
@@ -55,10 +62,24 @@ PYTHON=${PYTHON:-python3}
 
 usage() {
     echo "audit.sh: $1" >&2
-    echo "usage: scripts/audit.sh [TERMS_FILE]" >&2
+    echo "usage: scripts/audit.sh [--allow-author-term N]... [TERMS_FILE]" >&2
     exit 2
 }
 
+ALLOW_NUMBERS=()
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --allow-author-term)
+            [ "$#" -ge 2 ] || usage "--allow-author-term needs the number of a term"
+            [[ "$2" =~ ^[1-9][0-9]*$ ]] || usage "--allow-author-term takes the line number of a term"
+            ALLOW_NUMBERS+=("$2")
+            shift 2
+            ;;
+        --) shift; break ;;
+        -*) usage "there is no option $1" ;;
+        *) break ;;
+    esac
+done
 [ "$#" -le 1 ] || usage "give at most the terms file"
 REPO=$(git rev-parse --show-toplevel 2>/dev/null) || usage "run it from inside the repository"
 cd "$REPO" || exit 2
@@ -76,6 +97,8 @@ print("yes" if terms.startswith(repo + os.sep) else "no")
     grep -q -v -E '^[[:space:]]*(#|$)' "$TERMS" ||
         usage "the terms file holds no term, so nothing private would be looked for"
 fi
+[ "${#ALLOW_NUMBERS[@]}" = 0 ] || [ -n "$TERMS" ] ||
+    usage "--allow-author-term names a term of the terms file, and no terms file was given"
 
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/stocker-audit.XXXXXX") || exit 2
 trap 'rm -rf "$WORK"' EXIT
@@ -601,8 +624,18 @@ def pointing_home():
                     found += 1
     finish(found)
 
+def author_term():
+    """Write term N of the terms file to a file of the audit's own, never to the screen:
+    exit 3 when line N is not a term."""
+    number, out = int(sys.argv[3]), sys.argv[4]
+    terms = dict(terms_of(sys.argv[2]))
+    if number not in terms:
+        sys.exit(3)
+    with open(out, "w", encoding="utf-8") as file:
+        file.write(terms[number])
+
 COMMANDS = {
-    "mask": mask, "materialise": materialise, "leaks": leaks, "messages-2": messages_2,
+    "mask": mask, "author-term": author_term, "materialise": materialise, "leaks": leaks, "messages-2": messages_2,
     "messages-5": messages_5, "message-terms": message_terms, "personal": personal,
     "source-data": source_data, "portfolio": portfolio, "licence": licence,
     "pointing-home": pointing_home,
@@ -683,6 +716,17 @@ if ! helper materialise "$WORK" 2>"$WORK/materialise.err"; then
     exit 2
 fi
 TREE="$WORK/tree"
+
+# The names --allow-author-term accepts, by term number; read before anything is printed.
+ALLOWED_NAMES=()
+ALLOWED_NUMBERS=()
+for number in ${ALLOW_NUMBERS[@]+"${ALLOW_NUMBERS[@]}"}; do
+    helper author-term "$TERMS" "$number" "$WORK/allowed" 2>/dev/null ||
+        usage "--allow-author-term $number: line $number of the terms file is not a term"
+    ALLOWED_NAMES+=("$(cat "$WORK/allowed")")
+    ALLOWED_NUMBERS+=("$number")
+    rm -f "$WORK/allowed"
+done
 git log --all --format='%h%n%B%x00' >"$WORK/messages" || {
     echo "audit: the commit messages could not be read" >&2
     exit 2
@@ -694,9 +738,18 @@ row1() {
     while IFS=$'\t' read -r name email; do
         [ "$email" = "$NOREPLY" ] || bad "an author or committer e-mail is not the noreply address: $email"
     done < <(git log --all --format='%an%x09%ae%n%cn%x09%ce' | sort -u)
+    local i allowed
     while IFS= read -r name; do
-        say "author or committer name: $name"
-        [ "$name" = "$HANDLE" ] || bad "the name above is not the GitHub handle $HANDLE (open question 1)"
+        allowed=""
+        for i in ${ALLOWED_NAMES[@]+"${!ALLOWED_NAMES[@]}"}; do
+            [ "$name" = "${ALLOWED_NAMES[$i]}" ] && allowed=${ALLOWED_NUMBERS[$i]} && break
+        done
+        if [ -n "$allowed" ]; then
+            say "author or committer name: $name (allowed: term $allowed of the terms file)"
+        else
+            say "author or committer name: $name"
+            [ "$name" = "$HANDLE" ] || bad "the name above is not the GitHub handle $HANDLE (open question 1)"
+        fi
     done < <(git log --all --format='%an%n%cn' | sort -u)
     end
 }

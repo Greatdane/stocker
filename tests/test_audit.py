@@ -469,6 +469,73 @@ def test_an_author_name_that_is_a_term_is_flagged_by_its_number(repo: Path, term
     assert "term 1" in done.stdout
 
 
+# --- an author name the owner chose to keep [R232] ------------------------------------------
+
+
+def owner_named(repo: Path, name: str = "Somebody Private") -> None:
+    write(repo, "a.txt", "a\n")
+    commit(repo, extra=("-c", f"user.name={name}"))
+
+
+def test_an_author_name_allowed_by_its_term_passes_row_1_unprinted(repo: Path, terms: Path) -> None:
+    owner_named(repo)
+    done = audit(repo, "--allow-author-term", "1", str(terms))
+    assert_passes(done)
+    assert "somebody" not in (done.stdout + done.stderr).lower()
+    assert "author or committer name: [term 1] (allowed: term 1 of the terms file)" in done.stdout
+
+
+def test_an_allowed_term_still_fails_any_other_name(repo: Path, terms: Path) -> None:
+    owner_named(repo)
+    write(repo, "b.txt", "b\n")
+    commit(repo, extra=("-c", "user.name=Someone Else"))
+    done = audit(repo, "--allow-author-term", "1", str(terms))
+    assert_fails_on(done, 1)
+    assert "author or committer name: Someone Else" in done.stdout
+    assert "somebody" not in done.stdout.lower()
+
+
+@pytest.mark.parametrize(
+    "name", ["Somebody Private Jr", "somebody private", "Somebody"], ids=["longer", "case", "part"]
+)
+def test_an_allowed_term_is_matched_whole_and_exactly(repo: Path, terms: Path, name: str) -> None:
+    owner_named(repo, name)
+    done = audit(repo, "--allow-author-term", "1", str(terms))
+    assert_fails_on(done, 1)
+
+
+def test_another_term_does_not_allow_the_name(repo: Path, terms: Path) -> None:
+    owner_named(repo)
+    done = audit(repo, "--allow-author-term", "2", str(terms))
+    assert_fails_on(done, 1)
+    assert "somebody" not in done.stdout.lower()
+
+
+def test_an_allowed_term_needs_a_terms_file(repo: Path) -> None:
+    done = audit(repo, "--allow-author-term", "1")
+    assert done.returncode == 2
+    assert "terms file" in done.stderr
+
+
+@pytest.mark.parametrize("number", ["0", "3", "4", "x", "1x", "", "-1"])
+def test_an_allowed_term_must_be_a_term_of_the_file(
+    repo: Path, tmp_path: Path, number: str
+) -> None:
+    path = tmp_path / "outside" / "terms.txt"
+    path.parent.mkdir()
+    # Line 3 is a comment and line 4 blank; neither is a term, nor is a line past the end.
+    path.write_text("Somebody Private\nacme-corp\n# a note\n\n")
+    owner_named(repo)
+    done = audit(repo, "--allow-author-term", number, str(path))
+    assert done.returncode == 2
+    assert "somebody" not in (done.stdout + done.stderr).lower()
+
+
+def test_the_option_needs_its_number(repo: Path, terms: Path) -> None:
+    done = audit(repo, str(terms), "--allow-author-term")
+    assert done.returncode == 2
+
+
 # --- each exception, alone: these pass [R215] --------------------------------------------------
 
 
