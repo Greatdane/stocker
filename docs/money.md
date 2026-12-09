@@ -496,6 +496,14 @@ ended, or it cannot be read), and for a coin, a fund and anything else with no
 exchange, there is no session to ask about: an alert is judged on any price no
 more than 60 minutes old.
 
+"Open" is the regular session, in the United States too. Since 6 December
+2026, Nasdaq, NYSE Arca, Cboe EDGX, MEMX and 24X also trade overnight, from
+21:00 to 04:00 Eastern Time, on the nights from Sunday to Friday. The regular
+session, from 09:30 to 16:00 Eastern Time, and the official close are
+unchanged, and an alert is judged on the regular session as before. Yahoo
+Finance currently has no overnight prices, so overnight moves do not reach
+stocker.
+
 A price can pass a target while the exchange is shut. The message then says
 "opened at" in place of "rose to" or "fell to", when all of these are so: the
 price was made no more than 10 minutes after the exchange first opened that
@@ -543,17 +551,18 @@ above, from a previous close the source had already scaled, would read as a
 rise of 20%.
 
 Two cases are left in which a split alone can read as a move, and an alert on
-a move within a day can fire on it. One is a source that says its daily prices have the
-day's split worked in when they have not, while it also gives a previous close
-that is still on the old basis. The stored close then agrees with the wrong
-reading. It takes a source that is behind in both places at once. The other
-case is a source that is ahead in both: one that works a split into its daily
-prices before the ex-date, without saying so, while it also gives a previous
-close that is already scaled. stocker then works the split into the stored
-close a second time, the stored close agrees with the wrong reading again, and
-on a 2 for 1 with a previous close of 100.00 and a price of 100.00 the move
-reads about +100%, measured from 50.00 (where a source is behind in both
-places it reads about −50%, measured from 200.00).
+a move within a day can fire on it. One is a source that says its daily prices
+have the day's split worked in when they have not, while it also gives a
+previous close that is still on the old basis. The stored close then agrees
+with the wrong reading. It takes a source that is behind in both places at
+once: on a 2 for 1 with a previous close of 200.00 and a price of 100.00 the
+move reads about −50%, measured from 200.00. The other is a source that works
+a split into its daily prices before the ex-date, without saying so. The
+previous close it gives, already scaled, is right. Only the stored history is
+wrong: stocker works the split into the stored close a second time, and that
+close then agrees with the wrong reading. On a 2 for 1 with a previous close
+of 100.00 and a price of 100.00 the move reads about +100%, measured from
+50.00.
 
 ### The split check's hour
 

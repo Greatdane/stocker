@@ -2528,6 +2528,26 @@ async def test_a_day_stocker_itself_closes_waits_as_any_holiday_does(market: Mar
     assert market.phone.sent == [] and log_rows(market.session_factory) == []
 
 
+async def test_a_single_day_stocker_itself_closes_waits_as_any_holiday_does(
+    market: Market,
+) -> None:
+    # 16 December 2026, a Wednesday: Bangkok is closed for the SET's special holiday,
+    # though the library has it trading, at an hour (11:00 there) when it otherwise would.
+    alert_id = market.alert(market.stock("ZZZK", mic="XBKK", currency="THB"), "400")
+    market.clock.moment = at("04:00", day="2026-12-16")
+    market.price("ZZZK", "412", prev="395", currency="THB")
+
+    assert await market.check() == CheckResult(checked=0, fired=0, failures=0, closed=1)
+    assert market.alert_row(alert_id).status == "active"
+    assert market.phone.sent == [] and log_rows(market.session_factory) == []
+
+    # The day after, at the same hour, it is judged and fires.
+    market.clock.moment = at("04:00", day="2026-12-17")
+    market.price("ZZZK", "412", prev="395", currency="THB")
+
+    assert await market.check() == CheckResult(checked=1, fired=1, failures=0)
+
+
 async def test_an_exchange_of_unknown_hours_is_judged_on_any_fresh_price(market: Market) -> None:
     # No exchange in the table has this code: nothing says when it trades.
     market.alert(market.stock("ZZZX", mic="XZZZ"), "400")

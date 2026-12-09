@@ -19,8 +19,10 @@ day its own hours, for when the library is wrong or has not caught up::
     "2026-12-24" = "08:00-12:30"
 
 The exchange table can close a day of every year that the library has as a trading
-day (``closed_yearly``): Bucharest on 6 and 7 January. The user's own days come first,
-so hours the user gives such a day open it.
+day (``closed_yearly``): Bucharest on 6 and 7 January. It can close a single day the
+same way (``closed``), for a closure an exchange announced after the library was
+written: Bangkok on 16 December 2026. The user's own days come first, so hours the
+user gives such a day open it.
 
 Nothing here ever guesses. An exchange with no calendar, one whose calendar the
 library cannot build, and a time after a calendar's last day all read as
@@ -300,7 +302,7 @@ class CalendarService:
 
 class _Days:
     """The days of one exchange: the user's own where there are any, else the calendar's
-    without the days the exchange table closes every year."""
+    without the days the exchange table closes, every year or once."""
 
     def __init__(
         self, exchange: Exchange, calendar: _Calendar | None, override: _Override | None
@@ -327,9 +329,10 @@ class _Days:
         calendar = self._calendar
         if calendar is None or not calendar.first <= day <= calendar.last:
             return None
-        # A day the exchange table closes every year, which the library has as a trading
-        # day. Only where the calendar reaches: it is the calendar that knows a weekend.
-        if self._exchange.closed_every_year_on(day):
+        # A day the exchange table closes, every year or once, which the library has as a
+        # trading day. Only where the calendar reaches: it is the calendar that knows a
+        # weekend.
+        if self._exchange.closed_on(day):
             return _Day(intervals=(), early=False)
         return calendar.sessions.get(day, _Day(intervals=(), early=False))
 

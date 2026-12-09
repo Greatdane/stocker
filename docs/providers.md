@@ -527,7 +527,15 @@ an entry of the same shape in a file named `exchanges.toml` in the data
 folder (`data/exchanges.toml`) and restart. It replaces the whole bundled
 entry with the same code, except the days closed every year, which it keeps
 unless it gives its own `closed_yearly` (an empty `[XBSE.closed_yearly]`
-table closes none). For example:
+table closes none), and the single closed days, which it keeps unless it
+gives its own `closed` list (`closed = []` closes none). The bundled table
+closes three single days that the calendar library has as trading days:
+Bangkok (`XBKK`) with `closed = ["2026-12-16"]`, and Bucharest (`XBSE`) with
+`closed = ["2026-12-24", "2026-12-31"]`. Like the days closed every year,
+they apply on the calendar's trading days only, and hours given for such a
+day in `calendars.toml` open it. An entry that cannot be read, such as a
+`closed` that is not a list of dates written as `2026-12-24`, is named in
+the log, and the whole file is left out. For example:
 
 ```toml
 [XBER]

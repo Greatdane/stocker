@@ -482,6 +482,59 @@ def test_the_readme_says_which_days_stocker_closes_itself() -> None:
     assert "public holidays in Romania since 2024" in said
 
 
+def test_the_readme_says_which_single_days_stocker_closes_itself() -> None:
+    said = " ".join(README.read_text().split())
+    table = load_exchange_table()
+    closed = {e.mic: sorted(day.isoformat() for day in e.closed) for e in table.all() if e.closed}
+    assert closed == {"XBKK": ["2026-12-16"], "XBSE": ["2026-12-24", "2026-12-31"]}
+    assert "Bangkok on 16 December 2026" in said
+    assert "Bucharest on 24 and 31 December 2026" in said
+    # And how a user's own exchange entry keeps them or opens them.
+    guide = " ".join(GUIDE.read_text().split())
+    assert "`closed = []`" in guide and 'closed = ["2026-12-16"]' in guide
+
+
+def test_the_readme_and_the_money_doc_say_open_is_the_regular_session_in_the_us() -> None:
+    for doc in (README, MONEY):
+        said = " ".join(doc.read_text().split())
+        for fact in (
+            "Since 6 December 2026",
+            "Nasdaq, NYSE Arca, Cboe EDGX, MEMX and 24X",
+            "21:00 to 04:00",
+            "Sunday to Friday",
+            "09:30 to 16:00",
+            "official close",
+            "Yahoo Finance",
+        ):
+            assert fact in said, (doc.name, fact)
+        assert "24 hours a day" not in said, doc.name
+
+
+def test_the_readmes_port_sentence_does_not_part_the_command_from_what_it_is_for() -> None:
+    said = " ".join(README.read_text().split())
+    assert "from another device. That is the command for a home server" in said
+    assert "If port 8080 is already used on the machine" in said
+
+
+def test_the_changelog_names_the_single_closed_days_and_the_overnight_session() -> None:
+    said = " ".join((ROOT / "CHANGELOG.md").read_text().split())
+    first = said.split("## 0.1.0", 1)[1]
+    assert "Bangkok on 16 December 2026" in first
+    assert "Bucharest on 24 and 31 December 2026" in first
+    assert "overnight" in first and "regular session" in first
+    limits = first.split("### Known limits", 1)[1]
+    for exchange in ("Bombay", "NSE", "Singapore", "Shanghai", "Shenzhen", "Dubai"):
+        assert exchange in limits, exchange
+    assert "2026-12-31" in limits and "opening hours unknown" in limits
+
+
+def test_the_newest_paragraph_of_the_money_doc_keeps_its_lines_short() -> None:
+    text = MONEY.read_text()
+    paragraph = text.split("Two cases are left in which", 1)[1].split("\n\n", 1)[0]
+    assert max(len(line) for line in paragraph.splitlines()) <= 79
+    assert "ahead in both" not in " ".join(paragraph.split())
+
+
 def test_the_readme_links_the_money_doc() -> None:
     readme = README.read_text()
     assert "(docs/money.md)" in readme

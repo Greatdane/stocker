@@ -511,6 +511,106 @@ def test_a_users_own_entry_for_the_exchange_closes_a_day_every_year(tmp_path: Pa
     assert calendars.status("XWAR", at("2026-01-07 10:00")).state == "open"
 
 
+# --- single days stocker itself closes, which an exchange announced after the library --------
+
+
+def test_bangkok_is_closed_on_16_december_2026(calendars: CalendarService) -> None:
+    # A Wednesday the SET made a special holiday, which the library has as a trading day.
+    # Bangkok trades 10:00-16:30 by the library, which is 03:00-09:30 UTC.
+    holiday = calendars.status("XBKK", at("2026-12-16 04:00"))
+    assert (holiday.state, holiday.next_change) == ("holiday", at("2026-12-17 03:00"))
+    assert calendars.is_open("XBKK", at("2026-12-16 04:00")) is False
+    assert calendars.trading_at("XBKK", at("2026-12-16 04:00")).state == "outside"
+    # The day before, after the close: the next open is Thursday's.
+    tuesday = calendars.status("XBKK", at("2026-12-15 10:00"))
+    assert (tuesday.state, tuesday.next_change) == ("closed", at("2026-12-17 03:00"))
+    # The day after is an ordinary day.
+    thursday = calendars.status("XBKK", at("2026-12-17 04:00"))
+    assert (thursday.state, thursday.next_change) == ("open", at("2026-12-17 09:30"))
+    assert calendars.trading_at("XBKK", at("2026-12-17 04:00")).state == "session"
+    # Nobody else's day changed.
+    assert calendars.status("XKLS", at("2026-12-16 04:00")).state == "open"
+
+
+def test_bucharest_is_closed_on_24_and_31_december_2026(calendars: CalendarService) -> None:
+    # Two Thursdays the BVB decided not to trade on. 10:00-17:45 there is 08:00-15:45 UTC.
+    # Friday the 25th and Friday 1 January are holidays the library has.
+    christmas_eve = calendars.status("XBSE", at("2026-12-24 10:00"))
+    assert (christmas_eve.state, christmas_eve.next_change) == ("holiday", at("2026-12-28 08:00"))
+    new_years_eve = calendars.status("XBSE", at("2026-12-31 10:00"))
+    assert (new_years_eve.state, new_years_eve.next_change) == ("holiday", at("2027-01-04 08:00"))
+    assert calendars.trading_at("XBSE", at("2026-12-24 10:00")).state == "outside"
+    assert calendars.trading_at("XBSE", at("2026-12-31 10:00")).state == "outside"
+    # The days around them trade: the 23rd, the 28th, and the 30th, the year's last.
+    for day in ("2026-12-23", "2026-12-28", "2026-12-30"):
+        assert calendars.status("XBSE", at(f"{day} 10:00")).state == "open", day
+    assert calendars.status("XBSE", at("2027-01-04 10:00")).state == "open"
+    # The last day it traded before Monday 4 January is the 30th.
+    assert calendars.session_before("XBSE", date(2027, 1, 4)) == date(2026, 12, 30)
+
+
+def test_the_users_hours_open_a_single_day_stocker_closes(tmp_path: Path) -> None:
+    # 10:00-12:30 in Bangkok is 03:00-05:30 UTC.
+    calendars = with_overrides(tmp_path, '[XBKK.hours]\n"2026-12-16" = "10:00-12:30"\n')
+    opened = calendars.status("XBKK", at("2026-12-16 04:00"))
+    assert (opened.state, opened.next_change) == ("open", at("2026-12-16 05:30"))
+    assert calendars.trading_at("XBKK", at("2026-12-16 04:00")).state == "session"
+    # Bucharest, which the user said nothing about, is still closed.
+    assert calendars.status("XBSE", at("2026-12-24 10:00")).state == "holiday"
+
+
+def test_a_single_day_stocker_closes_on_a_weekend_is_still_a_weekend(tmp_path: Path) -> None:
+    # 19 December 2026 is a Saturday.
+    (tmp_path / "exchanges.toml").write_text(
+        BUCHAREST_OF_THE_USERS + 'closed = ["2026-12-19"]\n', encoding="utf-8"
+    )
+    calendars = CalendarService(load_exchange_table(tmp_path), tmp_path, CLOCK)
+    saturday = calendars.status("XBSE", at("2026-12-19 10:00"))
+    assert (saturday.state, saturday.next_change) == ("closed", at("2026-12-21 08:00"))
+    # And the bundled Saturdays and Sundays around the days stocker closes are weekends.
+    assert service().status("XBKK", at("2026-12-19 04:00")).state == "closed"
+    assert service().status("XBSE", at("2026-12-26 10:00")).state == "closed"
+
+
+def test_a_single_day_stocker_closes_is_not_known_past_the_calendars_end(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "exchanges.toml").write_text(
+        BUCHAREST_OF_THE_USERS + 'closed = ["2031-01-08"]\n', encoding="utf-8"
+    )
+    calendars = CalendarService(load_exchange_table(tmp_path), tmp_path, CLOCK)
+    assert calendars.status("XBSE", at("2031-01-08 10:00")).unknown == "calendar_ended"
+
+
+def test_a_users_own_entry_for_bucharest_is_still_closed_on_24_december(tmp_path: Path) -> None:
+    (tmp_path / "exchanges.toml").write_text(BUCHAREST_OF_THE_USERS, encoding="utf-8")
+    calendars = CalendarService(load_exchange_table(tmp_path), tmp_path, CLOCK)
+    assert calendars.status("XBSE", at("2026-12-24 10:00")).state == "holiday"
+    assert calendars.status("XBSE", at("2026-12-31 10:00")).state == "holiday"
+
+
+def test_a_users_own_entry_with_an_empty_list_of_closed_days_opens_them(tmp_path: Path) -> None:
+    (tmp_path / "exchanges.toml").write_text(
+        BUCHAREST_OF_THE_USERS + "closed = []\n", encoding="utf-8"
+    )
+    calendars = CalendarService(load_exchange_table(tmp_path), tmp_path, CLOCK)
+    assert calendars.status("XBSE", at("2026-12-24 10:00")).state == "open"
+    assert calendars.status("XBSE", at("2026-12-31 10:00")).state == "open"
+    # The days closed every year are another key, and stay closed.
+    assert calendars.status("XBSE", at("2027-01-06 10:00")).state == "holiday"
+
+
+def test_a_users_own_entry_for_the_exchange_closes_a_single_day(tmp_path: Path) -> None:
+    (tmp_path / "exchanges.toml").write_text(
+        '[XWAR]\nname = "Warsaw"\ncountry = "PL"\ntimezone = "Europe/Warsaw"\n'
+        'currency = "PLN"\ncalendar = "XWAR"\nclosed = ["2026-12-16"]\n',
+        encoding="utf-8",
+    )
+    calendars = CalendarService(load_exchange_table(tmp_path), tmp_path, CLOCK)
+    assert calendars.status("XWAR", at("2026-12-16 10:00")).state == "holiday"
+    assert calendars.status("XWAR", at("2026-12-17 10:00")).state == "open"
+
+
 BROKEN = [
     ("[XLON\n", "TOML"),
     ('[XLON]\nclosed = ["2026-02-30"]\n', "2026-02-30"),

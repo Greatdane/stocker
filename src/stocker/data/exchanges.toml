@@ -11,6 +11,11 @@
 #               trading days: "MM-DD" = the first year it is closed. They apply
 #               on the days the calendar covers; hours given for such a day in
 #               calendars.toml in the data directory open it.
+#   closed      single days with no trading that the calendar has as trading days,
+#               for a closure an exchange announced after the calendar was written:
+#               a list of dates, ["2026-12-16"]. They apply and are opened as the
+#               days closed every year are. It goes with the keys above, before the
+#               entry's first [MIC. ...] table.
 #   [MIC.symbols.PROVIDER]   how that provider writes a symbol on this exchange:
 #     format            "{ticker}" followed by the provider's suffix, if it has one
 #     exchange_codes    the provider's own codes that mean this exchange
@@ -22,8 +27,9 @@
 #
 # To add or change an exchange, put an entry of the same shape in a file named
 # exchanges.toml in the data directory. It replaces the whole entry here that
-# has the same MIC, except the days closed every year, which it keeps unless it
-# gives its own closed_yearly: an empty [MIC.closed_yearly] closes none.
+# has the same MIC, except the days closed every year and the single closed
+# days. It keeps each of the two unless it gives its own: an empty
+# [MIC.closed_yearly] closes no day every year, and closed = [] no single day.
 #
 # Berlin (XBER) and the Philippines (XPHS) are left out because Yahoo lists
 # nothing on them, and Cairo (XCAI) because what Yahoo lists there cannot be
@@ -630,6 +636,11 @@ country = "RO"
 timezone = "Europe/Bucharest"
 currency = "RON"
 calendar = "XBSE"
+# No trading on 24 and 31 December 2026, by decision of the BVB (its trading
+# schedule, https://www.bvb.ro/TradingAndStatistics/TradingSessionSchedule;
+# reported 7 December 2026). exchange_calendars 4.13.4 has both as trading
+# days. To be taken out once the library has them.
+closed = ["2026-12-24", "2026-12-31"]
 # Epiphany and St John the Baptist, public holidays in Romania since 2024 (Law
 # 52/2023). exchange_calendars 4.13.4 has them as trading days.
 [XBSE.closed_yearly]
@@ -817,6 +828,10 @@ country = "TH"
 timezone = "Asia/Bangkok"
 currency = "THB"
 calendar = "XBKK"
+# A special holiday the SET added in its notice of 27 November 2026.
+# exchange_calendars 4.13.4 has it as a trading day. To be taken out once the
+# library has it.
+closed = ["2026-12-16"]
 [XBKK.symbols.yfinance]
 format = "{ticker}.BK"
 exchange_codes = ["SET"]

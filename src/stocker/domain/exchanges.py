@@ -15,7 +15,7 @@ import tomllib
 import zoneinfo
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, datetime
 from importlib import resources
 from pathlib import Path
 from types import MappingProxyType
@@ -39,6 +39,8 @@ _CLASS_MARK = "."
 _MONTH_DAY = re.compile(r"(\d{2})-(\d{2})", re.ASCII)
 # A year every month and day of the year can be tried in: it has a 29 February.
 _A_LEAP_YEAR = 2000
+# A single day, as the table writes it: 16 December 2026 is "2026-12-16".
+_DATE = re.compile(r"\d{4}-\d{2}-\d{2}", re.ASCII)
 
 _EXCHANGE_KEYS = frozenset(
     {
@@ -49,6 +51,7 @@ _EXCHANGE_KEYS = frozenset(
         "currency",
         "calendar",
         "closed_yearly",
+        "closed",
         "symbols",
     }
 )
@@ -95,16 +98,23 @@ class Exchange:
     # Days with no trading every year that the calendar has as trading days: the month
     # and day, and the first year it is closed.
     closed_yearly: Mapping[tuple[int, int], int] = field(default_factory=dict)
+    # Single days with no trading that the calendar has as trading days.
+    closed: frozenset[date] = frozenset()
 
     def __post_init__(self) -> None:
         # Copies that cannot be changed, so one table can be shared by everything.
         object.__setattr__(self, "symbols", MappingProxyType(dict(self.symbols)))
         object.__setattr__(self, "closed_yearly", MappingProxyType(dict(self.closed_yearly)))
+        object.__setattr__(self, "closed", frozenset(self.closed))
 
     def closed_every_year_on(self, day: date) -> bool:
         """True when ``day`` is one the table closes every year, in a year it does."""
         since = self.closed_yearly.get((day.month, day.day))
         return since is not None and day.year >= since
+
+    def closed_on(self, day: date) -> bool:
+        """True when the table closes ``day``: by itself, or as a day of every year."""
+        return day in self.closed or self.closed_every_year_on(day)
 
 
 class ExchangeTable:
@@ -209,8 +219,9 @@ def load_exchange_table(data_dir: Path | None = None) -> ExchangeTable:
 
     An entry in the user's file replaces the bundled entry with the same MIC,
     or adds a new exchange. It replaces the whole bundled entry, except the days
-    closed every year, which it keeps unless it gives its own ``closed_yearly``:
-    an empty table there closes none. A user file that cannot be used is reported
+    closed every year and the single closed days, each of which it keeps unless it
+    gives its own ``closed_yearly`` or ``closed``: an empty table or list there
+    closes none. A user file that cannot be used is reported
     in the log and left out altogether. Raises ``ExchangeTableError`` if the
     bundled file itself is broken.
     """
@@ -289,7 +300,8 @@ def _parse(
     """The entries of an exchange file. ``source`` names the file in an error.
 
     ``replaced`` holds, by MIC, the entries this file's take the place of: an entry
-    that says nothing of the days closed every year keeps those of the one it replaces.
+    that says nothing of the days closed every year, or of the single closed days,
+    keeps those of the one it replaces.
     """
     try:
         document = tomllib.loads(text)
@@ -310,6 +322,11 @@ def _exchange(mic: str, entry: Any, replaced: Exchange | None = None) -> Exchang
     else:
         # Not said: a day the bundled entry closes stays closed. An empty table opens it.
         closed_yearly = {} if replaced is None else replaced.closed_yearly
+    if "closed" in table:
+        closed = _closed(table["closed"], where)
+    else:
+        # The same for a single day: an empty list opens the days the bundled entry closes.
+        closed = frozenset() if replaced is None else replaced.closed
     calendar = table.get("calendar")
     if calendar is not None:
         calendar = _a_string(table, "calendar", where)
@@ -332,6 +349,7 @@ def _exchange(mic: str, entry: Any, replaced: Exchange | None = None) -> Exchang
         short_name=short_name,
         symbols=symbols,
         closed_yearly=closed_yearly,
+        closed=closed,
     )
 
 
@@ -355,6 +373,24 @@ def _closed_yearly(entry: Any, where: str) -> dict[tuple[int, int], int]:
             )
         closed[(month, day)] = since
     return closed
+
+
+def _closed(entry: Any, where: str) -> frozenset[date]:
+    if not isinstance(entry, list):
+        raise ExchangeTableError(f"{where} needs 'closed' as a list of dates")
+    return frozenset(_a_date(written, f"{where} closed") for written in entry)
+
+
+def _a_date(value: Any, where: str) -> date:
+    # TOML has dates of its own, and a date in quotation marks does as well.
+    if isinstance(value, date) and not isinstance(value, datetime):
+        return value
+    if isinstance(value, str) and _DATE.fullmatch(value):
+        try:
+            return date.fromisoformat(value)
+        except ValueError:
+            pass
+    raise ExchangeTableError(f"{where}: {value!r} is not a date (write it as 2026-12-24)")
 
 
 def _provider_symbols(entry: Any, where: str) -> ProviderSymbols:

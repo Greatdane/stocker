@@ -70,10 +70,7 @@ docker run -d --name stocker --restart unless-stopped \
 ```
 
 Then open <http://localhost:8080>, or `http://<your server's address>:8080`
-from another device. If port 8080 is already used on the machine, change the
-first number of the published port, for example `-p 8765:8080`, and open
-<http://localhost:8765> (on Unraid, set "Web page port" in the template
-instead). That is the command for a home server: any device on
+from another device. That is the command for a home server: any device on
 your network can open stocker. On a single machine, where only the computer
 it runs on should reach it, publish the port on that computer alone:
 
@@ -81,6 +78,11 @@ it runs on should reach it, publish the port on that computer alone:
 docker run -d --name stocker --restart unless-stopped \
   -p 127.0.0.1:8080:8080 -v "$PWD/data":/data ghcr.io/greatdane/stocker:0.1.0
 ```
+
+If port 8080 is already used on the machine, change the number before
+`:8080` in either command, for example `-p 8765:8080` or
+`-p 127.0.0.1:8765:8080`, and open <http://localhost:8765> (on Unraid, set
+"Web page port" in the template instead).
 
 ### With Docker Compose
 
@@ -977,6 +979,14 @@ guesses that an exchange is open.
   the exchange was trading when the price was made. Every other calendar
   reaches at least 28 February 2027.
 
+"Open" always means the regular session. Since 6 December 2026, Nasdaq, NYSE
+Arca, Cboe EDGX, MEMX and 24X also trade overnight, from 21:00 to 04:00
+Eastern Time, on the nights from Sunday to Friday. The regular session, from
+09:30 to 16:00 Eastern Time, and the official close are unchanged. stocker
+follows the regular session, for the status it shows and for alerts. Yahoo
+Finance currently has no overnight prices, so overnight moves do not reach
+stocker.
+
 Crypto trades on no exchange and never has opening hours.
 
 ### Your own closed days and hours
@@ -1010,8 +1020,11 @@ used.
 
 stocker closes Bucharest on 6 and 7 January itself. They have been public
 holidays in Romania since 2024, and the library has them as trading days.
-Hours you give one of those days in `calendars.toml` open it, as they open
-any closed day.
+It also closes single days an exchange announced after the library was
+written: Bangkok on 16 December 2026, a special holiday of the Stock Exchange
+of Thailand, and Bucharest on 24 and 31 December 2026, by decision of its
+exchange. Hours you give one of those days in `calendars.toml` open it, as
+they open any closed day.
 
 ## Data sources
 

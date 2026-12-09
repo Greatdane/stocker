@@ -269,6 +269,13 @@ def test_without_a_user_file_the_bundled_table_is_used(
         (A_VALID_ENTRY + '[XZZZ.closed_yearly]\n"01-06" = "2024"\n', "01-06"),
         (A_VALID_ENTRY + '[XZZZ.closed_yearly]\n"01-06" = true\n', "01-06"),
         (A_VALID_ENTRY + '[XZZZ.closed_yearly]\n"01-06" = 24\n', "01-06"),
+        (A_VALID_ENTRY + 'closed = "2026-12-16"\n', "needs 'closed' as a list of dates"),
+        (A_VALID_ENTRY + '[XZZZ.closed]\n"2026-12-16" = "a holiday"\n', "list of dates"),
+        (A_VALID_ENTRY + 'closed = ["16 Dec 2026"]\n', "16 Dec 2026"),
+        (A_VALID_ENTRY + 'closed = ["2026-02-30"]\n', "2026-02-30"),
+        (A_VALID_ENTRY + 'closed = ["12-16"]\n', "write it as 2026-12-24"),
+        (A_VALID_ENTRY + "closed = [20261216]\n", "20261216"),
+        (A_VALID_ENTRY + "closed = [2026-12-16T10:00:00]\n", "is not a date"),
         ("XZZZ = 1\n", "XZZZ"),
     ],
 )
@@ -433,3 +440,57 @@ def test_the_days_closed_every_year_cannot_be_changed_after_loading() -> None:
     assert bucharest is not None
     with pytest.raises(TypeError):
         bucharest.closed_yearly[(1, 8)] = 2024  # type: ignore[index]
+
+
+# --- single days closed, where the library's calendar does not have them yet ----------------
+
+
+def test_bangkok_and_bucharest_are_closed_on_the_days_their_exchanges_announced() -> None:
+    # The SET's special holiday (its notice of 27 November 2026), and the two days the
+    # BVB decided not to trade on. exchange_calendars 4.13.4 has all three as trading days.
+    table = load_exchange_table()
+    bangkok, bucharest = table.get("XBKK"), table.get("XBSE")
+    assert bangkok is not None and bucharest is not None
+    assert bangkok.closed == {date(2026, 12, 16)}
+    assert bucharest.closed == {date(2026, 12, 24), date(2026, 12, 31)}
+    assert {e.mic for e in table.all() if e.closed} == {"XBKK", "XBSE"}
+
+
+def test_a_users_entry_can_close_single_days(tmp_path: Path) -> None:
+    # A date in quotation marks, and one of TOML's own.
+    (tmp_path / OVERRIDE_FILE).write_text(A_VALID_ENTRY + 'closed = ["2026-12-16", 2027-02-01]\n')
+    added = load_exchange_table(tmp_path).get("XZZZ")
+    assert added is not None and added.closed == {date(2026, 12, 16), date(2027, 2, 1)}
+
+
+def test_a_users_entry_that_names_no_single_closed_days_keeps_the_bundled_ones(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / OVERRIDE_FILE).write_text(BUCHAREST_RENAMED)
+    renamed = load_exchange_table(tmp_path).get("XBSE")
+    assert renamed is not None and renamed.name == "Bucharest, renamed"
+    assert renamed.closed == {date(2026, 12, 24), date(2026, 12, 31)}
+
+
+def test_a_users_entry_with_its_own_single_closed_days_replaces_the_bundled_ones(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / OVERRIDE_FILE).write_text(BUCHAREST_RENAMED + 'closed = ["2026-12-23"]\n')
+    own = load_exchange_table(tmp_path).get("XBSE")
+    assert own is not None and own.closed == {date(2026, 12, 23)}
+    # The days closed every year are another key, and are kept.
+    assert dict(own.closed_yearly) == {(1, 6): 2024, (1, 7): 2024}
+
+
+def test_a_users_entry_with_an_empty_list_of_closed_days_has_none(tmp_path: Path) -> None:
+    (tmp_path / OVERRIDE_FILE).write_text(BUCHAREST_RENAMED + "closed = []\n")
+    reopened = load_exchange_table(tmp_path).get("XBSE")
+    assert reopened is not None and reopened.closed == frozenset()
+    assert dict(reopened.closed_yearly) == {(1, 6): 2024, (1, 7): 2024}
+
+
+def test_the_single_closed_days_cannot_be_changed_after_loading() -> None:
+    bangkok = load_exchange_table().get("XBKK")
+    assert bangkok is not None and isinstance(bangkok.closed, frozenset)
+    built = Exchange("XZZZ", "Z", "ZZ", "UTC", "USD", None, closed={date(2026, 12, 16)})  # type: ignore[arg-type]
+    assert isinstance(built.closed, frozenset)
