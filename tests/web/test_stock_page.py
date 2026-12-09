@@ -22,7 +22,14 @@ from httpx import AsyncClient
 from sqlalchemy.orm import Session, sessionmaker
 
 from stocker.datalayer import DataLayer
-from stocker.db.models import Alert, CorporateAction, Instrument, Transaction
+from stocker.db.models import (
+    Alert,
+    CorporateAction,
+    Instrument,
+    PriceBar,
+    PriceSeries,
+    Transaction,
+)
 from stocker.domain.errors import ProviderUnavailable
 from stocker.domain.exchanges import load_exchange_table
 from stocker.domain.types import Bar, BarSeries, Fundamentals
@@ -1965,6 +1972,74 @@ async def test_on_the_day_of_a_split_every_page_measures_today_across_the_split(
 
         for page in (own, lists, held, home):
             assert "▼" not in page and "66" not in page
+
+
+@pytest.mark.parametrize("prev_close", ["330", "110"])
+async def test_on_the_day_of_a_split_a_large_fall_is_a_fall_on_every_page(
+    client: AsyncClient,
+    db: sessionmaker[Session],
+    add_stock: AddStock,
+    fake_provider: FakeProvider,
+    prev_close: str,
+) -> None:
+    # G3 review M2: three for one today, and yesterday's close of 330 is stored, which is
+    # 110 for a share of today. The price is 66, a real fall of 40%. With the source's
+    # previous close already 110, the smaller reading alone (36.67 to 66) would call it
+    # a rise of 80%.
+    set_up(db, display="USD")
+    with time_machine.travel(AFTER_THE_OPEN, tick=False):
+        fake_provider.set_quote(
+            "ZZZU",
+            D("66"),
+            "USD",
+            datetime(2026, 3, 4, 14, 31, tzinfo=UTC),
+            prev_close=D(prev_close),
+        )
+        stock = add_stock("ZZZU", "Made-up Inc", currency="USD", mic="XNYS")
+        bought(db, stock.id, "3", "100", "USD")
+        split_today(db, stock.id)
+        with db.begin() as session:
+            tech = create_watchlist(session, "Tech", now=AFTER_THE_OPEN).id
+            add_item(session, tech, stock.id, now=AFTER_THE_OPEN)
+            session.add(
+                PriceSeries(
+                    instrument_id=stock.id,
+                    interval="1d",
+                    adjusted_through=date(2026, 3, 3),
+                    provider="fake",
+                    fetched_at=AFTER_THE_OPEN,
+                )
+            )
+            session.add(
+                PriceBar(
+                    instrument_id=stock.id,
+                    interval="1d",
+                    ts=datetime(2026, 3, 3, tzinfo=UTC),
+                    open=D("330"),
+                    high=D("330"),
+                    low=D("330"),
+                    close=D("330"),
+                    volume=None,
+                )
+            )
+        alert_on(db, stock.id, kind="pct_day", direction="moves", threshold=D("50"))
+
+        own = words(unescape((await client.get(f"/stocks/{stock.id}")).text))
+        lists = words(unescape((await client.get(f"/watchlists?list={tech}")).text))
+        held = words(unescape((await client.get("/holdings")).text))
+        home = words(unescape((await client.get("/")).text))
+        listed = words(unescape((await client.get("/alerts")).text))
+
+    assert "US$66.00 ▼ down US$44.00 (40%) at 09:31 New York time, from Fake" in own
+    assert "Today ▼ down US$396.00 (40%) Cost" in own
+    assert "Previous close US$110.00" in own
+    assert "US$66.00 ▼ down US$44.00 (40%) at 09:31 New York time, from Fake ▼ down 40%" in lists
+    assert "Today ▼ down US$396.00 (40%) Since you bought" in held
+    assert "Your holdings are worth US$594.00 Today ▼ down US$396.00 (40%)" in home
+    assert "Made-up Inc ZZZU US$66.00 ▼ down 40% at 09:31 New York time, from Fake" in home
+    # And the alert reads the same move.
+    for page in (own, home, listed):
+        assert "moved 40% of 50% today" in page
 
 
 async def test_a_day_with_no_split_says_nothing_of_an_old_price(

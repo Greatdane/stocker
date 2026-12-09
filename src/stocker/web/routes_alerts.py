@@ -49,7 +49,6 @@ from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from decimal import Decimal
-from fractions import Fraction
 from typing import Annotated, Any
 from zoneinfo import ZoneInfo
 
@@ -65,7 +64,7 @@ from stocker.domain.types import Quote
 from stocker.i18n import _, format_date, format_when, ngettext
 from stocker.providers.registry import Credit
 from stocker.services import user_settings
-from stocker.services.alert_eval import target_met
+from stocker.services.alert_eval import SplitToday, target_met
 from stocker.services.alerts import (
     AlertError,
     NewAlert,
@@ -191,7 +190,7 @@ class _Known:
     alerts: Sequence[Alert]
     instruments: Mapping[int, Instrument]
     # For each instrument a split takes effect on today: see ``splits.split_today``.
-    splits_today: Mapping[int, Fraction]
+    splits_today: Mapping[int, SplitToday]
     # Those of the instruments any portfolio has a trade in.
     traded: frozenset[int]
     # The user's time zone and display currency.
@@ -300,7 +299,7 @@ def _row(
     view: PriceView | NoPrice | None,
     *,
     held: bool,
-    split: Fraction | None,
+    split: SplitToday | None,
     zone: str,
     data: DataLayer,
     now: datetime,

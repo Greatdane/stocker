@@ -17,7 +17,6 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
-from fractions import Fraction
 from zoneinfo import ZoneInfo
 
 from sqlalchemy.orm import Session, sessionmaker
@@ -40,7 +39,7 @@ from stocker.i18n import (
 )
 from stocker.providers.registry import Credit
 from stocker.providers.router import InstrumentRef
-from stocker.services.alert_eval import close_to_measure_from
+from stocker.services.alert_eval import SplitToday, close_to_measure_from
 from stocker.services.instruments import instrument_refs
 from stocker.services.ratebook import RateBook
 from stocker.services.splits import split_today as _split_today
@@ -105,7 +104,7 @@ def price_view(
     *,
     data: DataLayer,
     locale: str,
-    split_today: Fraction | None = None,
+    split_today: SplitToday | None = None,
 ) -> PriceView | NoPrice:
     """The price of ``instrument`` as ``quote`` has it, beside what it is in ``display``.
 
@@ -118,8 +117,8 @@ def price_view(
     (``Holding.quote``, ``Holding.live_rate``), so that the price beside a value is the
     price that value was worked out from.
 
-    ``split_today`` is what a price from before today's splits is multiplied by
-    (``splits.split_today``), None when the instrument does not split today. On such a
+    ``split_today`` is the splits that take effect today (``splits.split_today``),
+    None when the instrument does not split today. On such a
     day the change is measured across the split, as an alert measures a day's move
     (``alert_eval.close_to_measure_from``): two for one with the value unchanged is no
     change, not a fall of half.
@@ -185,7 +184,7 @@ class Priced:
     # For each instrument a split takes effect on today: see ``splits.split_today``.
     # The change in ``views`` is measured with it, and so is whatever else a page
     # measures from a quote's previous close (``alert_eval.close_to_measure_from``).
-    splits_today: dict[int, Fraction]
+    splits_today: dict[int, SplitToday]
 
 
 async def priced(
@@ -225,7 +224,7 @@ async def priced(
     return Priced(dict(quotes), views, splits_today)
 
 
-async def split_today_of(data: DataLayer, instrument: Instrument) -> Fraction | None:
+async def split_today_of(data: DataLayer, instrument: Instrument) -> SplitToday | None:
     """What a price of ``instrument`` from before today's splits is multiplied by, None
     when it does not split today (``splits.split_today``). Read on a worker thread."""
     _refs_found, splits_today = await asyncio.to_thread(_refs_and_splits, data, [instrument.id])
@@ -283,7 +282,7 @@ def _refs(
 
 def _refs_and_splits(
     data: DataLayer, instrument_ids: Sequence[int]
-) -> tuple[dict[int, InstrumentRef], dict[int, Fraction]]:
+) -> tuple[dict[int, InstrumentRef], dict[int, SplitToday]]:
     """For a worker thread: the refs, and for each instrument a split takes effect on
     today, what a price from before it is multiplied by."""
     now = data.clock.now()
@@ -332,8 +331,8 @@ def converted_price(
     return format_money_in_full(rounded, display, locale), False, note
 
 
-def _change(quote: Quote, scale: int, locale: str, split_today: Fraction | None) -> Change | None:
-    previous = close_to_measure_from(quote.price, quote.prev_close, split_today)
+def _change(quote: Quote, scale: int, locale: str, split_today: SplitToday | None) -> Change | None:
+    previous = close_to_measure_from(quote.price, quote.prev_close, split_today, quote.as_of)
     if previous is None:
         return None
     with maths():

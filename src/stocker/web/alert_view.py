@@ -13,14 +13,13 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, tzinfo
 from decimal import Decimal
-from fractions import Fraction
 from typing import Literal
 
 from stocker.db.models import Alert, AlertDirection, AlertKind, AlertStatus
 from stocker.domain.exact import divide, maths
 from stocker.domain.types import Quote
 from stocker.i18n import _, format_date, format_percent, format_when
-from stocker.services.alert_eval import day_move_on, rearm_level, target_met
+from stocker.services.alert_eval import SplitToday, day_move_on, rearm_level, target_met
 from stocker.services.alerts import StatusAction
 from stocker.web import figures
 
@@ -149,7 +148,7 @@ def progress(
     unit_scale: int,
     *,
     locale: str,
-    split_today: Fraction | None,
+    split_today: SplitToday | None,
     quote_day: date | None,
 ) -> Progress:
     """How near ``alert`` is, measured from ``quote``.
@@ -203,12 +202,12 @@ def quote_day(as_of: datetime, zone: tzinfo, now: datetime) -> date | None:
 def _day_progress(
     threshold: Decimal,
     quote: Quote,
-    split_today: Fraction | None,
+    split_today: SplitToday | None,
     quote_day: date | None,
     locale: str,
 ) -> Progress:
     """The day's move as a share of ``threshold``, a rise and a fall alike."""
-    moved = day_move_on(quote.price, quote.prev_close, split_today)
+    moved = day_move_on(quote.price, quote.prev_close, split_today, quote.as_of)
     if moved is None:
         return _nothing(_("No previous close to measure from"))
     size = abs(moved)

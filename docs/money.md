@@ -511,18 +511,32 @@ at".
 ### A move within a day on the day of a split
 
 On the day a split takes effect, nothing says whether the source's previous
-close is still on the old share basis. So the move is read both ways, with the
-previous close as given and with it scaled by that day's splits, and the
-smaller of the two is the move. A split alone is never a move.
+close is still on the old share basis. So it is read both ways, as given and
+scaled by that day's splits, and one of the two readings is the close the move
+is measured from. A split alone is never a move.
 
-An alert for 5%, on the day of a 3 for 1. The source gives a previous close of
-300.00, which is on the old basis, and a price of 104.00. As given, the move
-is (104 − 300) ÷ 300 = −65.33%. With the previous close scaled to 300 ÷ 3 =
-100.00 it is (104 − 100) ÷ 100 = 4%. The smaller is 4%, which is under 5%:
-nothing fires. At a price of 106.00 the two readings are −64.67% and 6%: the
-alert fires, and says the share is up 6%. Had the source already given 100.00
-as the previous close, the readings would be 6% and, against 100 ÷ 3 = 33.33,
-218%: it fires, and says 6% again.
+Which one is told by the last daily close stocker has stored from before that
+day, brought to the shares of today: the reading nearer to it is the one. A 2
+for 1, and the stored close of the day before is 200.00, which is 100.00 for a
+share of today. The source gives a previous close of 100.00 and a price of
+60.00. The readings are 100.00 and 100 ÷ 2 = 50.00; 100.00 is the nearer, and
+the move is (60 − 100) ÷ 100 = −40%. Had the source given 200.00, the readings
+would be 200.00 and 100.00, and the move −40% again.
+
+With no daily close stored for the stock, and for a price that was made before
+that day began at the exchange, the reading that gives the smaller move is the
+one. An alert for 5%, on the day of a 3 for 1. The source gives a previous
+close of 300.00, which is on the old basis, and a price of 104.00. As given,
+the move is (104 − 300) ÷ 300 = −65.33%. With the previous close scaled to
+300 ÷ 3 = 100.00 it is (104 − 100) ÷ 100 = 4%. The smaller is 4%, which is
+under 5%: nothing fires. At a price of 106.00 the two readings are −64.67% and
+6%: the alert fires, and says the share is up 6%. Had the source already given
+100.00 as the previous close, the readings would be 6% and, against 100 ÷ 3 =
+33.33, 218%: it fires, and says 6% again. Read this way a move is never shown
+larger than it was, but a real move about as large as the split itself is
+misread, and can change direction: with no stored close, the fall of 40%
+above, from a previous close the source had already scaled, would read as a
+rise of 20%.
 
 ### The split check's hour
 
@@ -915,15 +929,19 @@ CoinGecko is always left out of Today and named.
 
 On the day a split takes effect Today is measured across the split, as an
 alert on a move within a day measures it (see "A move within a day on the day
-of a split"): the move is read from the previous close as given and from it
-scaled by that day's splits, and the smaller of the two is the move. You hold
-10 shares, a 2 for 1 takes effect, and the source still gives a previous close
-of 200.00 beside a price of 101.00: Today is 20 × (101.00 − 100.00) = 20.00,
-1% up, not a fall of half. The change beside a price, on the watchlists, the
-dashboard, the holdings and the stock's own page, is measured the same way,
-and the previous close among the key figures and on the one-day chart is the
-one it is measured from. On that one day a move can so be shown smaller than
-it was, and never larger.
+of a split"): the previous close is read as given and scaled by that day's
+splits, and the reading nearer the last stored daily close is the one it is
+measured from. You hold 10 shares, a 2 for 1 takes effect, and the source
+still gives a previous close of 200.00 beside a price of 101.00: Today is
+20 × (101.00 − 100.00) = 20.00, 1% up, not a fall of half. The change beside a
+price, on the watchlists, the dashboard, the holdings and the stock's own
+page, is measured the same way, and the previous close among the key figures
+and on the one-day chart is the one it is measured from. With no daily close
+stored for the stock the smaller of the two moves is shown, and a move about
+as large as the split itself can then be misread, as that section says. From
+midnight at the exchange until it opens on that day, the price is still
+yesterday's while the shares are today's, so Today in money is on the mixed
+basis that "Splits" describes: "the pages show the mixed basis until the open".
 
 ### Worth something, with no gain
 

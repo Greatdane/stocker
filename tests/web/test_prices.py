@@ -20,6 +20,7 @@ from stocker.domain.gains import Rate
 from stocker.domain.types import Quote
 from stocker.providers.fake import FakeProvider
 from stocker.providers.registry import Credit
+from stocker.services.alert_eval import SplitToday
 from stocker.web.prices import NoPrice, PriceView, converted_places, price_view, price_views
 
 # A Friday. Frankfurt closed at 17:35 its time, which is 16:35 UTC.
@@ -389,9 +390,9 @@ def test_on_the_day_of_a_split_the_change_is_measured_across_the_split(
     data: DataLayer, zzzv: Instrument
 ) -> None:
     # T14-c5: two for one, and the price is half the previous close: the value is unchanged.
-    half = Fraction(1, 2)
+    half = SplitToday(Fraction(1, 2))
 
-    def change(prev_close: str, split_today: Fraction | None) -> tuple[str, str, str | None]:
+    def change(prev_close: str, split_today: SplitToday | None) -> tuple[str, str, str | None]:
         quote = _quote(price=D("100"), prev_close=D(prev_close))
         p = price_view(quote, zzzv, "EUR", None, data=data, locale="en_GB", split_today=split_today)
         assert isinstance(p, PriceView) and p.change is not None
@@ -404,6 +405,15 @@ def test_on_the_day_of_a_split_the_change_is_measured_across_the_split(
     assert change("98", half) == ("up", "€2.00", "2.04%")
     # On any other day the previous close is as the source gives it.
     assert change("200", None) == ("down", "€100.00", "50%")
+
+    # G3 review M2: with yesterday's close stored (166 for a share of today) a real fall
+    # of about 40% is a fall, on either basis; without it, it would read as a rise.
+    stored = SplitToday(
+        Fraction(1, 2), close_before=D("166"), began=datetime(2026, 1, 1, 23, 0, tzinfo=UTC)
+    )
+    assert change("332", stored) == ("down", "€66.00", "39.76%")
+    assert change("166", stored) == ("down", "€66.00", "39.76%")
+    assert change("166", half) == ("up", "€17.00", "20.48%")
 
 
 def test_a_holding_with_no_quote_or_no_rate_says_so(data: DataLayer, zzzv: Instrument) -> None:

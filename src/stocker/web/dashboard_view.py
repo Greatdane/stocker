@@ -17,7 +17,6 @@ from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from decimal import Decimal
-from fractions import Fraction
 from typing import NamedTuple
 
 from sqlalchemy import func, select
@@ -34,7 +33,7 @@ from stocker.providers.registry import Credit
 from stocker.providers.router import InstrumentRef
 from stocker.services import pins, user_settings, watchlists
 from stocker.services.alert_dispatch import IN_APP_CHANNEL
-from stocker.services.alert_eval import MAX_QUOTE_AGE, close_to_measure_from
+from stocker.services.alert_eval import MAX_QUOTE_AGE, SplitToday, close_to_measure_from
 from stocker.services.calendars import ExchangeStatus
 from stocker.services.corporate_actions import day_zone
 from stocker.services.holdings import Holding, Summary
@@ -109,7 +108,7 @@ def nearest_alert(
     unit_scale: int,
     *,
     locale: str,
-    split_today: Fraction | None,
+    split_today: SplitToday | None,
     quote_day: date | None,
 ) -> NearestAlert | None:
     """The alert of one stock that is nearest to firing, and how near that is.
@@ -239,7 +238,7 @@ class _Known:
     # waiting to be armed again too.
     alerted: frozenset[int]
     # For each instrument a split takes effect on today: see ``splits.split_today``.
-    splits_today: Mapping[int, Fraction]
+    splits_today: Mapping[int, SplitToday]
     # Those of the instruments that any portfolio has a trade in.
     traded: frozenset[int]
 
@@ -282,7 +281,7 @@ def _read(data: DataLayer, instruments: Sequence[Instrument], now: datetime) -> 
 
 def _splits_today(
     session: Session, data: DataLayer, alerts: Mapping[int, Sequence[Alert]], now: datetime
-) -> dict[int, Fraction]:
+) -> dict[int, SplitToday]:
     """What a price from before today's splits is multiplied by, for each instrument of
     ``alerts`` that splits today. Only a day's move is read differently on such a day,
     so only the instruments with one are looked up."""
@@ -420,12 +419,12 @@ def _spark_says(direction: Direction) -> str:
     return _("Its last daily closes: it ended where it began.")
 
 
-def _day_move(quote: Quote | None, split_today: Fraction | None) -> Decimal | None:
+def _day_move(quote: Quote | None, split_today: SplitToday | None) -> Decimal | None:
     """The move since the previous close as a part of it, signed: across a split of
     today, as the change beside the price is (``alert_eval.close_to_measure_from``)."""
     if quote is None:
         return None
-    previous = close_to_measure_from(quote.price, quote.prev_close, split_today)
+    previous = close_to_measure_from(quote.price, quote.prev_close, split_today, quote.as_of)
     if previous is None or previous.is_zero():
         return None
     with maths():
@@ -751,7 +750,7 @@ class _Waiting:
     instruments: Mapping[int, Instrument]
     refs: Mapping[int, InstrumentRef]
     # For each instrument a split takes effect on today: see ``splits.split_today``.
-    splits_today: Mapping[int, Fraction]
+    splits_today: Mapping[int, SplitToday]
     # How many alerts there are, whatever their state.
     count: int
     # Those of the instruments that any portfolio has a trade in.

@@ -14,7 +14,7 @@ import pytest
 from stocker.db.models import AfterFire, Alert, AlertDirection, AlertKind, AlertStatus
 from stocker.domain.exact import divide
 from stocker.domain.types import Quote
-from stocker.services.alert_eval import back_across, rearm_level
+from stocker.services.alert_eval import SplitToday, back_across, rearm_level
 from stocker.web.alert_view import (
     Progress,
     label,
@@ -199,7 +199,7 @@ def test_a_days_move_at_or_past_its_threshold_is_reached() -> None:
 
 
 def test_on_a_splits_day_the_move_is_the_smaller_of_its_two_readings() -> None:
-    third = Fraction(1, 3)
+    third = SplitToday(Fraction(1, 3))
 
     def on_the_day(price: str, prev: str) -> Progress:
         return progress(

@@ -8,6 +8,7 @@ and dividend is made up.
 from collections.abc import AsyncIterator
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal as D
+from fractions import Fraction
 from typing import Any
 
 import pytest
@@ -19,8 +20,10 @@ from stocker.db.models import CorporateAction, Instrument, InstrumentSymbol
 from stocker.domain.types import Bar, BarSeries, Quote
 from stocker.providers.fake import FakeProvider
 from stocker.providers.router import InstrumentRef
+from stocker.services.alert_eval import SplitToday
 from stocker.services.history import DAILY_START
 from stocker.services.key_figures import KeyFigures, key_figures
+from stocker.services.splits import split_today_of
 
 NOW = datetime(2026, 1, 2, 15, 0, tzinfo=UTC)
 TODAY = NOW.date()
@@ -286,6 +289,54 @@ async def test_on_the_day_of_a_split_the_previous_close_is_as_shares_count_today
     old_basis = await key_figures(data, zzzk, quote(zzzk, "61", prev_close="120"))
     new_basis = await key_figures(data, zzzk, quote(zzzk, "61", prev_close="60"))
     assert (old_basis.previous_close, new_basis.previous_close) == (D("60"), D("60"))
+
+
+@pytest.mark.parametrize("adjusted_through", [date(2025, 12, 30), TODAY])
+async def test_the_close_of_before_a_split_is_read_as_shares_count_today(
+    data: DataLayer,
+    fake: FakeProvider,
+    session_factory: sessionmaker[Session],
+    adjusted_through: date,
+) -> None:
+    # G3 review M2. The last daily bar of before today closed at 120 for a share of
+    # yesterday, which is 60 for one of today. It is stored either way: with the split
+    # not worked in yet, or fetched again since and worked in.
+    zzzk = stock(session_factory)
+    worked_in = adjusted_through == TODAY
+    await keep(
+        data,
+        fake,
+        zzzk,
+        [
+            bar(date(2025, 12, 29), "50", "65" if worked_in else "130"),
+            bar(date(2025, 12, 30), "50", "60" if worked_in else "120"),
+            bar(TODAY, "59", "61"),
+        ],
+        adjusted_through=adjusted_through,
+    )
+    split(session_factory, zzzk, TODAY, 2)
+    with session_factory() as session:
+        found = split_today_of(session, zzzk.id, "share", "XETR", NOW, data.exchanges)
+        assert split_today_of(session, zzzk.id, "crypto", None, NOW, data.exchanges) is None
+    # Frankfurt's day began at 23:00 UTC the evening before.
+    assert found == SplitToday(
+        Fraction(1, 2), close_before=D("60"), began=datetime(2026, 1, 1, 23, 0, tzinfo=UTC)
+    )
+
+    # A real fall of 40% to 36, with the source's close on either basis: measured from 60.
+    for prev_close in ("120", "60"):
+        got = await key_figures(data, zzzk, quote(zzzk, "36", prev_close=prev_close))
+        assert got.previous_close == D("60")
+
+
+async def test_with_no_daily_close_stored_there_is_none_to_tell_the_readings_apart(
+    data: DataLayer, session_factory: sessionmaker[Session]
+) -> None:
+    zzzk = stock(session_factory)
+    split(session_factory, zzzk, TODAY, 2)
+    with session_factory() as session:
+        found = split_today_of(session, zzzk.id, "share", "XETR", NOW, data.exchanges)
+    assert found is not None and (found.factor, found.close_before) == (Fraction(1, 2), None)
 
 
 async def test_a_split_of_another_day_leaves_the_previous_close_as_it_is(

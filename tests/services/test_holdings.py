@@ -5,7 +5,7 @@ split is made up, but for the dates and ratios of the two real splits of the gol
 cases, which are public facts.
 """
 
-from datetime import date
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from fractions import Fraction
 
@@ -23,6 +23,8 @@ from stocker.db.models import (
     FxRateRow,
     Instrument,
     Portfolio,
+    PriceBar,
+    PriceSeries,
     Setting,
     Transaction,
 )
@@ -319,8 +321,61 @@ async def test_on_the_day_of_a_split_todays_change_is_measured_across_the_split(
     fake.set_quote("ZZZT", D("101"), prev_close=D(prev_close))
     s = await holdings.summary("USD")
     (held,) = s.holdings
-    assert (held.quantity, held.split_today, held.day_change) == (D("20"), Fraction(1, 2), D("20"))
+    assert held.split_today is not None and held.split_today.factor == Fraction(1, 2)
+    assert (held.quantity, held.day_change) == (D("20"), D("20"))
     assert s.day_change == DayChange("USD", amount=D("20"), before=D("2000"))
+
+
+@pytest.mark.parametrize("ratio_to", [2, 3])
+@pytest.mark.parametrize("on_the_old_basis", [True, False])
+@pytest.mark.parametrize(("price", "changed"), [("102", "2"), ("60", "-40"), ("50", "-50")])
+async def test_on_a_split_day_a_large_real_move_keeps_its_sign_and_its_size_in_money(
+    holdings: HoldingsService,
+    session_factory: sessionmaker[Session],
+    fake: NoRates,
+    ratio_to: int,
+    on_the_old_basis: bool,
+    price: str,
+    changed: str,
+) -> None:
+    # G3 review M2: ten bought, a split today, and yesterday's close stored as 100 for a
+    # share of today. Each share of today moved by ``changed``, whichever basis the
+    # source's previous close is on.
+    with session_factory.begin() as session:
+        share = money_data.instrument(session)
+        money_data.trade(
+            session, money_data.portfolio(session), share, "buy", date(2026, 3, 1), 10, 200
+        )
+        money_data.stored_split(session, share, TODAY, 1, ratio_to)
+        yesterday = TODAY - timedelta(days=1)
+        session.add(
+            PriceSeries(
+                instrument_id=share.id,
+                interval="1d",
+                adjusted_through=yesterday,
+                provider=MAIN,
+                fetched_at=NOW,
+            )
+        )
+        session.add(
+            PriceBar(
+                instrument_id=share.id,
+                interval="1d",
+                ts=datetime(yesterday.year, yesterday.month, yesterday.day, tzinfo=UTC),
+                open=D(100 * ratio_to),
+                high=D(100 * ratio_to),
+                low=D(100 * ratio_to),
+                close=D(100 * ratio_to),
+                volume=None,
+            )
+        )
+    fake.set_quote("ZZZT", D(price), prev_close=D(100 * ratio_to if on_the_old_basis else 100))
+    s = await holdings.summary("USD")
+    (held,) = s.holdings
+    shares = 10 * ratio_to
+    assert (held.quantity, held.day_change) == (D(shares), D(changed) * shares)
+    assert s.day_change is not None
+    assert s.day_change.percent == divide(D(changed), D(100))
 
 
 async def test_a_split_of_another_day_leaves_todays_change_as_the_source_has_it(

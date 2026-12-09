@@ -30,7 +30,6 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
-from fractions import Fraction
 from typing import Literal
 
 from sqlalchemy.orm import Session, sessionmaker
@@ -48,7 +47,7 @@ from stocker.domain.types import Quote, Split
 from stocker.i18n import _
 from stocker.providers.router import InstrumentRef
 from stocker.services import user_settings
-from stocker.services.alert_eval import close_to_measure_from
+from stocker.services.alert_eval import SplitToday, close_to_measure_from
 from stocker.services.corporate_actions import applying_splits, exchange_day
 from stocker.services.dividends import DividendService, DividendTotal
 from stocker.services.fx import FxService
@@ -127,10 +126,10 @@ class Holding:
     day_change: Decimal | None = None
     # The currencies the lots still held were paid for in: sorted, each once.
     paid_currencies: tuple[str, ...] = ()
-    # What a price from before today's splits is multiplied by: a half for a two for
-    # one. None when no split takes effect today. ``day_change`` is measured across it,
-    # and a page that shows the price's own change beside it measures that so too.
-    split_today: Fraction | None = None
+    # The splits that take effect today (``splits.split_today``). None when none does.
+    # ``day_change`` is measured across them, and a page that shows the price's own
+    # change beside it measures that so too.
+    split_today: SplitToday | None = None
 
 
 @dataclass(frozen=True)
@@ -335,7 +334,7 @@ class HoldingsService:
 
     def _read(
         self, portfolio_id: int | None, only: int | None = None
-    ) -> tuple[list[_Stored], dict[int, InstrumentRef], bool, dict[int, Fraction]]:
+    ) -> tuple[list[_Stored], dict[int, InstrumentRef], bool, dict[int, SplitToday]]:
         """Every (portfolio, instrument) with a trade, in the order shown, and the refs.
 
         With ``only``, an instrument's id, those of that instrument alone.
@@ -432,14 +431,13 @@ def _holding(
     display: str,
     book: RateBook,
     dividends: Amount | None,
-    split_today: Fraction | None = None,
+    split_today: SplitToday | None = None,
 ) -> Holding:
     """Every figure of one holding that can be worked out, and what stopped the rest.
 
     ``dividends`` is what it received that could be counted, None for none.
-    ``split_today`` is what a price from before today's splits is multiplied by, None
-    when none takes effect today: today's change is measured across the split, from
-    ``alert_eval.close_to_measure_from``.
+    ``split_today`` is the splits that take effect today, None when none does: today's
+    change is measured across the split, from ``alert_eval.close_to_measure_from``.
     """
     q = stored.quote_currency
     problems: list[Problem] = []
@@ -528,7 +526,9 @@ def _holding(
                 # Apart from the gain: only the current rate is in these two.
                 value = gains.open_value(position.open, q, display, quote.price, book)
                 # Across a split of today: what is held is counted in the new shares.
-                previous = close_to_measure_from(quote.price, quote.prev_close, split_today)
+                previous = close_to_measure_from(
+                    quote.price, quote.prev_close, split_today, quote.as_of
+                )
                 if previous is not None and previous > 0:
                     day_change = gains.day_change(
                         position.open, q, display, quote.price, previous, book

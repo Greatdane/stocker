@@ -25,6 +25,7 @@ from stocker.domain.exact import divide
 from stocker.domain.types import Quote
 from stocker.providers.fake import FakeProvider
 from stocker.providers.registry import Credit
+from stocker.services.alert_eval import SplitToday
 from stocker.services.pins import add_pin
 from stocker.services.splits import SPLIT_CAUSE
 from stocker.services.watchlists import add_item, create_watchlist
@@ -92,7 +93,7 @@ def nearest(
     held: bool = False,
     scale: int = 1,
     *,
-    split_today: Fraction | None = None,
+    split_today: SplitToday | None = None,
     quote_day: date | None = None,
 ) -> NearestAlert | None:
     return nearest_alert(
@@ -208,7 +209,7 @@ def test_the_nearest_alert_is_of_any_kind_by_the_one_measure() -> None:
 def test_a_days_move_is_read_as_the_alert_reads_it_on_the_day_of_a_split() -> None:
     # G11: 3-for-1 today, the previous close still on the old basis. 4% of 5%, not 65%.
     move = [alert(1, "moves", "5")]
-    near = nearest(move, quote("104", prev_close="300"), split_today=Fraction(1, 3))
+    near = nearest(move, quote("104", prev_close="300"), split_today=SplitToday(Fraction(1, 3)))
     assert near is not None and not near.progress.reached
     assert near.progress.text == "moved 4% of 5% today"
     # A price of another day is not said of today.

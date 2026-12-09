@@ -8,6 +8,7 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from stocker.db.models import AfterFire, AlertStatus
+from stocker.domain.exact import from_fraction, maths
 from stocker.domain.types import Quote
 from stocker.services.alert_eval import (
     MAX_QUOTE_AGE,
@@ -15,6 +16,7 @@ from stocker.services.alert_eval import (
     AlertView,
     Fire,
     Rearm,
+    SplitToday,
     back_across,
     close_to_measure_from,
     day_move,
@@ -292,7 +294,7 @@ def test_otherwise_it_is_the_target_reached(case: str) -> None:  # G25
     as_of = utc("2026-03-04 14:31")
     prev: int | None = 395
     trading: Trading | None = SESSION
-    split: Fraction | None = None
+    split: SplitToday | None = None
     if case == "15 minutes in":
         as_of = utc("2026-03-04 14:45")
     elif case == "previous close already past":
@@ -308,7 +310,7 @@ def test_otherwise_it_is_the_target_reached(case: str) -> None:  # G25
     elif case == "no exchange":
         trading = None
     else:
-        split = Fraction(1, 3)
+        split = SplitToday(Fraction(1, 3))
     fire = evaluate(
         rises(400, typed=typed),
         quote(412, prev=prev, as_of=as_of),
@@ -357,7 +359,7 @@ def test_a_move_of_the_threshold_fires_up_or_down() -> None:  # G14
 def test_a_days_move_with_nothing_to_measure_from_fires_nothing() -> None:
     assert evaluate(moves(5), quote(106), NOW) is None
     assert evaluate(moves(5), quote(106, prev=0), NOW) is None
-    assert evaluate(moves(5), quote(106), NOW, split_today=Fraction(1, 3)) is None
+    assert evaluate(moves(5), quote(106), NOW, split_today=SplitToday(Fraction(1, 3))) is None
 
 
 def test_a_days_move_is_judged_on_session_prices_only() -> None:
@@ -367,7 +369,7 @@ def test_a_days_move_is_judged_on_session_prices_only() -> None:
 
 
 def test_a_split_alone_never_fires_a_days_move() -> None:  # G11, G12, G13
-    third = Fraction(1, 3)
+    third = SplitToday(Fraction(1, 3))
     assert evaluate(moves(5), quote(104, prev=300), NOW, split_today=third) is None
     as_given = evaluate(moves(5), quote(106, prev=300), NOW, split_today=third)
     scaled = evaluate(moves(5), quote(106, prev=100), NOW, split_today=third)
@@ -379,7 +381,7 @@ def test_a_split_alone_never_fires_a_days_move() -> None:  # G11, G12, G13
 
 
 def test_the_close_a_days_move_is_measured_from_is_the_nearer_of_the_two_readings() -> None:
-    third, half = Fraction(1, 3), Fraction(1, 2)
+    third, half = SplitToday(Fraction(1, 3)), SplitToday(Fraction(1, 2))
     # No split today: the previous close as the source gives it, whatever it is.
     assert close_to_measure_from(D(104), D(300), None) == D(300)
     assert close_to_measure_from(D(104), None, None) is None
@@ -397,6 +399,54 @@ def test_the_close_a_days_move_is_measured_from_is_the_nearer_of_the_two_reading
     for price, prev in ((104, 300), (106, 300), (106, 100), (50, 300), (400, 100)):
         measured = close_to_measure_from(D(price), D(prev), third)
         assert day_move(D(price), measured) == day_move_on(D(price), D(prev), third)
+
+
+@pytest.mark.parametrize(
+    ("factor", "moved"),
+    [
+        (factor, moved)
+        for factor in (Fraction(1, 2), Fraction(1, 3))
+        for moved in ("2", "-40", "-50")
+    ],
+)
+def test_on_a_split_day_the_stored_daily_close_says_which_reading_is_right(
+    factor: Fraction, moved: str
+) -> None:
+    # G3 review M2: yesterday's close is stored as 100, as shares are counted today. The
+    # source gives it as 100 already, or as it was before the split. A real fall of 40%
+    # is a fall of 40% either way: the smaller reading alone would call it a rise.
+    began = utc("2026-03-04 00:00")
+    split = SplitToday(factor, close_before=D(100), began=began)
+    with maths():
+        price = D(100) + D(moved)
+    for prev in (D(100), from_fraction(Fraction(100) / factor)):
+        assert close_to_measure_from(price, prev, split, NOW) == D(100)
+        assert day_move_on(price, prev, split, NOW) == D(moved)
+        fire = evaluate(moves(1), quote(price, prev=prev), NOW, split_today=split)
+        assert isinstance(fire, Fire) and fire.moved == D(moved)
+        # A split alone is still no move.
+        assert evaluate(moves(1), quote(100, prev=prev), NOW, split_today=split) is None
+
+
+def test_without_a_stored_close_of_before_or_a_price_of_today_the_smaller_move_is_read() -> None:
+    half = Fraction(1, 2)
+    began = utc("2026-03-04 00:00")
+    # No daily close is stored: a real fall of 40% from a close already scaled reads as
+    # a rise of 20%. Said in docs/money.md.
+    for unknown in (SplitToday(half), SplitToday(half, began=began)):
+        assert close_to_measure_from(D(60), D(100), unknown, NOW) == D(50)
+    # A price from before the day began is on the old basis itself, and so is its
+    # previous close: 200 against 198 is 1% up, whatever is stored.
+    known = SplitToday(half, close_before=D(100), began=began)
+    yesterday = utc("2026-03-03 21:00")
+    assert close_to_measure_from(D(200), D(198), known, yesterday) == D(198)
+    assert close_to_measure_from(D(200), D(198), known) == D(198)
+    # A stored close of nothing says nothing.
+    nothing = SplitToday(half, close_before=D(0), began=began)
+    assert close_to_measure_from(D(60), D(100), nothing, NOW) == D(50)
+    # Exactly between the two readings, the close is left as the source gives it.
+    between = SplitToday(half, close_before=D(75), began=began)
+    assert close_to_measure_from(D(60), D(100), between, NOW) == D(100)
 
 
 def test_a_days_move_that_keeps_alerting_fires_once_a_day() -> None:

@@ -10,7 +10,6 @@ import logging
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, tzinfo
-from fractions import Fraction
 
 import httpx
 from sqlalchemy import func, select
@@ -35,7 +34,14 @@ from stocker.services.alert_dispatch import (
     rearm,
     record_fire,
 )
-from stocker.services.alert_eval import MAX_QUOTE_AGE, AlertView, Fire, Rearm, evaluate
+from stocker.services.alert_eval import (
+    MAX_QUOTE_AGE,
+    AlertView,
+    Fire,
+    Rearm,
+    SplitToday,
+    evaluate,
+)
 from stocker.services.alert_targets import FollowTargets
 from stocker.services.calendars import CalendarService, Trading
 from stocker.services.corporate_actions import day_zone
@@ -125,7 +131,7 @@ class _Loaded:
     # Of every instrument an alert is on.
     refs: Mapping[int, InstrumentRef]
     # For each instrument a split takes effect on today: see ``splits.split_today``.
-    splits_today: Mapping[int, Fraction]
+    splits_today: Mapping[int, SplitToday]
 
 
 @dataclass
@@ -140,7 +146,7 @@ class _Sitting:
     zone: tzinfo
     # What a price from before today's splits is multiplied by. None: no split today.
     # Read again once the split guard has run.
-    split_today: Fraction | None
+    split_today: SplitToday | None
 
 
 def _load(
@@ -228,7 +234,7 @@ def _read_again(
     ref: InstrumentRef,
     now: datetime,
     exchanges: ExchangeTable | None,
-) -> tuple[AlertView | None, Fraction | None]:
+) -> tuple[AlertView | None, SplitToday | None]:
     """The alert as it is stored now, and today's splits of its instrument as stored now.
 
     No alert if it is no longer there. Reads the database: for a worker thread.

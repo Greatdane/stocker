@@ -33,9 +33,10 @@ from stocker.domain.dividend_maths import close_as_traded, unit_check
 from stocker.domain.exact import from_fraction, maths
 from stocker.domain.lots import split_factor
 from stocker.domain.types import Bar, Dividend, Quote, Split
-from stocker.services.alert_eval import close_to_measure_from
-from stocker.services.corporate_actions import exchange_day, split_on
+from stocker.services.alert_eval import SplitToday, close_to_measure_from
+from stocker.services.corporate_actions import exchange_day
 from stocker.services.history import as_counted_today
+from stocker.services.splits import split_today_of
 
 # "The last year" is 365 days with today among them, for the range and for the
 # dividends alike: it begins this many days before today.
@@ -88,6 +89,8 @@ class _Stored:
     # The splits and the dividends that apply, oldest first.
     splits: list[Split]
     dividends: list[Dividend]
+    # The splits that take effect today (``splits.split_today``). None when none does.
+    split_today: SplitToday | None
 
 
 async def key_figures(data: DataLayer, instrument: Instrument, quote: Quote | None) -> KeyFigures:
@@ -102,7 +105,7 @@ async def key_figures(data: DataLayer, instrument: Instrument, quote: Quote | No
     # A coin trades on no exchange, whatever it was stored with: its day is UTC's.
     mic = None if instrument.kind == "crypto" else instrument.mic
     today = exchange_day(data.clock.now(), mic, data.exchanges)
-    stored = await asyncio.to_thread(_read, data, instrument.id, today)
+    stored = await asyncio.to_thread(_read, data, instrument, today)
     if quote is not None and quote.currency != instrument.quote_currency:
         quote = None
 
@@ -142,7 +145,7 @@ async def key_figures(data: DataLayer, instrument: Instrument, quote: Quote | No
         # On the day of a split, the close today's change is measured from: the page
         # shows that change beside it.
         previous_close = close_to_measure_from(
-            quote.price, quote.prev_close, split_on(stored.splits, today)
+            quote.price, quote.prev_close, stored.split_today, quote.as_of
         )
 
     return KeyFigures(
@@ -217,9 +220,19 @@ def trailing_yield(
         return from_fraction(per_share / Fraction(price))
 
 
-def _read(data: DataLayer, instrument_id: int, today: date) -> _Stored:
+def _read(data: DataLayer, instrument: Instrument, today: date) -> _Stored:
     """For a worker thread: it reads the database."""
+    instrument_id = instrument.id
     first = today - _YEAR_BEGINS
+    with data.session_factory() as session:
+        split = split_today_of(
+            session,
+            instrument_id,
+            instrument.kind,
+            instrument.mic,
+            data.clock.now(),
+            data.exchanges,
+        )
     # Before the bars: a fetch that ends in between then makes the bars newer than it
     # says, never older.
     answered_at = data.history.answered_at(instrument_id, "1d")
@@ -229,6 +242,7 @@ def _read(data: DataLayer, instrument_id: int, today: date) -> _Stored:
         adjusted_through=data.history.adjusted_through(instrument_id, "1d"),
         splits=data.actions.splits(instrument_id),
         dividends=data.actions.dividends(instrument_id),
+        split_today=split,
     )
 
 

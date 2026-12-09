@@ -36,7 +36,7 @@ import logging
 from collections.abc import Callable, Collection, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import UTC, date, datetime, timedelta, tzinfo
+from datetime import UTC, date, datetime, time, timedelta, tzinfo
 from decimal import Decimal
 from fractions import Fraction
 from typing import Any, Concatenate, Final, Literal
@@ -47,11 +47,18 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from stocker.clock import Clock
 from stocker.config import Settings
-from stocker.db.models import Alert, CorporateAction, Instrument, NotificationLog
+from stocker.db.models import (
+    Alert,
+    CorporateAction,
+    Instrument,
+    NotificationLog,
+    PriceBar,
+    PriceSeries,
+)
 from stocker.domain.actions import MAX_SPLIT_TERM
 from stocker.domain.dividend_maths import shares_on
 from stocker.domain.errors import CapabilityNotSupported, ProviderError, SymbolNotSupported
-from stocker.domain.exact import divide, maths
+from stocker.domain.exact import divide, from_fraction, maths
 from stocker.domain.exchanges import ExchangeTable
 from stocker.domain.lots import Trade
 from stocker.domain.types import InstrumentKind, Quote, Split
@@ -64,11 +71,13 @@ from stocker.services.alert_dispatch import (
     saved_channels,
     stock_link,
 )
+from stocker.services.alert_eval import SplitToday
 from stocker.services.corporate_actions import (
     SAME_SPLIT_DAYS,
     CorporateActionsService,
     SyncResult,
     applying_splits,
+    day_zone,
     exchange_day,
     same_split,
     split_on,
@@ -109,19 +118,72 @@ SplitShown = Literal["applied", "entered", "changed", "ignored"]
 
 def split_today(
     session: Session, ref: InstrumentRef, now: datetime, exchanges: ExchangeTable | None
-) -> Fraction | None:
-    """What a price of ``ref`` from before today's splits is multiplied by: a third for a 3-for-1.
+) -> SplitToday | None:
+    """The splits of ``ref`` that take effect today: see ``split_today_of``."""
+    return split_today_of(session, ref.instrument_id, ref.kind, ref.mic, now, exchanges)
 
-    The stored splits that apply and take effect today, where the instrument trades,
-    as one number. None when there is none, and for what cannot split. The alert check
-    judges a day's move with it and the pages measure one with it, so that no page
-    says a move is reached that the alert would not fire on. Reads the database on the
-    calling thread.
+
+def split_today_of(
+    session: Session,
+    instrument_id: int,
+    kind: InstrumentKind,
+    mic: str | None,
+    now: datetime,
+    exchanges: ExchangeTable | None,
+) -> SplitToday | None:
+    """The splits of an instrument that take effect today, where it trades.
+
+    The stored splits that apply and take effect today, as the one number a price from
+    before them is multiplied by (a third for a 3-for-1); with it, the last daily close
+    stored from before today, as shares are counted today, and when today began there.
+    None when no split takes effect today, and for what cannot split. The alert check
+    judges a day's move with it and the pages measure one with it
+    (``alert_eval.close_to_measure_from``), so that no page says a move is reached that
+    the alert would not fire on. Reads the database on the calling thread.
     """
-    if ref.kind not in SPLITTABLE:
+    if kind not in SPLITTABLE:
         return None
-    today = exchange_day(now, ref.mic, exchanges)
-    return split_on(applying_splits(session, ref.instrument_id, today), today)
+    today = exchange_day(now, mic, exchanges)
+    splits = applying_splits(session, instrument_id, today)
+    factor = split_on(splits, today)
+    if factor is None:
+        return None
+    return SplitToday(
+        factor=factor,
+        close_before=_close_before(session, instrument_id, today, splits),
+        began=datetime.combine(today, time(0), tzinfo=day_zone(kind, mic, exchanges)),
+    )
+
+
+def _close_before(
+    session: Session, instrument_id: int, today: date, splits: Sequence[Split]
+) -> Decimal | None:
+    """The last daily close stored from before ``today``, as shares are counted today.
+
+    A daily bar is dated its own day, at midnight UTC. The stored bars have the splits
+    up to the day their series is adjusted through worked into them; the ones since,
+    today's among them, are worked in here. None when no such bar is stored.
+    """
+    series = session.get(PriceSeries, (instrument_id, "1d"))
+    if series is None:
+        return None
+    close = session.scalar(
+        select(PriceBar.close)
+        .where(
+            PriceBar.instrument_id == instrument_id,
+            PriceBar.interval == "1d",
+            PriceBar.ts < datetime(today.year, today.month, today.day, tzinfo=UTC),
+        )
+        .order_by(PriceBar.ts.desc())
+        .limit(1)
+    )
+    if close is None:
+        return None
+    behind = Fraction(1)
+    for split in splits:
+        if split.ex_date > series.adjusted_through and split.ratio_from > 0 < split.ratio_to:
+            behind *= Fraction(split.ratio_to, split.ratio_from)
+    return from_fraction(Fraction(close) / behind)
 
 
 @dataclass(frozen=True)

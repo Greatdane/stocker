@@ -55,6 +55,20 @@ class AlertView:
 
 
 @dataclass(frozen=True)
+class SplitToday:
+    """The splits of an instrument that take effect today, and what tells the two
+    readings of a previous close apart on such a day."""
+
+    # What a price from before today's splits is multiplied by: a third for a 3-for-1.
+    factor: Fraction
+    # The last daily close stored from before today, as shares are counted today. None
+    # when none is stored.
+    close_before: Decimal | None = None
+    # When today began where the instrument trades. None when that was not worked out.
+    began: datetime | None = None
+
+
+@dataclass(frozen=True)
 class Fire:
     """An alert that has just been triggered, and the quote that triggered it."""
 
@@ -139,14 +153,13 @@ def evaluate(
     *,
     trading: Trading | None = None,
     zone: tzinfo = UTC,
-    split_today: Fraction | None = None,
+    split_today: SplitToday | None = None,
 ) -> Fire | Rearm | None:
     """What ``quote`` does to ``alert``: a ``Fire``, a ``Rearm``, or None for nothing.
 
     ``trading`` is whether the exchange was trading at the quote's own time; None, for
     no exchange, and unknown hours are both judged. ``zone`` is where the alert's day
-    is counted. ``split_today`` is what a price from before today's splits is
-    multiplied by: a third for a 3-for-1.
+    is counted. ``split_today`` is the splits that take effect today, None for none.
     """
     if alert.status != "active" or not alert.target_known:
         return None
@@ -222,25 +235,44 @@ def _rearm(alert: AlertView, quote: Quote, zone: tzinfo) -> Rearm | None:
 
 
 def close_to_measure_from(
-    price: Decimal, prev_close: Decimal | None, split_today: Fraction | None
+    price: Decimal,
+    prev_close: Decimal | None,
+    split_today: SplitToday | None,
+    made: datetime | None = None,
 ) -> Decimal | None:
     """The previous close that today's move to ``price`` is measured from.
 
-    ``prev_close`` as the source gives it, on every day but that of a split.
-    ``split_today`` is what a price from before today's splits is multiplied by (a half
-    for a two for one), None when nothing splits today. On the day of a split nothing
-    says whether the source has scaled the previous close yet, so the move is read
-    both ways (from the previous close as given, and from it scaled by
-    ``split_today``), and the close that gives the smaller move is the one: a split
-    alone is never a move. An alert reads the day's move so (``day_move_on``), and so
-    does every page that shows today's change, so that the two agree.
+    ``prev_close`` as the source gives it, on every day but that of a split
+    (``split_today`` is None when nothing splits today). On the day of a split nothing
+    says whether the source has scaled the previous close yet, so it is read both ways:
+    as given, and scaled by the day's splits.
 
-    None when there is no previous close. One that is not above zero is given back as
-    it is: nothing is measured from it.
+    The reading nearer the last daily close stocker has stored, as shares are counted
+    today, is the one: that close says which basis the source's is on, whatever the
+    price has done since. This needs a stored close, and a price made today (``made``,
+    the price's own time, is not before the day began): a price from before the split
+    is on the old basis itself, and the stored close says nothing about it.
+
+    Without those, the reading that gives the smaller move is the one, so that a split
+    alone is never a move; a real move of about the split's own size is then misread.
+
+    An alert reads the day's move so (``day_move_on``), and so does every page that
+    shows today's change, so that they agree. None when there is no previous close.
+    One that is not above zero is given back as it is: nothing is measured from it.
     """
     if prev_close is None or split_today is None or prev_close <= 0:
         return prev_close
-    scaled = from_fraction(Fraction(prev_close) * split_today)
+    scaled = from_fraction(Fraction(prev_close) * split_today.factor)
+    stored = split_today.close_before
+    if (
+        stored is not None
+        and stored > 0
+        and made is not None
+        and split_today.began is not None
+        and made >= split_today.began
+    ):
+        with maths():
+            return scaled if abs(scaled - stored) < abs(prev_close - stored) else prev_close
     as_given, across = day_move(price, prev_close), day_move(price, scaled)
     if as_given is None or across is None:
         return prev_close
@@ -248,30 +280,33 @@ def close_to_measure_from(
 
 
 def day_move_on(
-    price: Decimal, prev_close: Decimal | None, split_today: Fraction | None
+    price: Decimal,
+    prev_close: Decimal | None,
+    split_today: SplitToday | None,
+    made: datetime | None = None,
 ) -> Decimal | None:
     """The day's move, in percent, signed, as a "moves in a day" alert reads it.
 
-    From ``close_to_measure_from``: on the day of a split, the smaller in size of the
-    two readings of the previous close. None when there is nothing to measure from.
+    From ``close_to_measure_from``, which says how the previous close is read on the
+    day of a split. None when there is nothing to measure from.
     """
-    return day_move(price, close_to_measure_from(price, prev_close, split_today))
+    return day_move(price, close_to_measure_from(price, prev_close, split_today, made))
 
 
-def _moved(threshold: Decimal, quote: Quote, split_today: Fraction | None) -> Decimal | None:
+def _moved(threshold: Decimal, quote: Quote, split_today: SplitToday | None) -> Decimal | None:
     """The day's move, in percent, if it is at least ``threshold`` either way. Else None.
 
-    The move is ``day_move_on``'s: on the day of a split it has to reach the
-    threshold on both readings of the previous close.
+    The move is ``day_move_on``'s, which says how the previous close is read on the
+    day of a split.
     """
-    moved = day_move_on(quote.price, quote.prev_close, split_today)
+    moved = day_move_on(quote.price, quote.prev_close, split_today, quote.as_of)
     if moved is None:
         return None
     return moved if abs(moved) >= threshold else None
 
 
 def _opened_past(
-    alert: AlertView, quote: Quote, trading: Trading | None, split_today: Fraction | None
+    alert: AlertView, quote: Quote, trading: Trading | None, split_today: SplitToday | None
 ) -> bool:
     """Whether a target that ``quote`` meets was passed while the exchange was shut.
 

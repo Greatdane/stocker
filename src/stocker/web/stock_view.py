@@ -52,6 +52,7 @@ from stocker.i18n import (
 )
 from stocker.providers.registry import Credit
 from stocker.services import user_settings
+from stocker.services.alert_eval import SplitToday
 from stocker.services.alerts import StatusAction
 from stocker.services.calendars import ExchangeStatus
 from stocker.services.corporate_actions import applying_splits, day_zone
@@ -1022,8 +1023,8 @@ def _alerts_of(session: Session, instrument: Instrument) -> list[Alert]:
 
 def _split_today(
     session: Session, instrument: Instrument, now: datetime, exchanges: ExchangeTable | None
-) -> Fraction | None:
-    """What a price from before today's splits is multiplied by. None with none today."""
+) -> SplitToday | None:
+    """The splits that take effect today (``splits.split_today``). None with none today."""
     ref = instrument_refs(session, [instrument.id]).get(instrument.id)
     return None if ref is None else split_today(session, ref, now, exchanges)
 
@@ -1034,7 +1035,7 @@ def _alert_rows(
     instrument: Instrument,
     quote: Quote | None,
     held: bool,
-    split: Fraction | None,
+    split: SplitToday | None,
     *,
     now: datetime,
     exchanges: ExchangeTable | None,
@@ -1141,7 +1142,7 @@ def price_before_split(
 def _price_before_split(
     instrument: Instrument,
     quote: Quote | None,
-    split: Fraction | None,
+    split: SplitToday | None,
     now: datetime,
     exchanges: ExchangeTable | None,
 ) -> str | None:
