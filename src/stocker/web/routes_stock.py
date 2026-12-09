@@ -59,7 +59,12 @@ from stocker.web import stock_view
 from stocker.web.alert_form import STOCK_ALERTS_ID, STOCK_ALERTS_LIST_ID
 from stocker.web.chart_data import DEFAULT_RANGE, ChartData, Kind, Range, chart_data, chart_view
 from stocker.web.pages import data_of, is_htmx, locale_of, render, see_other, stock_url, writing
-from stocker.web.prices import price_view, quote_and_rate, remembered_quote_and_rate
+from stocker.web.prices import (
+    price_view,
+    quote_and_rate,
+    remembered_quote_and_rate,
+    split_today_of,
+)
 from stocker.web.stock_view import (
     AlertsView,
     DividendsView,
@@ -409,15 +414,24 @@ async def _page(
     if held is None:
         # Nothing held, so no holding was valued: the price is asked for here, once.
         quote, rate = await quote_and_rate(data, asked.instrument, asked.display)
+        split = await split_today_of(data, asked.instrument)
     else:
-        quote, rate = held.quote, held.live_rate
+        quote, rate, split = held.quote, held.live_rate, held.split_today
     header = await stock_header(
         data,
         asked.instrument,
         asked.display,
         asked.zone,
         locale=locale,
-        price=price_view(quote, asked.instrument, asked.display, rate, data=data, locale=locale),
+        price=price_view(
+            quote,
+            asked.instrument,
+            asked.display,
+            rate,
+            data=data,
+            locale=locale,
+            split_today=split,
+        ),
     )
     position = await _position(request, asked, portfolio, holdings)
     alerts, trades, stored_splits = await asyncio.to_thread(

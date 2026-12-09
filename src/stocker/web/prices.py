@@ -17,6 +17,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
+from fractions import Fraction
 from zoneinfo import ZoneInfo
 
 from sqlalchemy.orm import Session, sessionmaker
@@ -39,8 +40,10 @@ from stocker.i18n import (
 )
 from stocker.providers.registry import Credit
 from stocker.providers.router import InstrumentRef
+from stocker.services.alert_eval import close_to_measure_from
 from stocker.services.instruments import instrument_refs
 from stocker.services.ratebook import RateBook
+from stocker.services.splits import split_today as _split_today
 from stocker.web import figures
 from stocker.web.figures import Change, price_change
 
@@ -102,6 +105,7 @@ def price_view(
     *,
     data: DataLayer,
     locale: str,
+    split_today: Fraction | None = None,
 ) -> PriceView | NoPrice:
     """The price of ``instrument`` as ``quote`` has it, beside what it is in ``display``.
 
@@ -113,6 +117,12 @@ def price_view(
     A holding's price is built here from the quote and the rate it was valued at
     (``Holding.quote``, ``Holding.live_rate``), so that the price beside a value is the
     price that value was worked out from.
+
+    ``split_today`` is what a price from before today's splits is multiplied by
+    (``splits.split_today``), None when the instrument does not split today. On such a
+    day the change is measured across the split, as an alert measures a day's move
+    (``alert_eval.close_to_measure_from``): two for one with the value unchanged is no
+    change, not a fall of half.
     """
     if quote is None:
         return NoPrice(_("No price could be had for it just now."))
@@ -133,7 +143,7 @@ def price_view(
         converted=converted,
         same_money=same_money,
         converted_note=note,
-        change=_change(quote, scale, locale),
+        change=_change(quote, scale, locale, split_today),
         source_line=_source_line(
             quote, exchange, data.quotes.source_name(quote.source), data.clock.now(), locale
         ),
@@ -161,10 +171,31 @@ async def quotes_and_views(
     For a page that also measures something from the prices it shows: the quotes are
     asked for once. An instrument no price could be had for has a view and no quote.
     """
+    found = await priced(data, instruments, display, locale=locale)
+    return found.quotes, found.views
+
+
+@dataclass(frozen=True)
+class Priced:
+    """The prices of some instruments, and what they were written from, each by its id."""
+
+    # As the source gave them. An instrument no price could be had for has none.
+    quotes: dict[int, Quote]
+    views: dict[int, PriceView | NoPrice]
+    # For each instrument a split takes effect on today: see ``splits.split_today``.
+    # The change in ``views`` is measured with it, and so is whatever else a page
+    # measures from a quote's previous close (``alert_eval.close_to_measure_from``).
+    splits_today: dict[int, Fraction]
+
+
+async def priced(
+    data: DataLayer, instruments: Sequence[Instrument], display: str, *, locale: str
+) -> Priced:
+    """What ``quotes_and_views`` says, and the splits of today the views were written with."""
     if not instruments:
-        return {}, {}
-    refs = await asyncio.to_thread(
-        _refs, data.session_factory, [instrument.id for instrument in instruments]
+        return Priced({}, {}, {})
+    refs, splits_today = await asyncio.to_thread(
+        _refs_and_splits, data, [instrument.id for instrument in instruments]
     )
     quotes = (await data.quotes.get(list(refs.values()))).quotes
     book = RateBook(data.fx)
@@ -187,10 +218,18 @@ async def quotes_and_views(
             else book.live(instrument.quote_currency, display),
             data=data,
             locale=locale,
+            split_today=splits_today.get(instrument.id),
         )
         for instrument in instruments
     }
-    return dict(quotes), views
+    return Priced(dict(quotes), views, splits_today)
+
+
+async def split_today_of(data: DataLayer, instrument: Instrument) -> Fraction | None:
+    """What a price of ``instrument`` from before today's splits is multiplied by, None
+    when it does not split today (``splits.split_today``). Read on a worker thread."""
+    _refs_found, splits_today = await asyncio.to_thread(_refs_and_splits, data, [instrument.id])
+    return splits_today.get(instrument.id)
 
 
 async def quote_and_rate(
@@ -242,6 +281,22 @@ def _refs(
         return instrument_refs(session, instrument_ids)
 
 
+def _refs_and_splits(
+    data: DataLayer, instrument_ids: Sequence[int]
+) -> tuple[dict[int, InstrumentRef], dict[int, Fraction]]:
+    """For a worker thread: the refs, and for each instrument a split takes effect on
+    today, what a price from before it is multiplied by."""
+    now = data.clock.now()
+    with data.session_factory() as session:
+        refs = instrument_refs(session, instrument_ids)
+        splits_today = {
+            instrument_id: factor
+            for instrument_id, ref in refs.items()
+            if (factor := _split_today(session, ref, now, data.exchanges)) is not None
+        }
+    return refs, splits_today
+
+
 def _exchange(instrument: Instrument, exchanges: ExchangeTable) -> Exchange | None:
     """The exchange whose time a price is given in. A coin trades on none, whatever it
     was stored with."""
@@ -277,12 +332,13 @@ def converted_price(
     return format_money_in_full(rounded, display, locale), False, note
 
 
-def _change(quote: Quote, scale: int, locale: str) -> Change | None:
-    if quote.prev_close is None:
+def _change(quote: Quote, scale: int, locale: str, split_today: Fraction | None) -> Change | None:
+    previous = close_to_measure_from(quote.price, quote.prev_close, split_today)
+    if previous is None:
         return None
     with maths():
-        moved = quote.price - quote.prev_close
-    return price_change(moved, quote.currency, scale, of=quote.prev_close, locale=locale)
+        moved = quote.price - previous
+    return price_change(moved, quote.currency, scale, of=previous, locale=locale)
 
 
 def _source_line(

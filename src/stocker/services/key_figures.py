@@ -33,7 +33,8 @@ from stocker.domain.dividend_maths import close_as_traded, unit_check
 from stocker.domain.exact import from_fraction, maths
 from stocker.domain.lots import split_factor
 from stocker.domain.types import Bar, Dividend, Quote, Split
-from stocker.services.corporate_actions import exchange_day
+from stocker.services.alert_eval import close_to_measure_from
+from stocker.services.corporate_actions import exchange_day, split_on
 from stocker.services.history import as_counted_today
 
 # "The last year" is 365 days with today among them, for the range and for the
@@ -50,7 +51,8 @@ class KeyFigures:
 
     # Of the daily bar of the quote's own day, like the day's range and the volume.
     open: Decimal | None
-    # The quote's.
+    # The quote's. On the day of a split, as shares are counted today, whether or not
+    # the source has scaled it yet (``alert_eval.close_to_measure_from``).
     previous_close: Decimal | None
     # Of that bar, widened by the quote's price unless the bar is known to be of the
     # whole day.
@@ -135,9 +137,17 @@ async def key_figures(data: DataLayer, instrument: Instrument, quote: Quote | No
             day_low = min(of_the_day.low, quote.price)
             day_high = max(of_the_day.high, quote.price)
 
+    previous_close = None
+    if quote is not None:
+        # On the day of a split, the close today's change is measured from: the page
+        # shows that change beside it.
+        previous_close = close_to_measure_from(
+            quote.price, quote.prev_close, split_on(stored.splits, today)
+        )
+
     return KeyFigures(
         open=None if of_the_day is None else of_the_day.open,
-        previous_close=None if quote is None else quote.prev_close,
+        previous_close=previous_close,
         day_low=day_low,
         day_high=day_high,
         year_low=min((bar.low for bar in bars), default=None),

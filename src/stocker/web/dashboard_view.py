@@ -34,7 +34,7 @@ from stocker.providers.registry import Credit
 from stocker.providers.router import InstrumentRef
 from stocker.services import pins, user_settings, watchlists
 from stocker.services.alert_dispatch import IN_APP_CHANNEL
-from stocker.services.alert_eval import MAX_QUOTE_AGE
+from stocker.services.alert_eval import MAX_QUOTE_AGE, close_to_measure_from
 from stocker.services.calendars import ExchangeStatus
 from stocker.services.corporate_actions import day_zone
 from stocker.services.holdings import Holding, Summary
@@ -48,7 +48,7 @@ from stocker.web.chrome import state_words
 from stocker.web.figures import Change, Direction, Marks, Money, SoldView
 from stocker.web.holdings_view import Names, Totals
 from stocker.web.pages import stock_url
-from stocker.web.prices import NoPrice, PriceView, quotes_and_views
+from stocker.web.prices import NoPrice, PriceView, priced
 from stocker.web.stock_view import counted_dividends
 
 # The room a small chart is drawn in, and how far its line stays from the top and bottom.
@@ -217,8 +217,9 @@ class WatchRow:
     # Whether its price can still change today: its exchange is open, on its break or
     # of unknown hours, or it trades on none.
     moving: bool
-    # What the price did since the previous close, as a part of that close, signed.
-    # None with no price or no previous close. Only for putting rows in order.
+    # What the price did since the previous close, as a part of that close, signed:
+    # across a split of today. None with no price or no previous close. Only for
+    # putting rows in order.
     day_move: Decimal | None
 
 
@@ -354,7 +355,8 @@ async def _watch_rows(
     now = data.clock.now()
     known = await asyncio.to_thread(_read, data, instruments, now)
     held, summary = await _held(data, known.traded, display)
-    quotes, views = await quotes_and_views(data, instruments, display, locale=locale)
+    found = await priced(data, instruments, display, locale=locale)
+    quotes, views = found.quotes, found.views
     rows = []
     for instrument in instruments:
         quote = quotes.get(instrument.id)
@@ -390,7 +392,7 @@ async def _watch_rows(
                 has_alerts=instrument.id in known.alerted,
                 note=notes.get(instrument.id, ""),
                 moving=status is None or status.state in _MAY_CHANGE,
-                day_move=_day_move(quote),
+                day_move=_day_move(quote, found.splits_today.get(instrument.id)),
             )
         )
     return rows, summary
@@ -418,12 +420,17 @@ def _spark_says(direction: Direction) -> str:
     return _("Its last daily closes: it ended where it began.")
 
 
-def _day_move(quote: Quote | None) -> Decimal | None:
-    if quote is None or quote.prev_close is None or quote.prev_close.is_zero():
+def _day_move(quote: Quote | None, split_today: Fraction | None) -> Decimal | None:
+    """The move since the previous close as a part of it, signed: across a split of
+    today, as the change beside the price is (``alert_eval.close_to_measure_from``)."""
+    if quote is None:
+        return None
+    previous = close_to_measure_from(quote.price, quote.prev_close, split_today)
+    if previous is None or previous.is_zero():
         return None
     with maths():
-        moved = quote.price - quote.prev_close
-    return divide(moved, quote.prev_close)
+        moved = quote.price - previous
+    return divide(moved, previous)
 
 
 # --- the pinned stocks ---------------------------------------------------------------------
@@ -965,13 +972,14 @@ async def movers(data: DataLayer, display: str, *, limit: int = 5, locale: str) 
     instruments = await asyncio.to_thread(_watched, data)
     if not instruments:
         return []
-    quotes, views = await quotes_and_views(data, instruments, display, locale=locale)
+    found = await priced(data, instruments, display, locale=locale)
+    quotes, views = found.quotes, found.views
     moved: list[tuple[Decimal, Instrument]] = []
     for instrument in instruments:
         quote = quotes.get(instrument.id)
         if quote is None or quote.currency != instrument.quote_currency:
             continue
-        move = _day_move(quote)
+        move = _day_move(quote, found.splits_today.get(instrument.id))
         if move is not None:
             moved.append((abs(move), instrument))
     # Sorting keeps the lists' order among moves of one size.

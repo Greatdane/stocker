@@ -8,6 +8,7 @@ from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, date, datetime
 from decimal import Decimal as D
+from fractions import Fraction
 
 import pytest
 import time_machine
@@ -382,6 +383,27 @@ async def test_a_price_is_built_from_a_quote_and_a_rate_in_hand_and_asks_nobody(
     assert (p.own, p.converted, p.converted_note) == ("€69.36", "£34.68", None)
     assert p.source_line == "at close 17:35 CET, from Fake"
     assert fake_provider.calls == []
+
+
+def test_on_the_day_of_a_split_the_change_is_measured_across_the_split(
+    data: DataLayer, zzzv: Instrument
+) -> None:
+    # T14-c5: two for one, and the price is half the previous close: the value is unchanged.
+    half = Fraction(1, 2)
+
+    def change(prev_close: str, split_today: Fraction | None) -> tuple[str, str, str | None]:
+        quote = _quote(price=D("100"), prev_close=D(prev_close))
+        p = price_view(quote, zzzv, "EUR", None, data=data, locale="en_GB", split_today=split_today)
+        assert isinstance(p, PriceView) and p.change is not None
+        return p.change.direction, p.change.money.text, p.change.percent
+
+    # The source's previous close is still counted in the old shares.
+    assert change("200", half) == ("flat", "€0.00", "0%")
+    assert change("196", half) == ("up", "€2.00", "2.04%")
+    # It is counted in the new shares already: nothing is scaled twice.
+    assert change("98", half) == ("up", "€2.00", "2.04%")
+    # On any other day the previous close is as the source gives it.
+    assert change("200", None) == ("down", "€100.00", "50%")
 
 
 def test_a_holding_with_no_quote_or_no_rate_says_so(data: DataLayer, zzzv: Instrument) -> None:

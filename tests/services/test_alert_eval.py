@@ -16,7 +16,9 @@ from stocker.services.alert_eval import (
     Fire,
     Rearm,
     back_across,
+    close_to_measure_from,
     day_move,
+    day_move_on,
     evaluate,
     target_met,
 )
@@ -374,6 +376,27 @@ def test_a_split_alone_never_fires_a_days_move() -> None:  # G11, G12, G13
     assert (as_given.cause, scaled.cause) == ("moved_in_a_day", "moved_in_a_day")
     # Without the split the old basis alone would have fired: 104 against 300.
     assert isinstance(evaluate(moves(5), quote(104, prev=300), NOW), Fire)
+
+
+def test_the_close_a_days_move_is_measured_from_is_the_nearer_of_the_two_readings() -> None:
+    third, half = Fraction(1, 3), Fraction(1, 2)
+    # No split today: the previous close as the source gives it, whatever it is.
+    assert close_to_measure_from(D(104), D(300), None) == D(300)
+    assert close_to_measure_from(D(104), None, None) is None
+    assert close_to_measure_from(D(104), None, third) is None
+    assert close_to_measure_from(D(104), D(0), third) == D(0)
+    # G11, G12: the source's close is on the old basis, and is scaled by the day's splits.
+    assert close_to_measure_from(D(104), D(300), third) == D(100)
+    assert close_to_measure_from(D(106), D(300), third) == D(100)
+    # G13: it is on the new basis already, and is left as it is.
+    assert close_to_measure_from(D(106), D(100), third) == D(100)
+    # T14-c5: two for one and the value unchanged is no move at all.
+    assert close_to_measure_from(D(100), D(200), half) == D(100)
+    assert day_move(D(100), close_to_measure_from(D(100), D(200), half)) == D(0)
+    # It is what a "moves in a day" alert measures from.
+    for price, prev in ((104, 300), (106, 300), (106, 100), (50, 300), (400, 100)):
+        measured = close_to_measure_from(D(price), D(prev), third)
+        assert day_move(D(price), measured) == day_move_on(D(price), D(prev), third)
 
 
 def test_a_days_move_that_keeps_alerting_fires_once_a_day() -> None:

@@ -7,6 +7,7 @@ cases, which are public facts.
 
 from datetime import date
 from decimal import Decimal
+from fractions import Fraction
 
 import money_data
 import pytest
@@ -297,6 +298,43 @@ async def test_a_split_stored_after_the_buy_changes_the_count_and_not_the_cost(
     with maths():
         assert after.cost_price == (D("4000") / D("300")).quantize(D(1).scaleb(-30))
     assert (after.gain.value, after.gain.cost) == (D("6000"), D("4000"))
+
+
+@pytest.mark.parametrize("prev_close", ["200", "100"])
+async def test_on_the_day_of_a_split_todays_change_is_measured_across_the_split(
+    holdings: HoldingsService,
+    session_factory: sessionmaker[Session],
+    fake: NoRates,
+    prev_close: str,
+) -> None:
+    # T14-c5: ten bought at 200, two for one today. The source's previous close is 200,
+    # as shares were counted yesterday, or 100 already: either way a price of 101 is 1 up
+    # on each of twenty shares.
+    with session_factory.begin() as session:
+        share = money_data.instrument(session)
+        money_data.trade(
+            session, money_data.portfolio(session), share, "buy", date(2026, 3, 1), 10, 200
+        )
+        money_data.stored_split(session, share, TODAY, 1, 2)
+    fake.set_quote("ZZZT", D("101"), prev_close=D(prev_close))
+    s = await holdings.summary("USD")
+    (held,) = s.holdings
+    assert (held.quantity, held.split_today, held.day_change) == (D("20"), Fraction(1, 2), D("20"))
+    assert s.day_change == DayChange("USD", amount=D("20"), before=D("2000"))
+
+
+async def test_a_split_of_another_day_leaves_todays_change_as_the_source_has_it(
+    holdings: HoldingsService, session_factory: sessionmaker[Session], fake: NoRates
+) -> None:
+    with session_factory.begin() as session:
+        share = money_data.instrument(session)
+        money_data.trade(
+            session, money_data.portfolio(session), share, "buy", date(2026, 3, 1), 10, 200
+        )
+        money_data.stored_split(session, share, date(2026, 3, 11), 1, 2)
+    fake.set_quote("ZZZT", D("101"), prev_close=D("200"))
+    (held,) = (await holdings.summary("USD")).holdings
+    assert (held.split_today, held.day_change) == (None, D("-1980"))
 
 
 async def test_an_ignored_split_is_not_applied(

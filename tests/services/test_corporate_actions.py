@@ -9,6 +9,7 @@ import logging
 import threading
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
+from fractions import Fraction
 from typing import Any
 
 import pytest
@@ -52,6 +53,7 @@ from stocker.services.corporate_actions import (
     CorporateActionsService,
     SyncResult,
     applying_splits,
+    split_on,
     unannounced_splits,
 )
 from stocker.services.history import HistoryService
@@ -105,6 +107,20 @@ def rows(session_factory: sessionmaker[Session]) -> list[Any]:
                 )
             ).all()
         )
+
+
+def test_the_splits_of_a_day_are_one_number_and_none_is_none() -> None:
+    day = date(2026, 3, 4)
+
+    def of(ex_date: date, ratio_from: int, ratio_to: int) -> Split:
+        return Split(ex_date=ex_date, ratio_from=ratio_from, ratio_to=ratio_to, source="fake")
+
+    assert split_on([], day) is None
+    assert split_on([of(date(2026, 3, 3), 1, 2)], day) is None
+    assert split_on([of(date(2026, 3, 3), 1, 2), of(day, 1, 3)], day) == Fraction(1, 3)
+    # Ten for one, a consolidation; and two on one day are multiplied.
+    assert split_on([of(day, 10, 1)], day) == Fraction(10)
+    assert split_on([of(day, 1, 3), of(day, 1, 2)], day) == Fraction(1, 6)
 
 
 def add_split(

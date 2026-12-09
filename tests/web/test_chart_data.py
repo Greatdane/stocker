@@ -536,6 +536,25 @@ async def test_the_previous_close_of_a_quote_is_already_on_todays_basis(
     assert down.lines == (Line("previous_close", "20", "Previous close €20.00"),)
 
 
+@pytest.mark.parametrize("prev_close", ["60", "20"])
+async def test_on_the_day_of_a_split_the_previous_close_is_drawn_as_shares_count_today(
+    data: DataLayer,
+    db: sessionmaker[Session],
+    add_stock: AddStock,
+    fake_provider: FakeProvider,
+    prev_close: str,
+) -> None:
+    # T14-c5: three for one today. The source's previous close is 60, as shares were
+    # counted yesterday, or 20 already: either way the day is measured from 20.
+    vow = add_stock("ZZZV.DE")
+    fake_provider.set_quote("ZZZV.DE", D("23.12"), "EUR", prev_close=D(prev_close))
+    serve(fake_provider, "ZZZV.DE", minutes(TODAY, 8, 3, 5, "22.36"), interval="5m")
+    split(db, vow, TODAY, 3)
+    d = await chart_data(data, vow, "1D", "EUR", locale="en_GB")
+    assert d.lines == (Line("previous_close", "20", "Previous close €20.00"),)
+    assert d.direction == "up"
+
+
 @pytest.mark.parametrize(
     ("range_", "title", "versus"),
     [

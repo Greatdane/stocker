@@ -30,6 +30,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
+from fractions import Fraction
 from typing import Literal
 
 from sqlalchemy.orm import Session, sessionmaker
@@ -47,6 +48,7 @@ from stocker.domain.types import Quote, Split
 from stocker.i18n import _
 from stocker.providers.router import InstrumentRef
 from stocker.services import user_settings
+from stocker.services.alert_eval import close_to_measure_from
 from stocker.services.corporate_actions import applying_splits, exchange_day
 from stocker.services.dividends import DividendService, DividendTotal
 from stocker.services.fx import FxService
@@ -54,6 +56,7 @@ from stocker.services.instruments import instrument_refs
 from stocker.services.portfolios import PortfolioError, list_portfolios
 from stocker.services.quotes import QuoteService
 from stocker.services.ratebook import Missing, RateBook
+from stocker.services.splits import split_today
 from stocker.services.trades import as_trade, trades_of
 
 # Why a figure of a holding is missing:
@@ -120,9 +123,14 @@ class Holding:
     value_in_quote: Decimal | None = None
     # What the move from the previous close to the price did to ``value``, in the
     # display currency. None without a previous close, a price or the current rate.
+    # On the day of a split, from the previous close as shares are counted today.
     day_change: Decimal | None = None
     # The currencies the lots still held were paid for in: sorted, each once.
     paid_currencies: tuple[str, ...] = ()
+    # What a price from before today's splits is multiplied by: a half for a two for
+    # one. None when no split takes effect today. ``day_change`` is measured across it,
+    # and a page that shows the price's own change beside it measures that so too.
+    split_today: Fraction | None = None
 
 
 @dataclass(frozen=True)
@@ -240,7 +248,9 @@ class HoldingsService:
         """
         if major_currency_or_none(display) is None:
             raise ValueError(f"{display!r} is not a currency figures can be shown in")
-        stored, refs, setting = await asyncio.to_thread(self._read, portfolio_id, instrument_id)
+        stored, refs, setting, splits_today = await asyncio.to_thread(
+            self._read, portfolio_id, instrument_id
+        )
         counted = setting if count_dividends is None else count_dividends
 
         # None: a sell is for more than was held, and nothing about it can be known.
@@ -278,6 +288,7 @@ class HoldingsService:
                 display,
                 book,
                 received.by_holding.get((one.portfolio_id, one.instrument_id)),
+                splits_today.get(one.instrument_id),
             )
             for one, position in zip(stored, positions, strict=True)
         )
@@ -324,12 +335,14 @@ class HoldingsService:
 
     def _read(
         self, portfolio_id: int | None, only: int | None = None
-    ) -> tuple[list[_Stored], dict[int, InstrumentRef], bool]:
+    ) -> tuple[list[_Stored], dict[int, InstrumentRef], bool, dict[int, Fraction]]:
         """Every (portfolio, instrument) with a trade, in the order shown, and the refs.
 
         With ``only``, an instrument's id, those of that instrument alone.
 
-        And whether the user has asked for dividends to be counted in gains.
+        And whether the user has asked for dividends to be counted in gains; and, for
+        each instrument a split takes effect on today, what a price from before it is
+        multiplied by (``splits.split_today``).
         """
         with self._session_factory() as session:
             portfolios = list_portfolios(session)
@@ -370,10 +383,18 @@ class HoldingsService:
                     )
                     for instrument_id in sorted(by_instrument, key=place)
                 )
+            refs = instrument_refs(session, list(instruments))
+            now = self._clock.now()
+            splits_today = {
+                instrument_id: factor
+                for instrument_id, ref in refs.items()
+                if (factor := split_today(session, ref, now, self._exchanges)) is not None
+            }
             return (
                 stored,
-                instrument_refs(session, list(instruments)),
+                refs,
                 user_settings.count_dividends_in_gains(session),
+                splits_today,
             )
 
 
@@ -411,10 +432,14 @@ def _holding(
     display: str,
     book: RateBook,
     dividends: Amount | None,
+    split_today: Fraction | None = None,
 ) -> Holding:
     """Every figure of one holding that can be worked out, and what stopped the rest.
 
     ``dividends`` is what it received that could be counted, None for none.
+    ``split_today`` is what a price from before today's splits is multiplied by, None
+    when none takes effect today: today's change is measured across the split, from
+    ``alert_eval.close_to_measure_from``.
     """
     q = stored.quote_currency
     problems: list[Problem] = []
@@ -465,6 +490,7 @@ def _holding(
             value_in_quote=value_in_quote,
             day_change=day_change,
             paid_currencies=paid_currencies,
+            split_today=split_today,
         )
 
     if position is None:
@@ -501,9 +527,11 @@ def _holding(
             try:
                 # Apart from the gain: only the current rate is in these two.
                 value = gains.open_value(position.open, q, display, quote.price, book)
-                if quote.prev_close is not None and quote.prev_close > 0:
+                # Across a split of today: what is held is counted in the new shares.
+                previous = close_to_measure_from(quote.price, quote.prev_close, split_today)
+                if previous is not None and previous > 0:
                     day_change = gains.day_change(
-                        position.open, q, display, quote.price, quote.prev_close, book
+                        position.open, q, display, quote.price, previous, book
                     ).value
             except NoRate:
                 # The current rate, which the gain stopped at first and has named.

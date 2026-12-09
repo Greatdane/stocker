@@ -204,27 +204,41 @@ def _rearm(alert: AlertView, quote: Quote, zone: tzinfo) -> Rearm | None:
     return Rearm(alert_id=alert.id, direction=alert.direction, threshold=alert.threshold)
 
 
+def close_to_measure_from(
+    price: Decimal, prev_close: Decimal | None, split_today: Fraction | None
+) -> Decimal | None:
+    """The previous close that today's move to ``price`` is measured from.
+
+    ``prev_close`` as the source gives it, on every day but that of a split.
+    ``split_today`` is what a price from before today's splits is multiplied by (a half
+    for a two for one), None when nothing splits today. On the day of a split nothing
+    says whether the source has scaled the previous close yet, so the move is read
+    both ways (from the previous close as given, and from it scaled by
+    ``split_today``), and the close that gives the smaller move is the one: a split
+    alone is never a move. An alert reads the day's move so (``day_move_on``), and so
+    does every page that shows today's change, so that the two agree.
+
+    None when there is no previous close. One that is not above zero is given back as
+    it is: nothing is measured from it.
+    """
+    if prev_close is None or split_today is None or prev_close <= 0:
+        return prev_close
+    scaled = from_fraction(Fraction(prev_close) * split_today)
+    as_given, across = day_move(price, prev_close), day_move(price, scaled)
+    if as_given is None or across is None:
+        return prev_close
+    return scaled if abs(across) < abs(as_given) else prev_close
+
+
 def day_move_on(
     price: Decimal, prev_close: Decimal | None, split_today: Fraction | None
 ) -> Decimal | None:
     """The day's move, in percent, signed, as a "moves in a day" alert reads it.
 
-    On the day of a split nothing says whether the source has scaled the previous
-    close yet, so the move is read both ways (the previous close as given, and
-    scaled by ``split_today``), and the smaller in size is the move: a split alone is
-    never a move. None when there is nothing to measure from.
+    From ``close_to_measure_from``: on the day of a split, the smaller in size of the
+    two readings of the previous close. None when there is nothing to measure from.
     """
-    moved = day_move(price, prev_close)
-    if moved is None or prev_close is None:
-        return None
-    if split_today is not None:
-        scaled = from_fraction(Fraction(prev_close) * split_today)
-        other = day_move(price, scaled)
-        if other is None:
-            return None
-        if abs(other) < abs(moved):
-            moved = other
-    return moved
+    return day_move(price, close_to_measure_from(price, prev_close, split_today))
 
 
 def _moved(threshold: Decimal, quote: Quote, split_today: Fraction | None) -> Decimal | None:

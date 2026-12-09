@@ -198,6 +198,7 @@ def price_views_of(
             holding.live_rate,
             data=data,
             locale=locale,
+            split_today=holding.split_today,
         )
         for holding in summary.holdings
         if holding.quantity > 0

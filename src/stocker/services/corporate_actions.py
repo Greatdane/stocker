@@ -23,6 +23,7 @@ import logging
 from collections.abc import Awaitable, Iterable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, tzinfo
+from fractions import Fraction
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import select, text
@@ -395,6 +396,18 @@ def applying_splits(session: Session, instrument_id: int, today: date) -> list[S
         # The table's CHECK keeps both present on a split.
         if row.ratio_from is not None and row.ratio_to is not None and row.ex_date <= today
     ]
+
+
+def split_on(splits: Iterable[Split], day: date) -> Fraction | None:
+    """What a price from before the splits of ``day`` is multiplied by: a third for a 3-for-1.
+
+    Those of ``splits`` that take effect on ``day``, as one number. None when none does.
+    """
+    factor: Fraction | None = None
+    for split in splits:
+        if split.ex_date == day and split.ratio_from > 0 and split.ratio_to > 0:
+            factor = (factor or Fraction(1)) * Fraction(split.ratio_from, split.ratio_to)
+    return factor
 
 
 def unannounced_splits(session: Session, instrument_id: int, today: date) -> list[CorporateAction]:

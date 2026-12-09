@@ -273,6 +273,30 @@ async def test_bars_a_split_is_not_worked_into_yet_are_as_shares_count_today(
     assert (got.day, got.day_is_today) == (TODAY, True)
 
 
+async def test_on_the_day_of_a_split_the_previous_close_is_as_shares_count_today(
+    data: DataLayer, session_factory: sessionmaker[Session]
+) -> None:
+    # T14-c5: the page measures today's change across the split, and names the close it
+    # measures from.
+    zzzk = stock(session_factory)
+    as_given = await key_figures(data, zzzk, quote(zzzk, "61", prev_close="120"))
+    assert as_given.previous_close == D("120")
+
+    split(session_factory, zzzk, TODAY, 2)
+    old_basis = await key_figures(data, zzzk, quote(zzzk, "61", prev_close="120"))
+    new_basis = await key_figures(data, zzzk, quote(zzzk, "61", prev_close="60"))
+    assert (old_basis.previous_close, new_basis.previous_close) == (D("60"), D("60"))
+
+
+async def test_a_split_of_another_day_leaves_the_previous_close_as_it_is(
+    data: DataLayer, session_factory: sessionmaker[Session]
+) -> None:
+    zzzk = stock(session_factory)
+    split(session_factory, zzzk, date(2025, 12, 30), 2)
+    got = await key_figures(data, zzzk, quote(zzzk, "61", prev_close="120"))
+    assert got.previous_close == D("120")
+
+
 async def test_a_trailing_yield_counts_a_year_of_dividends_as_shares_count_today(
     data: DataLayer, fake: FakeProvider, session_factory: sessionmaker[Session]
 ) -> None:

@@ -40,6 +40,7 @@ from stocker.web.dashboard_view import (
     pin_cards,
     portfolio_rows,
     sparkline,
+    watch_rows,
 )
 from stocker.web.prices import NoPrice, PriceView
 
@@ -585,6 +586,43 @@ async def test_the_movers_are_the_biggest_moves_either_way_each_stock_once(
     # Quotes alone: one call for every stock, and nothing else asked for.
     assert [call[0] for call in fake_provider.calls] == ["get_quotes"]
     assert len(await movers(data, "USD", limit=2, locale="en_GB")) == 2
+
+
+@pytest.mark.usefixtures("frozen")
+async def test_a_split_today_is_no_move_on_the_lists_or_among_the_movers(
+    data: DataLayer, db: sessionmaker[Session], fake_provider: FakeProvider
+) -> None:
+    # T14-c5: ZZA split two for one today and is 2% up on half its previous close, which
+    # the source still gives as shares were counted yesterday. Raw, that reads 49% down.
+    ids = {
+        "ZZA": stock(db, fake_provider, "ZZA", "USD", "51", "100"),
+        "ZZB": stock(db, fake_provider, "ZZB", "USD", "97", "100"),
+        "ZZC": stock(db, fake_provider, "ZZC", "USD", "101", "100"),
+    }
+    with db.begin() as session:
+        tech = create_watchlist(session, "Tech", now=NOW).id
+        for instrument_id in ids.values():
+            add_item(session, tech, instrument_id, now=NOW)
+        split = session.get_one(Instrument, ids["ZZA"])
+        money_data.stored_split(session, split, NOW.date(), 1, 2)
+
+    rows = await movers(data, "USD", locale="en_GB")
+    assert [row.ticker for row in rows] == ["ZZB", "ZZA", "ZZC"]
+    second = rows[1]
+    assert second.change is not None
+    assert (second.change.direction, second.change.money.text, second.change.percent) == (
+        "up",
+        "US$1.00",
+        "2%",
+    )
+
+    with db() as session:
+        instruments = [session.get_one(Instrument, ids[ticker]) for ticker in ("ZZA", "ZZB")]
+    listed = await watch_rows(data, instruments, {}, "USD", locale="en_GB")
+    assert [row.day_move for row in listed] == [D("0.02"), D("-0.03")]
+    chip = listed[0].price
+    assert isinstance(chip, PriceView) and chip.change is not None
+    assert (chip.change.direction, chip.change.percent) == ("up", "2%")
 
 
 async def test_with_no_list_there_are_no_movers(data: DataLayer) -> None:

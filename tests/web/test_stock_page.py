@@ -30,6 +30,7 @@ from stocker.providers.fake import FakeProvider
 from stocker.providers.registry import Credit
 from stocker.services import portfolios, user_settings
 from stocker.services.calendars import ExchangeStatus
+from stocker.services.watchlists import add_item, create_watchlist
 from stocker.web import stock_view
 from stocker.web.prices import NoPrice, PriceView
 from stocker.web.stock_view import StockHeader, state_line, stock_header, stock_url
@@ -1916,6 +1917,54 @@ async def test_after_the_open_it_says_nothing(
         page = words(unescape((await client.get(f"/stocks/{stock.id}")).text))
         assert "split today" not in page and "from before the split" not in page
         assert "Warn me when it falls to US$100.00 US$10.00 away (9.09%) Active" in page
+
+
+@pytest.mark.parametrize("prev_close", ["330", "110"])
+async def test_on_the_day_of_a_split_every_page_measures_today_across_the_split(
+    client: AsyncClient,
+    db: sessionmaker[Session],
+    add_stock: AddStock,
+    fake_provider: FakeProvider,
+    prev_close: str,
+) -> None:
+    # T14-c5: three bought, three for one today, and a price of 112.20. The source's
+    # previous close is 330, as shares were counted yesterday, or 110 already. Either
+    # way the price is 2% up, and nine shares are US$19.80 up: never 66% down.
+    set_up(db, display="USD")
+    with time_machine.travel(AFTER_THE_OPEN, tick=False):
+        fake_provider.set_quote(
+            "ZZZU",
+            D("112.20"),
+            "USD",
+            datetime(2026, 3, 4, 14, 31, tzinfo=UTC),
+            prev_close=D(prev_close),
+        )
+        stock = add_stock("ZZZU", "Made-up Inc", currency="USD", mic="XNYS")
+        bought(db, stock.id, "3", "100", "USD")
+        split_today(db, stock.id)
+        with db.begin() as session:
+            tech = create_watchlist(session, "Tech", now=AFTER_THE_OPEN).id
+            add_item(session, tech, stock.id, now=AFTER_THE_OPEN)
+
+        own = words(unescape((await client.get(f"/stocks/{stock.id}")).text))
+        assert "US$112.20 ▲ up US$2.20 (2%) at 09:31 New York time, from Fake" in own
+        assert "Your position 9 shares, US$1,009.80" in own
+        assert "Today ▲ up US$19.80 (2%) Cost" in own
+        assert "Previous close US$110.00" in own
+
+        lists = words(unescape((await client.get(f"/watchlists?list={tech}")).text))
+        assert "US$112.20 ▲ up US$2.20 (2%) at 09:31 New York time, from Fake ▲ up 2%" in lists
+
+        held = words(unescape((await client.get("/holdings")).text))
+        assert "Today ▲ up US$19.80 (2%) Since you bought" in held
+        assert "US$112.20 ▲ up US$2.20 (2%) at 09:31 New York time, from Fake US$1,009.80" in held
+
+        home = words(unescape((await client.get("/")).text))
+        assert "Your holdings are worth US$1,009.80 Today ▲ up US$19.80 (2%)" in home
+        assert "Made-up Inc ZZZU US$112.20 ▲ up 2% at 09:31 New York time, from Fake" in home
+
+        for page in (own, lists, held, home):
+            assert "▼" not in page and "66" not in page
 
 
 async def test_a_day_with_no_split_says_nothing_of_an_old_price(

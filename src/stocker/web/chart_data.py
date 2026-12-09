@@ -54,7 +54,8 @@ from stocker.i18n import (
     format_zone,
 )
 from stocker.providers.router import InstrumentRef
-from stocker.services.corporate_actions import applying_splits, exchange_day
+from stocker.services.alert_eval import close_to_measure_from
+from stocker.services.corporate_actions import applying_splits, exchange_day, split_on
 from stocker.services.history import DAILY_START, NotStorable, as_counted_today
 from stocker.services.holdings import Holding, cost_and_shares
 from stocker.services.instruments import instrument_refs
@@ -163,6 +164,9 @@ class _Asked:
     trades: tuple[Trade, ...]
     # The splits that apply today, oldest first.
     splits: tuple[Split, ...]
+    # What a price from before today's splits is multiplied by. None when none takes
+    # effect today.
+    split_today: Fraction | None
     # The targets that are a price, of the active and the paused alerts, in the order
     # they were made.
     alerts: tuple[tuple[AlertDirection, Decimal], ...]
@@ -255,7 +259,13 @@ async def chart_data(
     rate = await _rate(data, currency, display, mine)
     quote = await _quote(data, asked.ref, mine, currency) if range_ == "1D" else None
     # A quote is as shares are counted today already: only stored bars can lag a split.
-    previous_close = None if quote is None else quote.prev_close
+    # But on the day of a split its previous close may not be yet: it is the close that
+    # today's change is measured from, as beside the price.
+    previous_close = (
+        None
+        if quote is None
+        else close_to_measure_from(quote.price, quote.prev_close, asked.split_today)
+    )
 
     points = tuple(
         Point(
@@ -538,10 +548,12 @@ def _read(
             )
             .order_by(Alert.id)
         )
+        splits = tuple(applying_splits(session, instrument.id, today))
         return _Asked(
             ref=refs.get(instrument.id),
             trades=tuple(as_trade(row) for row in trades_of(session, portfolio_id, instrument.id)),
-            splits=tuple(applying_splits(session, instrument.id, today)),
+            splits=splits,
+            split_today=split_on(splits, today),
             alerts=tuple((direction, threshold) for direction, threshold in alerts),
             other=other,
             other_ref=None if other is None else refs.get(other.id),

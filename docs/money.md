@@ -911,9 +911,17 @@ Today alone, and a line under it names that holding. A coin's previous close
 is the one its source gives; CoinGecko gives none, so a coin priced by
 CoinGecko is always left out of Today and named.
 
-On the day a split takes effect Today can be wrong: if the source's previous
-close is still on the old basis, of before the split, the fall of the price to
-a fraction of it shows as a loss. It is right again from the next day.
+On the day a split takes effect Today is measured across the split, as an
+alert on a move within a day measures it (see "A move within a day on the day
+of a split"): the move is read from the previous close as given and from it
+scaled by that day's splits, and the smaller of the two is the move. You hold
+10 shares, a 2 for 1 takes effect, and the source still gives a previous close
+of 200.00 beside a price of 101.00: Today is 20 × (101.00 − 100.00) = 20.00,
+1% up, not a fall of half. The change beside a price, on the watchlists, the
+dashboard, the holdings and the stock's own page, is measured the same way,
+and the previous close among the key figures and on the one-day chart is the
+one it is measured from. On that one day a move can so be shown smaller than
+it was, and never larger.
 
 ### Worth something, with no gain
 

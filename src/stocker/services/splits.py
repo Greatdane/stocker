@@ -71,6 +71,7 @@ from stocker.services.corporate_actions import (
     applying_splits,
     exchange_day,
     same_split,
+    split_on,
     unannounced_splits,
 )
 from stocker.services.history import HistoryService
@@ -120,11 +121,7 @@ def split_today(
     if ref.kind not in SPLITTABLE:
         return None
     today = exchange_day(now, ref.mic, exchanges)
-    factor: Fraction | None = None
-    for split in applying_splits(session, ref.instrument_id, today):
-        if split.ex_date == today and split.ratio_from > 0 and split.ratio_to > 0:
-            factor = (factor or Fraction(1)) * Fraction(split.ratio_from, split.ratio_to)
-    return factor
+    return split_on(applying_splits(session, ref.instrument_id, today), today)
 
 
 @dataclass(frozen=True)

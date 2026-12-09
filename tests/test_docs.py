@@ -500,10 +500,11 @@ def test_the_money_doc_says_what_the_pages_add() -> None:
     # The pages print what the command prints, marked the same way.
     assert "`stocker holdings`" in pages and "the same marks" in pages
     for known in (
-        # Today: what is in it, what is not, and when it can be wrong.
+        # Today: what is in it, what is not, and how it is measured on the day of a split.
         "previous close",
         "the day's movement of the exchange rate is not in it",
-        "on the old basis",
+        "Today is measured across the split",
+        "not a fall of half",
         "CoinGecko",
         # A holding with a value and nothing more.
         "its value alone",
@@ -526,6 +527,8 @@ def test_the_money_doc_says_what_the_pages_add() -> None:
         "short city names",
     ):
         assert known in said, known
+    # Today on the day of a split is no longer a figure that can be wrong.
+    assert "Today can be wrong" not in said
     splits_part = said.split("## Splits", 1)[1].split(" ## ", 1)[0]
     # Announced once, in the app and to each notifier; a failure is tried again.
     assert "announced once" in splits_part
