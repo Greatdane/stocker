@@ -895,6 +895,87 @@ def test_ci_runs_the_browser_tests_with_the_stylesheet_built() -> None:
     assert "-o src/stocker/web/static/css/app.css --minify" in " ".join(commands)
 
 
+def test_every_job_that_runs_the_audit_s_tests_has_gitleaks_on_the_path_first() -> None:
+    """Row 3 of the audit is never skipped: tests/test_audit.py fails without gitleaks."""
+    hook = re.search(
+        r"repo: https://github\.com/gitleaks/gitleaks\n\s+rev: v(\S+)",
+        (ROOT / ".pre-commit-config.yaml").read_text(),
+    )
+    assert hook is not None
+    found = []
+    for path in WORKFLOWS:
+        loaded = workflow(path)
+        for name, job in loaded["jobs"].items():
+            runs = [step.get("run", "") for step in job["steps"]]
+            tests = [
+                index
+                for index, run in enumerate(runs)
+                for line in run.splitlines()
+                # The browser tests are those of tests/browser, and none runs the audit.
+                if "pytest" in line.split() and "-m browser" not in line
+            ]
+            if not tests:
+                continue
+            found.append((path.name, name))
+            # The version and its sha256 are written once for the job, the hook's version.
+            env = {**loaded.get("env", {}), **job.get("env", {})}
+            assert env["GITLEAKS_VERSION"] == hook[1], (path.name, name)
+            assert re.fullmatch(r"[0-9a-f]{64}", env["GITLEAKS_SHA256"]), (path.name, name)
+            installs = [index for index, run in enumerate(runs) if "gitleaks_" in run]
+            assert len(installs) == 1, (path.name, name)
+            # The path a step adds to is that of the steps after it.
+            assert installs[0] < min(tests), (path.name, name)
+            lines = [line.strip() for line in runs[installs[0]].splitlines()]
+
+            def at(start: str, lines: list[str] = lines) -> int:
+                (index,) = [index for index, line in enumerate(lines) if line.startswith(start)]
+                return index
+
+            order = [
+                at("curl --fail "),
+                at('echo "${GITLEAKS_SHA256}  $RUNNER_TEMP/$archive" | sha256sum --check --strict'),
+                at('tar --extract --gzip --file "$RUNNER_TEMP/$archive" '),
+                at('echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"'),
+            ]
+            assert order == sorted(order), (path.name, name)
+            assert "releases/download/v${GITLEAKS_VERSION}/$archive" in lines[at("curl") + 1]
+            assert lines[at("tar ")].endswith(' --directory "$RUNNER_TEMP/bin" gitleaks')
+    assert found == [("ci.yml", "checks"), ("release.yml", "check")]
+    # No job runs a gitleaks that was not checked against the sha256: none names another.
+    for path in WORKFLOWS:
+        versions = set(re.findall(r"GITLEAKS_(?:VERSION|SHA256): (\S+)", path.read_text()))
+        assert len(versions) == 2, path.name
+        for name, step in every_step(path):
+            for line in step.get("run", "").splitlines():
+                if line.strip().startswith("gitleaks "):
+                    job_runs = [s.get("run", "") for s in workflow(path)["jobs"][name]["steps"]]
+                    assert any("sha256sum --check --strict" in run for run in job_runs), name
+
+
+def test_the_browser_tests_in_ci_do_not_run_the_audit() -> None:
+    """So the browser job needs no gitleaks: only tests/browser carries the marker."""
+    job = workflow(CI)["jobs"]["browser"]
+    tests = [
+        line.strip()
+        for step in job["steps"]
+        for line in step.get("run", "").splitlines()
+        if "pytest" in line.split()
+    ]
+    assert tests == ["uv run pytest -m browser"]
+    marked = [
+        path.relative_to(ROOT).as_posix()
+        for path in sorted((ROOT / "tests").rglob("*.py"))
+        if re.search(
+            r"^pytestmark = .*\bbrowser\b|^@pytest\.mark\.browser\b", path.read_text(), re.M
+        )
+    ]
+    assert marked, "no browser test was found"
+    for name in marked:
+        assert name.startswith("tests/browser/"), name
+        text = (ROOT / name).read_text()
+        assert "gitleaks" not in text and "audit.sh" not in text, name
+
+
 def test_no_workflow_prints_what_a_failing_test_held() -> None:
     """A test's locals can hold the made-up secrets it signs in with."""
     for path in WORKFLOWS:

@@ -54,18 +54,22 @@ jobs:
       - run: uv run ruff check
       - run: uv run ruff format --check
       - run: uv run mypy
-      - run: uv run pytest
-      - name: Check that every translatable string can be extracted
-        run: uv run pybabel extract -F babel.cfg -c "Translators:" -o "$RUNNER_TEMP/messages.pot" src
-      - name: Download gitleaks and check it against its pinned sha256
+      # Before the tests: the audit's tests (tests/test_audit.py) run gitleaks, and its
+      # row 3 is never skipped. The scan of every commit, below, runs the same file.
+      - name: Download gitleaks, check it against its pinned sha256 and put it on the path
         run: |
           archive="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
           curl --fail --silent --show-error --location --output "$RUNNER_TEMP/$archive" \
             "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/$archive"
           echo "${GITLEAKS_SHA256}  $RUNNER_TEMP/$archive" | sha256sum --check --strict
-          tar --extract --gzip --file "$RUNNER_TEMP/$archive" --directory "$RUNNER_TEMP" gitleaks
+          mkdir -p "$RUNNER_TEMP/bin"
+          tar --extract --gzip --file "$RUNNER_TEMP/$archive" --directory "$RUNNER_TEMP/bin" gitleaks
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - run: uv run pytest
+      - name: Check that every translatable string can be extracted
+        run: uv run pybabel extract -F babel.cfg -c "Translators:" -o "$RUNNER_TEMP/messages.pot" src
       - name: Scan every commit for secrets
-        run: '"$RUNNER_TEMP/gitleaks" git --no-banner --redact .'
+        run: gitleaks git --no-banner --redact .
 
   image:
     name: Build, start and push the image (${{ matrix.arch }})
