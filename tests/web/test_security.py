@@ -482,9 +482,12 @@ SAMPLE_VALUE = "made-up-value-1234567890"
 THEN = datetime(2026, 1, 2, 15, 0, tzinfo=UTC)
 
 
-@pytest.mark.parametrize(
-    "path", ["/import/{upload}", "/settings/tokens/{token}", "/settings/sources/{source}/key"]
-)
+# An address a DELETE is sent to, for each of the three things ``there`` looks for, in
+# its order: the kept file, the access token, the source's key.
+DELETED_AT = ("/import/{upload}", "/settings/tokens/{token}", "/settings/sources/{source}/key")
+
+
+@pytest.mark.parametrize("path", DELETED_AT)
 @pytest.mark.parametrize(
     "elsewhere", [{"Origin": "http://evil.example"}, {"Sec-Fetch-Site": "cross-site"}]
 )
@@ -529,4 +532,5 @@ async def test_a_delete_from_another_site_is_refused(
             # The same address from this site is one that deletes: it was aimed right.
             r = await c.delete(aimed_at, headers={"Origin": "http://localhost"})
             assert r.status_code in (200, 204)
-            assert sorted(there()) == [False, True, True]
+            # And it deleted the one it was aimed at, and neither of the other two.
+            assert there() == tuple(other != path for other in DELETED_AT)
