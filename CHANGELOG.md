@@ -4,7 +4,7 @@ Every release of stocker, the newest first. The form is that of
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the versions
 follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## 0.1.0 — 2026-12-01
+## 0.1.0 — 2026-12-10
 
 The first release.
 
