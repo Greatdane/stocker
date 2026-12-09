@@ -362,7 +362,10 @@ def build_data_layer(
     actions = CorporateActionsService(router, session_factory, history, clock, exchanges=exchanges)
     splits = SplitsService(session_factory, actions, history, exchanges, settings, clock)
     dividends = DividendService(session_factory, actions, history, fx, clock, exchanges=exchanges)
-    holdings = HoldingsService(session_factory, quotes, fx, dividends, clock, exchanges=exchanges)
+    calendars = CalendarService(exchanges, settings.data_dir, clock)
+    holdings = HoldingsService(
+        session_factory, quotes, fx, dividends, clock, exchanges=exchanges, calendars=calendars
+    )
     return DataLayer(
         registry=registry,
         exchanges=exchanges,
@@ -378,7 +381,7 @@ def build_data_layer(
         dividends=dividends,
         holdings=holdings,
         follow_targets=FollowTargets(session_factory, holdings),
-        calendars=CalendarService(exchanges, settings.data_dir, clock),
+        calendars=calendars,
         fundamentals=FundamentalsService(router, session_factory, registry, settings, clock),
         fake=fake,
         _settings=settings,

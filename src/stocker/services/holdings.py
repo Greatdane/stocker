@@ -48,6 +48,7 @@ from stocker.i18n import _
 from stocker.providers.router import InstrumentRef
 from stocker.services import user_settings
 from stocker.services.alert_eval import SplitToday, close_to_measure_from
+from stocker.services.calendars import CalendarService
 from stocker.services.corporate_actions import applying_splits, exchange_day
 from stocker.services.dividends import DividendService, DividendTotal
 from stocker.services.fx import FxService
@@ -205,6 +206,7 @@ class HoldingsService:
         dividends: DividendService,
         clock: Clock,
         exchanges: ExchangeTable | None = None,
+        calendars: CalendarService | None = None,
     ) -> None:
         self._session_factory = session_factory
         self._quotes = quotes
@@ -214,6 +216,8 @@ class HoldingsService:
         # Tells which day it is where an instrument trades: a split counts from its
         # ex-date there. Without it the day is that of UTC.
         self._exchanges = exchanges
+        # Say which session came before today, on the day of a split. None: the day before.
+        self._calendars = calendars
 
     async def summary(
         self,
@@ -387,7 +391,8 @@ class HoldingsService:
             splits_today = {
                 instrument_id: factor
                 for instrument_id, ref in refs.items()
-                if (factor := split_today(session, ref, now, self._exchanges)) is not None
+                if (factor := split_today(session, ref, now, self._exchanges, self._calendars))
+                is not None
             }
             return (
                 stored,

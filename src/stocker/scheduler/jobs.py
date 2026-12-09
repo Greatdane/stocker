@@ -150,7 +150,10 @@ class _Sitting:
 
 
 def _load(
-    session_factory: sessionmaker[Session], now: datetime, exchanges: ExchangeTable | None
+    session_factory: sessionmaker[Session],
+    now: datetime,
+    exchanges: ExchangeTable | None,
+    calendars: CalendarService | None,
 ) -> _Loaded:
     """Every active alert, and what is stored about the instruments they are on.
 
@@ -162,7 +165,7 @@ def _load(
         splits_today = {
             instrument_id: factor
             for instrument_id, ref in refs.items()
-            if (factor := split_today(session, ref, now, exchanges)) is not None
+            if (factor := split_today(session, ref, now, exchanges, calendars)) is not None
         }
     return _Loaded(alerts=alerts, refs=refs, splits_today=splits_today)
 
@@ -234,6 +237,7 @@ def _read_again(
     ref: InstrumentRef,
     now: datetime,
     exchanges: ExchangeTable | None,
+    calendars: CalendarService | None,
 ) -> tuple[AlertView | None, SplitToday | None]:
     """The alert as it is stored now, and today's splits of its instrument as stored now.
 
@@ -246,7 +250,7 @@ def _read_again(
             if alert is None
             else _view(alert, _last_notified(session, [alert.id]).get(alert.id))
         )
-        return view, split_today(session, ref, now, exchanges)
+        return view, split_today(session, ref, now, exchanges, calendars)
 
 
 def _arm_again(session_factory: sessionmaker[Session], waited: Rearm) -> bool:
@@ -554,7 +558,7 @@ async def check_alerts_once(
     # First, so that every target read below is for what is held now.
     costs = _FollowedCosts(follow, failure_log)
     await costs.work_out()
-    loaded = await asyncio.to_thread(_load, session_factory, clock.now(), exchanges)
+    loaded = await asyncio.to_thread(_load, session_factory, clock.now(), exchanges, calendars)
     alerts, refs = loaded.alerts, loaded.refs
     # The instruments with an alert that follows a cost.
     following = {alert.instrument_id for alert in alerts if alert.view.kind == "pct_cost"}
@@ -733,7 +737,7 @@ async def check_alerts_once(
                             failures += 1
                             continue
                     again = await _judged_again(
-                        session_factory, alert.view.id, ref, sitting, clock, exchanges
+                        session_factory, alert.view.id, ref, sitting, clock, exchanges, calendars
                     )
                     # Only what it was due for: one that was to fire is not armed
                     # instead, and one that was to be armed does not fire instead.
@@ -834,6 +838,7 @@ async def _judged_again(
     sitting: _Sitting,
     clock: Clock,
     exchanges: ExchangeTable | None,
+    calendars: CalendarService | None,
 ) -> Fire | Rearm | None:
     """An alert that was due to fire or to be armed, judged again once the split guard has run.
 
@@ -844,7 +849,7 @@ async def _judged_again(
     kept on ``sitting``, for the alerts of the instrument that are judged after this one.
     """
     view, sitting.split_today = await asyncio.to_thread(
-        _read_again, session_factory, alert_id, ref, clock.now(), exchanges
+        _read_again, session_factory, alert_id, ref, clock.now(), exchanges, calendars
     )
     if view is None:
         return None

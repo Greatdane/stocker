@@ -205,6 +205,28 @@ class CalendarService:
             return None
         return self.trading_at(mic, at)
 
+    def session_before(self, mic: str, day: date) -> date | None:
+        """The last day before ``day`` that the exchange ``mic`` traded on.
+
+        None when that is not known: an exchange nobody knows, one with no calendar or
+        one that could not be read, a day before the calendar was read from, and no
+        trading day within ``LOOK_AHEAD`` before ``day``. Never raises. Like ``status``
+        it is for a worker thread.
+        """
+        exchange = self._exchanges.get(mic)
+        if exchange is None:
+            return None
+        days = _Days(exchange, self._calendar(exchange), self._overrides.get(mic))
+        before = day - _ONE_DAY
+        for _ in range(LOOK_AHEAD.days):
+            known = days.on(before)
+            if known is None:
+                return None
+            if known.intervals:
+                return before
+            before -= _ONE_DAY
+        return None
+
     def _known(self, mic: str, at: datetime) -> "_Known | ExchangeStatus":
         """The day ``at`` falls on at the exchange ``mic``, or the unknown status if none is known.
 

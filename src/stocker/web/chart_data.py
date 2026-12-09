@@ -554,7 +554,13 @@ def _read(
             trades=tuple(as_trade(row) for row in trades_of(session, portfolio_id, instrument.id)),
             splits=splits,
             split_today=split_today_of(
-                session, instrument.id, instrument.kind, instrument.mic, now, data.exchanges
+                session,
+                instrument.id,
+                instrument.kind,
+                instrument.mic,
+                now,
+                data.exchanges,
+                data.calendars,
             ),
             alerts=tuple((direction, threshold) for direction, threshold in alerts),
             other=other,

@@ -72,6 +72,7 @@ from stocker.services.alert_dispatch import (
     stock_link,
 )
 from stocker.services.alert_eval import SplitToday
+from stocker.services.calendars import CalendarService
 from stocker.services.corporate_actions import (
     SAME_SPLIT_DAYS,
     CorporateActionsService,
@@ -117,10 +118,14 @@ SplitShown = Literal["applied", "entered", "changed", "ignored"]
 
 
 def split_today(
-    session: Session, ref: InstrumentRef, now: datetime, exchanges: ExchangeTable | None
+    session: Session,
+    ref: InstrumentRef,
+    now: datetime,
+    exchanges: ExchangeTable | None,
+    calendars: CalendarService | None = None,
 ) -> SplitToday | None:
     """The splits of ``ref`` that take effect today: see ``split_today_of``."""
-    return split_today_of(session, ref.instrument_id, ref.kind, ref.mic, now, exchanges)
+    return split_today_of(session, ref.instrument_id, ref.kind, ref.mic, now, exchanges, calendars)
 
 
 def split_today_of(
@@ -130,12 +135,17 @@ def split_today_of(
     mic: str | None,
     now: datetime,
     exchanges: ExchangeTable | None,
+    calendars: CalendarService | None = None,
 ) -> SplitToday | None:
     """The splits of an instrument that take effect today, where it trades.
 
     The stored splits that apply and take effect today, as the one number a price from
-    before them is multiplied by (a third for a 3-for-1); with it, the last daily close
-    stored from before today, as shares are counted today, and when today began there.
+    before them is multiplied by (a third for a 3-for-1); with it, the daily close
+    stored for the session before today, as shares are counted today, and when today
+    began there. ``calendars`` say which day that session was; without them, and for
+    what trades on no exchange, it is the day before today. Where the exchange's hours
+    are not known there is no saying, and no stored close is given. The first reading
+    of a calendar takes a second: this is for a worker thread.
     None when no split takes effect today, and for what cannot split. The alert check
     judges a day's move with it and the pages measure one with it
     (``alert_eval.close_to_measure_from``), so that no page says a move is reached that
@@ -150,32 +160,43 @@ def split_today_of(
         return None
     return SplitToday(
         factor=factor,
-        close_before=_close_before(session, instrument_id, today, splits),
+        close_before=_close_before(
+            session, instrument_id, _session_before(mic, today, calendars), splits
+        ),
         began=datetime.combine(today, time(0), tzinfo=day_zone(kind, mic, exchanges)),
     )
 
 
-def _close_before(
-    session: Session, instrument_id: int, today: date, splits: Sequence[Split]
-) -> Decimal | None:
-    """The last daily close stored from before ``today``, as shares are counted today.
+def _session_before(mic: str | None, today: date, calendars: CalendarService | None) -> date | None:
+    """The day of the session before ``today``. None when there is no saying."""
+    if mic is None or calendars is None:
+        return today - timedelta(days=1)
+    return calendars.session_before(mic, today)
 
-    A daily bar is dated its own day, at midnight UTC. The stored bars have the splits
-    up to the day their series is adjusted through worked into them; the ones since,
-    today's among them, are worked in here. None when no such bar is stored.
+
+def _close_before(
+    session: Session, instrument_id: int, day: date | None, splits: Sequence[Split]
+) -> Decimal | None:
+    """The daily close stored for ``day``, the session before today, as shares are
+    counted today.
+
+    Only that day's: an older bar is the close of another session, and the price may
+    have gone anywhere since. A daily bar is dated its own day, at midnight UTC. The
+    stored bars have the splits up to the day their series is adjusted through worked
+    into them; the ones since, today's among them, are worked in here. None when no bar
+    of that day is stored, and when ``day`` is None.
     """
+    if day is None:
+        return None
     series = session.get(PriceSeries, (instrument_id, "1d"))
     if series is None:
         return None
     close = session.scalar(
-        select(PriceBar.close)
-        .where(
+        select(PriceBar.close).where(
             PriceBar.instrument_id == instrument_id,
             PriceBar.interval == "1d",
-            PriceBar.ts < datetime(today.year, today.month, today.day, tzinfo=UTC),
+            PriceBar.ts == datetime(day.year, day.month, day.day, tzinfo=UTC),
         )
-        .order_by(PriceBar.ts.desc())
-        .limit(1)
     )
     if close is None:
         return None

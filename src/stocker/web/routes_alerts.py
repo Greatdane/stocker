@@ -245,7 +245,8 @@ def _read(data: DataLayer, now: datetime, only: int | None) -> _Known:
         splits_today = {
             instrument_id: factor
             for instrument_id, ref in refs.items()
-            if (factor := split_today(session, ref, now, data.exchanges)) is not None
+            if (factor := split_today(session, ref, now, data.exchanges, data.calendars))
+            is not None
         }
         followed = _followed(session) if only is None else []
         known = _Known(

@@ -11,6 +11,7 @@ from stocker.db.models import AfterFire, AlertStatus
 from stocker.domain.exact import from_fraction, maths
 from stocker.domain.types import Quote
 from stocker.services.alert_eval import (
+    CLOSE_BAND,
     MAX_QUOTE_AGE,
     OPENING_WINDOW,
     AlertView,
@@ -444,9 +445,38 @@ def test_without_a_stored_close_of_before_or_a_price_of_today_the_smaller_move_i
     # A stored close of nothing says nothing.
     nothing = SplitToday(half, close_before=D(0), began=began)
     assert close_to_measure_from(D(60), D(100), nothing, NOW) == D(50)
-    # Exactly between the two readings, the close is left as the source gives it.
-    between = SplitToday(half, close_before=D(75), began=began)
-    assert close_to_measure_from(D(60), D(100), between, NOW) == D(100)
+    # Exactly between the two readings, the close is left as the source gives it: eleven
+    # for ten, 110 and 100 against a stored 105. (The smaller move would be from 100.)
+    between = SplitToday(Fraction(10, 11), close_before=D(105), began=began)
+    assert close_to_measure_from(D(101), D(110), between, NOW) == D(110)
+
+
+def test_a_stored_close_far_from_both_readings_is_not_believed() -> None:
+    # G3 re-check N1: two for one, the source's close is 100 already and the price 102.
+    # The stored close is 74 for a share of today: far from 100 and from 50. Going by
+    # the nearer alone would pick 50 and read a split as a rise of 104%.
+    began = utc("2026-03-04 00:00")
+    half = Fraction(1, 2)
+    stale = SplitToday(half, close_before=D(74), began=began)
+    assert close_to_measure_from(D(102), D(100), stale, NOW) == D(100)
+    assert day_move_on(D(102), D(100), stale, NOW) == D(2)
+    assert evaluate(moves(5), quote(102, prev=100), NOW, split_today=stale) is None
+    # Far off the other way, with the source's close on the old basis: 200 and 100
+    # against a stored 150. The smaller move is read, and a split alone is no move.
+    high = SplitToday(half, close_before=D(150), began=began)
+    assert close_to_measure_from(D(102), D(200), high, NOW) == D(100)
+    assert evaluate(moves(5), quote(102, prev=200), NOW, split_today=high) is None
+
+    # Within a tenth of the stored close, the reading is believed: at the edge and inside.
+    assert D("0.10") == CLOSE_BAND
+    for stored in ("91", "100", "110"):
+        near = SplitToday(half, close_before=D(stored), began=began)
+        assert close_to_measure_from(D(60), D(100), near, NOW) == D(100), stored
+        assert close_to_measure_from(D(60), D(200), near, NOW) == D(100), stored
+    # Just outside it, it is not: the fall of 40% reads as the smaller move again.
+    for stored in ("90.9", "112"):
+        far = SplitToday(half, close_before=D(stored), began=began)
+        assert close_to_measure_from(D(60), D(100), far, NOW) == D(50), stored
 
 
 def test_a_days_move_that_keeps_alerting_fires_once_a_day() -> None:

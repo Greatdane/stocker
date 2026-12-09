@@ -293,7 +293,7 @@ def _splits_today(
     return {
         instrument_id: factor
         for instrument_id, ref in instrument_refs(session, moving).items()
-        if (factor := split_today(session, ref, now, data.exchanges)) is not None
+        if (factor := split_today(session, ref, now, data.exchanges, data.calendars)) is not None
     }
 
 

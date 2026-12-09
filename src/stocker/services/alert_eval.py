@@ -22,6 +22,15 @@ MAX_QUOTE_AGE = timedelta(minutes=60)
 # A price no later than this after the day's first open can have "opened past" a target.
 OPENING_WINDOW = timedelta(minutes=10)
 
+# On the day of a split, how far from the stored close of the session before the
+# previous close read from the source may be, as a part of that stored close, and still
+# be believed (``close_to_measure_from``). Both are the close of one session, so they
+# differ by what two sources round or adjust differently, a few percent at most. The two
+# readings of a 3-for-2, the smallest common split, are a third apart, so a tenth cannot
+# take the wrong one for the right one; and a stored close that is not of that session
+# after all, or is wrong, is within a tenth of neither unless the price hardly moved.
+CLOSE_BAND = Decimal("0.10")
+
 Cause = Literal["target_reached", "opened_past", "moved_in_a_day"]
 
 _HUNDRED = Decimal(100)
@@ -61,8 +70,9 @@ class SplitToday:
 
     # What a price from before today's splits is multiplied by: a third for a 3-for-1.
     factor: Fraction
-    # The last daily close stored from before today, as shares are counted today. None
-    # when none is stored.
+    # The daily close stored for the session before today, as shares are counted today.
+    # None when none is stored for that session, and when it is not known which session
+    # that was.
     close_before: Decimal | None = None
     # When today began where the instrument trades. None when that was not worked out.
     began: datetime | None = None
@@ -247,11 +257,13 @@ def close_to_measure_from(
     says whether the source has scaled the previous close yet, so it is read both ways:
     as given, and scaled by the day's splits.
 
-    The reading nearer the last daily close stocker has stored, as shares are counted
-    today, is the one: that close says which basis the source's is on, whatever the
-    price has done since. This needs a stored close, and a price made today (``made``,
-    the price's own time, is not before the day began): a price from before the split
-    is on the old basis itself, and the stored close says nothing about it.
+    The reading nearer the daily close stocker has stored for the session before
+    today, as shares are counted today, is the one: that close says which basis the
+    source's is on, whatever the price has done since. This needs that stored close; a
+    reading no further than ``CLOSE_BAND`` of it from it, since the two are the close of
+    one session; and a price made today (``made``, the price's own time, is not before
+    the day began): a price from before the split is on the old basis itself, and the
+    stored close says nothing about it.
 
     Without those, the reading that gives the smaller move is the one, so that a split
     alone is never a move; a real move of about the split's own size is then misread.
@@ -272,7 +284,9 @@ def close_to_measure_from(
         and made >= split_today.began
     ):
         with maths():
-            return scaled if abs(scaled - stored) < abs(prev_close - stored) else prev_close
+            nearer = scaled if abs(scaled - stored) < abs(prev_close - stored) else prev_close
+            if abs(nearer - stored) <= CLOSE_BAND * stored:
+                return nearer
     as_given, across = day_move(price, prev_close), day_move(price, scaled)
     if as_given is None or across is None:
         return prev_close

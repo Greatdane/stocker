@@ -182,6 +182,32 @@ def test_a_holiday_is_not_a_weekend(calendars: CalendarService) -> None:
     assert (saturday.state, saturday.next_change) == ("closed", at("2026-03-09 13:30"))
 
 
+def test_the_session_before_a_day_skips_weekends_and_holidays(calendars: CalendarService) -> None:
+    # Monday 9 March 2026: the session before it was Friday's.
+    assert calendars.session_before("XNYS", date(2026, 3, 9)) == date(2026, 3, 6)
+    assert calendars.session_before("XNYS", date(2026, 3, 6)) == date(2026, 3, 5)
+    # Asked of a Sunday, it is Friday's too; and the Friday after Thanksgiving follows
+    # the Wednesday before it.
+    assert calendars.session_before("XNYS", date(2026, 3, 8)) == date(2026, 3, 6)
+    assert calendars.session_before("XNYS", date(2025, 11, 28)) == date(2025, 11, 26)
+    # Riyadh's Sunday follows its Thursday.
+    assert calendars.session_before("XSAU", date(2026, 3, 1)) == date(2026, 2, 26)
+
+
+@pytest.mark.parametrize("mic", ["XKUW", "ZZZZ"])
+def test_there_is_no_saying_which_session_came_before_where_the_hours_are_unknown(
+    calendars: CalendarService, mic: str
+) -> None:
+    assert calendars.session_before(mic, date(2026, 3, 9)) is None
+
+
+def test_no_session_is_looked_for_before_the_calendar_was_read_from(
+    calendars: CalendarService,
+) -> None:
+    # Read from 2 October 2025: a day earlier than that is not known, and nothing raises.
+    assert calendars.session_before("XNYS", date(2025, 10, 2)) is None
+
+
 def test_riyadh_trades_on_sunday_and_not_on_friday(calendars: CalendarService) -> None:
     # A Friday: its weekend, not a holiday.
     assert calendars.status("XSAU", at("2026-03-06 09:00")).state == "closed"

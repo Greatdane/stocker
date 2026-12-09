@@ -232,6 +232,7 @@ def _read(data: DataLayer, instrument: Instrument, today: date) -> _Stored:
             instrument.mic,
             data.clock.now(),
             data.exchanges,
+            data.calendars,
         )
     # Before the bars: a fetch that ends in between then makes the bars newer than it
     # says, never older.

@@ -214,7 +214,12 @@ def _price_before_split(
     data = data_of(request)
     with request.app.state.session_factory() as session:
         return stock_view.price_before_split(
-            session, instrument, quote, now=data.clock.now(), exchanges=data.exchanges
+            session,
+            instrument,
+            quote,
+            now=data.clock.now(),
+            exchanges=data.exchanges,
+            calendars=data.calendars,
         )
 
 
@@ -277,6 +282,7 @@ def _alerts(
         holdings,
         now=data.clock.now(),
         exchanges=data.exchanges,
+        calendars=data.calendars,
         locale=locale_of(request),
     )
 

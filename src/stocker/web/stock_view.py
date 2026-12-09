@@ -54,7 +54,7 @@ from stocker.providers.registry import Credit
 from stocker.services import user_settings
 from stocker.services.alert_eval import SplitToday
 from stocker.services.alerts import StatusAction
-from stocker.services.calendars import ExchangeStatus
+from stocker.services.calendars import CalendarService, ExchangeStatus
 from stocker.services.corporate_actions import applying_splits, day_zone
 from stocker.services.dividends import LeftOut, entries, is_suspect
 from stocker.services.holdings import Holding, cost_and_shares, day_change_of
@@ -938,6 +938,7 @@ def alerts_view(
     now: datetime,
     exchanges: ExchangeTable | None,
     locale: str,
+    calendars: CalendarService | None = None,
 ) -> AlertsView:
     """The alerts of ``instrument``, for its own page.
 
@@ -951,7 +952,7 @@ def alerts_view(
     held = any(holding.quantity > 0 for holding in mine)
     totals = cost_and_shares(mine)
     alerts = _alerts_of(session, instrument)
-    split = _split_today(session, instrument, now, exchanges)
+    split = _split_today(session, instrument, now, exchanges, calendars)
     return AlertsView(
         instrument_id=instrument.id,
         track=track(
@@ -989,6 +990,7 @@ def alert_lines(
     now: datetime,
     exchanges: ExchangeTable | None,
     locale: str,
+    calendars: CalendarService | None = None,
 ) -> list[StockAlert]:
     """Every alert on ``instrument``, in the order they were made.
 
@@ -1006,7 +1008,7 @@ def alert_lines(
         instrument,
         quote,
         held,
-        _split_today(session, instrument, now, exchanges),
+        _split_today(session, instrument, now, exchanges, calendars),
         now=now,
         exchanges=exchanges,
         locale=locale,
@@ -1022,11 +1024,15 @@ def _alerts_of(session: Session, instrument: Instrument) -> list[Alert]:
 
 
 def _split_today(
-    session: Session, instrument: Instrument, now: datetime, exchanges: ExchangeTable | None
+    session: Session,
+    instrument: Instrument,
+    now: datetime,
+    exchanges: ExchangeTable | None,
+    calendars: CalendarService | None,
 ) -> SplitToday | None:
     """The splits that take effect today (``splits.split_today``). None with none today."""
     ref = instrument_refs(session, [instrument.id]).get(instrument.id)
-    return None if ref is None else split_today(session, ref, now, exchanges)
+    return None if ref is None else split_today(session, ref, now, exchanges, calendars)
 
 
 def _alert_rows(
@@ -1124,6 +1130,7 @@ def price_before_split(
     *,
     now: datetime,
     exchanges: ExchangeTable | None,
+    calendars: CalendarService | None = None,
 ) -> str | None:
     """The sentence saying that ``quote`` is from before a split of today. None otherwise.
 
@@ -1135,7 +1142,7 @@ def price_before_split(
     """
     if quote is None:
         return None
-    split = _split_today(session, instrument, now, exchanges)
+    split = _split_today(session, instrument, now, exchanges, calendars)
     return _price_before_split(instrument, quote, split, now, exchanges)
 
 

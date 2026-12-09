@@ -316,9 +316,16 @@ async def test_the_close_of_before_a_split_is_read_as_shares_count_today(
     )
     split(session_factory, zzzk, TODAY, 2)
     with session_factory() as session:
-        found = split_today_of(session, zzzk.id, "share", "XETR", NOW, data.exchanges)
+        found = split_today_of(
+            session, zzzk.id, "share", "XETR", NOW, data.exchanges, data.calendars
+        )
         assert split_today_of(session, zzzk.id, "crypto", None, NOW, data.exchanges) is None
-    # Frankfurt's day began at 23:00 UTC the evening before.
+        # Without the calendars the session before is taken for the day before, the 1st,
+        # which has no bar.
+        blind = split_today_of(session, zzzk.id, "share", "XETR", NOW, data.exchanges)
+    assert blind is not None and blind.close_before is None
+    # Frankfurt did not trade on 31 December or 1 January: the session before Friday the
+    # 2nd was the 30th. Its day began at 23:00 UTC the evening before.
     assert found == SplitToday(
         Fraction(1, 2), close_before=D("60"), began=datetime(2026, 1, 1, 23, 0, tzinfo=UTC)
     )
@@ -327,6 +334,39 @@ async def test_the_close_of_before_a_split_is_read_as_shares_count_today(
     for prev_close in ("120", "60"):
         got = await key_figures(data, zzzk, quote(zzzk, "36", prev_close=prev_close))
         assert got.previous_close == D("60")
+
+
+async def test_a_bar_older_than_the_session_before_is_not_the_close_of_before(
+    data: DataLayer, fake: FakeProvider, session_factory: sessionmaker[Session]
+) -> None:
+    # G3 re-check N1: the history stopped a week ago, at 37 for a share of today. The
+    # stock has gone anywhere since, and that bar says nothing about yesterday's close.
+    zzzk = stock(session_factory)
+    await keep(
+        data,
+        fake,
+        zzzk,
+        [bar(date(2025, 12, 22), "50", "76"), bar(date(2025, 12, 23), "50", "74")],
+        adjusted_through=date(2025, 12, 23),
+    )
+    split(session_factory, zzzk, TODAY, 2)
+    with session_factory() as session:
+        found = split_today_of(
+            session, zzzk.id, "share", "XETR", NOW, data.exchanges, data.calendars
+        )
+    assert found is not None and (found.factor, found.close_before) == (Fraction(1, 2), None)
+    # So a split alone is no move: the source's close is 100 already, the price 102.
+    got = await key_figures(data, zzzk, quote(zzzk, "102", prev_close="100"))
+    assert got.previous_close == D("100")
+    # Where the hours are not known there is no saying which session came before.
+    kuwait = stock(session_factory, "ZZZQ", mic="XKUW")
+    await keep(data, fake, kuwait, [bar(date(2026, 1, 1), "50", "120")], adjusted_through=TODAY)
+    split(session_factory, kuwait, TODAY, 2)
+    with session_factory() as session:
+        unknown = split_today_of(
+            session, kuwait.id, "share", "XKUW", NOW, data.exchanges, data.calendars
+        )
+    assert unknown is not None and unknown.close_before is None
 
 
 async def test_with_no_daily_close_stored_there_is_none_to_tell_the_readings_apart(

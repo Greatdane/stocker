@@ -291,7 +291,8 @@ def _refs_and_splits(
         splits_today = {
             instrument_id: factor
             for instrument_id, ref in refs.items()
-            if (factor := _split_today(session, ref, now, data.exchanges)) is not None
+            if (factor := _split_today(session, ref, now, data.exchanges, data.calendars))
+            is not None
         }
     return refs, splits_today
 
