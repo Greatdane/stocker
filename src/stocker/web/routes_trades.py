@@ -68,7 +68,16 @@ from stocker.services.trades import (
 )
 from stocker.web import routes_holdings, routes_stock
 from stocker.web.holdings_view import By
-from stocker.web.pages import data_of, is_htmx, locale_of, render, see_other, stock_url, writing
+from stocker.web.pages import (
+    PathNumber,
+    data_of,
+    is_htmx,
+    locale_of,
+    render,
+    see_other,
+    stock_url,
+    writing,
+)
 from stocker.web.questions import Question, unit_hint
 
 router = APIRouter()
@@ -507,7 +516,7 @@ async def new_trade(
 @router.get("/trades/{trade_id}/edit")
 async def edit_form(
     request: Request,
-    trade_id: int,
+    trade_id: PathNumber,
     origin: str = "",
     slot: str = "",
     shown: str = "",
@@ -860,7 +869,7 @@ async def add(
 @router.post("/trades/{trade_id}")
 async def edit(
     request: Request,
-    trade_id: int,
+    trade_id: PathNumber,
     side: _Typed = "",
     trade_date: _Typed = "",
     quantity: _Typed = "",
@@ -935,7 +944,7 @@ def _delete(request: Request, trade_id: int) -> tuple[int, int, str | None]:
 @router.delete("/trades/{trade_id}")
 async def delete(
     request: Request,
-    trade_id: int,
+    trade_id: PathNumber,
     origin: str = "",
     slot: str = "",
     shown: str = "",

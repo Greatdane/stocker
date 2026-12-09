@@ -1,19 +1,38 @@
 """What every page route needs: rendering a template, telling HTMX from a plain request,
 and one way to write to the database."""
 
+import re
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
 from fastapi import Request
 from fastapi.responses import HTMLResponse, RedirectResponse
+from pydantic import BeforeValidator
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from stocker.datalayer import DataLayer
 
 STATIC_DIR = Path(__file__).parent / "static"
+
+# The number of a row as an address holds it: the digits 0 to 9, and no more of them
+# than the database has numbers for.
+_PATH_NUMBER = re.compile(r"[0-9]{1,18}")
+
+
+def _plain_digits(written: object) -> object:
+    """``written`` if it is a number in plain digits. Raises ``ValueError`` otherwise,
+    which answers the request with a 422, as for what is no number at all."""
+    if isinstance(written, str) and _PATH_NUMBER.fullmatch(written) is None:
+        raise ValueError("not a number in plain digits")
+    return written
+
+
+# The type of a number in the path of a route. An ``int`` alone is read as Python reads
+# one: with an underline between digits (1_0 for 10), a sign, and spaces round it.
+PathNumber = Annotated[int, BeforeValidator(_plain_digits)]
 
 
 def is_htmx(request: Request) -> bool:

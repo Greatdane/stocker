@@ -55,6 +55,8 @@ _NUMBER = re.compile(r"[0-9]+(\.[0-9]+)?")
 # A split as the command line takes it, new shares for old: 3-for-1. No number here is
 # long enough to be anything but a slip.
 _RATIO = re.compile(r"(?P<new>[0-9]{1,9})-for-(?P<old>[0-9]{1,9})")
+# A whole number as the command line takes it: the digits 0 to 9 and nothing else.
+_WHOLE = re.compile(r"[0-9]+")
 DEFAULT_SEARCH_LIMIT = 10
 
 
@@ -98,10 +100,12 @@ def _day(text: str) -> date:
 
 
 def _at_least_one(text: str) -> int:
-    try:
-        number = int(text)
-    except ValueError:
-        number = 0
+    """A count, a limit or the number of a row: plain digits, and not nothing.
+
+    Only the digits 0 to 9: ``int`` alone would read the digits of other scripts, an
+    underline between digits, a sign and the spaces round a number as well.
+    """
+    number = int(text) if _WHOLE.fullmatch(text) else 0
     if number < 1:
         raise argparse.ArgumentTypeError(
             _("{text} is not a whole number of at least 1.").format(text=text)

@@ -59,6 +59,7 @@ from stocker.web.dashboard_view import (
     pin_cards,
 )
 from stocker.web.pages import (
+    PathNumber,
     data_of,
     is_htmx,
     locale_of,
@@ -373,7 +374,7 @@ def _remove(request: Request, instrument_id: int) -> None:
 
 
 @router.delete("/dashboard/pins/{instrument_id}")
-async def unpin_stock(request: Request, instrument_id: int) -> Response:
+async def unpin_stock(request: Request, instrument_id: PathNumber) -> Response:
     """Take the pin away. The stock stays stored, with its trades, on its lists."""
     await asyncio.to_thread(_remove, request, instrument_id)
     return await _changed(request, instrument_id, pinned=False)
@@ -390,7 +391,7 @@ def _move(request: Request, instrument_id: int, by: Literal[-1, 1]) -> None:
 
 
 @router.post("/dashboard/pins/{instrument_id}/move")
-async def move_stock(request: Request, instrument_id: int, by: _Typed = "") -> Response:
+async def move_stock(request: Request, instrument_id: PathNumber, by: _Typed = "") -> Response:
     """Move a pinned stock one place: earlier with ``by`` -1, later with 1."""
     if by not in ("-1", "1"):
         raise HTTPException(status_code=422)

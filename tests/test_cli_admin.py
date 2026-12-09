@@ -1063,6 +1063,86 @@ def test_a_token_name_is_printed_without_control_characters(run: CliRunner, tmp_
     assert out.count("\n") == 5
 
 
+def test_a_token_name_is_printed_without_what_some_terminals_take_for_a_new_line(
+    run: CliRunner, tmp_path: Path
+) -> None:
+    # T2-M2: a line separator and a paragraph separator.
+    _with_tokens(
+        run,
+        tmp_path,
+        ("a\u2028b\u2029c", FIRST_STORED, "A\u2028AA"),
+    )
+    dest = tmp_path / "mine.db"
+    assert run(["backup", str(dest), "--with-secrets"])[0] == 0
+
+    code, out, err = run(["restore", str(dest)])
+
+    assert (code, err) == (0, "")
+    assert "abc (…AAA)." in out
+    assert "\u2028" not in out and "\u2029" not in out
+    assert len(out.splitlines()) == 5
+
+
+def test_a_long_token_name_is_printed_cut_short(run: CliRunner, tmp_path: Path) -> None:
+    # T2-M3. Cut after what a terminal would act on is taken out, so none of the 80 is lost.
+    long = "\x1b" * 50 + "n" * 80 + "tail" * 500
+    _with_tokens(run, tmp_path, (long, FIRST_STORED, "AAAA"), ("m" * 80, SECOND_STORED, "BBBB"))
+    dest = tmp_path / "mine.db"
+    assert run(["backup", str(dest), "--with-secrets"])[0] == 0
+
+    code, out, err = run(["restore", str(dest)])
+
+    assert (code, err) == (0, "")
+    assert f": {'n' * 80}… (…AAAA), {'m' * 80} (…BBBB)." in out
+    assert "tail" not in out
+
+
+def _spoil_tokens(path: Path, statement: str) -> None:
+    with sqlite3.connect(path) as connection:
+        connection.execute(statement)
+    connection.close()
+
+
+def test_a_restore_reads_a_token_name_that_is_not_utf8(run: CliRunner, tmp_path: Path) -> None:
+    # T2-M1: such a name is in no file stocker wrote, and its token works all the same.
+    _with_tokens(run, tmp_path, ("phone", FIRST_STORED, "AAAA"), ("script", SECOND_STORED, "BBBB"))
+    dest = tmp_path / "mine.db"
+    assert run(["backup", str(dest), "--with-secrets"])[0] == 0
+    _spoil_tokens(
+        dest, "UPDATE api_tokens SET name = CAST(X'70ff6f6e65' AS TEXT) WHERE name = 'phone'"
+    )
+
+    code, out, err = run(["restore", str(dest)])
+
+    assert (code, err) == (0, "")
+    assert (
+        "This backup brought back 2 access tokens, and each works again, also any you "
+        "deleted after the backup was made: p\ufffdone (…AAAA), script (…BBBB)."
+    ) in out
+
+
+def test_a_restore_whose_tokens_cannot_be_listed_says_so(
+    run: CliRunner, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _with_tokens(run, tmp_path, ("phone", FIRST_STORED, "AAAA"))
+    dest = tmp_path / "mine.db"
+    assert run(["backup", str(dest), "--with-secrets"])[0] == 0
+    monkeypatch.setattr(cli_admin.backup, "tokens_in", lambda _data_dir: None)
+
+    code, out, err = run(["restore", str(dest)])
+
+    assert (code, err) == (0, "")
+    assert f"The backup {dest} was restored." in out
+    assert "Start stocker again. Nobody is signed in any more." in out
+    assert (
+        "The access tokens in the restored database could not be listed. Any it holds "
+        "works again, even if you deleted it after the backup was made: look under "
+        "Access in Settings, and delete any you no longer use."
+    ) in out
+    assert "brought back" not in out and ONLY_WITH_THEM not in out
+    assert "phone" not in out and "AAAA" not in out and FIRST_STORED not in out
+
+
 def test_a_token_itself_is_never_printed(run: CliRunner, tmp_path: Path) -> None:
     # A real token, made as the page makes one, and a file that holds far more than
     # four characters where the last four belong.

@@ -58,7 +58,16 @@ from stocker.services.trades import as_trade, held_instrument_ids, trades_of
 from stocker.web import stock_view
 from stocker.web.alert_form import STOCK_ALERTS_ID, STOCK_ALERTS_LIST_ID
 from stocker.web.chart_data import DEFAULT_RANGE, ChartData, Kind, Range, chart_data, chart_view
-from stocker.web.pages import data_of, is_htmx, locale_of, render, see_other, stock_url, writing
+from stocker.web.pages import (
+    PathNumber,
+    data_of,
+    is_htmx,
+    locale_of,
+    render,
+    see_other,
+    stock_url,
+    writing,
+)
 from stocker.web.prices import (
     price_view,
     quote_and_rate,
@@ -475,7 +484,7 @@ async def _page(
 @router.get("/stocks/{instrument_id}")
 async def stock_page(
     request: Request,
-    instrument_id: int,
+    instrument_id: PathNumber,
     range_: _RangeAsked = DEFAULT_RANGE,
     kind: Kind = "line",
     volume: bool = False,
@@ -499,7 +508,7 @@ async def stock_page(
 
 @router.get("/stocks/{instrument_id}/position")
 async def stock_position(
-    request: Request, instrument_id: int, portfolio: int | None = None
+    request: Request, instrument_id: PathNumber, portfolio: int | None = None
 ) -> HTMLResponse:
     """Your position alone, for the switch between portfolios: the part of the page it
     is put in the place of. The dividends of that portfolio come with it, to their own
@@ -521,7 +530,9 @@ async def stock_position(
 
 
 @router.get("/stocks/{instrument_id}/key-figures")
-async def stock_key_figures(request: Request, instrument_id: int, try_: _Tries = 0) -> HTMLResponse:
+async def stock_key_figures(
+    request: Request, instrument_id: PathNumber, try_: _Tries = 0
+) -> HTMLResponse:
     """The key figures alone: the part of the page that asks for itself again while the
     market value and the price to earnings are being fetched.
 
@@ -539,7 +550,7 @@ async def stock_key_figures(request: Request, instrument_id: int, try_: _Tries =
 @router.get("/stocks/{instrument_id}/chart.json")
 async def stock_chart(
     request: Request,
-    instrument_id: int,
+    instrument_id: PathNumber,
     range_: _RangeAsked = DEFAULT_RANGE,
     compare: int | None = None,
     portfolio: int | None = None,
@@ -891,7 +902,7 @@ def _no_ratio() -> str:
 @router.post("/stocks/{instrument_id}/splits")
 async def add_split(
     request: Request,
-    instrument_id: int,
+    instrument_id: PathNumber,
     ex_date: _Typed = "",
     new: _Typed = "",
     old: _Typed = "",
@@ -929,7 +940,7 @@ async def add_split(
 @router.post("/stocks/{instrument_id}/splits/{ex_date}/correct")
 async def correct_split(
     request: Request,
-    instrument_id: int,
+    instrument_id: PathNumber,
     ex_date: date,
     new: _Typed = "",
     old: _Typed = "",
@@ -963,7 +974,7 @@ async def correct_split(
 
 @router.post("/stocks/{instrument_id}/splits/{ex_date}/ignore")
 async def ignore_split(
-    request: Request, instrument_id: int, ex_date: date, portfolio: _Typed = ""
+    request: Request, instrument_id: PathNumber, ex_date: date, portfolio: _Typed = ""
 ) -> Response:
     """Stop the stored split on ``ex_date`` from applying to anything."""
     asked = await _pays(request, instrument_id)
@@ -976,7 +987,7 @@ async def ignore_split(
 @router.post("/stocks/{instrument_id}/splits/{ex_date}/restore")
 async def restore_split(
     request: Request,
-    instrument_id: int,
+    instrument_id: PathNumber,
     ex_date: date,
     two_splits: _Typed = "",
     portfolio: _Typed = "",
@@ -1108,7 +1119,7 @@ def _confirm(
 @router.post("/dividends/{entry_id}/confirm")
 async def confirm_dividend(
     request: Request,
-    entry_id: int,
+    entry_id: PathNumber,
     received_total: _Typed = "",
     received_currency: _Typed = "",
     tax_withheld: _Typed = "",
@@ -1158,7 +1169,9 @@ def _ignore(request: Request, entry_id: int) -> None:
 
 
 @router.post("/dividends/{entry_id}/ignore")
-async def ignore_dividend(request: Request, entry_id: int, portfolio: _Typed = "") -> Response:
+async def ignore_dividend(
+    request: Request, entry_id: PathNumber, portfolio: _Typed = ""
+) -> Response:
     """Leave a dividend entry out of every total, without deleting it."""
     asked = await _entry_asked(request, entry_id)
     try:
@@ -1177,7 +1190,9 @@ def _restore(request: Request, entry_id: int) -> tuple[int, bool]:
 
 
 @router.post("/dividends/{entry_id}/restore")
-async def restore_dividend(request: Request, entry_id: int, portfolio: _Typed = "") -> Response:
+async def restore_dividend(
+    request: Request, entry_id: PathNumber, portfolio: _Typed = ""
+) -> Response:
     """Make an ignored dividend entry count again.
 
     One worked out from a source's dividend is an estimate again, and is worked out
@@ -1282,7 +1297,7 @@ def _add(request: Request, instrument_id: int, new: _Dividend) -> None:
 @router.post("/stocks/{instrument_id}/dividends")
 async def add_dividend(
     request: Request,
-    instrument_id: int,
+    instrument_id: PathNumber,
     portfolio_id: _Typed = "",
     ex_date: _Typed = "",
     per_share: _Typed = "",

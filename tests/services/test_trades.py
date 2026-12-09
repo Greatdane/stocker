@@ -5,6 +5,7 @@ Every symbol, price, split and name is made up.
 
 import contextlib
 import random
+import re
 import time
 from dataclasses import replace
 from datetime import date, timedelta
@@ -1214,6 +1215,44 @@ def test_a_stored_split_without_a_ratio_is_still_an_error_not_a_refusal(
     # And with no trade at all, as the position's own maths has it.
     with pytest.raises(ValueError, match="has no ratio"):
         _first_short([], [Split(ex_date=DAY, ratio_from=1, ratio_to=0, source="made-up")])
+
+
+def test_many_at_once_say_of_a_stored_quantity_not_above_zero_what_one_trade_says(
+    session: Session, p: Portfolio, share: Instrument
+) -> None:
+    # T1-M1. Nothing stores one: a file edited by hand might hold it.
+    money_data.trade(session, p, share, "buy", DAY, 10, 20)
+    spoilt = money_data.trade(session, p, share, "buy", DAY, 5, 20)
+    session.commit()
+    said = f"the quantity of trade {spoilt.id} is not above zero: "
+    news = [new_trade(p, share, "sell", DAY, 1, 25), new_trade(p, share, "buy", DAY, 1, 25)]
+
+    def one_typed() -> None:
+        add_trade(session, news[0], now=NOW, locale=LOCALE)
+
+    def many_checked() -> None:
+        check_trades(session, news, now=NOW, locale=LOCALE)
+
+    def many_added() -> None:
+        add_trades(session, news, now=NOW, locale=LOCALE)
+
+    for stored in ("0", "-3"):
+        session.execute(
+            text("UPDATE transactions SET quantity = :stored WHERE id = :id"),
+            {"stored": stored, "id": spoilt.id},
+        )
+        session.commit()
+        session.expire_all()
+        errors = []
+        for attempt in (one_typed, many_checked, many_added):
+            with pytest.raises(ValueError, match=re.escape(said + stored)) as error:
+                attempt()
+            assert not isinstance(error.value, TradeError)
+            errors.append(str(error.value))
+            session.rollback()
+        # The same error, in the same words, however the trade came.
+        assert len(set(errors)) == 1
+        assert len(trades_of(session)) == 2
 
 
 def test_a_stored_quantity_that_is_not_above_zero_is_still_an_error_not_a_refusal() -> None:

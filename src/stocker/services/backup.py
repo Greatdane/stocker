@@ -410,17 +410,20 @@ class TokenBack:
 _ENDING_CHARACTERS = 4
 
 
-def tokens_in(data_dir: Path) -> tuple[TokenBack, ...]:
+def tokens_in(data_dir: Path) -> tuple[TokenBack, ...] | None:
     """The access tokens in the database of ``data_dir``, oldest first.
 
     For the moment after a restore, when no stocker has the database open: the file is
     opened by a connection that can only read, and nothing is left beside it. Empty
-    when there is no database or it has no table of tokens. Never raises: a database
-    that cannot be read gives none, and the log says so with the class of the error.
+    when there is no database or it has no table of tokens. Never raises: for a
+    database, or a table of tokens, that cannot be read the answer is None, which is
+    not "none are there", and the log says so with the class of the error.
 
     A name is given as it is stored, and a restored file may not have been written by
-    stocker: whoever shows one takes out what a terminal would act on. Of the ending,
-    the last four characters at most are read, whatever the file holds there.
+    stocker: whoever shows one takes out what a terminal would act on. Text that is not
+    UTF-8 is read all the same, with a mark in the place of each part that is not: its
+    token works whatever its name is. Of the ending, the last four characters at most
+    are read, whatever the file holds there.
     """
     database = data_dir / DATABASE_FILE
     if not database.is_file():
@@ -429,6 +432,7 @@ def tokens_in(data_dir: Path) -> tuple[TokenBack, ...]:
     try:
         address = f"{database.resolve().as_uri()}?mode=ro"
         with closing(sqlite3.connect(address, uri=True, timeout=_BUSY_SECONDS)) as connection:
+            connection.text_factory = _readable
             there = connection.execute(
                 "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)
             ).fetchone()[0]
@@ -443,10 +447,15 @@ def tokens_in(data_dir: Path) -> tuple[TokenBack, ...]:
             "The access tokens of the restored database could not be read (%s)",
             type(error).__name__,
         )
-        return ()
+        return None
     return tuple(
         TokenBack(name=_text(name), ending=_text(hint)[-_ENDING_CHARACTERS:]) for name, hint in rows
     )
+
+
+def _readable(stored: bytes) -> str:
+    """Stored text as text, with U+FFFD in the place of what is not UTF-8."""
+    return stored.decode("utf-8", errors="replace")
 
 
 def _text(value: object) -> str:

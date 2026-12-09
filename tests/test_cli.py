@@ -1,3 +1,4 @@
+import argparse
 import os
 import stat
 from collections.abc import Iterator
@@ -293,3 +294,28 @@ def test_serve_refuses_a_database_file_it_cannot_write_in_one_sentence(
     assert out == ""
     assert len(err.splitlines()) == 1 and "Traceback" not in err
     assert str(database) in err and f"user number {os.geteuid()}" in err
+
+
+@pytest.mark.parametrize(
+    "written", ["\uff11\uff12", "1_0", "+3", " 3", "3 ", "-1", "0", "00", "1.0", "", "x", "٣", "²"]
+)
+def test_a_count_or_a_number_of_a_row_is_written_in_plain_digits(written: str) -> None:
+    # T4-M1: what `int()` reads besides (other scripts' digits, an underline, a sign,
+    # a space) is no number here.
+    with pytest.raises(argparse.ArgumentTypeError) as error:
+        cli._at_least_one(written)
+    assert str(error.value) == f"{written} is not a whole number of at least 1."
+
+
+def test_a_count_in_plain_digits_is_read() -> None:
+    assert cli._at_least_one("1") == 1
+    assert cli._at_least_one("012") == 12
+    assert cli._at_least_one("9" * 30) == int("9" * 30)
+
+
+def test_a_command_refuses_a_number_not_in_plain_digits(capsys: pytest.CaptureFixture[str]) -> None:
+    for argv in (["trade", "delete", "1_0"], ["search", "made", "--limit", "\uff11\uff12"]):
+        with pytest.raises(SystemExit) as stopped:
+            cli.main(argv)
+        assert stopped.value.code == 2
+        assert f"{argv[-1]} is not a whole number of at least 1." in capsys.readouterr().err

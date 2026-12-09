@@ -38,7 +38,7 @@ from sqlalchemy.orm import Session
 from stocker.db.models import Instrument, Portfolio, Transaction
 from stocker.db.session import LOCAL_USER_ID, ensure_local_user
 from stocker.domain.exact import MAX_PLACES, from_fraction, maths, places
-from stocker.domain.lots import Factors, Side, Trade, applied, in_order, place
+from stocker.domain.lots import Factors, Side, Trade, applied, place
 from stocker.domain.minor_units import MINOR_UNITS, major_currency_or_none
 from stocker.domain.types import InstrumentKind, Split
 from stocker.i18n import _, format_number
@@ -662,18 +662,23 @@ def _uncovered(
         factors = Factors(splits)
         factor = factors.after
 
-        def units(trade: Trade | NewTrade) -> Fraction:
-            return factors.units(trade.quantity, trade.trade_date)
+        def units(new: NewTrade) -> Fraction:
+            return factors.units(new.quantity, new.trade_date)
 
-        # The order ``build_position`` applies them in, and where a new trade goes in it.
-        stored = in_order(_trades(session, portfolio_id, instrument_id))
-        places = [place(trade.trade_date, trade.side) for trade in stored]
+        # The order ``build_position`` applies them in, and where a new trade goes in
+        # it. Through ``lots.applied``, as ``_first_short`` goes: so a stored quantity
+        # that is not above zero is the same error here, in the same words.
+        stored: list[Trade] = []
         # What the stored trades alone leave held after each of them.
         after: list[Fraction] = []
         held = Fraction(0)
-        for trade in stored:
-            held += -units(trade) if trade.side == "sell" else units(trade)
+        for trade, counted, _factor in applied(
+            _trades(session, portfolio_id, instrument_id), splits
+        ):
+            held += -counted if trade.side == "sell" else counted
+            stored.append(trade)
             after.append(held)
+        places = [place(trade.trade_date, trade.side) for trade in stored]
         lowest = _Lowest(after)
 
         def before(where: int) -> Fraction:

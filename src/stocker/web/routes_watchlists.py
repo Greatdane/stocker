@@ -55,7 +55,7 @@ from stocker.services.watchlists import (
     set_note,
 )
 from stocker.web.dashboard_view import SPARK_HEIGHT, SPARK_WIDTH, WatchRow, watch_rows
-from stocker.web.pages import data_of, is_htmx, locale_of, render, see_other, writing
+from stocker.web.pages import PathNumber, data_of, is_htmx, locale_of, render, see_other, writing
 
 router = APIRouter()
 
@@ -432,7 +432,7 @@ def _rename(request: Request, watchlist_id: int, name: str) -> _Refused | None:
 @router.post("/watchlists/{watchlist_id}")
 async def rename(
     request: Request,
-    watchlist_id: int,
+    watchlist_id: PathNumber,
     name: _Typed = "",
     list_id: _ListField = "",
     sort: _Typed = "",
@@ -456,7 +456,7 @@ def _delete(request: Request, watchlist_id: int) -> None:
 @router.delete("/watchlists/{watchlist_id}")
 async def delete(
     request: Request,
-    watchlist_id: int,
+    watchlist_id: PathNumber,
     list_id: _ListQuery = "",
     sort: str = "",
 ) -> Response:
@@ -479,7 +479,7 @@ def _add(request: Request, watchlist_id: int, instrument_id: int, note: str) -> 
 
 @router.post("/watchlists/{watchlist_id}/items")
 async def add_stock(
-    request: Request, watchlist_id: int, instrument_id: _Typed = "", note: _Typed = ""
+    request: Request, watchlist_id: PathNumber, instrument_id: _Typed = "", note: _Typed = ""
 ) -> Response:
     """Put a stored instrument on the list, with a note beside it, and show the list."""
     if not _NUMBER.fullmatch(instrument_id):
@@ -506,7 +506,11 @@ def _note(request: Request, watchlist_id: int, instrument_id: int, note: str) ->
 
 @router.post("/watchlists/{watchlist_id}/items/{instrument_id}/note")
 async def note_stock(
-    request: Request, watchlist_id: int, instrument_id: int, note: _Typed = "", sort: _Typed = ""
+    request: Request,
+    watchlist_id: PathNumber,
+    instrument_id: PathNumber,
+    note: _Typed = "",
+    sort: _Typed = "",
 ) -> Response:
     """Keep the note beside a stock on the list, in the place of the one it had.
 
@@ -542,7 +546,7 @@ def _remove(request: Request, watchlist_id: int, instrument_id: int) -> _Refused
 
 @router.delete("/watchlists/{watchlist_id}/items/{instrument_id}")
 async def remove_stock(
-    request: Request, watchlist_id: int, instrument_id: int, sort: str = ""
+    request: Request, watchlist_id: PathNumber, instrument_id: PathNumber, sort: str = ""
 ) -> Response:
     """Take a stock off the list. It stays stored, and on every other list it is on."""
     sorted_by = _sort(sort)
@@ -566,7 +570,7 @@ def _move(
 
 @router.post("/watchlists/{watchlist_id}/items/{instrument_id}/move")
 async def move_stock(
-    request: Request, watchlist_id: int, instrument_id: int, by: _Typed = ""
+    request: Request, watchlist_id: PathNumber, instrument_id: PathNumber, by: _Typed = ""
 ) -> Response:
     """Move a stock one place on the list: earlier with ``by`` -1, later with 1."""
     if by not in ("-1", "1"):

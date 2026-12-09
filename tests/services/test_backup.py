@@ -1215,16 +1215,58 @@ def test_no_tokens_are_read_where_there_is_no_database_or_no_table_of_them(
     assert caplog.records == []
 
 
-def test_a_database_that_cannot_be_read_gives_no_tokens_and_the_log_only_the_class(
+def test_a_database_that_cannot_be_read_gives_none_and_the_log_only_the_class(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     (tmp_path / DATABASE_FILE).write_text("not a database at all\n" * 200)
 
-    assert backup.tokens_in(tmp_path) == ()
+    assert backup.tokens_in(tmp_path) is None
 
     (record,) = caplog.records
     assert "DatabaseError" in record.getMessage()
     assert "not a database" not in record.getMessage() and str(tmp_path) not in record.getMessage()
+
+
+def test_a_name_that_is_not_utf8_is_read_with_what_cannot_be_read_replaced(
+    filled: Engine,
+    session_factory: sessionmaker[Session],
+    settings: Settings,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # T2-M1. Only a file made by hand holds one, and its token works all the same.
+    _two_tokens(session_factory)
+    filled.dispose()
+    with sqlite3.connect(_live(settings)) as connection:
+        connection.execute(
+            "UPDATE api_tokens SET name = CAST(X'70ff6f6e65' AS TEXT), "
+            "hint = CAST(X'41ff4242' AS TEXT) WHERE name = 'phone'"
+        )
+    connection.close()
+
+    first, second = backup.tokens_in(settings.data_dir) or ()
+
+    assert first == backup.TokenBack("p\ufffdone", "A\ufffdBB")
+    assert second == backup.TokenBack("script", "BBBB")
+    assert caplog.records == []
+
+
+def test_a_table_of_tokens_that_cannot_be_read_is_told_apart_from_one_that_is_empty(
+    filled: Engine,
+    session_factory: sessionmaker[Session],
+    settings: Settings,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    _two_tokens(session_factory)
+    filled.dispose()
+    with sqlite3.connect(_live(settings)) as connection:
+        connection.execute("ALTER TABLE api_tokens RENAME COLUMN hint TO other")
+    connection.close()
+
+    assert backup.tokens_in(settings.data_dir) is None
+
+    (record,) = caplog.records
+    assert "OperationalError" in record.getMessage()
+    assert "hint" not in record.getMessage() and "SELECT" not in record.getMessage()
 
 
 def test_only_the_last_four_characters_of_what_is_stored_as_an_ending_are_read(
@@ -1236,6 +1278,6 @@ def test_only_the_last_four_characters_of_what_is_stored_as_an_ending_are_read(
         session.query(ApiToken).filter(ApiToken.name == "phone").update({"hint": FIRST_STORED})
     filled.dispose()
 
-    first, second = backup.tokens_in(settings.data_dir)
+    first, second = backup.tokens_in(settings.data_dir) or ()
 
     assert first == backup.TokenBack("phone", "aaaa") and second.ending == "BBBB"

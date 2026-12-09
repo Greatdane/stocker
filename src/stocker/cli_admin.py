@@ -31,6 +31,7 @@ import sys
 import unicodedata
 from collections.abc import Iterable
 from decimal import Decimal
+from itertools import islice
 from pathlib import Path
 from typing import TextIO
 
@@ -617,6 +618,24 @@ def run_restore(args: argparse.Namespace, out: TextIO) -> int:
             _("The database that was there before is kept at {path}.").format(path=kept),
             file=out,
         )
+    if tokens is None:
+        print(
+            _(
+                "Start stocker again. Nobody is signed in any more. Saved places and keys "
+                "of data sources are there only if the backup was made with them."
+            ),
+            file=out,
+        )
+        # Not "none came back": that is not known, and one that did works.
+        print(
+            _(
+                "The access tokens in the restored database could not be listed. Any it "
+                "holds works again, even if you deleted it after the backup was made: "
+                "look under Access in Settings, and delete any you no longer use."
+            ),
+            file=out,
+        )
+        return OK
     if not tokens:
         print(
             _(
@@ -657,11 +676,25 @@ def run_restore(args: argparse.Namespace, out: TextIO) -> int:
     return OK
 
 
+# What of a token's name is printed at most: a restored file may hold one of any length.
+_NAME_SHOWN = 80
+# What a terminal acts on and does not show: control characters (an escape, a new
+# line), format characters (a mark that turns the reading order round), and the line
+# and paragraph separators, which some terminals take for a new line.
+_NOT_FOR_A_TERMINAL = ("Cc", "Cf", "Zl", "Zp")
+
+
 def _for_a_terminal(text: str) -> str:
-    """``text`` without what a terminal acts on and does not show: control characters
-    (an escape, a new line) and format characters (a mark that turns the reading order
-    round). A restored file may hold a name that stocker itself did not write."""
-    return "".join(one for one in text if unicodedata.category(one) not in ("Cc", "Cf"))
+    """``text`` without what a terminal acts on and does not show, and no longer than
+    a name is shown: one cut short ends in an ellipsis. A restored file may hold a
+    name that stocker itself did not write."""
+    shown = "".join(
+        islice(
+            (one for one in text if unicodedata.category(one) not in _NOT_FOR_A_TERMINAL),
+            _NAME_SHOWN + 1,
+        )
+    )
+    return shown if len(shown) <= _NAME_SHOWN else shown[:_NAME_SHOWN] + "…"
 
 
 async def run_backup(data: DataLayer, args: argparse.Namespace, out: TextIO) -> int:

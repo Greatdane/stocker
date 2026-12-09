@@ -56,7 +56,7 @@ from stocker.services.portfolios import (
 )
 from stocker.web import holdings_view
 from stocker.web.holdings_view import By, HoldingRow, Names
-from stocker.web.pages import data_of, is_htmx, locale_of, render, see_other, writing
+from stocker.web.pages import PathNumber, data_of, is_htmx, locale_of, render, see_other, writing
 from stocker.web.stock_view import TradesAt, trade_rows
 
 router = APIRouter()
@@ -400,8 +400,8 @@ def _stored(session: Session, portfolio_id: int, instrument_id: int) -> Instrume
 @router.get("/holdings/{portfolio_id}/{instrument_id}/trades")
 async def holding_trades(
     request: Request,
-    portfolio_id: int,
-    instrument_id: int,
+    portfolio_id: PathNumber,
+    instrument_id: PathNumber,
     shown: int | None = None,
     by: By = DEFAULT_BY,
 ) -> HTMLResponse:
@@ -602,7 +602,7 @@ def _rename(request: Request, portfolio_id: int, name: str, note: str) -> _Refus
 @router.post("/portfolios/{portfolio_id}")
 async def rename(
     request: Request,
-    portfolio_id: int,
+    portfolio_id: PathNumber,
     name: _Typed = "",
     note: _Typed = "",
     portfolio: _Typed = "",
@@ -649,7 +649,7 @@ def _change_method(
 @router.post("/portfolios/{portfolio_id}/method")
 async def change_method(
     request: Request,
-    portfolio_id: int,
+    portfolio_id: PathNumber,
     cost_method: _Typed = "",
     confirmed: _Typed = "",
     portfolio: _Typed = "",
@@ -692,7 +692,7 @@ def _delete(request: Request, portfolio_id: int, with_trades: bool) -> _Refused 
 @router.delete("/portfolios/{portfolio_id}")
 async def delete(
     request: Request,
-    portfolio_id: int,
+    portfolio_id: PathNumber,
     with_trades: str = "",
     portfolio: str = "",
     by: str = "",
