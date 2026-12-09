@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Rewrites the Python part of THIRD_PARTY_LICENSES from installed packages.
+"""Rewrites the Python and Rust parts of THIRD_PARTY_LICENSES.
 
 Give it a directory holding exactly the packages the image installs, as Linux
 wheels, which is where the licence files of compiled-in libraries are:
@@ -13,6 +13,11 @@ wheels, which is where the licence files of compiled-in libraries are:
 Every licence, notice and authors file a package ships is copied in. The part
 of the file from the "Bundled assets" heading on is written by hand and kept.
 
+The "Rust crates" part is written from scripts/licences/rust-crates/: crates.toml
+lists the crates compiled into each package that holds Rust code, and says how the
+list is made; the folders beside it hold each crate's licence files. A package at
+another version than crates.toml names stops the script: make its list again.
+
 A package whose wheel ships no licence file stops the script. Copy the licence
 file out of that package's source archive, at the version uv.lock names, into
 scripts/licences/<the package's name as uv.lock writes it>/ and run it again.
@@ -20,12 +25,14 @@ scripts/licences/<the package's name as uv.lock writes it>/ and run it again.
 
 import re
 import sys
+import tomllib
 from importlib.metadata import Distribution, distributions
 from pathlib import Path
 
 OUTPUT = Path(__file__).parent.parent / "THIRD_PARTY_LICENSES"
 RULE = "=" * 78
 HAND_WRITTEN_FROM = f"{RULE}\nBundled assets\n{RULE}\n"
+RUST_FROM = f"{RULE}\nRust crates\n{RULE}\n"
 
 HEADER = f"""\
 THIRD-PARTY LICENCES
@@ -38,9 +45,15 @@ version, licence and project address, then every licence, notice and authors
 file the package ships. It is written by scripts/third_party_licenses.py from
 the Linux wheels named in uv.lock; do not edit it by hand.
 
-The second part, "Bundled assets", is written by hand. It lists the files kept
+The second part, "Rust crates", lists the Rust standard library and every Rust
+crate compiled into one of those packages, each with its version, licence and
+licence files. The same script writes it, from scripts/licences/rust-crates/.
+
+The third part, "Bundled assets", is written by hand. It lists the files kept
 in this repository or built into the stylesheet, then the libraries compiled
-into the packages above whose wheels carry no licence text for them.
+into the packages above whose wheels carry no licence text for them. It ends
+with "Corresponding source for LGPL components": where the source of the two
+libraries under the GNU LGPL is, and how to put your own build of them in.
 
 The image is built on the Docker Official Image for Python on Debian. The
 licences of that software are inside the image under /usr/share/doc/*/copyright
@@ -56,6 +69,22 @@ LICENCE_WHEN_UNNAMED = {"peewee": "MIT"}
 LICENCE_FILE_NAMES = re.compile(r"(?i)^(licen[cs]e|copying|notice|authors)")
 # The licence files of packages whose wheels ship none, one directory to a package.
 NOT_SHIPPED = Path(__file__).parent / "licences"
+# The Rust crates compiled into packages, and their licence files: see crates.toml there.
+RUST_CRATES = NOT_SHIPPED / "rust-crates"
+RUST_STD = "Rust standard library"
+APACHE_PRINTED_ONCE = f"""\
+The crate's LICENSE-APACHE is the Apache License 2.0 with no notice of its own
+added. That text is printed once above, under "{RUST_STD}"."""
+RUST_INTRO = f"""\
+Three of the packages above hold compiled Rust code: cryptography, pydantic-core
+and watchfiles. This part lists the Rust standard library, then, package by
+package, every crate compiled into that package's file in the Linux wheels, at
+the version the package's own Cargo.lock names. The package's own crates are
+under the package's licence, above. The licence files are each crate's own, as
+its archive at crates.io carries them. A crate offered under the Apache License
+2.0 that adds no notice of its own to that licence refers to the one copy of
+its text, under "{RUST_STD}".
+"""
 URL_LABELS = ("homepage", "source", "source code", "repository", "github", "documentation")
 
 
@@ -132,6 +161,80 @@ def entry(dist: Distribution) -> str:
     return "\n".join(lines) + "\n"
 
 
+def kept_files(folder: Path) -> list[tuple[str, str]]:
+    """(name, text) of each licence file kept in a folder."""
+    return sorted(
+        (path.name, path.read_text(encoding="utf-8", errors="replace").strip("\n"))
+        for path in folder.iterdir()
+        if path.is_file()
+    )
+
+
+def rust_entry(lines: list[str], files: list[tuple[str, str]]) -> str:
+    for name, text in files:
+        lines += ["", f"--- {name} ---", "", text]
+    return "\n".join(lines) + "\n"
+
+
+def rust_part(versions: dict[str, str]) -> str:
+    """The "Rust crates" part, for the installed packages and their versions."""
+    packages = tomllib.loads((RUST_CRATES / "crates.toml").read_text(encoding="utf-8"))["package"]
+    for package in packages:
+        if versions.get(package["name"]) != package["version"]:
+            raise SystemExit(
+                f"{package['name']} is installed at {versions.get(package['name'])}, and "
+                f"{RUST_CRATES.relative_to(OUTPUT.parent)}/crates.toml lists the crates of "
+                f"{package['version']}: make the list again, as that file says."
+            )
+    built_with = ", ".join(
+        f"{package['rustc']} (in {package['name']} {package['version']})" for package in packages
+    )
+    newest = max(
+        (package["rustc"] for package in packages),
+        key=lambda version: [int(part) for part in version.split(".")],
+    )
+    entries = [
+        rust_entry(
+            [
+                f"Name: {RUST_STD}",
+                f"Version: {built_with}",
+                "License: MIT OR Apache-2.0",
+                "URL: https://github.com/rust-lang/rust",
+                *(f"Files: {package['file']}" for package in packages),
+                "",
+                "The Rust compiler puts its standard library into each file it builds.",
+                "COPYRIGHT, LICENSE-APACHE and LICENSE-MIT of rust-lang/rust are word for",
+                "word the same at each of the versions above; these are the files at the",
+                f"tag {newest}.",
+            ],
+            kept_files(RUST_CRATES / "rust-std"),
+        )
+    ]
+    for package in packages:
+        for crate in package["crates"]:
+            folder = RUST_CRATES / package["name"] / f"{crate['name']}-{crate['version']}"
+            files = kept_files(folder)
+            apache = "Apache-2.0" in crate["license"].split(" OR ")
+            if apache and not any(name == "LICENSE-APACHE" for name, _ in files):
+                files = sorted([*files, ("LICENSE-APACHE", APACHE_PRINTED_ONCE)])
+            if not files:
+                raise SystemExit(f"No licence file is kept for {crate['name']}.")
+            entries.append(
+                rust_entry(
+                    [
+                        f"Name: {crate['name']} (Rust crate, inside the {package['name']} package)",
+                        f"Version: {crate['version']}",
+                        f"License: {crate['license']}",
+                        f"URL: https://crates.io/crates/{crate['name']}/{crate['version']}",
+                        f"Files: {package['file']} "
+                        f"(in the {package['name']} {package['version']} wheel)",
+                    ],
+                    files,
+                )
+            )
+    return RUST_INTRO + "\n" + f"\n{'-' * 78}\n\n".join(entries)
+
+
 def main() -> None:
     if len(sys.argv) != 2:
         raise SystemExit(__doc__)
@@ -143,11 +246,13 @@ def main() -> None:
     current = OUTPUT.read_text(encoding="utf-8") if OUTPUT.exists() else ""
     _, found, hand_written = current.partition(HAND_WRITTEN_FROM)
     python_part = f"\n{'-' * 78}\n\n".join(entry(dist) for dist in installed)
+    rust = rust_part({canonical(dist.metadata["Name"]): dist.version for dist in installed})
     OUTPUT.write_text(
-        f"{HEADER}\n{python_part}\n\n{HAND_WRITTEN_FROM if found else ''}{hand_written}",
+        f"{HEADER}\n{python_part}\n\n{RUST_FROM}\n{rust}\n\n"
+        f"{HAND_WRITTEN_FROM if found else ''}{hand_written}",
         encoding="utf-8",
     )
-    print(f"Wrote {len(installed)} packages to {OUTPUT.name}.")
+    print(f"Wrote {len(installed)} packages and their Rust crates to {OUTPUT.name}.")
 
 
 if __name__ == "__main__":

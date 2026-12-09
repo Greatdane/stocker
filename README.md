@@ -1041,6 +1041,9 @@ stocker is released under the MIT licence: see [LICENSE](LICENSE).
 
 It is built on other people's work. The licences of everything that ships in
 the image are in [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES).
+Two libraries in it, libidn2 and libiconv, are under the GNU LGPL: the last
+section of that file, "Corresponding source for LGPL components", says where
+their source is and how to put your own build of them in the image.
 
 The scripts and fonts stocker serves are kept in this repository, under
 `src/stocker/web/static/`, each with its sha256 in a `CHECKSUMS` file beside

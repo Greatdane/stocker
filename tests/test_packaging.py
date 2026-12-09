@@ -1143,3 +1143,223 @@ def test_every_library_compiled_into_a_runtime_wheel_has_its_licence_text() -> N
         "Copyright Joyent, Inc. and other Node contributors."
         in entries["libuv (inside the uvloop package)"]
     )
+
+
+RUST_CRATES = ROOT / "scripts/licences/rust-crates"
+RUST_FROM = f"{RULE}\nRust crates\n{RULE}\n"
+RUST_STD = "Rust standard library"
+APACHE_PRINTED_ONCE = 'is printed once above, under "Rust standard library"'
+# The licence names a crate's licence line may be made of, joined by OR.
+CRATE_LICENCES = {
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unlicense",
+    "CC0-1.0",
+    "Unicode-3.0",
+    "GPL-2.0-only",
+}
+# The crates that, as published, put no copyright line above the MIT words in any
+# file: their LICENSE-MIT starts at "Permission is hereby granted".
+MIT_WITHOUT_A_COPYRIGHT_LINE = {
+    "itoa",
+    "lexical-util",
+    "once_cell",
+    "serde",
+    "serde_core",
+    "serde_json",
+    "zmij",
+}
+# The packages whose compiled file holds Rust code, and that file.
+RUST_PACKAGES = {
+    "cryptography": "cryptography/hazmat/bindings/_rust.abi3.so",
+    "pydantic-core": "pydantic_core/_pydantic_core.cpython-312-*.so",
+    "watchfiles": "watchfiles/_rust_notify.abi3.so",
+}
+
+
+def rust_part() -> str:
+    """The part of THIRD_PARTY_LICENSES for the Rust code compiled into Python packages."""
+    text = (ROOT / "THIRD_PARTY_LICENSES").read_text()
+    assert text.count(RUST_FROM) == 1
+    assert text.index(RUST_FROM) < text.index(HAND_WRITTEN_FROM)
+    return text.split(RUST_FROM, 1)[1].split(HAND_WRITTEN_FROM, 1)[0]
+
+
+def rust_entries() -> dict[str, str]:
+    entries = re.split(r"^(?=Name: .+\nVersion: )", rust_part(), flags=re.MULTILINE)[1:]
+    return {entry.splitlines()[0].removeprefix("Name: "): entry for entry in entries}
+
+
+def rust_manifest() -> list[dict[str, Any]]:
+    packages: list[dict[str, Any]] = tomllib.loads((RUST_CRATES / "crates.toml").read_text())[
+        "package"
+    ]
+    return packages
+
+
+def licence_blocks(entry: str) -> dict[str, str]:
+    """The texts of an entry, each under the name of its file."""
+    parts = re.split(r"^--- (.+) ---$", entry, flags=re.MULTILINE)
+    return dict(zip(parts[1::2], parts[2::2], strict=True))
+
+
+def test_the_rust_crates_listed_are_those_of_the_locked_packages() -> None:
+    locked = locked_runtime_packages()
+    manifest = rust_manifest()
+    assert {package["name"]: package["file"] for package in manifest} == RUST_PACKAGES
+    for package in manifest:
+        # A new version of the package has other crates in it: the list is made again.
+        assert package["version"] == locked[package["name"]], package["name"]
+        assert re.fullmatch(r"\d+\.\d+\.\d+", package["rustc"]), package["name"]
+        assert len(package["crates"]) >= 10, package["name"]
+        for crate in package["crates"]:
+            folder = RUST_CRATES / package["name"] / f"{crate['name']}-{crate['version']}"
+            assert any(path.is_file() for path in folder.rglob("*")), folder.name
+    # And no folder of texts is kept for a crate the list does not name.
+    kept = {
+        f"{path.parent.name}/{path.name}"
+        for path in RUST_CRATES.glob("*/*")
+        if path.is_dir() and path.parent.name in RUST_PACKAGES
+    }
+    assert kept == {
+        f"{package['name']}/{crate['name']}-{crate['version']}"
+        for package in manifest
+        for crate in package["crates"]
+    }
+
+
+def test_every_rust_crate_has_a_version_a_licence_and_its_licence_text() -> None:
+    entries = rust_entries()
+    listed = 0
+    for package in rust_manifest():
+        for crate in package["crates"]:
+            name = f"{crate['name']} (Rust crate, inside the {package['name']} package)"
+            assert name in entries, name
+            entry = entries[name]
+            lines = entry.splitlines()
+            assert lines[1] == f"Version: {crate['version']}", name
+            assert re.fullmatch(r"\d+\.\d+\.\d+([-+][0-9A-Za-z.+-]+)?", crate["version"]), name
+            assert lines[2] == f"License: {crate['license']}", name
+            assert set(crate["license"].split(" OR ")) <= CRATE_LICENCES, name
+            assert lines[3] == f"URL: https://crates.io/crates/{crate['name']}/{crate['version']}"
+            assert lines[4] == (
+                f"Files: {package['file']} (in the {package['name']} {package['version']} wheel)"
+            ), name
+            # A text of the crate's own, whole: not a name, an address or a pointer alone.
+            blocks = licence_blocks(entry)
+            own = [
+                text
+                for text in blocks.values()
+                if APACHE_PRINTED_ONCE not in text and len(" ".join(text.split())) > 500
+            ]
+            assert own, name
+            if "MIT" in crate["license"].split(" OR "):
+                # The MIT notice, with the crate's own copyright line where it has one.
+                notices = [
+                    text.split("Permission is hereby granted, free of charge")[0]
+                    for text in own
+                    if "Permission is hereby granted, free of charge" in text
+                ]
+                assert notices, name
+                named = any(re.search(r"(?i)copyright", notice) for notice in notices)
+                assert named == (crate["name"] not in MIT_WITHOUT_A_COPYRIGHT_LINE), name
+            if "Apache-2.0" in crate["license"].split(" OR "):
+                assert any(
+                    APACHE_PRINTED_ONCE in text
+                    or ("Apache License" in text and "END OF TERMS AND CONDITIONS" in text)
+                    for text in blocks.values()
+                ), name
+            listed += 1
+    assert listed == len(entries) - 1 >= 90
+
+
+def test_the_rust_standard_library_has_its_entry_and_the_apache_text_whole() -> None:
+    entries = rust_entries()
+    assert next(iter(entries)) == RUST_STD
+    entry = entries[RUST_STD]
+    assert "License: MIT OR Apache-2.0\n" in entry
+    version = re.search(r"^Version: (.+)$", entry, flags=re.MULTILINE)
+    assert version
+    for package in rust_manifest():
+        # The compiler each file was built with, as the file itself says.
+        assert f"{package['rustc']} (in {package['name']} {package['version']})" in version[1]
+        assert f"Files: {package['file']} (" in entry or package["file"] in entry
+    blocks = licence_blocks(entry)
+    assert "Copyright (c) The Rust Project Contributors" in blocks["LICENSE-MIT"]
+    assert "Permission is hereby granted, free of charge" in blocks["LICENSE-MIT"]
+    apache = blocks["LICENSE-APACHE"]
+    assert "Apache License Version 2.0, January 2004" in " ".join(apache.split())
+    assert "END OF TERMS AND CONDITIONS" in apache
+    assert len(apache.splitlines()) > 170
+
+
+def test_the_licence_script_writes_the_rust_part_as_it_is_in_the_file() -> None:
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "third_party_licenses", ROOT / "scripts/third_party_licenses.py"
+    )
+    assert spec and spec.loader
+    script = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(script)
+    assert script.RUST_FROM == RUST_FROM
+    versions = {package["name"]: package["version"] for package in rust_manifest()}
+    assert script.rust_part(versions) == rust_part().strip("\n") + "\n"
+    # A package at another version stops it: its crates are not these.
+    with pytest.raises(SystemExit, match="pydantic-core"):
+        script.rust_part(versions | {"pydantic-core": "0.0.1"})
+
+
+def lgpl_section() -> str:
+    text = (ROOT / "THIRD_PARTY_LICENSES").read_text()
+    heading = f"{RULE}\nCorresponding source for LGPL components\n{RULE}\n"
+    assert text.count(heading) == 1
+    assert text.index(heading) > text.index(HAND_WRITTEN_FROM)
+    return text.split(heading, 1)[1]
+
+
+def test_the_lgpl_section_names_both_libraries_their_versions_and_their_source() -> None:
+    section = lgpl_section()
+    flat = " ".join(section.split())
+    locked = locked_runtime_packages()
+    entries = bundled_entries()
+    for library, package, addresses in (
+        (
+            "libidn2",
+            "curl-cffi",
+            (
+                "https://ftp.gnu.org/gnu/libidn/libidn2-2.3.7.tar.gz",
+                "https://github.com/lexiforest/curl-impersonate/archive/refs/tags/v2.3.1.tar.gz",
+                "https://github.com/lexiforest/curl_cffi/archive/refs/tags/v0.17.0.tar.gz",
+            ),
+        ),
+        (
+            "libiconv",
+            "lxml",
+            (
+                "https://ftp.gnu.org/gnu/libiconv/libiconv-1.18.tar.gz",
+                "https://github.com/lxml/lxml/archive/refs/tags/lxml-6.1.3.tar.gz",
+            ),
+        ),
+    ):
+        # The version the library's own entry gives, and the locked version of the package.
+        entry = entries[f"{library} (inside the {package} package)"]
+        version = re.search(r"^Version: (.+)$", entry, flags=re.MULTILINE)
+        assert version
+        assert f"{library} {version[1]}" in flat, library
+        assert f"{package} {locked[package]}" in flat, package
+        for address in addresses:
+            assert address in section, address
+            assert version[1] in address or locked[package] in address or "v2.3.1" in address
+        assert f"--no-binary {package}" in flat, package
+    assert "libidn2 2.3.7" in flat and "libiconv 1.18" in flat
+    assert "unmodified" in flat
+    assert "FROM ghcr.io/greatdane/stocker" in section
+    # The README sends a reader to it.
+    readme = " ".join((ROOT / "README.md").read_text().split())
+    assert "Corresponding source for LGPL components" in readme
+    assert "libidn2" in readme and "libiconv" in readme
