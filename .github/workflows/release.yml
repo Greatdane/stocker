@@ -27,7 +27,8 @@ jobs:
   check:
     name: Check the tag, the code and the history
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    # The tests alone took 14 minutes and a half on the runner.
+    timeout-minutes: 35
     env:
       # The same release as ci.yml and .pre-commit-config.yaml.
       GITLEAKS_VERSION: "8.30.1"
