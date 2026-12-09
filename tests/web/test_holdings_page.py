@@ -5,9 +5,10 @@ symbol, name, price and rate is made up. Times are in UTC.
 """
 
 import re
+import time
 from collections.abc import Callable
 from dataclasses import replace
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal as D
 from html import unescape
 
@@ -25,6 +26,7 @@ from stocker.providers.fake import FakeProvider
 from stocker.providers.registry import Credit
 from stocker.services import user_settings
 from stocker.services.dividends import add_manual
+from stocker.services.trades import add_trades
 
 # A Friday afternoon: New York is open, Frankfurt and Tokyo have closed.
 FRIDAY = datetime(2026, 3, 6, 16, 30, tzinfo=UTC)
@@ -448,3 +450,45 @@ async def test_a_name_a_source_gave_is_escaped(
     r = await client.get("/holdings")
     assert "<script>alert(1)</script>" not in r.text and "<b>Broker</b>" not in r.text
     assert "&lt;script&gt;alert(1)&lt;/script&gt;" in r.text
+
+
+async def test_four_thousand_trades_by_average_cost_open_in_under_five_seconds(
+    client: AsyncClient,
+    db: sessionmaker[Session],
+    fake_provider: FakeProvider,
+    add_stock: AddStock,
+) -> None:
+    # Ruling 221's limit, gone: the page took about 50 seconds. One trade a day from
+    # 1 January 2015, every fourth a sell of 0.7 and the rest buys of 1.5, each day at
+    # another price: 3,000 x 1.5 - 1,000 x 0.7 = 3,800 held.
+    share = add_stock("ZZZE", "Made-up SE")
+    fake_provider.set_quote("ZZZE", D("61"), "EUR", prev_close=D("59.40"))
+    with db.begin() as session:
+        user_settings.set_display_currency(session, "EUR")
+        long = money_data.portfolio(session, "Long held", "average")
+        add_trades(
+            session,
+            [
+                money_data.new_trade(
+                    long,
+                    share,
+                    "sell" if at % 4 == 3 else "buy",
+                    date(2015, 1, 1) + timedelta(days=at),
+                    "0.7" if at % 4 == 3 else "1.5",
+                    D("10.25") + D(at * 37 % 1000) / 100,
+                    fees=D("1.05"),
+                )
+                for at in range(4000)
+            ],
+            now=money_data.NOW,
+            locale=money_data.LOCALE,
+        )
+    began = time.monotonic()
+    r = await client.get("/holdings")
+    taken = time.monotonic() - began
+    print(f"Holdings with 4,000 trades by average cost: {taken:.2f} s")
+    assert r.status_code == 200
+    said = text_of(r.text)
+    # 3,800 x 61.00.
+    assert "3,800" in said and "€231,800.00" in said
+    assert taken < 5

@@ -38,7 +38,7 @@ from sqlalchemy.orm import Session
 from stocker.db.models import Instrument, Portfolio, Transaction
 from stocker.db.session import LOCAL_USER_ID, ensure_local_user
 from stocker.domain.exact import MAX_PLACES, from_fraction, maths, places
-from stocker.domain.lots import Side, Trade, split_factor
+from stocker.domain.lots import Factors, Side, Trade, applied, in_order, place
 from stocker.domain.minor_units import MINOR_UNITS, major_currency_or_none
 from stocker.domain.types import InstrumentKind, Split
 from stocker.i18n import _, format_number
@@ -534,28 +534,16 @@ def _first_short(trades: Sequence[Trade], splits: Sequence[Split]) -> tuple[Trad
     """The first sell of ``trades`` for more than is held when it is applied, with what
     is held then in shares as they were counted on its date. None: every sell is covered.
 
-    First in the order ``build_position`` applies trades in: by day, a day's sells
-    last, then by id. One pass, as ``_uncovered`` counts: every quantity is brought to
-    today's shares, so that one running sum goes across the splits, and what is held
-    is exact. Raises ``ValueError`` for a split without a ratio and for a trade whose
-    quantity is not above zero, as ``build_position`` does: either is an error in what
-    is stored, not a refusal.
+    First in the order ``build_position`` applies trades in, and with its units: both
+    go through ``lots.applied``, which is that order and each trade brought to today's
+    shares. One pass, as ``_uncovered`` counts: one running sum goes across the splits,
+    and what is held is exact. Raises ``ValueError`` for a split without a ratio and
+    for a trade whose quantity is not above zero, as ``build_position`` does: either is
+    an error in what is stored, not a refusal.
     """
     with maths():
-        # Every split is looked at, the ones no trade comes before as well.
-        split_factor(splits, date.min)
-        for trade in trades:
-            if not trade.quantity > 0:
-                raise ValueError(
-                    f"the quantity of trade {trade.id} is not above zero: {trade.quantity}"
-                )
-        factors: dict[date, Fraction] = {}
         held = Fraction(0)
-        for trade in sorted(trades, key=lambda t: (t.trade_date, t.side == "sell", t.id)):
-            if trade.trade_date not in factors:
-                factors[trade.trade_date] = split_factor(splits, trade.trade_date)
-            factor = factors[trade.trade_date]
-            units = Fraction(trade.quantity) * factor
+        for trade, units, factor in applied(trades, splits):
             if trade.side != "sell":
                 held += units
             elif units > held:
@@ -614,10 +602,10 @@ class _Judged:
 
 def _in_order(news: Sequence[NewTrade]) -> list[int]:
     """Where each of ``news`` is in the sequence, in the order ``build_position``
-    applies trades: by day, a day's sells last, then as given."""
+    applies trades: by ``lots.place``, then as given, since none has an id yet."""
     return sorted(
         range(len(news)),
-        key=lambda index: (news[index].trade_date, news[index].side == "sell", index),
+        key=lambda index: (*place(news[index].trade_date, news[index].side), index),
     )
 
 
@@ -671,22 +659,15 @@ def _uncovered(
     with maths():
         # Every split is looked at, as ``build_position`` does: one without a ratio
         # is an error in what is stored, not a refusal.
-        split_factor(splits, date.min)
-        factors: dict[date, Fraction] = {}
-
-        def factor(day: date) -> Fraction:
-            if day not in factors:
-                factors[day] = split_factor(splits, day)
-            return factors[day]
+        factors = Factors(splits)
+        factor = factors.after
 
         def units(trade: Trade | NewTrade) -> Fraction:
-            return Fraction(trade.quantity) * factor(trade.trade_date)
+            return factors.units(trade.quantity, trade.trade_date)
 
-        stored = sorted(
-            _trades(session, portfolio_id, instrument_id),
-            key=lambda trade: (trade.trade_date, trade.side == "sell", trade.id),
-        )
-        places = [(trade.trade_date, trade.side == "sell") for trade in stored]
+        # The order ``build_position`` applies them in, and where a new trade goes in it.
+        stored = in_order(_trades(session, portfolio_id, instrument_id))
+        places = [place(trade.trade_date, trade.side) for trade in stored]
         # What the stored trades alone leave held after each of them.
         after: list[Fraction] = []
         held = Fraction(0)
@@ -695,8 +676,8 @@ def _uncovered(
             after.append(held)
         lowest = _Lowest(after)
 
-        def before(place: int) -> Fraction:
-            return after[place - 1] if place else Fraction(0)
+        def before(where: int) -> Fraction:
+            return after[where - 1] if where else Fraction(0)
 
         # The first stored sell that is short as things are stored, if one is: a split
         # that was set aside or taken back since can leave one. Until a trade of
@@ -709,8 +690,8 @@ def _uncovered(
             sells = new.side == "sell"
             # A new trade has the highest id: it comes after every stored trade of
             # its day that is a sell as it is, or is not.
-            place = bisect_right(places, (new.trade_date, sells))
-            if short_already is not None and short_already < place:
+            at = bisect_right(places, place(new.trade_date, new.side))
+            if short_already is not None and short_already < at:
                 short = stored[short_already]
                 refusals.append(
                     _leaves_short(
@@ -720,7 +701,7 @@ def _uncovered(
                     )
                 )
                 continue
-            held = before(place) + taken
+            held = before(at) + taken
             if sells and units(new) > held:
                 refusals.append(
                     _sells_too_many(from_fraction(held / factor(new.trade_date)), locale)
@@ -729,7 +710,7 @@ def _uncovered(
             change = -units(new) if sells else units(new)
             # Only a sell can leave a later one short, unless one is short already.
             left_short = (
-                lowest.first_below(place, -(taken + change))
+                lowest.first_below(at, -(taken + change))
                 if sells or short_already is not None
                 else None
             )

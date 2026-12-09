@@ -20,14 +20,27 @@ There are two ways of working out which shares a sell took:
 
 A sell for more than is held is refused with ``Oversold``, by either way alike:
 what is held at that point does not depend on the way.
+
+The order and the bringing up to date are said once, here, for everything that
+goes through trades: ``place`` and ``in_order`` are the order, ``Factors`` is
+``split_factor`` with each day's worked out once, and ``applied`` is both.
+
+By average cost every sell takes a part of every acquisition held, so writing
+down each part of each sell is as much work as sells times acquisitions. The
+parts are therefore not written down when the position is built: a sell keeps
+the one number that says them all, sold over held, and ``Pooled`` works its
+parts out only for a reader that asks for them. The gains never ask
+(``gains.realised_gain``): they go along the pool once. Every figure is the
+same fraction either way.
 """
 
-from collections.abc import Sequence
-from dataclasses import dataclass
+from collections import deque
+from collections.abc import Iterable, Iterator, Sequence
+from dataclasses import dataclass, field
 from datetime import date
 from decimal import Decimal
 from fractions import Fraction
-from typing import Literal
+from typing import Literal, overload
 
 from stocker.domain.exact import from_fraction, maths
 from stocker.domain.types import Split
@@ -75,16 +88,110 @@ class Slice:
 
 
 @dataclass(frozen=True)
+class _Sale:
+    """One sell by average cost, as the pool keeps it."""
+
+    # On today's share basis.
+    units: Fraction
+    # The part it took of what was left of every acquisition held: sold over held.
+    # Above zero, and 1 when it sold everything.
+    part: Fraction
+    # The acquisitions held when it was applied: ``lots[first:end]`` of the pool.
+    first: int
+    end: int
+    # The first sell since nothing was held: ``sales[since]`` of the pool. The sells
+    # from that one to this are all that ever took from the acquisitions held here.
+    since: int
+
+
+@dataclass(eq=False)
+class Pool:
+    """The acquisitions and the sells of one position by average cost, in the order applied."""
+
+    # Every acquisition, with all of it on today's share basis.
+    lots: list[tuple[Trade, Fraction]] = field(default_factory=list)
+    sales: list[_Sale] = field(default_factory=list)
+
+
+class Pooled(Sequence[Slice]):
+    """What one sell by average cost took: the same part of every acquisition held then.
+
+    It reads as the row of slices it stands for, oldest acquisition first, and is equal
+    to that row. The row is worked out when it is first read, from the sells before
+    this one: a reader that only wants a sum over it goes along ``pool`` instead.
+    """
+
+    def __init__(self, pool: Pool, at: int) -> None:
+        self.pool = pool
+        # This sell is ``pool.sales[at]``.
+        self.at = at
+        self._row: tuple[Slice, ...] | None = None
+
+    @property
+    def units(self) -> Fraction:
+        """How many it took in all, on today's share basis: what the sell sold."""
+        return self.pool.sales[self.at].units
+
+    def _slices(self) -> tuple[Slice, ...]:
+        if self._row is None:
+            sale = self.pool.sales[self.at]
+            # What is left of each acquisition held, before this sell.
+            left: list[Fraction] = []
+            for earlier in self.pool.sales[sale.since : self.at]:
+                left += [Fraction(1)] * (earlier.end - sale.first - len(left))
+                left = [share - share * earlier.part for share in left]
+            left += [Fraction(1)] * (sale.end - sale.first - len(left))
+            lots = self.pool.lots[sale.first : sale.end]
+            row = []
+            for (trade, units), share in zip(lots, left, strict=True):
+                taken = share * sale.part
+                row.append(Slice(trade=trade, share=taken, units=taken * units))
+            self._row = tuple(row)
+        return self._row
+
+    def __len__(self) -> int:
+        sale = self.pool.sales[self.at]
+        return sale.end - sale.first
+
+    def __iter__(self) -> Iterator[Slice]:
+        return iter(self._slices())
+
+    @overload
+    def __getitem__(self, which: int) -> Slice: ...
+
+    @overload
+    def __getitem__(self, which: slice) -> tuple[Slice, ...]: ...
+
+    def __getitem__(self, which: int | slice) -> Slice | tuple[Slice, ...]:
+        return self._slices()[which]
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, Pooled):
+            return self._slices() == other._slices()
+        if isinstance(other, tuple):
+            return self._slices() == other
+        return NotImplemented
+
+    def __hash__(self) -> int:
+        return hash(self._slices())
+
+    def __repr__(self) -> str:
+        return f"Pooled({self._slices()!r})"
+
+
+@dataclass(frozen=True)
 class Disposal:
     """One sell, and the parts of acquisitions it took."""
 
     # The sell.
     trade: Trade
-    # What it took, oldest acquisition first.
-    matched: tuple[Slice, ...]
+    # What it took, oldest acquisition first. By average cost a ``Pooled``.
+    matched: Sequence[Slice]
 
     @property
     def units(self) -> Fraction:
+        if isinstance(self.matched, Pooled):
+            return self.matched.units
         return sum((taken.units for taken in self.matched), Fraction(0))
 
     @property
@@ -143,9 +250,74 @@ def split_factor(splits: Sequence[Split], after: date, through: date | None = No
         return factor
 
 
+def place(trade_date: date, side: Side) -> tuple[date, bool]:
+    """Where a trade comes among the trades of other days and sides: by day, a day's sells last.
+
+    The one place that says it. Trades of one day and one place are then taken in
+    the order of their ids, or of whatever stands for an id where there is none yet.
+    """
+    return (trade_date, side == "sell")
+
+
+def in_order(trades: Iterable[Trade]) -> list[Trade]:
+    """``trades`` in the order they are applied in: by ``place``, then the lower id first."""
+    return sorted(trades, key=lambda trade: (*place(trade.trade_date, trade.side), trade.id))
+
+
+class Factors:
+    """``split_factor`` up to today for the days of one instrument's trades, each worked out once.
+
+    ``splits`` are the ones that apply. Raises ``ValueError`` when it is made for a
+    split with a ratio below 1: every split is looked at, the ones no trade comes
+    before as well.
+    """
+
+    def __init__(self, splits: Sequence[Split]) -> None:
+        split_factor(splits, date.min)
+        self._splits = splits
+        self._after: dict[date, Fraction] = {}
+
+    def after(self, day: date) -> Fraction:
+        """What a count of shares made on ``day`` is multiplied by to bring it up to date."""
+        if day not in self._after:
+            self._after[day] = split_factor(self._splits, day)
+        return self._after[day]
+
+    def units(self, quantity: Decimal, day: date) -> Fraction:
+        """``quantity`` as traded on ``day``, on today's share basis."""
+        with maths():
+            return Fraction(quantity) * self.after(day)
+
+
+def applied(
+    trades: Sequence[Trade], splits: Sequence[Split]
+) -> list[tuple[Trade, Fraction, Fraction]]:
+    """``trades`` in the order they are applied in, each with its units on today's share
+    basis and the factor of its day that made them so.
+
+    Raises ``ValueError`` for a split with a ratio below 1 or a trade whose quantity
+    is not above zero.
+    """
+    with maths():
+        factors = Factors(splits)
+        for trade in trades:
+            if not trade.quantity > 0:
+                raise ValueError(
+                    f"the quantity of trade {trade.id} is not above zero: {trade.quantity}"
+                )
+        return [
+            (
+                trade,
+                factors.units(trade.quantity, trade.trade_date),
+                factors.after(trade.trade_date),
+            )
+            for trade in in_order(trades)
+        ]
+
+
 @dataclass
 class _Lot:
-    """One acquisition while the trades are being applied."""
+    """One acquisition while the trades are being applied, first in, first out."""
 
     trade: Trade
     # All of it, on today's share basis.
@@ -157,26 +329,39 @@ class _Lot:
         return Slice(trade=self.trade, share=share, units=share * self.units)
 
 
-def _take(lots: list[_Lot], wanted: Fraction, held: Fraction, method: CostMethod) -> list[Slice]:
-    """Take ``wanted`` units, no more than the ``held``, out of ``lots``: what was taken."""
+def _take_the_oldest(lots: deque[_Lot], wanted: Fraction) -> tuple[Slice, ...]:
+    """Take ``wanted`` units, no more than are held, from the front of ``lots``: what was taken."""
     matched: list[Slice] = []
-    if method == "average":
-        # The same part of what is left of every acquisition.
-        part = wanted / held
-        for lot in lots:
-            taken = lot.share * part
-            matched.append(lot.part(taken))
-            lot.share -= taken
-        return matched
-    for lot in lots:
-        if not wanted:
-            break
+    while wanted:
+        lot = lots[0]
         units = min(lot.share * lot.units, wanted)
         taken = units / lot.units
         matched.append(lot.part(taken))
         lot.share -= taken
         wanted -= units
-    return matched
+        if not lot.share:
+            lots.popleft()
+    return tuple(matched)
+
+
+def _open_of_the_pool(pool: Pool, first: int, since: int) -> tuple[Slice, ...]:
+    """What is left of ``pool.lots[first:]``, which the sells ``pool.sales[since:]`` took from.
+
+    From the newest back: what is left of an acquisition is what every sell after it
+    left, one after another, so the newest are done first and each sell is multiplied
+    in once.
+    """
+    left = Fraction(1)
+    newest_first: list[Slice] = []
+    end = len(pool.lots)
+    for sale in reversed(pool.sales[since:]):
+        for trade, units in reversed(pool.lots[sale.end : end]):
+            newest_first.append(Slice(trade=trade, share=left, units=left * units))
+        end = sale.end
+        left -= left * sale.part
+    for trade, units in reversed(pool.lots[first:end]):
+        newest_first.append(Slice(trade=trade, share=left, units=left * units))
+    return tuple(reversed(newest_first))
 
 
 def build_position(
@@ -187,26 +372,45 @@ def build_position(
     The trades may come in any order. Raises ``Oversold`` for the first sell
     that asks for more than is held when it is applied, and ``ValueError`` for
     a split with a ratio below 1 or a trade whose quantity is not above zero.
+
+    Each trade is gone through once. By average cost what a sell took is a
+    ``Pooled``, whose parts are worked out only when they are read.
     """
     with maths():
-        # Every split is looked at, the ones no trade comes before as well.
-        split_factor(splits, date.min)
-        for trade in trades:
-            if not trade.quantity > 0:
-                raise ValueError(
-                    f"the quantity of trade {trade.id} is not above zero: {trade.quantity}"
-                )
-        lots: list[_Lot] = []
+        lots: deque[_Lot] = deque()
+        pool = Pool()
+        # Of the pool: the first acquisition and the first sell since nothing was held.
+        first = since = 0
         disposals: list[Disposal] = []
-        in_order = sorted(trades, key=lambda t: (t.trade_date, t.side == "sell", t.id))
-        for trade in in_order:
-            units = Fraction(trade.quantity) * split_factor(splits, trade.trade_date)
+        held = Fraction(0)
+        for trade, units, _factor in applied(trades, splits):
             if trade.side != "sell":
-                lots.append(_Lot(trade=trade, units=units))
+                held += units
+                if method == "average":
+                    pool.lots.append((trade, units))
+                else:
+                    lots.append(_Lot(trade=trade, units=units))
                 continue
-            held = sum((lot.share * lot.units for lot in lots), Fraction(0))
             if units > held:
                 raise Oversold(trade_id=trade.id, short_by=from_fraction(units - held))
-            disposals.append(Disposal(trade=trade, matched=tuple(_take(lots, units, held, method))))
-            lots = [lot for lot in lots if lot.share]
-        return Position(open=tuple(lot.part(lot.share) for lot in lots), disposals=tuple(disposals))
+            if method == "average":
+                pool.sales.append(
+                    _Sale(
+                        units=units,
+                        part=units / held,
+                        first=first,
+                        end=len(pool.lots),
+                        since=since,
+                    )
+                )
+                disposals.append(Disposal(trade=trade, matched=Pooled(pool, len(pool.sales) - 1)))
+                if units == held:
+                    first, since = len(pool.lots), len(pool.sales)
+            else:
+                disposals.append(Disposal(trade=trade, matched=_take_the_oldest(lots, units)))
+            held -= units
+        if method == "average":
+            still = _open_of_the_pool(pool, first, since)
+        else:
+            still = tuple(lot.part(lot.share) for lot in lots)
+        return Position(open=still, disposals=tuple(disposals))

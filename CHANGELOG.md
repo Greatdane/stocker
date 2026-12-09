@@ -23,7 +23,6 @@ The first release.
 
 ### Known limits
 
-- A stock with thousands of trades in a portfolio that works out cost by average cost opens slowly on Holdings: about 50 seconds for 4,000 trades. It is left for 0.2.
 - The calendars of Bombay, the National Stock Exchange of India (NSE), Singapore, Shanghai and Shenzhen end on 2026-12-31 in exchange-calendars 4.13.4, the version stocker installs. From 1 January 2027 those exchanges read "opening hours unknown" until a newer version goes on, and an alert on one of their stocks is judged on every fresh price.
 - Dubai is not followed in 0.1.0, because its calendar in exchange-calendars 4.13.4 also ends on 2026-12-31; it reads "opening hours unknown".
 - Every Friday, Tel Aviv is shown as closing early ("closes early" on the markets row, "earlier than usual" in `stocker exchanges`), though its Friday hours are its normal ones: stocker takes the usual close from the other weekdays. A usual close for each weekday is left for 0.2.

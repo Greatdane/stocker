@@ -67,7 +67,7 @@ from stocker.db.models import (
 from stocker.db.session import LOCAL_USER_ID
 from stocker.domain.dividend_maths import UnitCheck
 from stocker.domain.exact import MAX_PLACES, places
-from stocker.domain.lots import CostMethod, Oversold, Side, Trade, build_position
+from stocker.domain.lots import CostMethod, Oversold, Side, Trade, build_position, place
 from stocker.domain.minor_units import major_currency_or_none
 from stocker.domain.types import Capability, InstrumentKind, Split
 from stocker.i18n import _
@@ -904,7 +904,7 @@ def _dividend(value: object, where: str) -> PlannedDividend:
 def _in_write_order(trades: Sequence[PlannedTrade]) -> tuple[PlannedTrade, ...]:
     """By day, a day's sells last, then as the file lists them: the order a position is
     built in, so each is judged and stored in the place it will be counted in."""
-    return tuple(sorted(trades, key=lambda trade: (trade.trade_date, trade.side == "sell")))
+    return tuple(sorted(trades, key=lambda trade: place(trade.trade_date, trade.side)))
 
 
 def _portfolio(value: object, where: str) -> PlannedPortfolio:

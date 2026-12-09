@@ -60,6 +60,13 @@ What was sold (``realised_gain``): for each part of an acquisition a sell took,
 the proceeds are the sell's amount in D x that part's units ÷ the sell's units,
 and the cost is the acquisition's amount in D x the share of it taken.
 
+By average cost a sell takes the same part, sold over held, of what is left of
+every acquisition held. So its parts' proceeds come to the sell's amount in D,
+and their cost to that part of what everything held had cost. The sum is done
+that way: what the acquisitions held cost is kept as one running figure, each
+sell takes its part of it, and no sell's parts are gone through one by one.
+It is the same fraction as the sum over the parts.
+
 A figure is estimated when a historical rate went into it, not only what was
 really paid, and provisional when a rate that went into it is for a day that
 is not final yet.
@@ -73,7 +80,7 @@ from fractions import Fraction
 from typing import Protocol
 
 from stocker.domain.exact import divide, from_fraction, maths
-from stocker.domain.lots import Disposal, Slice, Trade
+from stocker.domain.lots import Disposal, Pool, Pooled, Slice, Trade
 
 
 @dataclass(frozen=True)
@@ -497,6 +504,63 @@ def day_change(
         return _at_the_rate_now(slices, quote_currency, display, price - prev_close, rates)
 
 
+@dataclass
+class _Held:
+    """What the acquisitions of a pool cost while they are held, from nothing held on."""
+
+    # The next sell and the next acquisition of the pool to be taken in.
+    next_sale: int
+    next_lot: int
+    # What is left of what they cost, in the display currency.
+    cost: Fraction = Fraction(0)
+    estimated: bool = False
+    provisional: bool = False
+
+
+class _PoolCosts:
+    """What each sell by average cost took had cost, worked out along its pool once.
+
+    A sell's cost is asked for with ``of``. The amounts of the acquisitions it took
+    from are asked of ``amounts`` then, oldest first and each once, and of no other
+    acquisition: the same ones a sum over its parts would ask for.
+    """
+
+    def __init__(self, amounts: _Amounts) -> None:
+        self._amounts = amounts
+        # Pools are kept by who they are, and kept alive here so that stays theirs.
+        self._pools: dict[int, Pool] = {}
+        # By pool and the first sell since nothing was held.
+        self._held: dict[tuple[int, int], _Held] = {}
+        # By pool and sell: its cost, and whether that is estimated or provisional.
+        self._cost: dict[tuple[int, int], tuple[Fraction, bool, bool]] = {}
+
+    def of(self, taken: Pooled) -> tuple[Fraction, bool, bool]:
+        pool, index = taken.pool, taken.at
+        self._pools[id(pool)] = pool
+        if (id(pool), index) not in self._cost:
+            sale = pool.sales[index]
+            held = self._held.setdefault(
+                (id(pool), sale.since), _Held(next_sale=sale.since, next_lot=sale.first)
+            )
+            while held.next_sale <= index:
+                at = pool.sales[held.next_sale]
+                for trade, _units in pool.lots[held.next_lot : at.end]:
+                    paid = self._amounts.in_display(trade)
+                    held.cost += Fraction(paid.value)
+                    held.estimated = held.estimated or paid.estimated
+                    held.provisional = held.provisional or paid.provisional
+                held.next_lot = at.end
+                self._cost[(id(pool), held.next_sale)] = (
+                    held.cost * at.part,
+                    held.estimated,
+                    held.provisional,
+                )
+                # What the sell left: the cost x (1 - part), which is the cost less its part.
+                held.cost *= 1 - at.part
+                held.next_sale += 1
+        return self._cost[(id(pool), index)]
+
+
 def realised_gain(
     disposals: Sequence[Disposal], quote_currency: str, display: str, rates: Rates
 ) -> Realised:
@@ -506,6 +570,7 @@ def realised_gain(
     """
     with maths():
         amounts = _Amounts(quote_currency, display, rates)
+        pools = _PoolCosts(amounts)
         proceeds = cost = Fraction(0)
         estimated = provisional = False
         for disposal in disposals:
@@ -513,6 +578,13 @@ def realised_gain(
             if not sold:
                 continue
             fetched = amounts.in_display(disposal.trade)
+            if isinstance(disposal.matched, Pooled):
+                took, took_estimated, took_provisional = pools.of(disposal.matched)
+                proceeds += Fraction(fetched.value)
+                cost += took
+                estimated = estimated or fetched.estimated or took_estimated
+                provisional = provisional or fetched.provisional or took_provisional
+                continue
             flagged = [fetched]
             for taken in disposal.matched:
                 paid = amounts.in_display(taken.trade)

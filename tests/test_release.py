@@ -458,7 +458,9 @@ def test_the_changelog_has_the_first_release_and_its_known_limits() -> None:
     notes = release_notes(ROOT, "0.1.0")
     assert notes.returncode == 0
     limits = " ".join(notes.stdout.split("### Known limits", 1)[1].split())
-    assert "average cost" in limits and "Holdings" in limits and "0.2" in limits
+    # A stock with thousands of trades by average cost opens on Holdings in a second or
+    # two (ruling 221's limit, since gone), and is no limit.
+    assert "average cost" not in limits and "Holdings" not in limits
     for exchange in ("Bombay", "NSE", "Singapore", "Shanghai", "Shenzhen", "Dubai"):
         assert exchange in limits, exchange
     assert "2026-12-31" in limits and "exchange-calendars" in limits and "4.13.4" in limits
