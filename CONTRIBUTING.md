@@ -46,6 +46,15 @@ expects.
 - No personal details, home-directory paths or real portfolios, in code, docs
   or screenshots. A screenshot is taken on the fake provider.
 
+## Migrations and patch releases
+
+A patch release (`0.1.1`, `0.1.2`) never adds, removes or changes a file in
+`src/stocker/db/migrations/versions`: the image tag `0.1` moves to each patch
+release, and the README promises its users that it brings no change of the
+database. A change that needs a migration waits for the next minor release
+(`0.2.0`). `scripts/release_check.sh` compares a patch release's migrations
+with those of the tag `v0.1.0` and refuses the release if they differ.
+
 ## The Unraid icon
 
 `unraid/stocker.png` is `unraid/stocker.svg` drawn at 512 by 512 pixels. After

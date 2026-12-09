@@ -290,6 +290,126 @@ def test_a_release_without_the_template_is_refused(tmp_path: Path) -> None:
     assert "unraid/stocker.xml" in done.stderr and "0.1" in done.stderr
 
 
+# --- a patch release leaves the database alone -------------------------------------
+
+MIGRATIONS = "src/stocker/db/migrations/versions"
+FIRST_MIGRATION = f"{MIGRATIONS}/0001_first_tables.py"
+PATCH_CHANGELOG = CHANGELOG.replace(
+    "## 0.1.0 — 2026-12-01", "## 0.1.1 — 2026-12-20\n\nA fix.\n\n## 0.1.0 — 2026-12-01"
+)
+
+
+def set_version(repository: Path, version: str) -> None:
+    """Write the version wherever the release check reads it, and commit that."""
+    (repository / "pyproject.toml").write_text(
+        f'[project]\nname = "stocker"\nversion = "{version}"\n'
+    )
+    (repository / "CHANGELOG.md").write_text(PATCH_CHANGELOG)
+    (repository / "README.md").write_text(README.format(tag=version))
+    (repository / "docker-compose.yml").write_text(COMPOSE.format(tag=version))
+    minor = version.rpartition(".")[0]
+    (repository / "unraid/stocker.xml").write_text(TEMPLATE.format(tag=minor))
+    commit_all(repository, f"version {version}")
+
+
+def make_patch_repository(tmp_path: Path, *, tagged: bool = True) -> Path:
+    """A repository with one migration, released as 0.1.0 and now at 0.1.1."""
+    repository = make_repository(tmp_path)
+    (repository / MIGRATIONS).mkdir(parents=True)
+    (repository / FIRST_MIGRATION).write_text('revision = "0001"\n')
+    commit_all(repository, "the first migration")
+    if tagged:
+        git(repository, "tag", "--annotate", "--message", "stocker 0.1.0", "v0.1.0")
+    (repository / "fix.txt").write_text("a fix that leaves the database alone\n")
+    set_version(repository, "0.1.1")
+    return repository
+
+
+def test_the_check_names_the_folder_the_migrations_are_in() -> None:
+    assert list((ROOT / MIGRATIONS).glob("0*.py"))
+    assert f'MIGRATIONS="{MIGRATIONS}"' in (ROOT / RELEASE_CHECK).read_text()
+
+
+def test_a_patch_release_that_leaves_the_migrations_alone_passes(tmp_path: Path) -> None:
+    repository = make_patch_repository(tmp_path)
+    done = release_check(repository, "v0.1.1")
+    assert done.returncode == 0, done.stderr
+    assert done.stderr == ""
+
+
+def test_a_patch_release_that_adds_a_migration_is_refused(tmp_path: Path) -> None:
+    repository = make_patch_repository(tmp_path)
+    for name in ("0002_more.py", "0003_more_still.py"):
+        (repository / MIGRATIONS / name).write_text("revision = 1\n")
+    commit_all(repository, "two migrations in a patch")
+    done = release_check(repository, "v0.1.1")
+    assert done.returncode == 1
+    lines = done.stderr.strip().splitlines()
+    assert len(lines) == 1, lines
+    assert lines[0].startswith("release_check: ") and lines[0].endswith(".")
+    assert f"{MIGRATIONS}/0002_more.py" in lines[0]
+    assert f"{MIGRATIONS}/0003_more_still.py" in lines[0]
+    assert FIRST_MIGRATION not in lines[0]
+    assert "v0.1.0" in lines[0] and "0.2.0" in lines[0] and "minor release" in lines[0]
+
+
+def test_a_patch_release_that_changes_a_migration_is_refused(tmp_path: Path) -> None:
+    repository = make_patch_repository(tmp_path)
+    (repository / FIRST_MIGRATION).write_text('revision = "0001"\n# changed\n')
+    commit_all(repository, "a migration changed in a patch")
+    done = release_check(repository, "v0.1.1")
+    assert done.returncode == 1
+    assert FIRST_MIGRATION in done.stderr and "0.2.0" in done.stderr
+
+
+def test_a_patch_release_that_removes_or_renames_a_migration_is_refused(tmp_path: Path) -> None:
+    repository = make_patch_repository(tmp_path)
+    git(repository, "mv", FIRST_MIGRATION, f"{MIGRATIONS}/0001_renamed.py")
+    commit_all(repository, "a migration renamed in a patch")
+    done = release_check(repository, "v0.1.1")
+    assert done.returncode == 1
+    assert FIRST_MIGRATION in done.stderr and f"{MIGRATIONS}/0001_renamed.py" in done.stderr
+
+
+def test_a_migration_changed_and_put_back_in_a_patch_release_passes(tmp_path: Path) -> None:
+    repository = make_patch_repository(tmp_path)
+    (repository / FIRST_MIGRATION).write_text("revision = 2\n")
+    commit_all(repository, "a migration changed")
+    (repository / FIRST_MIGRATION).write_text('revision = "0001"\n')
+    commit_all(repository, "and put back")
+    done = release_check(repository, "v0.1.1")
+    assert done.returncode == 0, done.stderr
+
+
+def test_a_patch_release_with_no_tag_of_its_minor_release_is_refused(tmp_path: Path) -> None:
+    repository = make_patch_repository(tmp_path, tagged=False)
+    done = release_check(repository, "v0.1.1")
+    assert done.returncode == 1
+    lines = done.stderr.strip().splitlines()
+    assert len(lines) == 1, lines
+    assert lines[0].startswith("release_check: ") and lines[0].endswith(".")
+    assert "v0.1.0" in lines[0] and "v0.1.1" in lines[0]
+
+
+def test_a_minor_release_may_change_the_migrations(tmp_path: Path) -> None:
+    repository = make_patch_repository(tmp_path)
+    (repository / FIRST_MIGRATION).write_text("revision = 2\n")
+    (repository / MIGRATIONS / "0002_more.py").write_text("revision = 1\n")
+    set_version(repository, "0.2.0")
+    done = release_check(repository, "v0.2.0")
+    assert done.returncode == 0, done.stderr
+    assert done.stderr == ""
+
+
+def test_the_first_release_of_a_minor_version_needs_no_earlier_tag(tmp_path: Path) -> None:
+    repository = make_repository(tmp_path)
+    (repository / MIGRATIONS).mkdir(parents=True)
+    (repository / FIRST_MIGRATION).write_text('revision = "0001"\n')
+    commit_all(repository, "the first migration")
+    done = release_check(repository, "v0.1.0")
+    assert done.returncode == 0, done.stderr
+
+
 # --- the notes -------------------------------------------------------------------
 
 
