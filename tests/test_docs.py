@@ -975,8 +975,8 @@ def test_the_readme_says_the_open_folder_warning_is_said_once_and_where_it_is_re
     from stocker.data_dir import SAID_FILE
 
     flowing = _flowing(README)
-    assert "each time it starts" not in flowing
-    assert "says so in its log once, and again only if the folder's permissions change" in flowing
+    assert "says so in its log once, and again if the folder's permissions change" in flowing
+    assert "If it cannot keep that file, it says so each time it starts." in flowing
     assert f"`{SAID_FILE}`" in flowing
     # On Unraid the folder is open as Unraid makes it, and the line to close it is given.
     assert "chmod 700 /mnt/user/appdata/stocker" in _commands(README.read_text())

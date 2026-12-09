@@ -177,6 +177,67 @@ def test_what_is_remembered_and_cannot_be_read_is_not_believed(
     assert (data_dir / SAID_FILE).read_text() == "755\n"
 
 
+@pytest.mark.parametrize("kept", ["755\n", "something of the owner's\n"])
+def test_a_link_planted_under_the_remembering_name_is_never_read_or_written_through(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch, kept: str
+) -> None:
+    """In a folder others can write in, another user can put a link where the file goes."""
+    sentinel = tmp_path / "sentinel"
+    sentinel.write_text(kept)
+    data_dir = tmp_path / "data"
+    data_dir.mkdir(mode=0o755)
+    (data_dir / SAID_FILE).symlink_to(sentinel)
+    for _ in range(2):
+        started_again(monkeypatch)
+        assert check_writable(data_dir) is None
+    assert sentinel.read_text() == kept
+    assert (data_dir / SAID_FILE).is_symlink()
+    # What the link points to is not believed either: it is said, and at every start.
+    warnings = loose_dir_warnings(caplog)
+    assert len(warnings) == 2
+    assert "at every start" in warnings[0] and "not said again" not in warnings[0]
+
+
+def test_a_second_name_for_another_file_is_not_written_through(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    sentinel = tmp_path / "sentinel"
+    sentinel.write_text("something of the owner's\n")
+    data_dir = tmp_path / "data"
+    data_dir.mkdir(mode=0o755)
+    os.link(sentinel, data_dir / SAID_FILE)
+    ensure_data_dir(data_dir)
+    assert sentinel.read_text() == "something of the owner's\n"
+    (warning,) = loose_dir_warnings(caplog)
+    assert "at every start" in warning
+
+
+def test_a_folder_or_a_pipe_under_the_remembering_name_stops_nothing(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    for name, make in (("folder", os.mkdir), ("pipe", os.mkfifo)):
+        data_dir = tmp_path / name
+        data_dir.mkdir(mode=0o755)
+        make(data_dir / SAID_FILE)
+        ensure_data_dir(data_dir)
+    assert len(loose_dir_warnings(caplog)) == 2
+
+
+def test_asking_whether_an_open_folder_can_be_written_in_touches_only_what_it_remembers(
+    tmp_path: Path,
+) -> None:
+    data_dir = tmp_path / "data"
+    data_dir.mkdir(mode=0o755)
+    (data_dir / "theirs").write_text("as it was")
+    assert check_writable(data_dir) is None
+    assert sorted(path.name for path in data_dir.iterdir()) == [SAID_FILE, "theirs"]
+    assert (data_dir / "theirs").read_text() == "as it was" and mode(data_dir) == 0o755
+    # Closed, the folder is asked about again and what was remembered is taken away.
+    data_dir.chmod(0o700)
+    assert check_writable(data_dir) is None
+    assert [path.name for path in data_dir.iterdir()] == ["theirs"]
+
+
 @pytest.mark.skipif(os.geteuid() == 0, reason="root can write anywhere")
 def test_a_directory_that_cannot_be_written_in_is_still_warned_about(
     tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
@@ -188,8 +249,10 @@ def test_a_directory_that_cannot_be_written_in_is_still_warned_about(
         ensure_data_dir(data_dir)
         started_again(monkeypatch)
         ensure_data_dir(data_dir)
-        # Nothing could be remembered, so each start says it.
-        assert len(loose_dir_warnings(caplog)) == 2
+        # Nothing could be remembered, so each start says it, and says that it will.
+        warnings = loose_dir_warnings(caplog)
+        assert len(warnings) == 2
+        assert "at every start" in warnings[0] and "not said again" not in warnings[0]
         assert list(data_dir.iterdir()) == []
     finally:
         data_dir.chmod(0o700)
@@ -300,6 +363,8 @@ def test_a_quota_used_up_is_said_to_be_a_quota_and_not_a_full_disk(
     # The disk may have room: it is the share of it stocker may use that is gone.
     assert "no room" not in said
     assert "give that user" not in said
+    # A quota may be the user's, its group's or the folder's: none is left out.
+    assert f"user number {os.geteuid()}" in said and "its group" in said and "the folder" in said
 
 
 def test_any_other_failure_names_the_folder_and_the_systems_reason(

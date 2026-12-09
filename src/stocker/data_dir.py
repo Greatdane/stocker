@@ -56,7 +56,12 @@ def _warn_if_open_to_others(data_dir: Path) -> None:
 
     A server's shared folders are often open on purpose, and a line at every start is
     then noise that hides the lines that matter. It is said again when the permissions
-    change, and when nothing can be remembered because the folder cannot be written in.
+    change, and at every start when nothing can be remembered: the folder cannot be
+    written in, or the file that remembers is not one stocker can use. The line says
+    which of the two it is.
+
+    Only the permissions are remembered. The same permissions under another owner or
+    group, or in a copy of the folder on another machine, are not said again.
     """
     mode = stat.S_IMODE(data_dir.stat().st_mode)
     said = data_dir / SAID_FILE
@@ -69,23 +74,71 @@ def _warn_if_open_to_others(data_dir: Path) -> None:
     if key in _warned:
         return
     _warned.add(key)
-    now = f"{mode:03o}\n"
-    try:
-        if said.read_text(encoding="ascii") == now:
-            return
-    except (OSError, ValueError):
-        pass
+    now = f"{mode:03o}\n".encode("ascii")
+    if _remembered(said) == now:
+        return
+    if _remember(said, now):
+        again = "This is not said again unless its permissions change."
+    else:
+        again = (
+            "This is said at every start, because stocker could not note in the directory "
+            "that it has been said."
+        )
     logger.warning(
         "The data directory %s can be opened by other users of this machine (mode %03o). "
         "It holds your alerts and notification addresses: run `chmod 700` on it to keep "
-        "them to yourself. This is not said again unless its permissions change.",
+        "them to yourself. %s",
         data_dir,
         mode,
+        again,
     )
-    with contextlib.suppress(OSError):
-        descriptor = os.open(said, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, PRIVATE_FILE_MODE)
-        with os.fdopen(descriptor, "w", encoding="ascii") as file:
-            file.write(now)
+
+
+# Others may be able to write in the folder this file is in, and so to put anything under
+# its name. A link is never followed (it could name the database, or a file outside the
+# folder), nothing that is not a plain file with this one name is read or written, and
+# opening never waits, as it would on a pipe.
+_SAID_FLAGS = os.O_NOFOLLOW | os.O_NONBLOCK
+
+
+def _is_ours_alone(descriptor: int) -> bool:
+    found = os.fstat(descriptor)
+    return stat.S_ISREG(found.st_mode) and found.st_nlink == 1
+
+
+def _remembered(said: Path) -> bytes | None:
+    """What ``said`` holds, or ``None`` when it is not there or not a file to believe."""
+    try:
+        descriptor = os.open(said, os.O_RDONLY | _SAID_FLAGS)
+    except OSError:
+        return None
+    try:
+        if not _is_ours_alone(descriptor):
+            return None
+        return os.read(descriptor, 16)
+    except OSError:
+        return None
+    finally:
+        os.close(descriptor)
+
+
+def _remember(said: Path, now: bytes) -> bool:
+    """Write ``now`` in ``said``, for its owner alone. Whether it could be written."""
+    try:
+        # Not truncated as it is opened: what was opened is looked at first.
+        descriptor = os.open(said, os.O_CREAT | os.O_WRONLY | _SAID_FLAGS, PRIVATE_FILE_MODE)
+    except OSError:
+        return False
+    try:
+        if not _is_ours_alone(descriptor):
+            return False
+        os.ftruncate(descriptor, 0)
+        os.write(descriptor, now)
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(descriptor)
 
 
 def create_private_file(path: Path) -> None:
@@ -101,8 +154,10 @@ def check_writable(data_dir: Path) -> str | None:
     """Whether stocker can keep its files in ``data_dir``: ``None``, or a sentence saying not.
 
     The folder is made if it is missing, as ``ensure_data_dir`` makes it. A file is then
-    created in it for its owner alone and removed again, so nothing is left behind and
-    nothing that was there is touched. The database's files that are there must be ones
+    created in it for its owner alone and removed again, so the check itself leaves nothing
+    behind and touches nothing that was there. ``ensure_data_dir`` does what it does at any
+    start: in a folder others can open it may write ``SAID_FILE``, and in a closed one
+    remove it. The database's files that are there must be ones
     this user can read and write. It is asked before the web application starts, so that a
     folder given to another user is said in a sentence and not in a traceback.
     """
@@ -152,8 +207,8 @@ def _why_not(data_dir: Path, error: OSError) -> str:
         # or a folder, and it is the share that is used up.
         return _(
             "stocker cannot write in its data folder {folder}: the quota on the disk it is "
-            "on is used up for user number {user} or for the folder, so free some of it or "
-            "raise the quota, and start stocker again."
+            "on is used up for user number {user}, for its group or for the folder, so free "
+            "some of it or raise the quota, and start stocker again."
         ).format(folder=data_dir, user=os.geteuid())
     return _(
         'stocker cannot write in its data folder {folder}: the system says "{reason}".'

@@ -168,9 +168,10 @@ it closed to the other users of the machine: that is what `chmod 700 data`
 above does. stocker creates its files in it readable by their owner alone, and
 when it has to create the folder itself it closes that too. A folder that is
 already there is left as you made it; if others can open it, stocker says so
-in its log once, and again only if the folder's permissions change. It
-remembers having said it in a small file in the folder,
-`.said-open-to-others`, which it removes once the folder is closed.
+in its log once, and again if the folder's permissions change. It remembers
+having said it in a small file in the folder, `.said-open-to-others`, which it
+removes once the folder is closed. If it cannot keep that file, it says so
+each time it starts.
 
 Inside the container stocker runs as an ordinary user, number 1000, not as
 root. On Linux the folder you mount must be writable by that user, which is
