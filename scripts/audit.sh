@@ -21,9 +21,10 @@
 # private file only; it is printed as "[term N]", like every term. It may be given more
 # than once, needs the terms file, and N must be the line of a term.
 #
-#    1  every author and committer e-mail is the owner's noreply address; the names are
-#       printed for the gate, and a name other than the GitHub handle, or a term allowed
-#       by --allow-author-term, fails the row
+#    1  every author and committer e-mail is the owner's noreply address (another is
+#       never printed in full: its first letters, and a commit that has it); the names
+#       are printed for the gate, and a name other than the GitHub handle, or a term
+#       allowed by --allow-author-term, fails the row
 #    2  no commit message has a Co-Authored-By, a Signed-off-by of anyone else, or a
 #       "Generated with"
 #    3  gitleaks finds nothing in the history (a mirror of every ref), nor in HEAD's
@@ -33,18 +34,19 @@
 #    4  nothing that stays untracked on purpose is tracked, or ever was
 #    5  no home folder, real e-mail address, Tailscale name or private term in any
 #       version of any file or in a commit message (the private terms also in file
-#       names and in the bytes of pictures)
+#       names, and they, a home folder and a Tailscale name in the bytes of pictures)
 #    6  no file but a source file over 100 KB unless it is one known to be large; no
-#       data file (JSON, JSON lines, CSV, TSV) but a few named ones unless it holds the
-#       made-up stocks only; no Yahoo answer's shape outside named files; nothing
-#       recorded by the live tests
+#       data file (JSON, JSON lines, CSV, TSV) but a few named ones unless every stock
+#       it names, as a value, a key or a column, is made up; no rows of prices in a
+#       text file (.txt, .dat) unless the stocks it names are; no Yahoo answer's shape
+#       outside named files; nothing recorded by the live tests
 #    7  the README, docs/*.md, the sample CSV and the pictures show made-up stocks or the
 #       README's example tickers only
 #    8  LICENSE is MIT with the holder Greatdane; pyproject.toml names no author; the
 #       README carries its three notices
 #    9  nothing names an image's latest tag; nothing in scripts/, .github/ or
-#       tests/browser/ binds or connects to host port 8080; no address under the
-#       project's GitHub home that it will not have
+#       tests/browser/ binds or connects to host port 8080, or sets a port by name to
+#       it; no address under the project's GitHub home that it will not have
 #
 # Each row prints "row N name: ok" or "row N name: FAILED" on standard output, with what
 # it found on the lines under it, indented; the last line is "audit: ok" or
@@ -296,9 +298,11 @@ def leaks():
 # --- row 5: personal details in files ----------------------------------------------------
 
 # The licence texts carry their authors' addresses word for word [R215].
+# Where the fonts and the vendored scripts are, and nowhere else of the same name.
+STATIC = "src/stocker/web/static"
 LICENCE_TEXTS = re.compile(
-    r"^THIRD_PARTY_LICENSES$|^scripts/licences/|(^|/)static/vendor/[^/]*(LICENSE|NOTICE)[^/]*$"
-    r"|(^|/)static/fonts/[^/]*\.txt$|^uv\.lock$"
+    r"^THIRD_PARTY_LICENSES$|^scripts/licences/|^%(s)s/vendor/[^/]*(LICENSE|NOTICE)[^/]*$"
+    r"|^%(s)s/fonts/[^/]*\.txt$|^uv\.lock$" % {"s": re.escape(STATIC)}
 )
 # The userinfo of an ntfy address in a test: a made-up login, not someone's e-mail. Only
 # this line, word for word, and only the address at ntfy.sh on it.
@@ -350,6 +354,16 @@ def personal():
                         continue
                     print("%s holds an e-mail address that is not made up" % at)
                     found += 1
+        else:
+            # A picture or a font has no lines, and bytes that are no text can seem an
+            # e-mail address by chance: these two cannot, and are looked for in them.
+            bytes_as_text = data.decode("latin-1")
+            if HOME_FOLDER.search(bytes_as_text):
+                print("%s%s names a home folder in its bytes" % (path, where))
+                found += 1
+            if TAILSCALE.search(bytes_as_text):
+                print("%s%s names a Tailscale machine in its bytes" % (path, where))
+                found += 1
         for skip in CHECK_STRINGS.get(path, []):
             data = data.replace(skip, b"")
         lowered = data.lower()
@@ -378,8 +392,8 @@ def message_terms():
 # --- row 6: no source's data -------------------------------------------------------------
 
 LARGE_ALLOWED = re.compile(
-    r"\.py$|^uv\.lock$|^THIRD_PARTY_LICENSES$|(^|/)static/fonts/|(^|/)static/vendor/"
-    r"|^docs/screenshots/[^/]+\.png$|^unraid/[^/]+\.png$"
+    r"\.py$|^uv\.lock$|^THIRD_PARTY_LICENSES$|^%(s)s/fonts/|^%(s)s/vendor/"
+    r"|^docs/screenshots/[^/]+\.png$|^unraid/[^/]+\.png$" % {"s": re.escape(STATIC)}
 )
 DATA_FILE = re.compile(r"\.(json|jsonl|ndjson|csv|tsv)$", re.I)
 # Data files that are what they are named, word for word: the chart build's package
@@ -410,6 +424,29 @@ YAHOO_SHAPE_ALLOWED = {
     "tests/providers/yahoo_stubs.py",
 }
 SYMBOL = re.compile(r"\b([A-Z]{2,8}):([A-Z0-9][A-Z0-9.^=_-]*[A-Z0-9]|[A-Z0-9])")
+# How a stock is written where it stands alone, as a key or the head of a column: in
+# capitals, with a letter in it, and perhaps its market or its currency after a sign.
+TICKER = re.compile(r"\^?[A-Z0-9]{1,10}(?:[.=-][A-Z0-9]{1,6})?")
+# Text files that may be a table under another name.
+TABLE_FILE = re.compile(r"\.(txt|dat|data|tab|psv|prn)$", re.I)
+DAY = r"(?:[0-9]{4}[-/.][0-9]{1,2}[-/.][0-9]{1,2}|[0-9]{1,2}[-/.][0-9]{1,2}[-/.][0-9]{4}|(?:19|20)[0-9]{6})"
+# A number with a decimal part that is no part of a version, a date or a word.
+AMOUNT = r"(?<![A-Za-z0-9.])[0-9]+\.[0-9]+(?![A-Za-z0-9]|\.[0-9])"
+SEPARATOR = r"[ \t,;|]+"
+# A row of a table of prices: a day and then amounts, or amounts and then a day.
+DATED_ROW = re.compile(
+    r"^\s*\"?%(d)s\"?(?:[T ][0-9:.+Z-]+)?(?:%(s)s%(a)s)+\s*$|^\s*(?:%(a)s%(s)s)+\"?%(d)s\"?\s*$"
+    % {"d": DAY, "a": AMOUNT, "s": SEPARATOR}
+)
+# Or a stock by its name and then amounts.
+NAMED_ROW = re.compile(
+    r"^\s*\"?([A-Za-z0-9^][A-Za-z0-9.:^=_-]*)\"?(?:%(s)s%(a)s)+\s*$" % {"a": AMOUNT, "s": SEPARATOR}
+)
+# Fewer rows of one kind than this are a sentence with numbers in it, not a table.
+ROWS_OF_A_TABLE = 3
+
+def is_ticker(word):
+    return TICKER.fullmatch(word) is not None and re.search(r"[A-Z]", word) is not None
 
 def made_up(ticker):
     return ticker.upper().startswith(("DEMO.", "DEMO-", "ZZZ")) or ticker.upper() == "DEMO"
@@ -420,6 +457,11 @@ def data_symbols(path, text):
     words (how yfinance writes the prices of several tickers)."""
     found = {ticker for _, ticker in SYMBOL.findall(text)}
     found.update(re.findall(r'"(?:symbol|ticker|yahoo)"\s*:\s*"([^"]+)"', text, flags=re.I))
+    # A list of them under one key, and a stock that is itself the key its prices are
+    # under: {"symbol": "DEMO.A", "AAPL": {...}} names two stocks.
+    for listed in re.findall(r'"(?:symbols|tickers)"\s*:\s*\[([^\]]*)\]', text, flags=re.I):
+        found.update(re.findall(r'"([^"]+)"', listed))
+    found.update(key for key in re.findall(r'"([^"\\]+)"\s*:', text) if is_ticker(key))
     if re.search(r"\.(csv|tsv)$", path, re.I):
         separator = "\t" if path.lower().endswith(".tsv") else ","
         rows = [[c.strip().strip('"') for c in row.split(separator)] for row in text.splitlines()]
@@ -430,10 +472,26 @@ def data_symbols(path, text):
                 if column in header:
                     at = header.index(column)
                     found.update(row[at] for row in rows[1:] if len(row) > at)
+            # A column for each stock, headed by it.
+            found.update(cell for cell in rows[0] if is_ticker(cell))
         for row in rows[1:]:
             if row[0].lower() in ("symbol", "ticker"):
                 found.update(cell for cell in row[1:] if cell)
     return {symbol.split(":", 1)[-1] for symbol in found if symbol}
+
+def table_symbols(text):
+    """(rows, symbols): how many lines of a text file are rows of prices, of the kind
+    it has most of (by the day, or by the stock), and the stocks such rows start with."""
+    dated, named, symbols = 0, 0, set()
+    for line in text.splitlines():
+        if DATED_ROW.match(line):
+            dated += 1
+            continue
+        row = NAMED_ROW.match(line)
+        if row and (is_ticker(row.group(1).split(":", 1)[-1]) or made_up(row.group(1))):
+            named += 1
+            symbols.add(row.group(1))
+    return max(dated, named), symbols
 
 def source_data():
     work = sys.argv[2]
@@ -459,6 +517,18 @@ def source_data():
                 found += 1
             elif real:
                 print("%s%s names %s, which is not made up" % (path, where, ", ".join(real)))
+                found += 1
+        elif TABLE_FILE.search(path):
+            rows, named = table_symbols(text)
+            if rows < ROWS_OF_A_TABLE:
+                continue
+            symbols = data_symbols(path, text) | {s.split(":", 1)[-1] for s in named}
+            real = sorted(s for s in symbols if not made_up(s))
+            if not symbols:
+                print("%s%s holds rows of prices and names none of the made-up stocks" % (path, where))
+                found += 1
+            elif real:
+                print("%s%s holds rows of prices and names %s, which is not made up" % (path, where, ", ".join(real)))
                 found += 1
     finish(found)
 
@@ -558,6 +628,8 @@ LISTED_9 = {
         '        next(start_stocker(tmp_path / "data", STOCKER_PORT="%s"))' % PORT,
     ),
 }
+# The one line that names the port in order to refuse it.
+LISTED_9_REFUSED = {("tests/browser/harness.py", "FORBIDDEN_PORT = %s" % PORT)}
 # R231: the first CI job (commit 8e58a8b2e1, gone since cadf4e6) ran its container on
 # host port 8080 of a GitHub runner, not the owner's machine. Only these lines of that
 # file, word for word: any other line there that binds the port still fails.
@@ -572,9 +644,14 @@ LISTED_9_R231 = {
     )
 }
 # Host port 8080 bound or asked for: never a header, a default or a container's port.
+# A port set by name (PORT=, HOST_PORT=, port: or port= with that number) is one bound;
+# "$PORT:<the number>" is not, where the number is the container's side of a mapping. An
+# address with a scheme asks for it whatever the host is written as: a name, a variable.
 PORT_BOUND = re.compile(
     r"""STOCKER_PORT["']?\s*[=:]\s*["']?%(p)s(?![0-9])|--port[= ]+["']?%(p)s(?![0-9])"""
     r"""|(?:127\.0\.0\.1|localhost|0\.0\.0\.0):%(p)s(?![0-9])|(?:^|[^0-9.:A-Za-z_])%(p)s:[0-9]"""
+    r"""|(?<![A-Za-z0-9${])(?:[A-Za-z0-9_]*_)?(?i:port)["']?\s*[=:]\s*["']?%(p)s(?![0-9])"""
+    r"""|(?i:https?|wss?)://[^\s/"'<>]*:%(p)s(?![0-9])"""
     % {"p": PORT}
 )
 HOME = re.compile(r"github\.com/greatdane/stocker([A-Za-z0-9._/~#?=&-]*)", re.I)
@@ -601,6 +678,8 @@ def pointing_home():
             if watched and PORT_BOUND.search(line):
                 if (path, line) in LISTED_9:
                     print("listed: %s (a test of it)" % at)
+                elif (path, line) in LISTED_9_REFUSED:
+                    print("listed: %s (the port the harness refuses)" % at)
                 elif (path, line) in LISTED_9_R231:
                     print("listed: %s (R231: a CI runner's port, not this machine's)" % at)
                 else:
@@ -732,12 +811,23 @@ git log --all --format='%h%n%B%x00' >"$WORK/messages" || {
     exit 2
 }
 
+# An e-mail address by its first letters only: "j…@g…". What it is in full is in the
+# commit named beside it, for the owner to read there; it is never printed here.
+shortened() {
+    case "$1" in
+        *@*) printf '%s…@%s…' "$(printf '%s' "${1%%@*}" | cut -c1)" "$(printf '%s' "${1#*@}" | cut -c1)" ;;
+        *) printf '%s…' "$(printf '%s' "$1" | cut -c1)" ;;
+    esac
+}
+
 row1() {
     begin "1 authors"
-    local name email
-    while IFS=$'\t' read -r name email; do
-        [ "$email" = "$NOREPLY" ] || bad "an author or committer e-mail is not the noreply address: $email"
-    done < <(git log --all --format='%an%x09%ae%n%cn%x09%ce' | sort -u)
+    local name email commit
+    # Each address once, with the newest commit that has it.
+    while IFS=$'\t' read -r commit email; do
+        [ "$email" = "$NOREPLY" ] ||
+            bad "an author or committer e-mail is not the noreply address: $(shortened "$email") (as in commit $commit)"
+    done < <(git log --all --format='%h%x09%ae%n%h%x09%ce' | awk -F '\t' '!seen[$2]++')
     local i allowed
     while IFS= read -r name; do
         allowed=""

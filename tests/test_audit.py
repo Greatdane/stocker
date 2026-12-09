@@ -933,3 +933,295 @@ def test_an_untracked_gitleaksignore_with_the_findings_does_not_quiet_row_3(
     assert "in the history: " in done.stdout
     if where == "in HEAD":
         assert "in HEAD's files: " in done.stdout
+
+
+# --- what the reviews left for later: T16-M6 to M9, and row 6's two shapes ------------------
+
+
+@pytest.mark.parametrize(
+    ("address", "shown"),
+    [
+        (f"first.last{AT}box.example.org", f"f…{AT}b…"),
+        (f"x{AT}example.org", f"x…{AT}e…"),
+        ("no-at-sign", "n…"),
+        (f"acme-corp{AT}acme-corp.example", f"a…{AT}a…"),
+    ],
+    ids=["an address", "one letter", "no at sign", "a term"],
+)
+def test_an_email_that_is_not_the_noreply_address_is_never_printed_in_full(
+    repo: Path, terms: Path, address: str, shown: str
+) -> None:
+    write(repo, "a.txt", "a\n")
+    commit(repo, extra=("-c", f"user.email={address}"))
+    sha = subprocess.run(
+        ["git", "rev-parse", "--short", "HEAD"], cwd=repo, capture_output=True, text=True
+    ).stdout.strip()
+    done = audit(repo, str(terms))
+    assert_fails_on(done, 1)
+    said = done.stdout + done.stderr
+    assert f"is not the noreply address: {shown} (as in commit {sha})" in said
+    assert address not in said
+    for part in re.split("[@.]", address):
+        assert len(part) == 1 or part not in said.replace("noreply", ""), part
+
+
+def test_each_email_that_is_not_the_noreply_address_is_said_once(repo: Path) -> None:
+    for name in ("a.txt", "b.txt"):
+        write(repo, name, "a\n")
+        commit(repo, extra=("-c", f"user.email=first.last{AT}example.org"))
+    write(repo, "c.txt", "a\n")
+    commit(repo, extra=("-c", f"user.email=other{AT}example.org"))
+    done = audit(repo)
+    assert_fails_on(done, 1)
+    assert done.stdout.count("is not the noreply address: ") == 2
+    assert done.stdout.count(f"f…{AT}e… (as in commit ") == 1
+    assert done.stdout.count(f"o…{AT}e… (as in commit ") == 1
+
+
+def licence_text_in_a_vendor_folder_elsewhere(repo: Path) -> None:
+    write(repo, "docs/static/vendor/lib.LICENSE", f"(c) Ann <ann{AT}hotmail.com>\n")
+    commit(repo)
+
+
+def licence_text_in_a_fonts_folder_elsewhere(repo: Path) -> None:
+    write(repo, "tests/static/fonts/OFL.txt", f"(c) Bob <bob{AT}fonts.org>\n")
+    commit(repo)
+
+
+def large_file_in_a_fonts_folder_elsewhere(repo: Path) -> None:
+    write(repo, "docs/static/fonts/Big.woff2", b"wOF2\x00" + b"x" * 150_000)
+    commit(repo)
+
+
+def large_file_in_a_vendor_folder_elsewhere(repo: Path) -> None:
+    write(repo, "src/other/static/vendor/big.min.js", "x" * 150_000)
+    commit(repo)
+
+
+def port_assigned_in_a_script(repo: Path) -> None:
+    write(repo, "scripts/run.sh", "PORT=8080 stocker serve\n")
+    commit(repo)
+
+
+def port_exported_under_a_longer_name(repo: Path) -> None:
+    write(repo, "scripts/run.sh", 'export HOST_PORT="8080"\n')
+    commit(repo)
+
+
+def port_set_in_a_workflow(repo: Path) -> None:
+    write(repo, ".github/workflows/ci.yml", "        env:\n          PORT: 8080\n")
+    commit(repo)
+
+
+def port_given_by_name_in_a_browser_test(repo: Path) -> None:
+    write(repo, "tests/browser/test_x.py", "stocker = serve(host, port=8080)\n")
+    commit(repo)
+
+
+def address_with_the_port_and_a_host_from_a_variable(repo: Path) -> None:
+    write(repo, "tests/browser/test_x.py", 'page.goto(f"http://{host}:8080/")\n')
+    commit(repo)
+
+
+def address_with_the_port_and_a_shell_variable(repo: Path) -> None:
+    write(repo, "scripts/check.sh", 'curl --fail "https://$HOST:8080/healthz"\n')
+    commit(repo)
+
+
+def address_with_the_port_on_a_named_machine(repo: Path) -> None:
+    write(repo, "scripts/check.sh", "curl --fail http://nas.local:8080\n")
+    commit(repo)
+
+
+def the_refused_port_named_in_another_file(repo: Path) -> None:
+    write(repo, "tests/browser/other.py", "FORBIDDEN_PORT = 8080\n")
+    commit(repo)
+
+
+def real_prices_under_another_key(repo: Path) -> None:
+    write(
+        repo,
+        "tests/fixtures/prices.json",
+        '{"symbol": "DEMO.A", "AAPL": {"close": [230.1, 231.4]}}\n',
+    )
+    commit(repo)
+
+
+def real_prices_under_another_key_on_a_later_line(repo: Path) -> None:
+    write(repo, "tests/fixtures/prices.jsonl", '{"symbol": "DEMO.A"}\n{"VOD.L": [72.5, 72.9]}\n')
+    commit(repo)
+
+
+def real_stocks_in_a_list_beside_a_made_up_one(repo: Path) -> None:
+    write(
+        repo,
+        "tests/fixtures/prices.json",
+        '{"symbol": "DEMO.A", "tickers": ["DEMO.B", "MSFT"], "close": [[1.5], [410.2]]}\n',
+    )
+    commit(repo)
+
+
+def real_prices_in_a_column_beside_a_made_up_one(repo: Path) -> None:
+    write(
+        repo,
+        "tests/fixtures/closes.csv",
+        "date,XLON:ZZZA,MSFT\n2026-11-02,50.00,410.20\n2026-11-03,51.00,411.00\n",
+    )
+    commit(repo)
+
+
+def dated_prices_in_a_text_file(repo: Path) -> None:
+    write(
+        repo,
+        "tests/fixtures/prices.txt",
+        "2026-11-02 230.10\n2026-11-03 231.40\n2026-11-04 229.80\n",
+    )
+    commit(repo)
+
+
+def dated_rows_in_a_dat_file(repo: Path) -> None:
+    write(
+        repo,
+        "tests/fixtures/close.dat",
+        "02/11/2026;72.1;73.0;71.9;72.5\n03/11/2026;72.5;73.4;72.0;73.1\n"
+        "04/11/2026;73.1;73.2;72.2;72.4\n",
+    )
+    commit(repo)
+
+
+def named_prices_in_a_text_file(repo: Path) -> None:
+    write(repo, "notes.txt", "AAPL 230.10\nMSFT 410.20\nVOD.L 72.50\n")
+    commit(repo)
+
+
+def named_prices_in_a_text_file_beside_made_up_ones(repo: Path) -> None:
+    write(repo, "notes.txt", "DEMO.A,100.00\nDEMO.B,2.00\n7203.T,2950.50\n")
+    commit(repo)
+
+
+def home_folder_in_the_bytes_of_a_picture(repo: Path) -> None:
+    write(repo, "docs/shot.png", b"\x89PNG\r\n\x1a\n\x00\x00tEXt" + f"{USERS}someone/x".encode())
+    commit(repo)
+
+
+LEFT_FOR_LATER: list[tuple[int, Callable[[Path], None]]] = [
+    (5, licence_text_in_a_vendor_folder_elsewhere),
+    (5, licence_text_in_a_fonts_folder_elsewhere),
+    (5, home_folder_in_the_bytes_of_a_picture),
+    (6, large_file_in_a_fonts_folder_elsewhere),
+    (6, large_file_in_a_vendor_folder_elsewhere),
+    (6, real_prices_under_another_key),
+    (6, real_prices_under_another_key_on_a_later_line),
+    (6, real_stocks_in_a_list_beside_a_made_up_one),
+    (6, real_prices_in_a_column_beside_a_made_up_one),
+    (6, dated_prices_in_a_text_file),
+    (6, dated_rows_in_a_dat_file),
+    (6, named_prices_in_a_text_file),
+    (6, named_prices_in_a_text_file_beside_made_up_ones),
+    (9, port_assigned_in_a_script),
+    (9, port_exported_under_a_longer_name),
+    (9, port_set_in_a_workflow),
+    (9, port_given_by_name_in_a_browser_test),
+    (9, address_with_the_port_and_a_host_from_a_variable),
+    (9, address_with_the_port_and_a_shell_variable),
+    (9, address_with_the_port_on_a_named_machine),
+    (9, the_refused_port_named_in_another_file),
+]
+
+
+@pytest.mark.parametrize(
+    ("row", "plant"), LEFT_FOR_LATER, ids=[plant.__name__ for _, plant in LEFT_FOR_LATER]
+)
+def test_each_fault_left_for_later_fails_its_row_and_no_other(
+    repo: Path, row: int, plant: Callable[[Path], None]
+) -> None:
+    plant(repo)
+    assert_fails_on(audit(repo), row)
+
+
+def large_files_where_the_fonts_and_the_vendored_scripts_are(repo: Path) -> None:
+    write(repo, "src/stocker/web/static/fonts/Big.woff2", b"wOF2\x00" + b"x" * 150_000)
+    write(repo, "src/stocker/web/static/vendor/big.min.js", "x" * 150_000)
+    commit(repo)
+
+
+def the_port_named_to_be_refused_or_as_a_containers(repo: Path) -> None:
+    write(
+        repo,
+        "scripts/check.sh",
+        '[ "$PORT" -ne 8080 ] || refuse "port 8080 is refused: give another."\n'
+        '    ports: !override ["127.0.0.1:$PORT:8080"]\n'
+        '    [ "$(compose port stocker 8080)" = "127.0.0.1:$PORT" ] || exit 1\n'
+        '    docker run -p "127.0.0.1:${HOST_PORT}:8080" -p "$PORT:8080" stocker\n'
+        "    PORT=18080 REPORT=8080 stocker serve --port 18080\n",
+    )
+    write(
+        repo,
+        "tests/browser/harness.py",
+        '"""On a port of its own that is never 8080."""\n'
+        "FORBIDDEN_PORT = 8080\n"
+        "    offered = iter([8080, 8080, 49200])\n"
+        "    assert free_port() != 8080\n"
+        "    # http://127.0.0.1:<port>, never 8080.\n"
+        "def serve(port: int = 8080) -> None:\n"
+        '    assert address == "http://127.0.0.1:18080/"\n',
+    )
+    commit(repo)
+
+
+def made_up_prices_in_every_shape(repo: Path) -> None:
+    write(
+        repo,
+        "tests/fixtures/prices.json",
+        '{"symbol": "DEMO.A", "DEMO.B": {"close": [2.0]}, "tickers": ["DEMO-USD", "ZZZA"],\n'
+        ' "currency": "GBP", "close": [100.0]}\n',
+    )
+    write(repo, "tests/fixtures/closes.csv", "date,XLON:ZZZA,DEMO.B\n2026-11-02,50.00,2.00\n")
+    write(
+        repo,
+        "tests/fixtures/prices.txt",
+        "XLON:ZZZA\n2026-11-02 50.00\n2026-11-03 51.00\n2026-11-04 52.00\n",
+    )
+    write(repo, "tests/fixtures/named.dat", "DEMO.A 100.00\nDEMO.B 2.00\nDEMO-USD 3.00\n")
+    commit(repo)
+
+
+def a_text_file_that_is_no_table_of_prices(repo: Path) -> None:
+    write(
+        repo,
+        "scripts/licences/lib/license.txt",
+        "Version 2.0, January 2004\n\n2026-11-02 released 0.1.0\n2026-11-03 released 0.1.1\n"
+        "2026-11-04 released 0.2.0\n\nSection 1.1 says so. Section 1.2 says more.\n"
+        "MIT 1.0\nTwo rows of numbers are not three:\n2026-11-02 1.5\n2026-11-03 2.5\n",
+    )
+    commit(repo)
+
+
+LEFT_FOR_LATER_PASSES: list[Callable[[Path], None]] = [
+    large_files_where_the_fonts_and_the_vendored_scripts_are,
+    the_port_named_to_be_refused_or_as_a_containers,
+    made_up_prices_in_every_shape,
+    a_text_file_that_is_no_table_of_prices,
+]
+
+
+@pytest.mark.parametrize(
+    "plant", LEFT_FOR_LATER_PASSES, ids=[plant.__name__ for plant in LEFT_FOR_LATER_PASSES]
+)
+def test_each_exception_left_for_later_still_passes(
+    repo: Path, terms: Path, plant: Callable[[Path], None]
+) -> None:
+    plant(repo)
+    assert_passes(audit(repo, str(terms)))
+
+
+def test_the_port_the_harness_refuses_is_listed_by_file_and_line(repo: Path) -> None:
+    write(repo, "tests/browser/harness.py", "HOST = 1\nFORBIDDEN_PORT = 8080\n")
+    commit(repo)
+    done = audit(repo)
+    assert_passes(done)
+    assert "listed: tests/browser/harness.py:2 (the port the harness refuses)" in done.stdout
+
+
+def test_the_real_harness_names_the_refused_port_in_the_line_that_is_listed() -> None:
+    assert "\nFORBIDDEN_PORT = 8080\n" in (ROOT / "tests/browser/harness.py").read_text()
