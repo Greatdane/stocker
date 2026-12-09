@@ -201,6 +201,18 @@ def start_stocker(tmp: Path, **env: str) -> Iterator[Stocker]:
         raise AssertionError(f"the stocker under test logged a traceback:\n{logged}")
 
 
+def start_seeded(tmp: Path, seed: Callable[[Stocker], object], **env: str) -> Iterator[Stocker]:
+    """``start_stocker``, with ``seed(stocker)`` run before the stocker is handed over.
+
+    A generator, as ``start_stocker`` is. A ``seed`` that raises has the stocker stopped
+    there and then, and its log looked through, before what it raised is passed on: the
+    child is never left for whenever the generator that started it is collected.
+    """
+    with contextmanager(start_stocker)(tmp, **env) as stocker:
+        seed(stocker)
+        yield stocker
+
+
 def _as_logged(secret: str) -> set[str]:
     """``secret`` as a log line could hold it: as it is, or as an address writes it."""
     return {secret, quote(secret), quote_plus(secret)}
@@ -245,9 +257,16 @@ def setting(stocker: Stocker, *args: str) -> Iterator[None]:
     ``stocker settings`` prints. The paid column has no command, and is switched back
     through its control on the page.
     """
+    if not args:
+        raise ValueError(f"setting() needs the name of a setting: one of {', '.join(_SHOWN)}")
     name = args[0]
     if name not in _SHOWN:
         raise ValueError(f"{name} is not put back by setting(): it knows {', '.join(_SHOWN)}")
+    if len(args) < 2:
+        raise ValueError(
+            f"setting() needs what to set {name} to, as `stocker settings {name}` takes it: "
+            f'setting(stocker, "{name}", ...)'
+        )
     pattern, value_of = _SHOWN[name]
     found = pattern.search(stocker.cli("settings"))
     if found is None:

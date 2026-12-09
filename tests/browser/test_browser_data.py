@@ -127,6 +127,11 @@ def _export(page: Page, data: Locator, *, with_secrets: bool = False) -> Downloa
     return _downloaded(page, data.get_by_role("button", name="Download an export", exact=True))
 
 
+def _words(part: Locator) -> str:
+    """All that ``part`` says, with one space wherever the page breaks or spaces it."""
+    return " ".join(part.inner_text().split())
+
+
 def _count(database: sqlite3.Connection, table: str) -> int:
     (count,) = database.execute(f"SELECT COUNT(*) FROM {table}").fetchone()
     return int(count)
@@ -271,18 +276,25 @@ def test_a_csv_goes_through_its_three_steps_into_a_portfolio(
         row = _row_of(page, BROUGHT)
         assert row.locator("th").get_by_role("link").inner_text() == DEMO_A
         assert row.locator("td[data-label='Held']").inner_text().strip() == "30"
-        cost = row.locator("td[data-label='Cost']").inner_text()
-        assert cost.strip().startswith("€1,900.00")
+        # Each figure whole: its sign, its marker and nothing said to be estimated.
+        assert _words(row.locator("td[data-label='Cost']")) == (
+            "€1,900.00 €63.3333 each, First in, first out"
+        )
         sold = row.locator("td[data-label='Since you bought'] .sold")
         assert sold.locator(".what").inner_text() == "From shares you sold"
-        assert "€300.00" in sold.locator(".change").inner_text()
+        assert _words(sold) == "From shares you sold ▲ up €300.00"
+        assert _words(sold.locator(".change.up")) == "▲ up €300.00"
         _fits(page, "#holdings-table tr[id^='held-'] th, #holdings-table tr[id^='held-'] td")
     # And in pounds, as the seed has it: worked out at the made-up rate, and said to be.
     page.reload()
     page.wait_for_load_state("networkidle")
     row = _row_of(page, BROUGHT)
-    assert row.locator("td[data-label='Cost']").inner_text().strip().startswith("£1,615.00")
-    assert "£255.00" in row.locator("td[data-label='Since you bought'] .sold").inner_text()
+    assert _words(row.locator("td[data-label='Cost']")) == (
+        "£1,615.00 (estimated) €1,900.00, €63.3333 each, First in, first out"
+    )
+    sold = row.locator("td[data-label='Since you bought'] .sold")
+    assert _words(sold) == "From shares you sold ▲ up £255.00 (estimated)"
+    assert _words(sold.locator(".change.up")) == "▲ up £255.00"
     # What was there before is as it was.
     assert _row_of(page, PORTFOLIO).first.locator("td[data-label='Held']").inner_text() == "10"
 

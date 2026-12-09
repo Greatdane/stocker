@@ -1,5 +1,8 @@
 """Every page, opened in a real browser at phone and laptop width, in both themes."""
 
+import urllib.error
+import urllib.request
+from collections.abc import Iterator
 from pathlib import Path
 
 import harness
@@ -12,6 +15,7 @@ from harness import (
     never_logged,
     open_page,
     setting,
+    start_seeded,
     start_stocker,
 )
 from pages import PAGES, address, colour_of, contrast, scrolls_sideways, seed_of
@@ -175,6 +179,12 @@ def test_a_setting_is_put_back_and_the_page_is_opened_in_its_theme(
     assert not page.evaluate("matchMedia('(prefers-color-scheme: dark)').matches")
     with pytest.raises(ValueError, match="count-dividends is not put back"):
         setting(seeded, "count-dividends", "on").__enter__()
+    # One that is given nothing to set is told so, before any command is run.
+    with pytest.raises(ValueError, match="what to set theme to"):
+        setting(seeded, "theme").__enter__()
+    with pytest.raises(ValueError, match="the name of a setting"):
+        setting(seeded).__enter__()
+    assert seeded.cli("settings") == before
 
 
 def test_a_command_that_fails_says_what_it_printed(seeded: Stocker) -> None:
@@ -225,6 +235,45 @@ def test_a_stocker_that_logged_what_a_test_said_never_to_fails_when_it_stops(
     next(again)
     (tmp_path / "data.log").write_text("")
     assert next(again, None) is None
+
+
+def test_a_stocker_whose_seeding_fails_is_stopped_there_and_then(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Something else still holds what started the stocker, as a traceback can: so that
+    # nothing but ``start_seeded`` itself can be what stops the child.
+    held: list[Iterator[Stocker]] = []
+    started: list[Stocker] = []
+
+    def start_and_hold(tmp: Path, **env: str) -> Iterator[Stocker]:
+        held.append(start_stocker(tmp, **env))
+        return held[-1]
+
+    def seed(stocker: Stocker) -> None:
+        started.append(stocker)
+        raise RuntimeError("made up for this test")
+
+    monkeypatch.setattr(harness, "start_stocker", start_and_hold)
+    try:
+        with pytest.raises(RuntimeError, match="made up for this test"):
+            next(start_seeded(tmp_path / "data", seed))
+
+        (stocker,) = started
+        with pytest.raises(urllib.error.URLError):
+            urllib.request.urlopen(f"{stocker.url}/healthz", timeout=2)
+    finally:
+        for running in held:
+            running.close()  # type: ignore[attr-defined]
+
+
+def test_a_stocker_that_is_seeded_is_handed_over_seeded_and_stopped_after(tmp_path: Path) -> None:
+    running = start_seeded(tmp_path / "data", lambda stocker: stocker.cli("portfolio", "add", "X"))
+    stocker = next(running)
+    assert "X" in stocker.cli("portfolio", "list")
+
+    assert next(running, None) is None
+    with pytest.raises(urllib.error.URLError):
+        urllib.request.urlopen(f"{stocker.url}/healthz", timeout=2)
 
 
 def test_a_fresh_seed_is_its_own_and_knows_its_ids(

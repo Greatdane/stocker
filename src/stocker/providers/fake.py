@@ -196,8 +196,8 @@ class FakeProvider:
         """Make the provider know ``DEMO_STOCKS`` and the demo data that goes with them.
 
         Each stock quotes at a fixed price that never goes stale, against a fixed
-        previous close. The bars and
-        the rates are dated from the clock's time when this is called.
+        previous close. The bars and the rates are dated from the clock's time when
+        this is called.
         """
         today = self._today()
         hits = []

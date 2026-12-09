@@ -16,7 +16,6 @@ from urllib.parse import quote
 
 import pytest
 from harness import (
-    HOST,
     PLAIN,
     THEMES,
     WIDTHS,
@@ -62,8 +61,10 @@ REFUSED = "console error: Failed to load resource: the server responded with a s
 SOME = Seed(demo_a=1, demo_b=2, coin=3, portfolio=1, watchlist=1)
 # Typed where a source's key is asked for. A neutral name again.
 SAMPLE_VALUE = "SAMPLE_VALUE"
-# A port of this machine that nothing listens on: what is sent there goes nowhere.
-NOWHERE = f"http://{HOST}:9"
+# The folder that stands two made-up sources in for the real ones, in a stocker started
+# with it on its path.
+MADE_UP_SOURCES = Path(__file__).parent / "made_up_sources"
+KEYED_SOURCE, OPEN_SOURCE = "Made-up keyed source", "Made-up open source"
 # The length of an access token, and what it begins with.
 TOKEN_LENGTH = 47
 TOKEN_BEGINS = "stk_"
@@ -426,38 +427,30 @@ def test_a_token_is_shown_once(width: int, fresh_seeded: Stocker, chromium: Brow
 
 
 @pytest.fixture
-def real_sources(tmp_path: Path) -> Iterator[Stocker]:
-    """A new stocker with the sources a person has, two of which need a key: the
-    made-up source needs none, and has no field for one.
+def keyed_sources(tmp_path: Path) -> Iterator[Stocker]:
+    """A new stocker whose only sources are two made-up ones, one of which needs a key:
+    the made-up source of every other test needs none, and has no field for one.
 
-    Nothing it asks for leaves this machine. Every request it makes is sent by way of
-    an address here where nothing listens, so each fails at once, and it holds no
-    stock to ask about.
+    None of the sources a person has is in it, so nothing it does can reach one,
+    whatever a client makes of a proxy: ``made_up_sources`` puts the two in their
+    place, in the stocker under test and in no other.
     """
-    by_way_of = {
-        name: NOWHERE
-        for name in (
-            "HTTP_PROXY",
-            "HTTPS_PROXY",
-            "ALL_PROXY",
-            "http_proxy",
-            "https_proxy",
-            "all_proxy",
-        )
-    }
     yield from start_stocker(
-        tmp_path / "data", STOCKER_PROVIDER="yfinance", NO_PROXY="", no_proxy="", **by_way_of
+        tmp_path / "data", STOCKER_PROVIDER="yfinance", PYTHONPATH=str(MADE_UP_SOURCES)
     )
 
 
 @pytest.mark.parametrize("width", WIDTHS)
 def test_a_saved_key_is_never_shown_again(
-    width: int, real_sources: Stocker, chromium: Browser
+    width: int, keyed_sources: Stocker, chromium: Browser
 ) -> None:
-    never_logged(real_sources, SAMPLE_VALUE)
-    page = open_page(chromium, real_sources, "/settings#sources", width=width)
-    asking = page.locator("#sources .source-row").filter(has=page.locator("input[name=key]"))
-    assert asking.count() == 2
+    never_logged(keyed_sources, SAMPLE_VALUE)
+    page = open_page(chromium, keyed_sources, "/settings#sources", width=width)
+    # Only the made-up two: no source a person has is there to be asked.
+    rows = page.locator("#sources .source-row")
+    assert rows.locator(".who").all_inner_texts() == [KEYED_SOURCE, OPEN_SOURCE]
+    asking = rows.filter(has=page.locator("input[name=key]"))
+    assert asking.count() == 1
     row = page.locator(f"#{asking.first.get_attribute('id')}")
     assert row.locator(".status").inner_text() == "needs a key"
     assert row.locator(".key-said").inner_text() == "No key"
@@ -472,8 +465,10 @@ def test_a_saved_key_is_never_shown_again(
 
     # It is saved, and tried at once: the try reached nobody, and says so.
     said = told.locator("p").all_inner_texts()
-    assert said[0].startswith("Saved the key for ")
-    assert said[1:] == ["Nothing could be checked just now. Try it again later."]
+    assert said == [
+        f"Saved the key for {KEYED_SOURCE}.",
+        "Nothing could be checked just now. Try it again later.",
+    ]
     assert row.locator(".status").inner_text() != "needs a key"
 
     def only_its_end(page: Page) -> None:
@@ -488,17 +483,25 @@ def test_a_saved_key_is_never_shown_again(
         assert inside(page, row) and not scrolls_sideways(page)
 
     only_its_end(page)
-    assert page.url == f"{real_sources.url}/settings#sources"
+    assert page.url == f"{keyed_sources.url}/settings#sources"
     assert page.problems == []
-    again = open_page(chromium, real_sources, "/settings#sources", width=width)
+    again = open_page(chromium, keyed_sources, "/settings#sources", width=width)
     only_its_end(again)
     assert again.problems == []
     # Nor is it in an export that was not asked to hold it.
     data = again.locator("#settings-data")
+    with_the_keys = data.get_by_label("Include the addresses of saved places and the saved keys")
+    assert not with_the_keys.is_checked()
     with again.expect_download() as given:
         data.get_by_role("button", name="Download an export", exact=True).click()
     in_the_export = SAMPLE_VALUE.encode() in Path(given.value.path()).read_bytes()
     assert not in_the_export
+    # One that was asked to has it, as it was typed: so the look above could have found it.
+    with_the_keys.check()
+    with again.expect_download() as given:
+        data.get_by_role("button", name="Download an export", exact=True).click()
+    in_the_export = SAMPLE_VALUE.encode() in Path(given.value.path()).read_bytes()
+    assert in_the_export
 
 
 @pytest.mark.parametrize("width", WIDTHS)

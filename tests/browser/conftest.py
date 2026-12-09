@@ -5,7 +5,16 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
-from harness import PLAIN, THEMES, Stocker, open_page, set_theme, start_stocker, theme_of
+from harness import (
+    PLAIN,
+    THEMES,
+    Stocker,
+    open_page,
+    set_theme,
+    start_seeded,
+    start_stocker,
+    theme_of,
+)
 from pages import seed, seed_by_command
 from playwright.sync_api import Browser, sync_playwright
 
@@ -72,11 +81,9 @@ def locked(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Stocker]:
     The two buys and the watchlist are put in by command, before any browser has signed
     in. Nothing is pinned, and ``pages.seed_of`` knows nothing of it.
     """
-    for stocker in start_stocker(
-        tmp_path_factory.mktemp("locked") / "data", STOCKER_PASSWORD=PLAIN
-    ):
-        seed_by_command(stocker)
-        yield stocker
+    yield from start_seeded(
+        tmp_path_factory.mktemp("locked") / "data", seed_by_command, STOCKER_PASSWORD=PLAIN
+    )
 
 
 @pytest.fixture(scope="module", params=THEMES)
