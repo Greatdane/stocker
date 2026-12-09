@@ -334,6 +334,69 @@ def test_the_users_days_are_known_past_the_calendars_end(tmp_path: Path) -> None
     assert calendars.status("XNYS", at("2031-01-07 15:00")).unknown == "calendar_ended"
 
 
+# --- days stocker itself closes, where the library is wrong ---------------------------------
+
+
+def test_bucharest_is_closed_on_6_and_7_january(calendars: CalendarService) -> None:
+    # Wednesday and Thursday, public holidays in Romania since 2024, which the library has
+    # as trading days. Bucharest trades 10:00-17:45, which in January is 08:00-15:45 UTC.
+    epiphany = calendars.status("XBSE", at("2027-01-06 10:00"))
+    assert (epiphany.state, epiphany.next_change) == ("holiday", at("2027-01-08 08:00"))
+    st_john = calendars.status("XBSE", at("2027-01-07 10:00"))
+    assert (st_john.state, st_john.next_change) == ("holiday", at("2027-01-08 08:00"))
+    assert calendars.is_open("XBSE", at("2027-01-06 10:00")) is False
+    assert calendars.trading_at("XBSE", at("2027-01-06 10:00")).state == "outside"
+    # Friday the 8th is an ordinary day.
+    friday = calendars.status("XBSE", at("2027-01-08 10:00"))
+    assert (friday.state, friday.next_change) == ("open", at("2027-01-08 15:45"))
+    assert calendars.trading_at("XBSE", at("2027-01-08 10:00")).state == "session"
+    # Tuesday the 5th, after the close: the next open is Friday's.
+    tuesday = calendars.status("XBSE", at("2027-01-05 16:00"))
+    assert (tuesday.state, tuesday.next_change) == ("closed", at("2027-01-08 08:00"))
+    # And in 2026, a Tuesday and a Wednesday.
+    assert calendars.status("XBSE", at("2026-01-06 10:00")).state == "holiday"
+    assert calendars.status("XBSE", at("2026-01-07 10:00")).state == "holiday"
+    # Nobody else's day changed.
+    assert calendars.status("XWAR", at("2027-01-07 10:00")).state == "open"
+
+
+def test_a_day_stocker_closes_on_a_weekend_is_still_a_weekend() -> None:
+    # 6 and 7 January 2024 were a Saturday and a Sunday.
+    clock = FixedClock(datetime(2024, 1, 2, tzinfo=UTC))
+    calendars = CalendarService(load_exchange_table(), None, clock)
+    saturday = calendars.status("XBSE", at("2024-01-06 10:00"))
+    assert (saturday.state, saturday.next_change) == ("closed", at("2024-01-08 08:00"))
+    assert calendars.status("XBSE", at("2024-01-07 10:00")).state == "closed"
+
+
+def test_the_users_hours_open_a_day_stocker_closes(tmp_path: Path) -> None:
+    # 10:00-14:00 in Bucharest in January is 08:00-12:00 UTC.
+    calendars = with_overrides(tmp_path, '[XBSE.hours]\n"2027-01-06" = "10:00-14:00"\n')
+    opened = calendars.status("XBSE", at("2027-01-06 10:00"))
+    assert (opened.state, opened.next_change) == ("open", at("2027-01-06 12:00"))
+    assert calendars.trading_at("XBSE", at("2027-01-06 10:00")).state == "session"
+    # The day the user said nothing about is still closed.
+    assert calendars.status("XBSE", at("2027-01-07 10:00")).state == "holiday"
+
+
+def test_a_day_stocker_closes_is_not_known_past_the_calendars_end(
+    calendars: CalendarService,
+) -> None:
+    # Only the calendar says which days are weekends, so past its end nothing is said.
+    assert calendars.status("XBSE", at("2031-01-06 10:00")).unknown == "calendar_ended"
+
+
+def test_a_users_own_entry_for_the_exchange_closes_a_day_every_year(tmp_path: Path) -> None:
+    (tmp_path / "exchanges.toml").write_text(
+        '[XWAR]\nname = "Warsaw"\ncountry = "PL"\ntimezone = "Europe/Warsaw"\n'
+        'currency = "PLN"\ncalendar = "XWAR"\n[XWAR.closed_yearly]\n"01-07" = 2027\n',
+        encoding="utf-8",
+    )
+    calendars = CalendarService(load_exchange_table(tmp_path), tmp_path, CLOCK)
+    assert calendars.status("XWAR", at("2027-01-07 10:00")).state == "holiday"
+    assert calendars.status("XWAR", at("2026-01-07 10:00")).state == "open"
+
+
 BROKEN = [
     ("[XLON\n", "TOML"),
     ('[XLON]\nclosed = ["2026-02-30"]\n', "2026-02-30"),

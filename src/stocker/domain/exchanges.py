@@ -15,6 +15,7 @@ import tomllib
 import zoneinfo
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
+from datetime import date
 from importlib import resources
 from pathlib import Path
 from types import MappingProxyType
@@ -34,9 +35,22 @@ _MIC = re.compile(r"[A-Z0-9]{4}", re.ASCII)
 _TICKER = "{ticker}"
 # In a ticker, a share class is always written after a full stop.
 _CLASS_MARK = "."
+# A day of the year, as the table writes it: 6 January is "01-06".
+_MONTH_DAY = re.compile(r"(\d{2})-(\d{2})", re.ASCII)
+# A year every month and day of the year can be tried in: it has a 29 February.
+_A_LEAP_YEAR = 2000
 
 _EXCHANGE_KEYS = frozenset(
-    {"name", "short_name", "country", "timezone", "currency", "calendar", "symbols"}
+    {
+        "name",
+        "short_name",
+        "country",
+        "timezone",
+        "currency",
+        "calendar",
+        "closed_yearly",
+        "symbols",
+    }
 )
 _SYMBOLS_KEYS = frozenset({"format", "exchange_codes", "suffixes", "class_separator"})
 
@@ -78,10 +92,19 @@ class Exchange:
     short_name: str | None = None
     # By provider id.
     symbols: Mapping[str, ProviderSymbols] = field(default_factory=dict)
+    # Days with no trading every year that the calendar has as trading days: the month
+    # and day, and the first year it is closed.
+    closed_yearly: Mapping[tuple[int, int], int] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        # A copy that cannot be changed, so one table can be shared by everything.
+        # Copies that cannot be changed, so one table can be shared by everything.
         object.__setattr__(self, "symbols", MappingProxyType(dict(self.symbols)))
+        object.__setattr__(self, "closed_yearly", MappingProxyType(dict(self.closed_yearly)))
+
+    def closed_every_year_on(self, day: date) -> bool:
+        """True when ``day`` is one the table closes every year, in a year it does."""
+        since = self.closed_yearly.get((day.month, day.day))
+        return since is not None and day.year >= since
 
 
 class ExchangeTable:
@@ -294,7 +317,30 @@ def _exchange(mic: str, entry: Any) -> Exchange:
         calendar=calendar,
         short_name=short_name,
         symbols=symbols,
+        closed_yearly=_closed_yearly(table.get("closed_yearly", {}), f"[{mic}.closed_yearly]"),
     )
+
+
+def _closed_yearly(entry: Any, where: str) -> dict[tuple[int, int], int]:
+    closed: dict[tuple[int, int], int] = {}
+    for written, since in _a_table(entry, where, None).items():
+        match = _MONTH_DAY.fullmatch(written)
+        if match is None:
+            raise ExchangeTableError(
+                f"{where}: {written!r} is not a day of the year (write 6 January as 01-06)"
+            )
+        month, day = int(match[1]), int(match[2])
+        try:
+            date(_A_LEAP_YEAR, month, day)
+        except ValueError as error:
+            raise ExchangeTableError(f"{where}: {written!r} is not a day of the year") from error
+        # A bool is an int to Python, and is not a year.
+        if isinstance(since, bool) or not isinstance(since, int) or not 1900 <= since <= 9999:
+            raise ExchangeTableError(
+                f"{where}: {written!r} needs the first year it is closed, as a number like 2024"
+            )
+        closed[(month, day)] = since
+    return closed
 
 
 def _provider_symbols(entry: Any, where: str) -> ProviderSymbols:

@@ -2516,6 +2516,18 @@ async def test_a_holiday_fires_nothing_and_logs_nothing(
     assert job_messages(caplog, logging.INFO) == []
 
 
+async def test_a_day_stocker_itself_closes_waits_as_any_holiday_does(market: Market) -> None:
+    # Epiphany, a Wednesday: Bucharest is closed, though the library has it trading, at
+    # an hour (12:00 there) when it otherwise would.
+    alert_id = market.alert(market.stock("ZZZB", mic="XBSE", currency="RON"), "400")
+    market.clock.moment = at("10:00", day="2027-01-06")
+    market.price("ZZZB", "412", prev="395", currency="RON")
+
+    assert await market.check() == CheckResult(checked=0, fired=0, failures=0, closed=1)
+    assert market.alert_row(alert_id).status == "active"
+    assert market.phone.sent == [] and log_rows(market.session_factory) == []
+
+
 async def test_an_exchange_of_unknown_hours_is_judged_on_any_fresh_price(market: Market) -> None:
     # No exchange in the table has this code: nothing says when it trades.
     market.alert(market.stock("ZZZX", mic="XZZZ"), "400")

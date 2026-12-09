@@ -1,5 +1,6 @@
 import logging
 import zoneinfo
+from datetime import date
 from pathlib import Path
 
 import pytest
@@ -262,6 +263,12 @@ def test_without_a_user_file_the_bundled_table_is_used(
         (ITS_SYMBOLS + 'format = "{ticker}.ZZ"\nsuffixes = ".ZY"\n', "suffixes"),
         # A code the bundled table already gives to another exchange.
         (ITS_SYMBOLS + 'format = "{ticker}.ZZ"\nexchange_codes = ["LSE"]\n', "LSE"),
+        (A_VALID_ENTRY + 'closed_yearly = ["01-06"]\n', "closed_yearly"),
+        (A_VALID_ENTRY + '[XZZZ.closed_yearly]\n"6 Jan" = 2024\n', "6 Jan"),
+        (A_VALID_ENTRY + '[XZZZ.closed_yearly]\n"02-30" = 2024\n', "02-30"),
+        (A_VALID_ENTRY + '[XZZZ.closed_yearly]\n"01-06" = "2024"\n', "01-06"),
+        (A_VALID_ENTRY + '[XZZZ.closed_yearly]\n"01-06" = true\n', "01-06"),
+        (A_VALID_ENTRY + '[XZZZ.closed_yearly]\n"01-06" = 24\n', "01-06"),
         ("XZZZ = 1\n", "XZZZ"),
     ],
 )
@@ -350,3 +357,44 @@ def test_a_short_name_that_is_empty_is_refused(
         table = load_exchange_table(tmp_path)
     assert table.get("XZZZ") is None
     assert "needs 'short_name', as text that is not empty" in caplog.text
+
+
+# --- days closed every year, where the library's calendar does not have them ---------------
+
+
+def test_bucharest_is_closed_on_6_and_7_january_from_2024_on() -> None:
+    # Epiphany and St John the Baptist: Romanian public holidays since Law 52/2023, which
+    # exchange_calendars 4.13.4 has as trading days.
+    bucharest = load_exchange_table().get("XBSE")
+    assert bucharest is not None
+    assert dict(bucharest.closed_yearly) == {(1, 6): 2024, (1, 7): 2024}
+    for year in (2024, 2027, 2040):
+        assert bucharest.closed_every_year_on(date(year, 1, 6)), year
+        assert bucharest.closed_every_year_on(date(year, 1, 7)), year
+        assert not bucharest.closed_every_year_on(date(year, 1, 8)), year
+    # Before the law they were trading days.
+    assert not bucharest.closed_every_year_on(date(2023, 1, 6))
+    assert not bucharest.closed_every_year_on(date(2023, 1, 7))
+
+
+def test_no_other_bundled_exchange_has_a_day_closed_every_year() -> None:
+    assert [e.mic for e in load_exchange_table().all() if e.closed_yearly] == ["XBSE"]
+
+
+def test_a_users_entry_can_close_a_day_every_year(tmp_path: Path) -> None:
+    (tmp_path / OVERRIDE_FILE).write_text(
+        A_VALID_ENTRY + '[XZZZ.closed_yearly]\n"02-29" = 2026\n"12-24" = 2025\n'
+    )
+    added = load_exchange_table(tmp_path).get("XZZZ")
+    assert added is not None
+    assert added.closed_every_year_on(date(2025, 12, 24))
+    assert not added.closed_every_year_on(date(2024, 12, 24))
+    assert added.closed_every_year_on(date(2028, 2, 29))
+    assert not added.closed_every_year_on(date(2028, 2, 28))
+
+
+def test_the_days_closed_every_year_cannot_be_changed_after_loading() -> None:
+    bucharest = load_exchange_table().get("XBSE")
+    assert bucharest is not None
+    with pytest.raises(TypeError):
+        bucharest.closed_yearly[(1, 8)] = 2024  # type: ignore[index]

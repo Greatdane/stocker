@@ -7,6 +7,10 @@
 #               No two exchanges here share one.
 #   calendar    the exchange_calendars name its opening hours follow; left out
 #               where they are not known
+#   [MIC.closed_yearly]   days with no trading every year that the calendar has as
+#               trading days: "MM-DD" = the first year it is closed. They apply
+#               on the days the calendar covers; hours given for such a day in
+#               calendars.toml in the data directory open it.
 #   [MIC.symbols.PROVIDER]   how that provider writes a symbol on this exchange:
 #     format            "{ticker}" followed by the provider's suffix, if it has one
 #     exchange_codes    the provider's own codes that mean this exchange
@@ -625,6 +629,11 @@ country = "RO"
 timezone = "Europe/Bucharest"
 currency = "RON"
 calendar = "XBSE"
+# Epiphany and St John the Baptist, public holidays in Romania since 2024 (Law
+# 52/2023). exchange_calendars 4.13.4 has them as trading days.
+[XBSE.closed_yearly]
+"01-06" = 2024
+"01-07" = 2024
 [XBSE.symbols.yfinance]
 format = "{ticker}.RO"
 exchange_codes = ["BVB"]

@@ -16,6 +16,10 @@ day its own hours, for when the library is wrong or has not caught up::
     [XLON.hours]
     "2026-12-24" = "08:00-12:30"
 
+The exchange table can close a day of every year that the library has as a trading
+day (``closed_yearly``): Bucharest on 6 and 7 January. The user's own days come first,
+so hours the user gives such a day open it.
+
 Nothing here ever guesses. An exchange with no calendar, one whose calendar the
 library cannot build, and a time after a calendar's last day all read as
 ``unknown``, with the reason.
@@ -270,12 +274,14 @@ class CalendarService:
 
 
 class _Days:
-    """The days of one exchange: the user's own where there are any, else the calendar's."""
+    """The days of one exchange: the user's own where there are any, else the calendar's
+    without the days the exchange table closes every year."""
 
     def __init__(
         self, exchange: Exchange, calendar: _Calendar | None, override: _Override | None
     ) -> None:
         self.zone = ZoneInfo(exchange.timezone)
+        self._exchange = exchange
         self._calendar = calendar
         self._override = override
         # With no calendar, the only closed days known are ones the user named: holidays.
@@ -296,6 +302,10 @@ class _Days:
         calendar = self._calendar
         if calendar is None or not calendar.first <= day <= calendar.last:
             return None
+        # A day the exchange table closes every year, which the library has as a trading
+        # day. Only where the calendar reaches: it is the calendar that knows a weekend.
+        if self._exchange.closed_every_year_on(day):
+            return _Day(intervals=(), early=False)
         return calendar.sessions.get(day, _Day(intervals=(), early=False))
 
     def next_change(self, today: date, moment: datetime) -> datetime | None:

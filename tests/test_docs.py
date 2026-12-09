@@ -464,12 +464,21 @@ def test_the_money_doc_states_the_limits_the_code_has() -> None:
         "second process",
         "31 December 2026",
         "Shanghai and Shenzhen",
-        "Bucharest is shown as trading on 6 and 7 January",
-        "Romanian public holidays",
         "Every Friday, Tel Aviv is shown as closing early",
         "earlier than usual",
     ):
         assert known in said, known
+    # Bucharest's 6 and 7 January are closed by the exchange table: no longer a limit.
+    assert "Bucharest is shown as trading" not in said
+
+
+def test_the_readme_says_which_days_stocker_closes_itself() -> None:
+    said = " ".join(README.read_text().split())
+    bucharest = load_exchange_table().get("XBSE")
+    assert bucharest is not None
+    assert dict(bucharest.closed_yearly) == {(1, 6): 2024, (1, 7): 2024}
+    assert "stocker closes Bucharest on 6 and 7 January itself" in said
+    assert "public holidays in Romania since 2024" in said
 
 
 def test_the_readme_links_the_money_doc() -> None:
