@@ -36,6 +36,10 @@
 # rows 1 to 4 is stopped before them, the way row 9 stops it, and row 9 says how
 # that went.
 #
+# No STOCKER_ variable of the shell it is run from reaches a container: they are all
+# dropped at the start. Compose would otherwise take them before the .env that rows 5
+# and 8 write, and a password hash left in the shell would be the one tested.
+#
 # Everything it makes is named `stocker-check-<run>…`: containers, volumes, the
 # Compose project and its network, the image of row 10, and a folder under TMPDIR.
 # All of it is removed when the script ends, however it ends, and nothing else on
@@ -79,6 +83,13 @@ wanted() {
     done
     return 1
 }
+
+# Compose reads the shell before the .env beside its file. Rows 5 and 8 set stocker by
+# that .env, so nothing of the shell's own is left for Compose to find; STOCKER_IMAGE
+# is set again, to the image given, where Compose is started.
+for name in $(compgen -v STOCKER_ || true); do
+    unset "$name"
+done
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 SELF="$ROOT/scripts/docker_check.sh"

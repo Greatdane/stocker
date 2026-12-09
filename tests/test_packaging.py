@@ -374,8 +374,10 @@ def test_the_japanese_font_files_match_their_checksums() -> None:
         assert len(content) == size, name
         assert hashlib.sha256(content).hexdigest() == lines[name], name
     assert {path.name for path in FONTS.glob("IBMPlexSansJP-*")} == JAPANESE_FONTS.keys()
-    # Every font file, and the licence beside them, has its line.
-    assert {path.name for path in FONTS.iterdir()} - {"CHECKSUMS"} == names_in(FONTS / "CHECKSUMS")
+    # Every font file, and the licence beside them, has its line. A file whose name starts
+    # with a dot is the machine's own (a Mac's .DS_Store), not one of stocker's.
+    kept = {path.name for path in FONTS.iterdir() if not path.name.startswith(".")}
+    assert kept - {"CHECKSUMS"} == names_in(FONTS / "CHECKSUMS")
 
 
 def test_the_japanese_font_has_a_licence_entry() -> None:
@@ -571,7 +573,11 @@ def test_the_stylesheet_is_built_on_the_machine_that_builds() -> None:
 
 
 def run_docker_check(
-    tmp_path: Path, *arguments: str, rows: str | None = None
+    tmp_path: Path,
+    *arguments: str,
+    rows: str | None = None,
+    shell: dict[str, str] | None = None,
+    failing: str = "run|compose|buildx",
 ) -> tuple[subprocess.CompletedProcess[str], list[str]]:
     """Run the script with a ``docker`` first on PATH that only writes down what it is asked.
 
@@ -586,7 +592,9 @@ def run_docker_check(
     shim.write_text(
         "#!/bin/sh\n"
         f'echo "$*" >> "{calls}"\n'
-        'case "$1" in run|compose|buildx) exit 1 ;; esac\n'
+        # What Compose would read from the shell it is run in, written down beside it.
+        f'[ "$1" = compose ] && env | grep "^STOCKER_" | sort >> "{shims}/given"\n'
+        f'case "$1" in {failing}) exit 1 ;; esac\n'
         "exit 0\n"
     )
     shim.chmod(0o755)
@@ -597,6 +605,7 @@ def run_docker_check(
     }
     if rows is not None:
         environment["DOCKER_CHECK_ROWS"] = rows
+    environment.update(shell or {})
     done = subprocess.run(
         ["/bin/bash", str(DOCKER_CHECK), *arguments],
         capture_output=True,
@@ -667,6 +676,29 @@ def test_the_docker_check_leaves_nothing_behind_and_touches_only_what_it_named(
             assert named and all(name.startswith("stocker-check-") for name in named), call
         assert "prune" not in words and "push" not in words and "login" not in words, call
         assert "pull" not in words, call
+
+
+def test_the_docker_check_hands_compose_nothing_of_the_shell_it_is_run_from(
+    tmp_path: Path,
+) -> None:
+    """A STOCKER_ variable in the shell would win over the .env the rows write."""
+    shell = {
+        "STOCKER_PASSWORD_HASH": "scrypt:of-the-shell",
+        "STOCKER_PASSWORD": "of-the-shell",
+        "STOCKER_SECRET_KEY": "of-the-shell",
+        "STOCKER_ALLOWED_HOSTS": "of.the.shell",
+        "STOCKER_IMAGE": "stocker:of-the-shell",
+        "STOCKER_PROVIDER": "yfinance",
+    }
+    # `docker run` succeeds here, so that the rows get as far as Compose.
+    done, calls = run_docker_check(
+        tmp_path, "stocker:check", "8765", rows="5 8", shell=shell, failing="compose|buildx"
+    )
+    assert done.returncode == 1
+    assert [call for call in calls if call.startswith("compose ")]
+    given = (tmp_path / "shims" / "given").read_text().splitlines()
+    # The image to run is the one the script was given, and nothing else is handed on.
+    assert given and set(given) == {"STOCKER_IMAGE=stocker:check"}
 
 
 def test_the_docker_check_never_publishes_port_8080_or_asks_a_real_source() -> None:

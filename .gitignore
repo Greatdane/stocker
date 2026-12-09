@@ -14,3 +14,4 @@ src/stocker/web/static/css/app.css
 bin/
 *.mo
 scripts/echarts/node_modules/
+.DS_Store

@@ -886,3 +886,18 @@ def test_the_release_attaches_the_sources_it_fetched_before_anything_is_publishe
     assert "set -euo pipefail" in script
     for word in ("TOKEN", "set -x", "xtrace", "eval", "gh "):
         assert word not in script, word
+
+
+def test_the_sources_are_fetched_and_checked_before_any_image_is_pushed() -> None:
+    """A dead address or a changed archive stops the release with nothing published."""
+    import yaml
+
+    jobs = yaml.safe_load(WORKFLOW.read_text())["jobs"]
+    runs = [step.get("run", "") for step in jobs["check"]["steps"]]
+    (fetch,) = [run for run in runs if "release_sources.sh" in run]
+    assert fetch == 'scripts/release_sources.sh "$RUNNER_TEMP/sources-checked"'
+    # Both jobs that push wait for it, and the check job can write nowhere.
+    assert jobs["image"]["needs"] == "check" and jobs["publish"]["needs"] == "image"
+    assert "permissions" not in jobs["check"]
+    for run in runs:
+        assert "docker login" not in run and "docker push" not in run, run

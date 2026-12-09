@@ -971,6 +971,38 @@ def test_the_docker_check_runs_the_commands_the_readme_gives() -> None:
     assert "--restart unless-stopped" in script and '-v "$PWD/data":/data' in script
 
 
+def test_the_readme_says_the_open_folder_warning_is_said_once_and_where_it_is_remembered() -> None:
+    from stocker.data_dir import SAID_FILE
+
+    flowing = _flowing(README)
+    assert "each time it starts" not in flowing
+    assert "says so in its log once, and again only if the folder's permissions change" in flowing
+    assert f"`{SAID_FILE}`" in flowing
+    # On Unraid the folder is open as Unraid makes it, and the line to close it is given.
+    assert "chmod 700 /mnt/user/appdata/stocker" in _commands(README.read_text())
+
+
+def test_the_readme_says_another_user_needs_a_folder_of_its_own_and_not_a_volume() -> None:
+    """Docker fills a new volume from the image's /data, which belongs to user 1000."""
+    flowing = _flowing(README)
+    assert (
+        "With `--user`, mount a folder that user owns, as the commands above do, and not a "
+        "Docker volume"
+    ) in flowing
+    assert "`:nocopy`" in flowing
+    # What scripts/docker_check.sh does to try another user on a volume: nocopy, and a chown.
+    script = (ROOT / "scripts" / "docker_check.sh").read_text()
+    assert ":/data:nocopy" in script and 'sh -c "chown $2 /data && chmod 700 /data"' in script
+
+
+def test_the_readme_says_where_each_versions_lgpl_sources_are() -> None:
+    flowing = _flowing(README)
+    assert (
+        "the source archives for each version of the image are attached to that version's "
+        "GitHub release, at <https://github.com/Greatdane/stocker/releases>."
+    ) in flowing
+
+
 # --- the top of the README, read as a stranger would -------------------------------------
 
 

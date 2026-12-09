@@ -3,9 +3,12 @@
 The database holds the owner's alerts and notification addresses. Stocker
 creates its directory and its files closed to every other user of the machine.
 A directory that was already there is the owner's to arrange: it is used as it
-is, with a warning if others can get into it.
+is, with a warning if others can get into it. The warning is said once for the
+permissions the directory has, not at every start: a file in the directory
+remembers the permissions it was said of.
 """
 
+import contextlib
 import errno
 import logging
 import os
@@ -25,7 +28,11 @@ PRIVATE_FILE_MODE = 0o600
 # imported here; a test holds the two the same.
 DATABASE_FILES = ("stocker.db", "stocker.db-wal", "stocker.db-shm")
 
-# Directories already warned about, so that one start says it once.
+# The file in a data directory that others can open, holding the permissions the warning
+# was last said of, as three octal digits. It is there only while the directory is open.
+SAID_FILE = ".said-open-to-others"
+
+# Directories already looked at, so that one start looks, and says it, once.
 _warned: set[Path] = set()
 
 
@@ -45,18 +52,40 @@ def ensure_data_dir(data_dir: Path) -> None:
 
 
 def _warn_if_open_to_others(data_dir: Path) -> None:
+    """Say that others can open ``data_dir``, once for the permissions it has.
+
+    A server's shared folders are often open on purpose, and a line at every start is
+    then noise that hides the lines that matter. It is said again when the permissions
+    change, and when nothing can be remembered because the folder cannot be written in.
+    """
     mode = stat.S_IMODE(data_dir.stat().st_mode)
+    said = data_dir / SAID_FILE
+    if mode & 0o077 == 0:
+        # Closed: opened again later, it is said again.
+        with contextlib.suppress(OSError):
+            said.unlink()
+        return
     key = data_dir.resolve()
-    if mode & 0o077 == 0 or key in _warned:
+    if key in _warned:
         return
     _warned.add(key)
+    now = f"{mode:03o}\n"
+    try:
+        if said.read_text(encoding="ascii") == now:
+            return
+    except (OSError, ValueError):
+        pass
     logger.warning(
         "The data directory %s can be opened by other users of this machine (mode %03o). "
         "It holds your alerts and notification addresses: run `chmod 700` on it to keep "
-        "them to yourself.",
+        "them to yourself. This is not said again unless its permissions change.",
         data_dir,
         mode,
     )
+    with contextlib.suppress(OSError):
+        descriptor = os.open(said, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, PRIVATE_FILE_MODE)
+        with os.fdopen(descriptor, "w", encoding="ascii") as file:
+            file.write(now)
 
 
 def create_private_file(path: Path) -> None:
@@ -113,11 +142,19 @@ def _why_not(data_dir: Path, error: OSError) -> str:
             "stocker cannot use {folder} as its data folder: it, or a folder above it, is a "
             "file and not a folder."
         ).format(folder=data_dir)
-    if error.errno in (errno.ENOSPC, errno.EDQUOT):
+    if error.errno == errno.ENOSPC:
         return _(
             "stocker cannot write in its data folder {folder}: there is no room left on the "
             "disk it is on, so make room there and start stocker again."
         ).format(folder=data_dir)
+    if error.errno == errno.EDQUOT:
+        # The disk may be far from full: a quota is a share of it, set for a user, a group
+        # or a folder, and it is the share that is used up.
+        return _(
+            "stocker cannot write in its data folder {folder}: the quota on the disk it is "
+            "on is used up for user number {user} or for the folder, so free some of it or "
+            "raise the quota, and start stocker again."
+        ).format(folder=data_dir, user=os.geteuid())
     return _(
         'stocker cannot write in its data folder {folder}: the system says "{reason}".'
     ).format(folder=data_dir, reason=error.strerror or error.__class__.__name__)

@@ -126,6 +126,15 @@ Unraid terminal and start the container again:
 chown -R 99:100 /mnt/user/appdata/stocker
 ```
 
+Folders in appdata are usually open to the other users of the server. stocker
+says so in its log the first time it starts, and not again while the folder
+stays as it is. You can close it to them once it belongs to 99:100, as
+["The data folder"](#the-data-folder) advises:
+
+```bash
+chmod 700 /mnt/user/appdata/stocker
+```
+
 The template and the image can be fetched only once this repository and its
 package are public. The template has not yet been tried on a real Unraid
 server: if a step here is not what your Unraid shows, please say so in an
@@ -159,7 +168,9 @@ it closed to the other users of the machine: that is what `chmod 700 data`
 above does. stocker creates its files in it readable by their owner alone, and
 when it has to create the folder itself it closes that too. A folder that is
 already there is left as you made it; if others can open it, stocker says so
-once in its log each time it starts.
+in its log once, and again only if the folder's permissions change. It
+remembers having said it in a small file in the folder,
+`.said-open-to-others`, which it removes once the folder is closed.
 
 Inside the container stocker runs as an ordinary user, number 1000, not as
 root. On Linux the folder you mount must be writable by that user, which is
@@ -174,6 +185,12 @@ and run the container as yourself instead: add `--user "$(id -u):$(id -g)"`
 to `docker run`, or a `user:` line holding your own two numbers (shown by
 `id -u` and `id -g`) to the service in `docker-compose.yml`. Docker Desktop on
 macOS and Windows needs neither.
+
+With `--user`, mount a folder that user owns, as the commands above do, and
+not a Docker volume: Docker fills a new volume, named or made because no `-v`
+was given, from the image's own `/data`, which belongs to user 1000, so any
+other user is refused it. Mounting the volume with `:nocopy` does not help: an
+empty volume belongs to root.
 
 When stocker cannot write in the folder, or in its database there, it does
 not start: it stops at once and says why in one line of its log, which names
@@ -1050,7 +1067,9 @@ the image are in [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES).
 Two libraries in it, libidn2 and libiconv, are under the GNU LGPL: the last
 section of that file, "Corresponding source for LGPL components", says how to
 put your own build of them in the image. Their source is attached to every
-release.
+release: the source archives for each version of the image are attached to
+that version's GitHub release, at
+<https://github.com/Greatdane/stocker/releases>.
 
 The scripts and fonts stocker serves are kept in this repository, under
 `src/stocker/web/static/`, each with its sha256 in a `CHECKSUMS` file beside

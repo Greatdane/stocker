@@ -9,8 +9,15 @@ from pathlib import Path
 
 import pytest
 
+from stocker import data_dir as data_dir_module
 from stocker.config import Settings
-from stocker.data_dir import DATABASE_FILES, check_writable, create_private_file, ensure_data_dir
+from stocker.data_dir import (
+    DATABASE_FILES,
+    SAID_FILE,
+    check_writable,
+    create_private_file,
+    ensure_data_dir,
+)
 from stocker.db.session import DATABASE_FILE
 from stocker.main import create_app
 
@@ -103,6 +110,91 @@ def test_existing_private_directory_is_not_warned_about(
     assert loose_dir_warnings(caplog) == []
 
 
+def started_again(monkeypatch: pytest.MonkeyPatch) -> None:
+    """What one start remembers is gone, as it is when stocker is started again."""
+    monkeypatch.setattr(data_dir_module, "_warned", set())
+
+
+def test_a_directory_open_to_others_is_warned_about_at_one_start_and_not_at_the_next(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data_dir = tmp_path / "data"
+    data_dir.mkdir(mode=0o755)
+    ensure_data_dir(data_dir)
+    (warning,) = loose_dir_warnings(caplog)
+    assert "chmod 700" in warning and "not said again" in warning
+    for _ in range(3):
+        started_again(monkeypatch)
+        ensure_data_dir(data_dir)
+    assert loose_dir_warnings(caplog) == [warning]
+    # What is remembered is kept in the folder, to its owner alone, and nothing else is changed.
+    assert mode(data_dir) == 0o755
+    assert {path.name: oct(mode(path)) for path in data_dir.iterdir()} == {SAID_FILE: oct(0o600)}
+
+
+def test_a_directory_opened_another_way_is_warned_about_again(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data_dir = tmp_path / "data"
+    data_dir.mkdir(mode=0o750)
+    ensure_data_dir(data_dir)
+    started_again(monkeypatch)
+    data_dir.chmod(0o777)
+    ensure_data_dir(data_dir)
+    first, second = loose_dir_warnings(caplog)
+    assert "mode 750" in first and "mode 777" in second
+    started_again(monkeypatch)
+    ensure_data_dir(data_dir)
+    assert len(loose_dir_warnings(caplog)) == 2
+
+
+def test_a_directory_closed_and_opened_again_is_warned_about_again(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data_dir = tmp_path / "data"
+    data_dir.mkdir(mode=0o755)
+    ensure_data_dir(data_dir)
+    started_again(monkeypatch)
+    data_dir.chmod(0o700)
+    ensure_data_dir(data_dir)
+    # Closed, it has nothing to remember.
+    assert list(data_dir.iterdir()) == []
+    started_again(monkeypatch)
+    data_dir.chmod(0o755)
+    ensure_data_dir(data_dir)
+    assert len(loose_dir_warnings(caplog)) == 2
+
+
+@pytest.mark.parametrize("kept", ["", "rubbish\n", "0755 and more\n"])
+def test_what_is_remembered_and_cannot_be_read_is_not_believed(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, kept: str
+) -> None:
+    data_dir = tmp_path / "data"
+    data_dir.mkdir(mode=0o755)
+    (data_dir / SAID_FILE).write_text(kept)
+    ensure_data_dir(data_dir)
+    assert len(loose_dir_warnings(caplog)) == 1
+    assert (data_dir / SAID_FILE).read_text() == "755\n"
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can write anywhere")
+def test_a_directory_that_cannot_be_written_in_is_still_warned_about(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    data_dir.chmod(0o555)
+    try:
+        ensure_data_dir(data_dir)
+        started_again(monkeypatch)
+        ensure_data_dir(data_dir)
+        # Nothing could be remembered, so each start says it.
+        assert len(loose_dir_warnings(caplog)) == 2
+        assert list(data_dir.iterdir()) == []
+    finally:
+        data_dir.chmod(0o700)
+
+
 def test_private_file_is_created_once_and_an_existing_one_is_left_as_it_is(tmp_path: Path) -> None:
     fresh = tmp_path / "fresh"
     create_private_file(fresh)
@@ -189,15 +281,25 @@ def test_a_read_only_mount_is_said_to_be_read_only(
     assert "user number" not in said and "give that user" not in said
 
 
-@pytest.mark.parametrize("number", [errno.ENOSPC, errno.EDQUOT])
-def test_a_full_disk_is_said_to_be_full(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, number: int
-) -> None:
-    refusing(monkeypatch, number)
+def test_a_full_disk_is_said_to_be_full(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    refusing(monkeypatch, errno.ENOSPC)
     said = check_writable(tmp_path / "data")
     assert said is not None and str(tmp_path / "data") in said
     assert "no room" in said and "\n" not in said
+    assert "quota" not in said
     assert "user number" not in said and "give that user" not in said
+
+
+def test_a_quota_used_up_is_said_to_be_a_quota_and_not_a_full_disk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    refusing(monkeypatch, errno.EDQUOT)
+    said = check_writable(tmp_path / "data")
+    assert said is not None and str(tmp_path / "data") in said
+    assert "quota" in said and "\n" not in said
+    # The disk may have room: it is the share of it stocker may use that is gone.
+    assert "no room" not in said
+    assert "give that user" not in said
 
 
 def test_any_other_failure_names_the_folder_and_the_systems_reason(
