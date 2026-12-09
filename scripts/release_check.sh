@@ -16,9 +16,11 @@
 #     and, if the tag is already there, it is the commit the tag names;
 #   - nothing is changed, added or left out of a commit;
 #   - a patch release (v1.2.3 with a last number above 0) has the migrations of its
-#     minor release, the tag v1.2.0, with none added, removed or changed. The image
-#     tag <major.minor> moves to each patch release, and must never bring a change
-#     of the database with it.
+#     minor release, the tag v1.2.0, with none added, removed or changed, and the
+#     file that runs them, env.py, as it was. The image tag <major.minor> moves to
+#     each patch release, and must never bring a change of the database with it.
+#     Nothing else is compared: not the models, and not the code that opens the
+#     database.
 #
 # Each failure is one sentence on standard error. The exit code is 0 when all pass,
 # 1 when one fails, 2 when it was not given a tag. It reads the repository it is in,
@@ -28,6 +30,8 @@ set -euo pipefail
 
 PUBLISHED="ghcr.io/greatdane/stocker"
 MIGRATIONS="src/stocker/db/migrations/versions"
+# What runs them: how a migration is applied is part of what it does to a database.
+MIGRATIONS_ENV="src/stocker/db/migrations/env.py"
 
 [ "$#" -eq 1 ] || {
     echo "usage: [RELEASE_BRANCH=origin/main] scripts/release_check.sh TAG" >&2
@@ -123,14 +127,14 @@ if [ -n "$(git status --porcelain --untracked-files=normal)" ]; then
     refuse "there are changes or new files that are not in a commit."
 fi
 
-# A patch release has the migrations of its minor release, and no others.
+# A patch release has the migrations of its minor release, and no others, run as they were.
 PATCH=$((10#${VERSION##*.}))
 if [ "$TAG" = "v$VERSION" ] && [ "$PATCH" -gt 0 ]; then
     FIRST="v$MINOR.0"
     NEXT="${MINOR%.*}.$((10#${MINOR#*.} + 1)).0"
     if ! git rev-parse --quiet --verify "refs/tags/$FIRST^{commit}" >/dev/null; then
         refuse "there is no tag $FIRST here, so the migrations of $TAG cannot be compared with it."
-    elif ! CHANGED=$(git diff --name-only --no-renames "refs/tags/$FIRST" HEAD -- "$MIGRATIONS"); then
+    elif ! CHANGED=$(git diff --name-only --no-renames "refs/tags/$FIRST" HEAD -- "$MIGRATIONS" "$MIGRATIONS_ENV"); then
         refuse "the migrations of $TAG could not be compared with those of $FIRST."
     elif [ -n "$CHANGED" ]; then
         NAMES=$(printf '%s\n' "$CHANGED" | paste -s -d , - | sed 's/,/, /g')

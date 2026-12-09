@@ -294,6 +294,8 @@ def test_a_release_without_the_template_is_refused(tmp_path: Path) -> None:
 
 MIGRATIONS = "src/stocker/db/migrations/versions"
 FIRST_MIGRATION = f"{MIGRATIONS}/0001_first_tables.py"
+# What runs the migrations: beside the folder, and as much a part of what they do.
+MIGRATIONS_ENV = "src/stocker/db/migrations/env.py"
 PATCH_CHANGELOG = CHANGELOG.replace(
     "## 0.1.0 — 2026-12-01", "## 0.1.1 — 2026-12-20\n\nA fix.\n\n## 0.1.0 — 2026-12-01"
 )
@@ -304,7 +306,9 @@ def set_version(repository: Path, version: str) -> None:
     (repository / "pyproject.toml").write_text(
         f'[project]\nname = "stocker"\nversion = "{version}"\n'
     )
-    (repository / "CHANGELOG.md").write_text(PATCH_CHANGELOG)
+    (repository / "CHANGELOG.md").write_text(
+        PATCH_CHANGELOG.replace("## 0.1.1 — ", f"## {version} — ")
+    )
     (repository / "README.md").write_text(README.format(tag=version))
     (repository / "docker-compose.yml").write_text(COMPOSE.format(tag=version))
     minor = version.rpartition(".")[0]
@@ -312,22 +316,112 @@ def set_version(repository: Path, version: str) -> None:
     commit_all(repository, f"version {version}")
 
 
-def make_patch_repository(tmp_path: Path, *, tagged: bool = True) -> Path:
-    """A repository with one migration, released as 0.1.0 and now at 0.1.1."""
+def make_patch_repository(
+    tmp_path: Path, *, tagged: bool = True, first: str = "0.1.0", patch: str = "0.1.1"
+) -> Path:
+    """A repository with one migration and how migrations are run, released as ``first``
+    (0.1.0) and now at ``patch`` (0.1.1)."""
     repository = make_repository(tmp_path)
     (repository / MIGRATIONS).mkdir(parents=True)
     (repository / FIRST_MIGRATION).write_text('revision = "0001"\n')
+    (repository / MIGRATIONS_ENV).write_text("# how the migrations are run\n")
     commit_all(repository, "the first migration")
     if tagged:
-        git(repository, "tag", "--annotate", "--message", "stocker 0.1.0", "v0.1.0")
+        git(repository, "tag", "--annotate", "--message", f"stocker {first}", f"v{first}")
     (repository / "fix.txt").write_text("a fix that leaves the database alone\n")
-    set_version(repository, "0.1.1")
+    set_version(repository, patch)
     return repository
 
 
 def test_the_check_names_the_folder_the_migrations_are_in() -> None:
     assert list((ROOT / MIGRATIONS).glob("0*.py"))
     assert f'MIGRATIONS="{MIGRATIONS}"' in (ROOT / RELEASE_CHECK).read_text()
+
+
+def test_the_check_names_the_file_that_runs_the_migrations() -> None:
+    assert (ROOT / MIGRATIONS_ENV).is_file()
+    assert f'MIGRATIONS_ENV="{MIGRATIONS_ENV}"' in (ROOT / RELEASE_CHECK).read_text()
+
+
+def test_a_patch_release_that_changes_how_migrations_are_run_is_refused(tmp_path: Path) -> None:
+    repository = make_patch_repository(tmp_path)
+    (repository / MIGRATIONS_ENV).write_text("# run another way\n")
+    commit_all(repository, "env.py changed in a patch")
+    done = release_check(repository, "v0.1.1")
+    assert done.returncode == 1
+    lines = done.stderr.strip().splitlines()
+    assert len(lines) == 1, lines
+    assert MIGRATIONS_ENV in lines[0] and FIRST_MIGRATION not in lines[0]
+    assert "v0.1.0" in lines[0] and "0.2.0" in lines[0] and "minor release" in lines[0]
+
+
+def test_a_patch_release_that_changes_other_code_beside_the_migrations_passes(
+    tmp_path: Path,
+) -> None:
+    """Only the migrations and what runs them are compared: CONTRIBUTING.md says so."""
+    repository = make_patch_repository(tmp_path)
+    (repository / "src/stocker/db/models.py").write_text("# the tables, as code\n")
+    (repository / "src/stocker/db/migrations/script.py.mako").write_text("# a template\n")
+    commit_all(repository, "code beside the migrations")
+    done = release_check(repository, "v0.1.1")
+    assert done.returncode == 0, done.stderr
+
+
+@pytest.mark.parametrize(
+    ("first", "patch", "minor_after"),
+    [
+        ("0.1.0", "0.1.10", "0.2.0"),
+        ("0.1.0", "0.1.08", "0.2.0"),
+        ("1.0.0", "1.0.1", "1.1.0"),
+        ("1.9.0", "1.9.3", "1.10.0"),
+        ("12.34.0", "12.34.56", "12.35.0"),
+    ],
+)
+def test_a_patch_release_of_any_number_is_held_to_its_own_minor_release(
+    tmp_path: Path, first: str, patch: str, minor_after: str
+) -> None:
+    repository = make_patch_repository(tmp_path, first=first, patch=patch)
+    # Another minor release's tag, at a commit whose migrations differ: never the one read.
+    git(repository, "tag", "v0.0.0" if first != "0.0.0" else "v9.9.0", "HEAD~2")
+    done = release_check(repository, f"v{patch}")
+    assert done.returncode == 0, done.stderr
+    assert done.stderr == ""
+
+    (repository / MIGRATIONS / "0002_more.py").write_text("revision = 1\n")
+    commit_all(repository, "a migration in a patch")
+    done = release_check(repository, f"v{patch}")
+    assert done.returncode == 1
+    lines = done.stderr.strip().splitlines()
+    assert len(lines) == 1, lines
+    assert f"v{patch} is a patch release" in lines[0]
+    assert f"those of v{first} (" in lines[0]
+    assert lines[0].endswith(f"needs a minor release, {minor_after}.")
+
+
+@pytest.mark.parametrize(
+    "tag", ["v0.1.1-rc1", "v0.1.1rc1", "v0.1.1.dev0", "v0.1.1+build", "v0.1.1-0", "v0.1.1 "]
+)
+def test_a_tag_that_seems_a_pre_release_is_refused_for_its_form_alone(
+    tmp_path: Path, tag: str
+) -> None:
+    """With a migration added too: the one thing said is that the tag is no version tag."""
+    repository = make_patch_repository(tmp_path)
+    (repository / MIGRATIONS / "0002_more.py").write_text("revision = 1\n")
+    commit_all(repository, "a migration in a patch")
+    done = release_check(repository, tag)
+    assert done.returncode == 1
+    lines = done.stderr.strip().splitlines()
+    assert lines == [
+        "release_check: the tag is not of the form v1.2.3, so it is not v0.1.1, the version "
+        "in pyproject.toml."
+    ]
+
+
+def test_contributing_says_what_of_the_database_a_patch_release_is_checked_for() -> None:
+    said = " ".join((ROOT / "CONTRIBUTING.md").read_text().split())
+    assert f"`{MIGRATIONS}`" in said and f"`{MIGRATIONS_ENV}`" in said
+    assert "`src/stocker/db/models.py`" in said and "`src/stocker/db/session.py`" in said
+    assert "are not compared" in said
 
 
 def test_a_patch_release_that_leaves_the_migrations_alone_passes(tmp_path: Path) -> None:
@@ -490,6 +584,16 @@ INSPECT_SAYS = {
     "absent": 'echo "ERROR: $5: not found" >&2; exit 1',
     "published": "echo '{}'; exit 0",
     "unreachable": 'echo "ERROR: dial tcp: connection refused" >&2; exit 1',
+    # The registry's own two ways of saying that it has no such manifest.
+    "unknown": 'echo "ERROR: unexpected status: 404 Not Found: manifest unknown" >&2; exit 1',
+    "unknown code": 'echo "ERROR: MANIFEST_UNKNOWN: manifest unknown" >&2; exit 1',
+    # Something was not found, and it was not this image in the registry.
+    "no docker": 'echo "bash: line 1: docker: command not found" >&2; exit 127',
+    "no buildx": "echo \"docker: 'buildx' is not a docker command: not found\" >&2; exit 1",
+    "no host": 'echo "ERROR: lookup registry.invalid: host not found" >&2; exit 1',
+    "another image": 'echo "ERROR: $5-arm64: not found" >&2; exit 1',
+    "another registry": 'echo "ERROR: mirror.invalid/$5: not found" >&2; exit 1',
+    "not found, and more": 'echo "ERROR: $5: not found in the cache" >&2; exit 1',
 }
 
 
@@ -628,6 +732,37 @@ def test_a_registry_that_cannot_say_stops_the_push(
     tmp_path: Path, command: tuple[str, ...]
 ) -> None:
     done, calls = release_image(tmp_path, *command, registry="unreachable")
+    assert done.returncode == 1
+    assert len(calls) == 1 and "inspect" in calls[0]
+    assert "could not say" in done.stderr
+
+
+@pytest.mark.parametrize("registry", ["unknown", "unknown code"])
+def test_a_registry_that_says_the_manifest_is_unknown_lets_the_push_go_on(
+    tmp_path: Path, registry: str
+) -> None:
+    done, calls = release_image(tmp_path, "push", "amd64", registry=registry)
+    assert calls[1:] == ["push 127.0.0.1:5055/greatdane/stocker:0.1.0-amd64"]
+    assert "could not say" not in done.stderr
+
+
+@pytest.mark.parametrize(
+    "registry",
+    [
+        "no docker",
+        "no buildx",
+        "no host",
+        "another image",
+        "another registry",
+        "not found, and more",
+    ],
+)
+@pytest.mark.parametrize("command", [("push", "arm64"), ("join",)])
+def test_only_the_registry_saying_this_image_is_not_found_lets_the_push_go_on(
+    tmp_path: Path, command: tuple[str, ...], registry: str
+) -> None:
+    """Something else that was "not found" is not the registry saying the version is new."""
+    done, calls = release_image(tmp_path, *command, registry=registry)
     assert done.returncode == 1
     assert len(calls) == 1 and "inspect" in calls[0]
     assert "could not say" in done.stderr

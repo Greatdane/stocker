@@ -53,7 +53,13 @@ A patch release (`0.1.1`, `0.1.2`) never adds, removes or changes a file in
 release, and the README promises its users that it brings no change of the
 database. A change that needs a migration waits for the next minor release
 (`0.2.0`). `scripts/release_check.sh` compares a patch release's migrations
-with those of the tag `v0.1.0` and refuses the release if they differ.
+with those of the tag `v0.1.0` and refuses the release if they differ. It
+compares `src/stocker/db/migrations/env.py`, which runs them, in the same way.
+
+That is all it compares. `src/stocker/db/models.py`, `src/stocker/db/session.py`
+and the rest of the code are not compared, so a patch release that changes what
+is written to the database without a migration is for its author and its
+reviewer to catch: keep such a change for a minor release too.
 
 ## The Unraid icon
 

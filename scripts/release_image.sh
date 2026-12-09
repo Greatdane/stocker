@@ -91,16 +91,24 @@ may_send() {
 # as after a release that went through and is run again, or a tag pushed a second
 # time. The per-platform tags (:VERSION-amd64, :VERSION-arm64) do not stop them: one
 # left by a run that failed before the join is published nowhere, and a retry pushes
-# it again. A registry that cannot say whether the version is there stops them too.
+# it again. A registry that cannot say whether the version is there stops them too,
+# and so does an answer that is not the registry's own for a manifest it has not got.
 not_yet_published() {
     local said
     if said=$(docker buildx imagetools inspect --raw "$IMAGE:$VERSION" 2>&1 >/dev/null); then
         echo "release_image: $IMAGE:$VERSION is already published, and a published version is never replaced: release a new version instead." >&2
         exit 1
     fi
-    case "$said" in
-        *"not found"* | *"manifest unknown"* | *"MANIFEST_UNKNOWN"*) return 0 ;;
-    esac
+    # Only the registry's own answers for a manifest it does not have: a line that ends
+    # with this very name and ": not found", as buildx writes a 404 for it, or the
+    # registry's error for it, by its words or its code. Anything else that was "not
+    # found" (docker itself, buildx, a host, another image) is not that answer.
+    local line
+    while IFS= read -r line; do
+        case "$line" in
+            *" $IMAGE:$VERSION: not found" | *": manifest unknown" | *"MANIFEST_UNKNOWN"*) return 0 ;;
+        esac
+    done <<<"$said"
     echo "release_image: the registry could not say whether $IMAGE:$VERSION is already published, so nothing is pushed." >&2
     printf '%s\n' "$said" | tail -n 3 >&2
     exit 1
