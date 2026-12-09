@@ -70,7 +70,10 @@ docker run -d --name stocker --restart unless-stopped \
 ```
 
 Then open <http://localhost:8080>, or `http://<your server's address>:8080`
-from another device. That is the command for a home server: any device on
+from another device. If port 8080 is already used on the machine, change the
+first number of the published port, for example `-p 8765:8080`, and open
+<http://localhost:8765> (on Unraid, set "Web page port" in the template
+instead). That is the command for a home server: any device on
 your network can open stocker. On a single machine, where only the computer
 it runs on should reach it, publish the port on that computer alone:
 

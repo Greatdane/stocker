@@ -451,6 +451,22 @@ def test_without_a_stored_close_of_before_or_a_price_of_today_the_smaller_move_i
     assert close_to_measure_from(D(101), D(110), between, NOW) == D(110)
 
 
+def test_a_source_ahead_or_behind_in_both_places_is_misread_as_money_md_says() -> None:
+    # The two cases docs/money.md names as left. Two for one, 200 before and 100 after,
+    # and the price has not moved.
+    began = utc("2026-03-04 00:00")
+    half = Fraction(1, 2)
+    # Ahead in both: the daily prices had the split worked in before its ex-date, so the
+    # stored 100 was halved again to 50, and the previous close given is 100 already.
+    ahead = SplitToday(half, close_before=D(50), began=began)
+    assert close_to_measure_from(D(100), D(100), ahead, NOW) == D(50)
+    assert day_move_on(D(100), D(100), ahead, NOW) == D(100)
+    # Behind in both: the stored close is still 200, and so is the previous close given.
+    behind = SplitToday(half, close_before=D(200), began=began)
+    assert close_to_measure_from(D(100), D(200), behind, NOW) == D(200)
+    assert day_move_on(D(100), D(200), behind, NOW) == D(-50)
+
+
 def test_a_stored_close_far_from_both_readings_is_not_believed() -> None:
     # G3 re-check N1: two for one, the source's close is 100 already and the price 102.
     # The stored close is 74 for a share of today: far from 100 and from 50. Going by

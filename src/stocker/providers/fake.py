@@ -109,8 +109,12 @@ DEMO_SEARCH = "demo"
 
 
 def _demo_bars(price: Decimal, today: date) -> tuple[Bar, ...]:
-    """``DEMO_BAR_COUNT`` daily bars ending today, climbing 0.1% of ``price`` a day to reach it."""
-    places = Decimal("0.0001")
+    """``DEMO_BAR_COUNT`` daily bars ending today, climbing 0.1% of ``price`` a day to reach it.
+
+    Each price is to the cent, as a share's is: a page writes a price with every decimal
+    it has, up to four, and a made-up low of 96.129 would be shown as just that.
+    """
+    places = Decimal("0.01")
     bars = []
     for i in range(DEMO_BAR_COUNT):
         days_ago = DEMO_BAR_COUNT - 1 - i

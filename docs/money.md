@@ -542,11 +542,18 @@ misread, and can change direction: with no stored close, the fall of 40%
 above, from a previous close the source had already scaled, would read as a
 rise of 20%.
 
-One case is left in which a split alone can read as a move, and an alert on a
-move within a day can fire on it: a source that says its daily prices have the
+Two cases are left in which a split alone can read as a move, and an alert on
+a move within a day can fire on it. One is a source that says its daily prices have the
 day's split worked in when they have not, while it also gives a previous close
 that is still on the old basis. The stored close then agrees with the wrong
-reading. It takes a source that is behind in both places at once.
+reading. It takes a source that is behind in both places at once. The other
+case is a source that is ahead in both: one that works a split into its daily
+prices before the ex-date, without saying so, while it also gives a previous
+close that is already scaled. stocker then works the split into the stored
+close a second time, the stored close agrees with the wrong reading again, and
+on a 2 for 1 with a previous close of 100.00 and a price of 100.00 the move
+reads about +100%, measured from 50.00 (where a source is behind in both
+places it reads about −50%, measured from 200.00).
 
 ### The split check's hour
 

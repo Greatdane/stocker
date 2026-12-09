@@ -7,7 +7,9 @@ deleted afterwards (time zone UTC, totals in pounds, numbers written as en_GB ha
 puts in the made-up trades of J10 and the alert of J12, and writes six PNG files to
 OUT_DIR, ``docs/screenshots/`` unless told: the dashboard, a stock's page, Holdings and
 Alerts, 1280 pixels wide and light; the dashboard in dark; and a stock's page 375 pixels
-wide. Each is taken at device scale 2, of the window alone, with no browser around it.
+wide. Each is taken at device scale 2, of the window alone, with no browser around it:
+all but Holdings, which is taken down to the foot of its page, so that the allocation
+chart under the table is whole and not cut by the window's lower edge.
 
 A picture is not written when its page shows the data folder, the user's name, the
 machine's name or a home folder, or when the page had a console error or a failed
@@ -79,14 +81,27 @@ def _take_them_all(browser: Browser, stocker: Stocker, out: Path) -> None:
     stock = f"/stocks/{seeded.demo_a}"
     _shoot(browser, stocker, "/", WIDE, out / "dashboard.png")
     _shoot(browser, stocker, stock, WIDE, out / "stock.png")
-    _shoot(browser, stocker, "/holdings", WIDE, out / "holdings.png")
+    _shoot(browser, stocker, "/holdings", WIDE, out / "holdings.png", whole=True)
     _shoot(browser, stocker, "/alerts", SHORT, out / "alerts.png")
     _shoot(browser, stocker, stock, PHONE, out / "stock-phone.png")
     with setting(stocker, "theme", "dark"):
         _shoot(browser, stocker, "/", WIDE, out / "dashboard-dark.png")
 
 
-def _shoot(browser: Browser, stocker: Stocker, path: str, size: tuple[int, int], to: Path) -> None:
+def _shoot(
+    browser: Browser,
+    stocker: Stocker,
+    path: str,
+    size: tuple[int, int],
+    to: Path,
+    *,
+    whole: bool = False,
+) -> None:
+    """Write to ``to`` a picture of ``path`` in a window of ``size``.
+
+    With ``whole``, of the page to its foot and not of the window alone, for a page
+    that is longer than the window and whose last card would be cut by it.
+    """
     width, height = size
     page = open_page(browser, stocker, path, width=width, height=height, scale=SCALE)
     try:
@@ -96,7 +111,7 @@ def _shoot(browser: Browser, stocker: Stocker, path: str, size: tuple[int, int],
         status: int | None = page.status  # type: ignore[attr-defined]
         if status != 200 or problems:
             raise RuntimeError(f"{path} did not open cleanly: {status}, {problems}")
-        taken = page.screenshot(animations="disabled", caret="hide")
+        taken = page.screenshot(animations="disabled", caret="hide", full_page=whole)
     finally:
         page.context.close()
     to.write_bytes(bare_png(taken))

@@ -547,6 +547,10 @@ async def test_demo_stocks_come_with_everything_a_command_can_ask_for() -> None:
         )
         for bar in series.bars:
             assert bar.low <= min(bar.open, bar.close) <= max(bar.open, bar.close) <= bar.high
+            # To the cent, as a made-up share is quoted: a page writes a price with every
+            # decimal it has, up to four, so a low of 96.129 would be read as €96.129.
+            for value in (bar.open, bar.high, bar.low, bar.close):
+                assert value == value.quantize(Decimal("0.01")), (symbol, bar.ts, value)
         assert (await p.describe(symbol)).source == "fake"
 
     assert await p.get_splits("DEMO.A") == [
