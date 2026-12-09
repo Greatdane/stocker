@@ -1,5 +1,6 @@
 """The release's scripts, each run in a git repository the test makes: no Docker, no network."""
 
+import hashlib
 import os
 import re
 import shutil
@@ -601,3 +602,163 @@ def test_the_image_script_joins_with_imagetools_and_checks_both_platforms() -> N
         code,
     ), "join"
     assert 'DOCKER_CHECK_ROWS="1 2 3 4"' in code
+
+
+# --- the source of the LGPL libraries, attached to the release ---------------------------
+
+RELEASE_SOURCES = SCRIPTS / "release_sources.sh"
+SOURCES_FILE = "scripts/licences/lgpl-sources.toml"
+
+
+def source_table(*sources: tuple[str, str, str]) -> str:
+    """A sources file of (file, url, what the archive holds)."""
+    return "".join(
+        f'[[source]]\nname = "made-up"\nversion = "1.0"\nlibrary = "made-up"\n'
+        f'file = "{file}"\nurl = "{url}"\n'
+        f'sha256 = "{hashlib.sha256(holds.encode()).hexdigest()}"\n\n'
+        for file, url, holds in sources
+    )
+
+
+def release_sources(
+    tmp_path: Path, table: str, *arguments: str, served: str = "what $url holds"
+) -> tuple[subprocess.CompletedProcess[str], list[str]]:
+    """Run a copy of the script beside ``table``, with a ``curl`` that fetches nothing.
+
+    The ``curl`` writes down what it is asked and puts ``served`` in the file it is told
+    to write: by default "what <the address> holds".
+    """
+    repository = tmp_path / "repository"
+    (repository / "scripts/licences").mkdir(parents=True, exist_ok=True)
+    shutil.copy2(RELEASE_SOURCES, repository / "scripts/release_sources.sh")
+    (repository / SOURCES_FILE).write_text(table)
+    shims = tmp_path / "shims"
+    shims.mkdir(exist_ok=True)
+    calls = tmp_path / "calls"
+    calls.write_text("")
+    shim = shims / "curl"
+    shim.write_text(
+        "#!/bin/sh\n"
+        f'echo "$*" >> "{calls}"\n'
+        'for last; do :; done; url=$last; output=""\n'
+        'while [ "$#" -gt 0 ]; do\n'
+        '    if [ "$1" = "--output" ]; then output=$2; fi\n'
+        "    shift\n"
+        "done\n"
+        f'printf \'%s\' "{served}" > "$output"\n'
+    )
+    shim.chmod(0o755)
+    done = subprocess.run(
+        ["/bin/bash", str(repository / "scripts/release_sources.sh"), *arguments],
+        capture_output=True,
+        text=True,
+        env={"PATH": f"{shims}:/usr/bin:/bin", "HOME": str(tmp_path), "PYTHON": sys.executable},
+        cwd=tmp_path,
+        timeout=60,
+        check=False,
+    )
+    return done, calls.read_text().splitlines()
+
+
+TWO_SOURCES = (
+    ("one-1.0.tar.gz", "https://example.org/one/one-1.0.tar.gz"),
+    ("two-2.0.tar.gz", "https://example.org/archive/v2.0.tar.gz"),
+)
+
+
+def test_the_sources_script_fetches_each_archive_and_checks_it(tmp_path: Path) -> None:
+    table = source_table(*((file, url, f"what {url} holds") for file, url in TWO_SOURCES))
+    into = tmp_path / "sources"
+    done, calls = release_sources(tmp_path, table, str(into))
+    assert done.returncode == 0, done.stderr
+    assert sorted(path.name for path in into.iterdir()) == ["one-1.0.tar.gz", "two-2.0.tar.gz"]
+    for file, url in TWO_SOURCES:
+        assert (into / file).read_text() == f"what {url} holds"
+    # One line for each archive on standard output: the file, whole path.
+    assert done.stdout.splitlines() == [str(into / file) for file, _ in TWO_SOURCES]
+    assert len(calls) == 2
+    for call, (_, url) in zip(calls, TWO_SOURCES, strict=True):
+        assert call.endswith(url)
+        assert "--fail" in call and "--proto =https" in call and "--proto-redir =https" in call
+
+
+def test_an_archive_that_is_not_the_one_named_stops_the_sources_script(tmp_path: Path) -> None:
+    table = source_table(*((file, url, f"what {url} holds") for file, url in TWO_SOURCES))
+    into = tmp_path / "sources"
+    done, calls = release_sources(tmp_path, table, str(into), served="something else")
+    assert done.returncode == 1
+    said = done.stderr.splitlines()[-1]
+    assert said.startswith("release_sources: one-1.0.tar.gz") and "sha256" in said
+    # It stops at the first, and leaves nothing that could be taken for the archive.
+    assert len(calls) == 1
+    assert list(into.iterdir()) == []
+    assert done.stdout == ""
+
+
+@pytest.mark.parametrize(
+    ("file", "url"),
+    [
+        ("one-1.0.tar.gz", "http://example.org/one-1.0.tar.gz"),
+        ("one-1.0.tar.gz", "https://example.org/one 1.0.tar.gz"),
+        ("../one-1.0.tar.gz", "https://example.org/one-1.0.tar.gz"),
+        ("sub/one-1.0.tar.gz", "https://example.org/one-1.0.tar.gz"),
+        (".hidden", "https://example.org/one-1.0.tar.gz"),
+        ("-o", "https://example.org/one-1.0.tar.gz"),
+    ],
+)
+def test_the_sources_script_refuses_a_list_it_cannot_trust(
+    tmp_path: Path, file: str, url: str
+) -> None:
+    done, calls = release_sources(
+        tmp_path, source_table((file, url, "x")), str(tmp_path / "sources")
+    )
+    assert done.returncode == 2
+    assert calls == []
+    assert done.stderr.startswith("release_sources: ") and done.stderr.count("\n") == 1
+
+
+def test_the_sources_script_refuses_an_empty_list_and_a_folder_with_files_in_it(
+    tmp_path: Path,
+) -> None:
+    done, calls = release_sources(tmp_path, "", str(tmp_path / "sources"))
+    assert done.returncode == 2 and calls == []
+    table = source_table(("one-1.0.tar.gz", "https://example.org/one-1.0.tar.gz", "x"))
+    into = tmp_path / "used"
+    into.mkdir()
+    (into / "already").write_text("here")
+    done, calls = release_sources(tmp_path, table, str(into))
+    assert done.returncode == 2 and calls == []
+    assert "empty" in done.stderr
+    # And it is told where to put them, with no default.
+    done, calls = release_sources(tmp_path, table)
+    assert done.returncode == 2 and calls == []
+    # Two archives under one name would be one file.
+    twice = source_table(
+        ("one-1.0.tar.gz", "https://example.org/a.tar.gz", "x"),
+        ("one-1.0.tar.gz", "https://example.org/b.tar.gz", "x"),
+    )
+    done, calls = release_sources(tmp_path, twice, str(tmp_path / "sources"))
+    assert done.returncode == 2 and calls == []
+
+
+def test_the_release_attaches_the_sources_it_fetched_before_anything_is_published() -> None:
+    import yaml
+
+    steps = yaml.safe_load(WORKFLOW.read_text())["jobs"]["publish"]["steps"]
+    runs = [step.get("run", "") for step in steps]
+
+    def at(words: str) -> int:
+        found = [index for index, run in enumerate(runs) if words in run]
+        assert len(found) == 1, words
+        return found[0]
+
+    fetch = at('scripts/release_sources.sh "$RUNNER_TEMP/sources"')
+    # A source that cannot be fetched stops the release before the version is published.
+    assert fetch < at("scripts/release_image.sh join") < at("gh release create")
+    create = runs[at("gh release create")]
+    assert create.rstrip().endswith('"$RUNNER_TEMP"/sources/*')
+    assert "Corresponding source for LGPL components" in runs[at("release_notes.py")]
+    script = RELEASE_SOURCES.read_text()
+    assert "set -euo pipefail" in script
+    for word in ("TOKEN", "set -x", "xtrace", "eval", "gh "):
+        assert word not in script, word

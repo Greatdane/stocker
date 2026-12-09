@@ -1,0 +1,51 @@
+# The complete corresponding source of the two libraries under the GNU LGPL that are
+# linked statically into a package the image installs, and of the builds that link them:
+# see "Corresponding source for LGPL components" in THIRD_PARTY_LICENSES.
+#
+# scripts/release_sources.sh fetches each archive, checks it against its sha256 and
+# saves it as "file"; the release workflow attaches them all to the GitHub release, so
+# that the source is offered from the place the image is.
+#
+# "library" is the LGPL library the archive is here for. The two packages are the source
+# archives uv.lock names; a test holds them, and every version here, to uv.lock and to
+# the entries in THIRD_PARTY_LICENSES. When a version moves, change it here and there.
+
+[[source]]
+name = "libiconv"
+version = "1.18"
+library = "libiconv"
+file = "libiconv-1.18.tar.gz"
+url = "https://ftp.gnu.org/gnu/libiconv/libiconv-1.18.tar.gz"
+sha256 = "3b08f5f4f9b4eb82f151a7040bfd6fe6c6fb922efe4b1659c66ea933276965e8"
+
+[[source]]
+name = "lxml"
+version = "6.1.3"
+library = "libiconv"
+file = "lxml-6.1.3.tar.gz"
+url = "https://files.pythonhosted.org/packages/23/ad/28ecd7cb894d172f3c9c80a075eeeb2017ac62e3632cee05a5f9493547eb/lxml-6.1.3.tar.gz"
+sha256 = "45222d94ddd511536f3b2f7d9deae3b2339b4ce0f075f1ca25703b07cad9dd21"
+
+[[source]]
+name = "libidn2"
+version = "2.3.7"
+library = "libidn2"
+file = "libidn2-2.3.7.tar.gz"
+url = "https://ftp.gnu.org/gnu/libidn/libidn2-2.3.7.tar.gz"
+sha256 = "4c21a791b610b9519b9d0e12b8097bf2f359b12f8dd92647611a929e6bfd7d64"
+
+[[source]]
+name = "curl-impersonate"
+version = "2.3.1"
+library = "libidn2"
+file = "curl-impersonate-2.3.1.tar.gz"
+url = "https://github.com/lexiforest/curl-impersonate/archive/refs/tags/v2.3.1.tar.gz"
+sha256 = "7ba6eb87aefa6fb5c0974945e84783bf55faed0d08c70972e3f2807125264451"
+
+[[source]]
+name = "curl-cffi"
+version = "0.17.0"
+library = "libidn2"
+file = "curl_cffi-0.17.0.tar.gz"
+url = "https://files.pythonhosted.org/packages/96/4c/69074f9797d83a5401b3c6bc58c5de5aad6d1a085d0497b87a093a152e87/curl_cffi-0.17.0.tar.gz"
+sha256 = "31ee8500d06d6502ce1ec0b7ded1c5aa8e8f3401bbe37ccd78d6153d859d8f3c"

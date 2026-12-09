@@ -1153,6 +1153,7 @@ APACHE_PRINTED_ONCE = 'is printed once above, under "Rust standard library"'
 CRATE_LICENCES = {
     "MIT",
     "Apache-2.0",
+    "0BSD",
     "BSD-2-Clause",
     "BSD-3-Clause",
     "ISC",
@@ -1165,6 +1166,7 @@ CRATE_LICENCES = {
 # The crates that, as published, put no copyright line above the MIT words in any
 # file: their LICENSE-MIT starts at "Permission is hereby granted".
 MIT_WITHOUT_A_COPYRIGHT_LINE = {
+    "adler2",
     "itoa",
     "lexical-util",
     "once_cell",
@@ -1207,6 +1209,42 @@ def licence_blocks(entry: str) -> dict[str, str]:
     return dict(zip(parts[1::2], parts[2::2], strict=True))
 
 
+def rust_std_crates() -> dict[tuple[str, str], tuple[dict[str, str], list[str]]]:
+    """Each crate the standard library is built from, and the compilers it is in."""
+    found: dict[tuple[str, str], tuple[dict[str, str], list[str]]] = {}
+    tables = tomllib.loads((RUST_CRATES / "crates.toml").read_text())["std"]
+    for table in tables:
+        for crate in table["crates"]:
+            found.setdefault((crate["name"], crate["version"]), (crate, []))[1].append(
+                table["rustc"]
+            )
+    return found
+
+
+def rust_crates_listed() -> list[tuple[str, str, str, dict[str, str]]]:
+    """(what it is inside, its folder of texts, its "Files:" line, the crate), each crate."""
+    listed = [
+        (
+            f"the {package['name']} package",
+            f"{package['name']}/{crate['name']}-{crate['version']}",
+            f"Files: {package['file']} (in the {package['name']} {package['version']} wheel)",
+            crate,
+        )
+        for package in rust_manifest()
+        for crate in package["crates"]
+    ]
+    listed += [
+        (
+            "the Rust standard library",
+            f"rust-std/{name}-{version}",
+            f"Files: Rust standard library {', '.join(compilers)}",
+            crate,
+        )
+        for (name, version), (crate, compilers) in rust_std_crates().items()
+    ]
+    return listed
+
+
 def test_the_rust_crates_listed_are_those_of_the_locked_packages() -> None:
     locked = locked_runtime_packages()
     manifest = rust_manifest()
@@ -1216,65 +1254,69 @@ def test_the_rust_crates_listed_are_those_of_the_locked_packages() -> None:
         assert package["version"] == locked[package["name"]], package["name"]
         assert re.fullmatch(r"\d+\.\d+\.\d+", package["rustc"]), package["name"]
         assert len(package["crates"]) >= 10, package["name"]
-        for crate in package["crates"]:
-            folder = RUST_CRATES / package["name"] / f"{crate['name']}-{crate['version']}"
-            assert any(path.is_file() for path in folder.rglob("*")), folder.name
+    # The standard library's own crates, for each compiler a package was built with.
+    std = tomllib.loads((RUST_CRATES / "crates.toml").read_text())["std"]
+    assert sorted(table["rustc"] for table in std) == sorted(
+        {package["rustc"] for package in manifest}
+    )
+    for table in std:
+        names = {crate["name"] for crate in table["crates"]}
+        assert {"hashbrown", "gimli", "addr2line", "object", "miniz_oxide"} <= names
+        assert "rustc-demangle" in names and "libc" in names
+    listed = rust_crates_listed()
+    for _, folder, _, _ in listed:
+        assert any(path.is_file() for path in (RUST_CRATES / folder).iterdir()), folder
     # And no folder of texts is kept for a crate the list does not name.
-    kept = {
-        f"{path.parent.name}/{path.name}"
-        for path in RUST_CRATES.glob("*/*")
-        if path.is_dir() and path.parent.name in RUST_PACKAGES
-    }
-    assert kept == {
-        f"{package['name']}/{crate['name']}-{crate['version']}"
-        for package in manifest
-        for crate in package["crates"]
-    }
+    kept = {f"{path.parent.name}/{path.name}" for path in RUST_CRATES.glob("*/*") if path.is_dir()}
+    assert kept == {folder for _, folder, _, _ in listed}
 
 
 def test_every_rust_crate_has_a_version_a_licence_and_its_licence_text() -> None:
     entries = rust_entries()
-    listed = 0
-    for package in rust_manifest():
-        for crate in package["crates"]:
-            name = f"{crate['name']} (Rust crate, inside the {package['name']} package)"
-            assert name in entries, name
-            entry = entries[name]
-            lines = entry.splitlines()
-            assert lines[1] == f"Version: {crate['version']}", name
-            assert re.fullmatch(r"\d+\.\d+\.\d+([-+][0-9A-Za-z.+-]+)?", crate["version"]), name
-            assert lines[2] == f"License: {crate['license']}", name
-            assert set(crate["license"].split(" OR ")) <= CRATE_LICENCES, name
-            assert lines[3] == f"URL: https://crates.io/crates/{crate['name']}/{crate['version']}"
-            assert lines[4] == (
-                f"Files: {package['file']} (in the {package['name']} {package['version']} wheel)"
-            ), name
-            # A text of the crate's own, whole: not a name, an address or a pointer alone.
-            blocks = licence_blocks(entry)
-            own = [
-                text
-                for text in blocks.values()
-                if APACHE_PRINTED_ONCE not in text and len(" ".join(text.split())) > 500
+    listed = rust_crates_listed()
+    for inside, _, files, crate in listed:
+        name = f"{crate['name']} (Rust crate, inside {inside})"
+        # One crate at two versions has two entries: find this version's.
+        found = [
+            entry
+            for entry in re.split(r"^(?=Name: .+\nVersion: )", rust_part(), flags=re.MULTILINE)
+            if entry.startswith(f"Name: {name}\nVersion: {crate['version']}\n")
+        ]
+        assert len(found) == 1, name
+        entry = found[0]
+        lines = entry.splitlines()
+        assert re.fullmatch(r"\d+\.\d+\.\d+([-+][0-9A-Za-z.+-]+)?", crate["version"]), name
+        assert lines[2] == f"License: {crate['license']}", name
+        assert set(crate["license"].split(" OR ")) <= CRATE_LICENCES, name
+        assert lines[3] == f"URL: https://crates.io/crates/{crate['name']}/{crate['version']}"
+        assert lines[4] == files, name
+        # A text of the crate's own, whole: not a name, an address or a pointer alone.
+        blocks = licence_blocks(entry)
+        own = [
+            text
+            for text in blocks.values()
+            if APACHE_PRINTED_ONCE not in text and len(" ".join(text.split())) > 500
+        ]
+        assert own, name
+        if "MIT" in crate["license"].split(" OR "):
+            # The MIT notice, with the crate's own copyright line where it has one.
+            notices = [
+                text.split("Permission is hereby granted, free of charge")[0]
+                for text in own
+                if "Permission is hereby granted, free of charge" in text
             ]
-            assert own, name
-            if "MIT" in crate["license"].split(" OR "):
-                # The MIT notice, with the crate's own copyright line where it has one.
-                notices = [
-                    text.split("Permission is hereby granted, free of charge")[0]
-                    for text in own
-                    if "Permission is hereby granted, free of charge" in text
-                ]
-                assert notices, name
-                named = any(re.search(r"(?i)copyright", notice) for notice in notices)
-                assert named == (crate["name"] not in MIT_WITHOUT_A_COPYRIGHT_LINE), name
-            if "Apache-2.0" in crate["license"].split(" OR "):
-                assert any(
-                    APACHE_PRINTED_ONCE in text
-                    or ("Apache License" in text and "END OF TERMS AND CONDITIONS" in text)
-                    for text in blocks.values()
-                ), name
-            listed += 1
-    assert listed == len(entries) - 1 >= 90
+            assert notices, name
+            named = any(re.search(r"(?i)copyright", notice) for notice in notices)
+            assert named == (crate["name"] not in MIT_WITHOUT_A_COPYRIGHT_LINE), name
+        if "Apache-2.0" in crate["license"].split(" OR "):
+            assert any(
+                APACHE_PRINTED_ONCE in text
+                or ("Apache License" in text and "END OF TERMS AND CONDITIONS" in text)
+                for text in blocks.values()
+            ), name
+    # Every entry but the standard library's own is one of these.
+    assert len(listed) == rust_part().count("\nName: ") - 1 >= 110
+    assert len(entries) >= 100
 
 
 def test_the_rust_standard_library_has_its_entry_and_the_apache_text_whole() -> None:
@@ -1295,6 +1337,14 @@ def test_the_rust_standard_library_has_its_entry_and_the_apache_text_whole() -> 
     assert "Apache License Version 2.0, January 2004" in " ".join(apache.split())
     assert "END OF TERMS AND CONDITIONS" in apache
     assert len(apache.splitlines()) > 170
+    # The part of the library under other terms than those two files.
+    builtins = blocks["LICENSE-compiler-builtins.txt"]
+    assert "MIT AND Apache-2.0 WITH LLVM-exception" in " ".join(builtins.split())
+    assert "LLVM Exceptions to the Apache 2.0 License" in builtins
+    assert "The libm crate is available for use under the MIT license." in builtins
+    # It says no more than is so: the library's own crates are listed after it.
+    flat = " ".join(rust_part().split())
+    assert "the crates it is itself built from" in flat
 
 
 def test_the_licence_script_writes_the_rust_part_as_it_is_in_the_file() -> None:
@@ -1334,16 +1384,12 @@ def test_the_lgpl_section_names_both_libraries_their_versions_and_their_source()
             (
                 "https://ftp.gnu.org/gnu/libidn/libidn2-2.3.7.tar.gz",
                 "https://github.com/lexiforest/curl-impersonate/archive/refs/tags/v2.3.1.tar.gz",
-                "https://github.com/lexiforest/curl_cffi/archive/refs/tags/v0.17.0.tar.gz",
             ),
         ),
         (
             "libiconv",
             "lxml",
-            (
-                "https://ftp.gnu.org/gnu/libiconv/libiconv-1.18.tar.gz",
-                "https://github.com/lxml/lxml/archive/refs/tags/lxml-6.1.3.tar.gz",
-            ),
+            ("https://ftp.gnu.org/gnu/libiconv/libiconv-1.18.tar.gz",),
         ),
     ):
         # The version the library's own entry gives, and the locked version of the package.
@@ -1363,3 +1409,63 @@ def test_the_lgpl_section_names_both_libraries_their_versions_and_their_source()
     readme = " ".join((ROOT / "README.md").read_text().split())
     assert "Corresponding source for LGPL components" in readme
     assert "libidn2" in readme and "libiconv" in readme
+
+
+def lgpl_sources() -> dict[str, dict[str, str]]:
+    """Each source archive a release attaches, by the name of what it is the source of."""
+    listed = tomllib.loads((ROOT / "scripts/licences/lgpl-sources.toml").read_text())["source"]
+    assert len({source["file"] for source in listed}) == len(listed) == 5
+    return {source["name"]: source for source in listed}
+
+
+def test_the_sources_a_release_attaches_are_those_of_the_locked_packages() -> None:
+    sources = lgpl_sources()
+    assert sorted(sources) == ["curl-cffi", "curl-impersonate", "libiconv", "libidn2", "lxml"]
+    assert {name: source["library"] for name, source in sources.items()} == {
+        "curl-cffi": "libidn2",
+        "curl-impersonate": "libidn2",
+        "libidn2": "libidn2",
+        "libiconv": "libiconv",
+        "lxml": "libiconv",
+    }
+    lock = {
+        package["name"]: package
+        for package in tomllib.loads((ROOT / "uv.lock").read_text())["package"]
+    }
+    # The two packages: the source archive uv.lock names, by its address and its sha256.
+    for name in ("curl-cffi", "lxml"):
+        source, locked = sources[name], lock[name]
+        assert source["version"] == locked["version"] == locked_runtime_packages()[name]
+        assert source["url"] == locked["sdist"]["url"], name
+        assert f"sha256:{source['sha256']}" == locked["sdist"]["hash"], name
+        assert source["file"] == locked["sdist"]["url"].rsplit("/", 1)[1], name
+    # The libraries, and the build between: the versions their entries give.
+    entries = bundled_entries()
+    for name, entry in (
+        ("libidn2", "libidn2 (inside the curl-cffi package)"),
+        ("libiconv", "libiconv (inside the lxml package)"),
+        ("curl-impersonate", "curl-impersonate (inside the curl-cffi package)"),
+    ):
+        version = re.search(r"^Version: (.+)$", entries[entry], flags=re.MULTILINE)
+        assert version and sources[name]["version"] == version[1], name
+    for name, source in sources.items():
+        assert source["version"] in source["url"], name
+        assert source["file"].endswith(f"-{source['version']}.tar.gz"), name
+        assert source["url"].startswith("https://"), name
+        assert re.fullmatch(r"[0-9a-f]{64}", source["sha256"]), name
+
+
+def test_the_lgpl_section_says_the_sources_are_attached_to_every_release() -> None:
+    section = lgpl_section()
+    flat = " ".join(section.split())
+    assert "attached to every release" in flat
+    assert "https://github.com/Greatdane/stocker/releases" in section
+    assert "scripts/licences/lgpl-sources.toml" in flat
+    for name, source in lgpl_sources().items():
+        # Each archive by the name it is attached under, with its sha256 and where it is from.
+        assert source["file"] in section, name
+        assert source["sha256"] in section, name
+        assert source["url"] in section, name
+    # A rebuild with lxml's own libiconv names the version, or it would fetch the newest.
+    assert f"LIBICONV_VERSION={lgpl_sources()['libiconv']['version']}" in section
+    assert "STATIC_DEPS=true" in section

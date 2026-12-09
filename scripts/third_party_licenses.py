@@ -45,9 +45,10 @@ version, licence and project address, then every licence, notice and authors
 file the package ships. It is written by scripts/third_party_licenses.py from
 the Linux wheels named in uv.lock; do not edit it by hand.
 
-The second part, "Rust crates", lists the Rust standard library and every Rust
-crate compiled into one of those packages, each with its version, licence and
-licence files. The same script writes it, from scripts/licences/rust-crates/.
+The second part, "Rust crates", lists the Rust standard library, the crates it
+is built from and every Rust crate compiled into one of those packages, each
+with its version, licence and licence files. The same script writes it, from
+scripts/licences/rust-crates/.
 
 The third part, "Bundled assets", is written by hand. It lists the files kept
 in this repository or built into the stylesheet, then the libraries compiled
@@ -77,10 +78,12 @@ The crate's LICENSE-APACHE is the Apache License 2.0 with no notice of its own
 added. That text is printed once above, under "{RUST_STD}"."""
 RUST_INTRO = f"""\
 Three of the packages above hold compiled Rust code: cryptography, pydantic-core
-and watchfiles. This part lists the Rust standard library, then, package by
-package, every crate compiled into that package's file in the Linux wheels, at
-the version the package's own Cargo.lock names. The package's own crates are
-under the package's licence, above. The licence files are each crate's own, as
+and watchfiles. This part lists the Rust standard library and the crates it is
+itself built from, then, package by package, every crate compiled into that
+package's file in the Linux wheels, at the version the package's own Cargo.lock
+names. The package's own crates are under the package's licence, above. Crates
+that only run while a package is built (build scripts and procedural macros)
+are not in the built file, and have no entry. The licence files are each crate's own, as
 its archive at crates.io carries them. A crate offered under the Apache License
 2.0 that adds no notice of its own to that licence refers to the one copy of
 its text, under "{RUST_STD}".
@@ -176,15 +179,45 @@ def rust_entry(lines: list[str], files: list[tuple[str, str]]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def crate_entry(crate: dict[str, str], inside: str, folder: Path, files_line: str) -> str:
+    files = kept_files(folder / f"{crate['name']}-{crate['version']}")
+    apache = "Apache-2.0" in crate["license"].split(" OR ")
+    if apache and not any(name == "LICENSE-APACHE" for name, _ in files):
+        files = sorted([*files, ("LICENSE-APACHE", APACHE_PRINTED_ONCE)])
+    return rust_entry(
+        [
+            f"Name: {crate['name']} (Rust crate, inside {inside})",
+            f"Version: {crate['version']}",
+            f"License: {crate['license']}",
+            f"URL: https://crates.io/crates/{crate['name']}/{crate['version']}",
+            files_line,
+        ],
+        files,
+    )
+
+
 def rust_part(versions: dict[str, str]) -> str:
     """The "Rust crates" part, for the installed packages and their versions."""
-    packages = tomllib.loads((RUST_CRATES / "crates.toml").read_text(encoding="utf-8"))["package"]
+    listed = tomllib.loads((RUST_CRATES / "crates.toml").read_text(encoding="utf-8"))
+    packages = listed["package"]
+    where = f"{RUST_CRATES.relative_to(OUTPUT.parent)}/crates.toml"
     for package in packages:
         if versions.get(package["name"]) != package["version"]:
             raise SystemExit(
                 f"{package['name']} is installed at {versions.get(package['name'])}, and "
-                f"{RUST_CRATES.relative_to(OUTPUT.parent)}/crates.toml lists the crates of "
-                f"{package['version']}: make the list again, as that file says."
+                f"{where} lists the crates of {package['version']}: make the list again, "
+                "as that file says."
+            )
+    # The standard library's own crates, and the compilers each is in.
+    in_std: dict[tuple[str, str], tuple[dict[str, str], list[str]]] = {}
+    for table in listed["std"]:
+        for crate in table["crates"]:
+            key = (crate["name"], crate["version"])
+            in_std.setdefault(key, (crate, []))[1].append(table["rustc"])
+    for package in packages:
+        if package["rustc"] not in {table["rustc"] for table in listed["std"]}:
+            raise SystemExit(
+                f"{where} lists no crates of the standard library of Rust {package['rustc']}."
             )
     built_with = ", ".join(
         f"{package['rustc']} (in {package['name']} {package['version']})" for package in packages
@@ -203,35 +236,36 @@ def rust_part(versions: dict[str, str]) -> str:
                 *(f"Files: {package['file']}" for package in packages),
                 "",
                 "The Rust compiler puts its standard library into each file it builds.",
-                "COPYRIGHT, LICENSE-APACHE and LICENSE-MIT of rust-lang/rust are word for",
-                "word the same at each of the versions above; these are the files at the",
-                f"tag {newest}.",
+                "COPYRIGHT, LICENSE-APACHE and LICENSE-MIT are those of rust-lang/rust.",
+                "LICENSE-compiler-builtins.txt is LICENSE.txt of its library/compiler-builtins:",
+                "that part of the library, and the libm inside it, is under MIT AND",
+                "Apache-2.0 WITH LLVM-exception AND (MIT OR Apache-2.0). All four files are",
+                "word for word the same at each of the versions above; these are the files",
+                f"at the tag {newest}. The crates from crates.io that the library is built",
+                "from have the entries that follow this one.",
             ],
             kept_files(RUST_CRATES / "rust-std"),
         )
     ]
-    for package in packages:
-        for crate in package["crates"]:
-            folder = RUST_CRATES / package["name"] / f"{crate['name']}-{crate['version']}"
-            files = kept_files(folder)
-            apache = "Apache-2.0" in crate["license"].split(" OR ")
-            if apache and not any(name == "LICENSE-APACHE" for name, _ in files):
-                files = sorted([*files, ("LICENSE-APACHE", APACHE_PRINTED_ONCE)])
-            if not files:
-                raise SystemExit(f"No licence file is kept for {crate['name']}.")
-            entries.append(
-                rust_entry(
-                    [
-                        f"Name: {crate['name']} (Rust crate, inside the {package['name']} package)",
-                        f"Version: {crate['version']}",
-                        f"License: {crate['license']}",
-                        f"URL: https://crates.io/crates/{crate['name']}/{crate['version']}",
-                        f"Files: {package['file']} "
-                        f"(in the {package['name']} {package['version']} wheel)",
-                    ],
-                    files,
-                )
-            )
+    entries += [
+        crate_entry(
+            crate,
+            "the Rust standard library",
+            RUST_CRATES / "rust-std",
+            f"Files: Rust standard library {', '.join(compilers)}",
+        )
+        for crate, compilers in in_std.values()
+    ]
+    entries += [
+        crate_entry(
+            crate,
+            f"the {package['name']} package",
+            RUST_CRATES / package["name"],
+            f"Files: {package['file']} (in the {package['name']} {package['version']} wheel)",
+        )
+        for package in packages
+        for crate in package["crates"]
+    ]
     return RUST_INTRO + "\n" + f"\n{'-' * 78}\n\n".join(entries)
 
 
