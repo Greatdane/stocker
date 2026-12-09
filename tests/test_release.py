@@ -468,7 +468,9 @@ def test_the_changelog_has_the_first_release_and_its_known_limits() -> None:
     # A calendar that is wrong in 4.13.4, said so. Bucharest's 6 and 7 January are closed
     # by the exchange table, and are no limit.
     assert "6 and 7 January" not in limits
-    assert "Tel Aviv" in limits and "every friday" in limits.lower() and "0.2" in limits
+    # A day closes early by the usual close of its day of the week, so a Friday that is
+    # short every week is no limit either.
+    assert "is shown as closing early" not in limits and "every friday" not in limits.lower()
     # Dubai is left out for its calendar, not for how its symbols are written.
     assert "symbol" not in limits.lower()
 

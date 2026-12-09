@@ -2,7 +2,9 @@
 
 The opening hours come from the ``exchange_calendars`` library, by the calendar
 each exchange in the table names: holidays, half days, lunch breaks and the
-exchange's own daylight saving are all in it. The library is heavy, so it is
+exchange's own daylight saving are all in it. A day closes early when the library has
+it as shortened and it ends before the close its day of the week usually has, so a
+Friday in Tel Aviv, short every week, is an ordinary day. The library is heavy, so it is
 imported only when the first calendar is wanted, and a calendar is read once, on
 the first question about an exchange that uses it. That first answer can take a
 second, so ``CalendarService.status`` is for a worker thread, not the event loop.
@@ -36,7 +38,8 @@ import re
 import threading
 import tomllib
 import warnings
-from collections.abc import Mapping
+from collections import Counter
+from collections.abc import Mapping, Set
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
@@ -101,7 +104,7 @@ class _Day:
     """One day at an exchange: none, one or two stretches of trading."""
 
     intervals: tuple[_Interval, ...]
-    # It ends before the usual time, or its hours are the user's own.
+    # It ends before the usual time for its day of the week, or its hours are the user's own.
     early: bool
 
 
@@ -369,8 +372,14 @@ def _read_calendar(name: str, start: date) -> _Calendar:
         import exchange_calendars
 
         calendar = exchange_calendars.get_calendar(name, start=start.isoformat())
-        early = {session.date() for session in calendar.early_closes}
         schedule = calendar.schedule
+        # The close of each day by the exchange's own clock, which is what stays the same
+        # from winter to summer.
+        local_closes = {
+            session.date(): closes.tz_convert(calendar.tz).time()
+            for session, closes in zip(schedule.index, schedule["close"], strict=True)
+        }
+        early = _early_days({session.date() for session in calendar.early_closes}, local_closes)
         rows = zip(
             schedule.index,
             schedule["open"],
@@ -396,6 +405,31 @@ def _read_calendar(name: str, start: date) -> _Calendar:
             weekdays=frozenset(index for index, traded in enumerate(weekmask) if traded == "1"),
             sessions=sessions,
         )
+
+
+def _early_days(shortened: Set[date], closes: Mapping[date, time]) -> frozenset[date]:
+    """The days of ``shortened`` that end before the usual close of their day of the week.
+
+    ``shortened`` is the days the library has as closing early, and ``closes`` is the
+    close of every day by the exchange's own clock. The library measures every day
+    against one close, so an exchange whose week has a short day of its own (Tel Aviv
+    on a Friday, at 13:50 and not 17:15) has every such day as an early one. Here a day
+    is early only if it also ends before the close that its day of the week usually has.
+    No day the library does not have as shortened is ever early: hours that change with
+    the season (Santiago) are no early close.
+    """
+    usual = _usual_closes(closes)
+    return frozenset(day for day in shortened if closes[day] < usual[day.weekday()])
+
+
+def _usual_closes(closes: Mapping[date, time]) -> dict[int, time]:
+    """The close each day of the week has most often, Monday being 0: of two as often, the later."""
+    counts: dict[int, Counter[time]] = {}
+    for day, closes_at in closes.items():
+        counts.setdefault(day.weekday(), Counter())[closes_at] += 1
+    return {
+        weekday: max(times, key=lambda at: (times[at], at)) for weekday, times in counts.items()
+    }
 
 
 def _utc(timestamp: Any) -> datetime:

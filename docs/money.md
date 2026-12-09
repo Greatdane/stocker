@@ -1099,10 +1099,6 @@ These are known, and stated so that you can allow for them.
   read "opening hours unknown" until the library is upgraded. A dividend's
   ex-date and an alert's day are still worked out in the exchange's own time
   zone, which does not depend on the calendar.
-- **Every Friday, Tel Aviv is shown as closing early.** The markets row says
-  "closes early" and `stocker exchanges` says "earlier than usual", though
-  Tel Aviv's Friday hours are its normal ones: stocker takes the usual close
-  from the other weekdays. A usual close for each weekday is left for 0.2.
 - **A CSV file read the wrong way gives wrong trades.** `1,234` read with a
   comma as the decimal sign is 1.234 shares, and `04/03/2026` read with the
   month first is 3 April. stocker asks whenever a file can be read two ways,

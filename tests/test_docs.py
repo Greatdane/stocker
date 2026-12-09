@@ -464,10 +464,11 @@ def test_the_money_doc_states_the_limits_the_code_has() -> None:
         "second process",
         "31 December 2026",
         "Shanghai and Shenzhen",
-        "Every Friday, Tel Aviv is shown as closing early",
-        "earlier than usual",
     ):
         assert known in said, known
+    # A day closes early by the usual close of its day of the week: a short Friday every
+    # week is no longer a limit.
+    assert "is shown as closing early" not in said
     # Bucharest's 6 and 7 January are closed by the exchange table: no longer a limit.
     assert "Bucharest is shown as trading" not in said
 

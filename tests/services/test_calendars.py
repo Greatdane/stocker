@@ -9,7 +9,7 @@ import subprocess
 import sys
 import warnings
 from collections.abc import Iterator
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -106,6 +106,71 @@ def test_a_half_day_closes_early(calendars: CalendarService) -> None:
     assert (after.state, after.closes_early) == ("closed", False)
     # An ordinary day does not close early.
     assert not calendars.status("XNYS", at("2025-11-26 17:00")).closes_early
+
+
+def test_a_friday_in_tel_aviv_is_short_every_week_and_does_not_close_early(
+    calendars: CalendarService,
+) -> None:
+    # Tel Aviv trades until 17:15 from Monday to Thursday and until 13:50 on a Friday.
+    for friday in ("2026-03-06 09:00", "2026-07-10 09:00", "2026-11-13 09:00"):
+        status = calendars.status("XTAE", at(friday))
+        assert (status.state, status.closes_early) == ("open", False), friday
+    assert calendars.status("XTAE", at("2026-03-06 09:00")).next_change == at("2026-03-06 11:50")
+    # The Monday before Passover ends at 14:15: that is earlier than a Monday does.
+    eve = calendars.status("XTAE", at("2026-04-06 09:00"))
+    assert (eve.state, eve.closes_early, eve.next_change) == (
+        "open",
+        True,
+        at("2026-04-06 11:15"),
+    )
+    assert not calendars.status("XTAE", at("2026-04-13 09:00")).closes_early
+    # The Friday before Passover ends at 14:15 too, which is no earlier than a Friday does.
+    assert not calendars.status("XTAE", at("2026-04-03 09:00")).closes_early
+
+
+def test_only_tel_aviv_has_fewer_early_days_than_the_library_gives_it(
+    calendars: CalendarService,
+) -> None:
+    import exchange_calendars
+
+    table = load_exchange_table()
+    start = (CLOCK.now() - timedelta(days=30)).date()
+    fewer: dict[str, int] = {}
+    by_calendar = {exchange.calendar: exchange for exchange in table.all() if exchange.calendar}
+    for name, exchange in sorted(by_calendar.items()):
+        read = calendars._calendar(exchange)
+        assert read is not None, name
+        ours = {day for day, trading in read.sessions.items() if trading.early}
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            library = exchange_calendars.get_calendar(name, start=start.isoformat())
+            theirs = {session.date() for session in library.early_closes}
+        # Never a day the library does not have as shortened.
+        assert ours <= theirs, name
+        if ours != theirs:
+            fewer[name] = len(theirs - ours)
+    assert list(fewer) == ["XTAE"]
+
+
+def test_the_usual_close_is_the_one_a_weekday_has_most_often_and_the_later_of_two() -> None:
+    monday, friday = date(2026, 3, 2), date(2026, 3, 6)
+    week = timedelta(days=7)
+    closes = {
+        **{monday + week * n: time(17, 15) for n in range(4)},
+        **{friday + week * n: time(13, 50) for n in range(4)},
+    }
+    closes[monday + week * 3] = time(14, 15)
+    closes[friday + week * 3] = time(12, 0)
+    assert calendars_module._usual_closes(closes) == {0: time(17, 15), 4: time(13, 50)}
+    shortened = set(closes) - {monday}
+    assert calendars_module._early_days(shortened, closes) == {
+        monday + week * 3,
+        friday + week * 3,
+    }
+    # As many days at one close as at the other: the later is the usual one.
+    halves = {monday: time(16, 0), monday + week: time(17, 0)}
+    assert calendars_module._usual_closes(halves) == {0: time(17, 0)}
+    assert calendars_module._early_days(set(halves), halves) == {monday}
 
 
 def test_a_holiday_is_not_a_weekend(calendars: CalendarService) -> None:
