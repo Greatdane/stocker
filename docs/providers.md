@@ -548,6 +548,10 @@ currency = "EUR"
 format = "{ticker}.BE"
 ```
 
+A `closed` list goes with the plain keys, before the entry's first
+`[XBER. …]` table such as `[XBER.symbols.yfinance]`: written after one, TOML
+reads it as a key of that table, and the file is refused.
+
 `short_name` is what the row of markets at the top of every page calls the
 exchange ("Berlin open, closes in 4h 30m"). It can be left out: the row then
 uses `name`.

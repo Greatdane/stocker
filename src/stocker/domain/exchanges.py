@@ -356,6 +356,8 @@ def _exchange(mic: str, entry: Any, replaced: Exchange | None = None) -> Exchang
 def _closed_yearly(entry: Any, where: str) -> dict[tuple[int, int], int]:
     closed: dict[tuple[int, int], int] = {}
     for written, since in _a_table(entry, where, None).items():
+        if written == "closed":
+            raise ExchangeTableError(_misplaced_closed(where))
         match = _MONTH_DAY.fullmatch(written)
         if match is None:
             raise ExchangeTableError(
@@ -373,6 +375,15 @@ def _closed_yearly(entry: Any, where: str) -> dict[tuple[int, int], int]:
             )
         closed[(month, day)] = since
     return closed
+
+
+def _misplaced_closed(where: str) -> str:
+    """What to say of a ``closed`` that TOML read as a key of the sub-table ``where``."""
+    mic = where.strip("[]").split(".", 1)[0]
+    return (
+        f"{where}: 'closed' must come before the entry's first [{mic}. ...] table, "
+        f"with the other keys of [{mic}]"
+    )
 
 
 def _closed(entry: Any, where: str) -> frozenset[date]:
@@ -411,6 +422,8 @@ def _a_table(value: Any, where: str, allowed: frozenset[str] | None) -> dict[str
         raise ExchangeTableError(f"{where} must be a table")
     if allowed is not None:
         unknown = sorted(set(value) - allowed)
+        if "closed" in unknown:
+            raise ExchangeTableError(_misplaced_closed(where))
         if unknown:
             raise ExchangeTableError(f"{where} has a key that is not known: {unknown[0]!r}")
     return value

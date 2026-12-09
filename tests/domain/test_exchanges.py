@@ -276,6 +276,15 @@ def test_without_a_user_file_the_bundled_table_is_used(
         (A_VALID_ENTRY + 'closed = ["12-16"]\n', "write it as 2026-12-24"),
         (A_VALID_ENTRY + "closed = [20261216]\n", "20261216"),
         (A_VALID_ENTRY + "closed = [2026-12-16T10:00:00]\n", "is not a date"),
+        # Written after a sub-table, TOML reads it as a key of that table.
+        (
+            A_VALID_ENTRY + '[XZZZ.closed_yearly]\n"01-06" = 2024\nclosed = ["2026-12-16"]\n',
+            "[XZZZ.closed_yearly]: 'closed' must come before the entry's first [XZZZ. ...] table",
+        ),
+        (
+            ITS_SYMBOLS + 'format = "{ticker}.ZZ"\nclosed = ["2026-12-16"]\n',
+            "[XZZZ.symbols.yfinance]: 'closed' must come before the entry's first [XZZZ. ...]",
+        ),
         ("XZZZ = 1\n", "XZZZ"),
     ],
 )

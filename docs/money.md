@@ -498,11 +498,11 @@ more than 60 minutes old.
 
 "Open" is the regular session, in the United States too. Since 6 December
 2026, Nasdaq, NYSE Arca, Cboe EDGX, MEMX and 24X also trade overnight, from
-21:00 to 04:00 Eastern Time, on the nights from Sunday to Friday. The regular
-session, from 09:30 to 16:00 Eastern Time, and the official close are
-unchanged, and an alert is judged on the regular session as before. Yahoo
-Finance currently has no overnight prices, so overnight moves do not reach
-stocker.
+21:00 to 04:00 Eastern Time, on the five nights from Sunday evening to Friday
+morning. The regular session, from 09:30 to 16:00 Eastern Time, and the
+official close are unchanged, and an alert is judged on the regular session as
+before. When this was written (December 2026), Yahoo Finance had no overnight
+prices, so overnight moves do not reach stocker.
 
 A price can pass a target while the exchange is shut. The message then says
 "opened at" in place of "rose to" or "fell to", when all of these are so: the

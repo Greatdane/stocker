@@ -636,10 +636,11 @@ country = "RO"
 timezone = "Europe/Bucharest"
 currency = "RON"
 calendar = "XBSE"
-# No trading on 24 and 31 December 2026, by decision of the BVB (its trading
-# schedule, https://www.bvb.ro/TradingAndStatistics/TradingSessionSchedule;
-# reported 7 December 2026). exchange_calendars 4.13.4 has both as trading
-# days. To be taken out once the library has them.
+# No trading on 24 and 31 December 2026, by decision of the BVB, as Economedia
+# reported from a BVB statement on 7 December 2026:
+# https://economedia.ro/bvb-suspenda-tranzactiile-pe-24-si-31-decembrie-cand-va-fi-ultima-zi-de-tranzactionare-din-2026.html
+# exchange_calendars 4.13.4 has both as trading days. To be taken out once the
+# library has them.
 closed = ["2026-12-24", "2026-12-31"]
 # Epiphany and St John the Baptist, public holidays in Romania since 2024 (Law
 # 52/2023). exchange_calendars 4.13.4 has them as trading days.

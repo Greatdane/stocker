@@ -492,6 +492,7 @@ def test_the_readme_says_which_single_days_stocker_closes_itself() -> None:
     # And how a user's own exchange entry keeps them or opens them.
     guide = " ".join(GUIDE.read_text().split())
     assert "`closed = []`" in guide and 'closed = ["2026-12-16"]' in guide
+    assert "before the entry's first `[XBER. …]` table" in guide
 
 
 def test_the_readme_and_the_money_doc_say_open_is_the_regular_session_in_the_us() -> None:
@@ -501,13 +502,17 @@ def test_the_readme_and_the_money_doc_say_open_is_the_regular_session_in_the_us(
             "Since 6 December 2026",
             "Nasdaq, NYSE Arca, Cboe EDGX, MEMX and 24X",
             "21:00 to 04:00",
-            "Sunday to Friday",
+            "on the five nights from Sunday evening to Friday morning",
+            "(December 2026), Yahoo Finance had no overnight prices",
             "09:30 to 16:00",
             "official close",
             "Yahoo Finance",
         ):
             assert fact in said, (doc.name, fact)
         assert "24 hours a day" not in said, doc.name
+        # Six nights it is not, and what Yahoo has may change.
+        assert "nights from Sunday to Friday" not in said, doc.name
+        assert "currently has no overnight" not in said, doc.name
 
 
 def test_the_readmes_port_sentence_does_not_part_the_command_from_what_it_is_for() -> None:

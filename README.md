@@ -981,11 +981,11 @@ guesses that an exchange is open.
 
 "Open" always means the regular session. Since 6 December 2026, Nasdaq, NYSE
 Arca, Cboe EDGX, MEMX and 24X also trade overnight, from 21:00 to 04:00
-Eastern Time, on the nights from Sunday to Friday. The regular session, from
-09:30 to 16:00 Eastern Time, and the official close are unchanged. stocker
-follows the regular session, for the status it shows and for alerts. Yahoo
-Finance currently has no overnight prices, so overnight moves do not reach
-stocker.
+Eastern Time, on the five nights from Sunday evening to Friday morning. The
+regular session, from 09:30 to 16:00 Eastern Time, and the official close are
+unchanged. stocker follows the regular session, for the status it shows and
+for alerts. When this was written (December 2026), Yahoo Finance had no
+overnight prices, so overnight moves do not reach stocker.
 
 Crypto trades on no exchange and never has opening hours.
 

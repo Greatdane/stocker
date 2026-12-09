@@ -18,7 +18,7 @@ The first release.
 - Data sources: Yahoo Finance through yfinance for prices, Frankfurter and the Currency API for past exchange rates, and ExchangeRate-API, CoinGecko and Finnhub as optional sources that are off until you switch them on; every figure says which source it came from, and the README gives each source's terms.
 - The opening hours of stock exchanges, from exchange_calendars, so an alert waits for its exchange to be open.
 - Single closed days that an exchange announced after exchange_calendars 4.13.4 was written, read as holidays: Bangkok on 16 December 2026, and Bucharest on 24 and 31 December 2026. Your own `data/exchanges.toml` can keep them, replace them or remove them.
-- "Open" means the regular session everywhere. The overnight session that Nasdaq, NYSE Arca, Cboe EDGX, MEMX and 24X began on 6 December 2026 changes neither the status shown nor when an alert is judged, and Yahoo Finance currently has no overnight prices.
+- "Open" means the regular session everywhere. The overnight session that Nasdaq, NYSE Arca, Cboe EDGX, MEMX and 24X began on 6 December 2026 changes neither the status shown nor when an alert is judged, and when this was written (December 2026), Yahoo Finance had no overnight prices.
 - A password every page asks for once it is set, and access tokens for reading notifications from a script.
 - A backup and its restore, a JSON export and its import, and trades brought in from a CSV file.
 - An image for amd64 and arm64, `ghcr.io/greatdane/stocker:0.1.0` and `:0.1`, that runs as a user other than root, and a template for Unraid.
