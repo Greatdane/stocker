@@ -429,21 +429,31 @@ SYMBOL = re.compile(r"\b([A-Z]{2,8}):([A-Z0-9][A-Z0-9.^=_-]*[A-Z0-9]|[A-Z0-9])")
 TICKER = re.compile(r"\^?[A-Z0-9]{1,10}(?:[.=-][A-Z0-9]{1,6})?")
 # Text files that may be a table under another name.
 TABLE_FILE = re.compile(r"\.(txt|dat|data|tab|psv|prn)$", re.I)
-DAY = r"(?:[0-9]{4}[-/.][0-9]{1,2}[-/.][0-9]{1,2}|[0-9]{1,2}[-/.][0-9]{1,2}[-/.][0-9]{4}|(?:19|20)[0-9]{6})"
-# A number with a decimal part that is no part of a version, a date or a word.
-AMOUNT = r"(?<![A-Za-z0-9.])[0-9]+\.[0-9]+(?![A-Za-z0-9]|\.[0-9])"
-SEPARATOR = r"[ \t,;|]+"
-# A row of a table of prices: a day and then amounts, or amounts and then a day.
-DATED_ROW = re.compile(
-    r"^\s*\"?%(d)s\"?(?:[T ][0-9:.+Z-]+)?(?:%(s)s%(a)s)+\s*$|^\s*(?:%(a)s%(s)s)+\"?%(d)s\"?\s*$"
-    % {"d": DAY, "a": AMOUNT, "s": SEPARATOR}
+DAY = re.compile(
+    r"(?:[0-9]{4}[-/.][0-9]{1,2}[-/.][0-9]{1,2}|[0-9]{1,2}[-/.][0-9]{1,2}[-/.][0-9]{4}|(?:19|20)[0-9]{6})"
+    r"(?:T[0-9:.+Z-]*)?"
 )
-# Or a stock by its name and then amounts.
-NAMED_ROW = re.compile(
-    r"^\s*\"?([A-Za-z0-9^][A-Za-z0-9.:^=_-]*)\"?(?:%(s)s%(a)s)+\s*$" % {"a": AMOUNT, "s": SEPARATOR}
-)
+TIME = re.compile(r"[0-9]{1,2}:[0-9]{2}(?::[0-9]{2})?(?:\.[0-9]+)?(?:Z|[+-][0-9:]+)?")
+# A cell of a table that is a number: a price, whole or not, with or without the sign
+# of its currency, or a count such as a volume. A version (1.2.3) is none.
+NUMBER = re.compile(r"[-+]?[$\u20ac\u00a3\u00a5]?[0-9]+(?:\.[0-9]+)?%?")
+# What a stock may be called at the start of a row, in capitals or not.
+ROW_NAME = re.compile(r"\^?[A-Za-z0-9]{1,10}(?:[.=-][A-Za-z0-9]{1,6})?")
+CELLS = re.compile(r"[ \t,;|]+")
 # Fewer rows of one kind than this are a sentence with numbers in it, not a table.
 ROWS_OF_A_TABLE = 3
+
+# ISO 4217: the currencies in use, and the metals and units it lists with them.
+CURRENCIES = set(
+    "AED AFN ALL AMD ANG AOA ARS AUD AWG AZN BAM BBD BDT BGN BHD BIF BMD BND BOB BRL BSD BTN "
+    "BWP BYN BZD CAD CDF CHF CLP CNH CNY COP CRC CUP CVE CZK DJF DKK DOP DZD EGP ERN ETB EUR "
+    "FJD FKP GBP GEL GHS GIP GMD GNF GTQ GYD HKD HNL HTG HUF IDR ILS INR IQD IRR ISK JMD JOD "
+    "JPY KES KGS KHR KMF KPW KRW KWD KYD KZT LAK LBP LKR LRD LSL LYD MAD MDL MGA MKD MMK MNT "
+    "MOP MRU MUR MVR MWK MXN MYR MZN NAD NGN NIO NOK NPR NZD OMR PAB PEN PGK PHP PKR PLN PYG "
+    "QAR RON RSD RUB RWF SAR SBD SCR SDG SEK SGD SHP SLE SOS SRD SSP STN SVC SYP SZL THB TJS "
+    "TMT TND TOP TRY TTD TWD TZS UAH UGX USD UYU UZS VES VND VUV WST XAF XAG XAU XCD XDR XOF "
+    "XPD XPF XPT YER ZAR ZMW ZWG".split()
+)
 
 def is_ticker(word):
     return TICKER.fullmatch(word) is not None and re.search(r"[A-Z]", word) is not None
@@ -461,7 +471,11 @@ def data_symbols(path, text):
     # under: {"symbol": "DEMO.A", "AAPL": {...}} names two stocks.
     for listed in re.findall(r'"(?:symbols|tickers)"\s*:\s*\[([^\]]*)\]', text, flags=re.I):
         found.update(re.findall(r'"([^"]+)"', listed))
-    found.update(key for key in re.findall(r'"([^"\\]+)"\s*:', text) if is_ticker(key))
+    # A currency that is the key of one rate ("USD": 1.1) is no stock; one that is the
+    # key of rows or of a list is taken for one, as any other key in capitals is.
+    for key, value in re.findall(r'"([^"\\]+)"\s*:\s*("?[-+0-9.eE]*"?\s*[,}\n]|)', text):
+        if is_ticker(key) and not (key in CURRENCIES and value):
+            found.add(key)
     if re.search(r"\.(csv|tsv)$", path, re.I):
         separator = "\t" if path.lower().endswith(".tsv") else ","
         rows = [[c.strip().strip('"') for c in row.split(separator)] for row in text.splitlines()]
@@ -481,16 +495,34 @@ def data_symbols(path, text):
 
 def table_symbols(text):
     """(rows, symbols): how many lines of a text file are rows of prices, of the kind
-    it has most of (by the day, or by the stock), and the stocks such rows start with."""
+    it has most of (by the day, or by the stock), and the stocks such rows start with.
+
+    A row by the day is a day, perhaps a time, and then numbers only, or numbers only and
+    then a day. A row by the stock is a stock and then numbers only: one written in
+    capitals with any numbers, one in small letters only if a number has a decimal part,
+    which a word before a count has not."""
     dated, named, symbols = 0, 0, set()
     for line in text.splitlines():
-        if DATED_ROW.match(line):
-            dated += 1
+        cells = [cell.strip("\"'") for cell in CELLS.split(line.strip()) if cell]
+        if len(cells) < 2:
             continue
-        row = NAMED_ROW.match(line)
-        if row and (is_ticker(row.group(1).split(":", 1)[-1]) or made_up(row.group(1))):
+        first, rest = cells[0], cells[1:]
+        if DAY.fullmatch(first):
+            if len(rest) > 1 and TIME.fullmatch(rest[0]):
+                rest = rest[1:]
+            if all(NUMBER.fullmatch(cell) for cell in rest):
+                dated += 1
+            continue
+        if not all(NUMBER.fullmatch(cell) for cell in rest):
+            if DAY.fullmatch(cells[-1]) and all(NUMBER.fullmatch(c) for c in cells[:-1]):
+                dated += 1
+            continue
+        name = first.split(":", 1)[-1]
+        if not re.search(r"[A-Za-z]", name) or not ROW_NAME.fullmatch(name):
+            continue
+        if is_ticker(name) or made_up(name) or any("." in cell for cell in rest):
             named += 1
-            symbols.add(row.group(1))
+            symbols.add(name.upper())
     return max(dated, named), symbols
 
 def source_data():
@@ -522,7 +554,7 @@ def source_data():
             rows, named = table_symbols(text)
             if rows < ROWS_OF_A_TABLE:
                 continue
-            symbols = data_symbols(path, text) | {s.split(":", 1)[-1] for s in named}
+            symbols = data_symbols(path, text) | named
             real = sorted(s for s in symbols if not made_up(s))
             if not symbols:
                 print("%s%s holds rows of prices and names none of the made-up stocks" % (path, where))
@@ -643,16 +675,27 @@ LISTED_9_R231 = {
         "          curl --fail --silent --output /dev/null http://127.0.0.1:%(p)s/static/css/app.css",
     )
 }
-# Host port 8080 bound or asked for: never a header, a default or a container's port.
-# A port set by name (PORT=, HOST_PORT=, port: or port= with that number) is one bound;
+# Host port 8080 bound or asked for: never a header or a container's port.
+# A port set by name to that number is one bound, and so is that number as what a port
+# is when none is given. The name is a word with "port" as a part of it, as PORT,
+# HOST_PORT, port_number, hostPort are, and REPORT and containerPort are not. It is set
+# with = or :, with a type between (port: int = N), as a shell default (${PORT:-N},
+# ${PORT:=N}) or as the default of a lookup ("PORT", N).
 # "$PORT:<the number>" is not, where the number is the container's side of a mapping. An
 # address with a scheme asks for it whatever the host is written as: a name, a variable.
+PORT_NAME = (
+    r"""(?!(?i:container))(?:(?:[A-Za-z0-9_]*_)?(?i:port)(?:_[A-Za-z0-9_]*)?"""
+    r"""|[A-Za-z0-9]*[a-z0-9]Port[A-Za-z0-9]*)"""
+)
 PORT_BOUND = re.compile(
     r"""STOCKER_PORT["']?\s*[=:]\s*["']?%(p)s(?![0-9])|--port[= ]+["']?%(p)s(?![0-9])"""
     r"""|(?:127\.0\.0\.1|localhost|0\.0\.0\.0):%(p)s(?![0-9])|(?:^|[^0-9.:A-Za-z_])%(p)s:[0-9]"""
-    r"""|(?<![A-Za-z0-9${])(?:[A-Za-z0-9_]*_)?(?i:port)["']?\s*[=:]\s*["']?%(p)s(?![0-9])"""
+    r"""|(?<![A-Za-z0-9_${])%(n)s["']?\]?\s*(?:[=:]|:\s*[A-Za-z_][A-Za-z0-9_.\[\], |]*=)\s*"""
+    r"""(?:["']?\$\{[A-Za-z0-9_]+:[-=])?["']?%(p)s(?![0-9])"""
+    r"""|\$\{%(n)s:[-=]["']?%(p)s(?![0-9])"""
+    r"""|["']%(n)s["']\s*,\s*["']?%(p)s(?![0-9])"""
     r"""|(?i:https?|wss?)://[^\s/"'<>]*:%(p)s(?![0-9])"""
-    % {"p": PORT}
+    % {"p": PORT, "n": PORT_NAME}
 )
 HOME = re.compile(r"github\.com/greatdane/stocker([A-Za-z0-9._/~#?=&-]*)", re.I)
 RAW = re.compile(r"raw\.githubusercontent\.com/greatdane/stocker/([A-Za-z0-9._/~-]*)", re.I)

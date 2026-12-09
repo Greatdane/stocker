@@ -101,12 +101,14 @@ not_yet_published() {
     fi
     # Only the registry's own answers for a manifest it does not have: a line that ends
     # with this very name and ": not found", as buildx writes a 404 for it, or the
-    # registry's error for it, by its words or its code. Anything else that was "not
-    # found" (docker itself, buildx, a host, another image) is not that answer.
+    # registry's error for it, by its words or its code, on a line that says it of this
+    # very name. Anything else that was "not found" or unknown (docker itself, buildx, a
+    # host, another image) is not that answer.
     local line
     while IFS= read -r line; do
         case "$line" in
-            *" $IMAGE:$VERSION: not found" | *": manifest unknown" | *"MANIFEST_UNKNOWN"*) return 0 ;;
+            *" $IMAGE:$VERSION: not found") return 0 ;;
+            *" $IMAGE:$VERSION: "*": manifest unknown" | *" $IMAGE:$VERSION: "*"MANIFEST_UNKNOWN"*) return 0 ;;
         esac
     done <<<"$said"
     echo "release_image: the registry could not say whether $IMAGE:$VERSION is already published, so nothing is pushed." >&2

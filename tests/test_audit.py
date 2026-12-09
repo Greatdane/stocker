@@ -1104,6 +1104,116 @@ def home_folder_in_the_bytes_of_a_picture(repo: Path) -> None:
     commit(repo)
 
 
+def planted(name: str, text: str) -> Callable[[Path], None]:
+    """A fault that is one file, by what the file is called and holds."""
+
+    def plant(repo: Path) -> None:
+        write(repo, name, text)
+        commit(repo)
+
+    return plant
+
+
+# Fix round 1 of G6: the port given as what is used when none is said, or under a name
+# written another way.
+PORT_BY_DEFAULT: list[tuple[str, str, str]] = [
+    ("a shell default", "scripts/run.sh", "PORT=${PORT:-8080}\n"),
+    ("a shell default, quoted", "scripts/run.sh", 'PORT="${PORT:-8080}"\n'),
+    ("a default that assigns", "scripts/run.sh", ': "${STOCKER_PORT:=8080}"\n'),
+    ("a default in a mapping", "scripts/run.sh", 'docker run -p "${HOST_PORT:-8080}:18080" x\n'),
+    ("an annotated constant", "tests/browser/x.py", "PORT: int = 8080\n"),
+    ("a default argument", "tests/browser/x.py", "def serve(port: int = 8080) -> None:\n"),
+    ("an optional argument", "tests/browser/x.py", "def serve(port: int | None = 8080):\n"),
+    ("an environment default", "tests/browser/x.py", 'int(os.environ.get("PORT", 8080))\n'),
+    ("a getenv default", "tests/browser/x.py", "os.getenv('STOCKER_PORT', '8080')\n"),
+    ("the environment set", "tests/browser/x.py", 'os.environ["PORT"] = "8080"\n'),
+    ("a camel-case key", ".github/workflows/ci.yml", '"HostPort": "8080"\n'),
+    ("a camel-case name", ".github/workflows/ci.yml", "    hostPort: 8080\n"),
+    ("the word first", "scripts/run.sh", "port_number=8080\n"),
+    ("an attribute", "tests/browser/x.py", "settings.port = 8080\n"),
+]
+
+
+@pytest.mark.parametrize(
+    ("name", "text"),
+    [(name, text) for _, name, text in PORT_BY_DEFAULT],
+    ids=[what for what, _, _ in PORT_BY_DEFAULT],
+)
+def test_the_port_as_a_default_or_under_another_name_fails_row_9(
+    repo: Path, name: str, text: str
+) -> None:
+    planted(name, text)(repo)
+    assert_fails_on(audit(repo), 9)
+
+
+OPEN, VOLUME = "230.10 231.00 229.50 230.40", "51234567"
+# The usual tables of prices, each in a text file: fix round 1 of G6.
+PRICE_TABLES: list[tuple[str, str]] = [
+    (
+        "with a volume",
+        "Date Open High Low Close Volume\n"
+        + "".join(f"2026-11-0{day} {OPEN} {VOLUME}\n" for day in (2, 3, 4)),
+    ),
+    ("with a time", "".join(f"2026-11-0{d}T16:00:00Z,{OPEN},{VOLUME}\n" for d in (2, 3, 4))),
+    ("whole prices by the day", "2026-11-02 2950\n2026-11-03 2961\n2026-11-04 2948\n"),
+    ("a price and a volume", f"AAPL 230.10 {VOLUME}\nMSFT 410.20 {VOLUME}\nVOD.L 72.50 9\n"),
+    ("whole prices", "7203.T 2950\n6758.T 13105\n9984.T 8770\n"),
+    ("a currency sign", "AAPL $230.10\nMSFT $410.20\nVOD.L £72.50\n"),
+    ("small letters", "aapl 230.10\nmsft 410.20\nvod.l 72.50\n"),
+    ("small letters beside made-up ones", "demo.a 1.00\ndemo.b 2.00\nmsft 410.20\n"),
+]
+
+
+@pytest.mark.parametrize(
+    "text", [text for _, text in PRICE_TABLES], ids=[n for n, _ in PRICE_TABLES]
+)
+@pytest.mark.parametrize("name", ["tests/fixtures/prices.txt", "notes.dat"])
+def test_the_usual_tables_of_prices_in_a_text_file_fail_row_6(
+    repo: Path, name: str, text: str
+) -> None:
+    planted(name, text)(repo)
+    assert_fails_on(audit(repo), 6)
+
+
+def test_two_rows_of_prices_in_a_text_file_are_still_no_table(repo: Path) -> None:
+    planted("notes.txt", f"AAPL 230.10 {VOLUME}\n2026-11-02 {OPEN} {VOLUME}\nMSFT 410\n")(repo)
+    assert_passes(audit(repo))
+
+
+def test_made_up_tables_in_the_usual_shapes_pass(repo: Path) -> None:
+    write(
+        repo, "a.txt", "".join(f"2026-11-0{d} {OPEN} {VOLUME}\n" for d in (2, 3, 4)) + "XLON:ZZZA\n"
+    )
+    write(repo, "b.dat", f"demo.a $100.00 {VOLUME}\nDEMO.B 2\nXLON:ZZZA 50\n")
+    commit(repo)
+    assert_passes(audit(repo))
+
+
+def test_exchange_rates_by_currency_are_no_stocks(repo: Path) -> None:
+    write(
+        repo,
+        "tests/fixtures/rates.json",
+        '{"symbol": "DEMO.A", "base": "EUR", "rates": {"USD": 1.1, "GBP": "0.85", "JPY": 163}}\n',
+    )
+    commit(repo)
+    assert_passes(audit(repo))
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '{"symbol": "DEMO.A", "USD": {"close": [1.1, 1.2]}}\n',
+        '{"symbol": "DEMO.A", "GBP": [0.85, 0.86]}\n',
+        '{"symbol": "DEMO.A", "rates": {"USD": 1.1, "AAPL": 230.1}}\n',
+        '{"symbol": "DEMO.A", "rates": {"XYZ": 1.1}}\n',
+    ],
+    ids=["rows under a currency", "a list under a currency", "a stock among them", "no currency"],
+)
+def test_a_currency_is_let_by_only_as_the_key_of_one_rate(repo: Path, text: str) -> None:
+    planted("tests/fixtures/rates.json", text)(repo)
+    assert_fails_on(audit(repo), 6)
+
+
 LEFT_FOR_LATER: list[tuple[int, Callable[[Path], None]]] = [
     (5, licence_text_in_a_vendor_folder_elsewhere),
     (5, licence_text_in_a_fonts_folder_elsewhere),
@@ -1163,7 +1273,6 @@ def the_port_named_to_be_refused_or_as_a_containers(repo: Path) -> None:
         "    offered = iter([8080, 8080, 49200])\n"
         "    assert free_port() != 8080\n"
         "    # http://127.0.0.1:<port>, never 8080.\n"
-        "def serve(port: int = 8080) -> None:\n"
         '    assert address == "http://127.0.0.1:18080/"\n',
     )
     commit(repo)

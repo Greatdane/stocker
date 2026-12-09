@@ -585,8 +585,12 @@ INSPECT_SAYS = {
     "published": "echo '{}'; exit 0",
     "unreachable": 'echo "ERROR: dial tcp: connection refused" >&2; exit 1',
     # The registry's own two ways of saying that it has no such manifest.
-    "unknown": 'echo "ERROR: unexpected status: 404 Not Found: manifest unknown" >&2; exit 1',
-    "unknown code": 'echo "ERROR: MANIFEST_UNKNOWN: manifest unknown" >&2; exit 1',
+    "unknown": 'echo "ERROR: $5: unexpected status: 404 Not Found: manifest unknown" >&2; exit 1',
+    "unknown code": 'echo "ERROR: $5: MANIFEST_UNKNOWN: manifest unknown" >&2; exit 1',
+    # The same two said of nothing, or of another image: not an answer about this one.
+    "unknown, of nothing": 'echo "ERROR: 404 Not Found: manifest unknown" >&2; exit 1',
+    "unknown code, of nothing": 'echo "ERROR: MANIFEST_UNKNOWN: manifest unknown" >&2; exit 1',
+    "unknown, of another": 'echo "ERROR: $5-arm64: MANIFEST_UNKNOWN: manifest unknown" >&2; exit 1',
     # Something was not found, and it was not this image in the registry.
     "no docker": 'echo "bash: line 1: docker: command not found" >&2; exit 127',
     "no buildx": "echo \"docker: 'buildx' is not a docker command: not found\" >&2; exit 1",
@@ -755,6 +759,9 @@ def test_a_registry_that_says_the_manifest_is_unknown_lets_the_push_go_on(
         "another image",
         "another registry",
         "not found, and more",
+        "unknown, of nothing",
+        "unknown code, of nothing",
+        "unknown, of another",
     ],
 )
 @pytest.mark.parametrize("command", [("push", "arm64"), ("join",)])
