@@ -9,17 +9,17 @@ import asyncio
 import logging
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
-from datetime import datetime, tzinfo
+from datetime import UTC, datetime, tzinfo
 from fractions import Fraction
 
 import httpx
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from stocker.clock import Clock
 from stocker.config import Settings
 from stocker.datalayer import DataLayer
-from stocker.db.models import Alert, Instrument, Setting
+from stocker.db.models import Alert, Instrument, NotificationLog, Setting
 from stocker.db.session import LOCAL_USER_ID, ensure_local_user
 from stocker.domain.errors import ProviderError, RateLimited, SymbolNotSupported
 from stocker.domain.exchanges import ExchangeTable
@@ -28,6 +28,7 @@ from stocker.providers.base import Notifier
 from stocker.providers.registry import Credit
 from stocker.providers.router import InstrumentRef
 from stocker.services.alert_dispatch import (
+    IN_APP_CHANNEL,
     AlreadyFired,
     Channel,
     StaleEvaluation,
@@ -167,13 +168,42 @@ def _load_active_alerts(session: Session) -> list[_ActiveAlert]:
         .where(Alert.status == "active")
         .order_by(Alert.id)
     ).all()
+    notified = _last_notified(session, [alert.id for alert, _currency in rows])
     return [
-        _ActiveAlert(view=_view(alert), instrument_id=alert.instrument_id, currency=currency)
+        _ActiveAlert(
+            view=_view(alert, notified.get(alert.id)),
+            instrument_id=alert.instrument_id,
+            currency=currency,
+        )
         for alert, currency in rows
     ]
 
 
-def _view(alert: Alert) -> AlertView:
+def _last_notified(session: Session, alert_ids: Sequence[int]) -> dict[int, datetime]:
+    """When the latest notification of each of the alerts was written, for those with one.
+
+    The entry written into the app, which every firing has (``record_fire``). The
+    cooldown of an alert counts from it.
+    """
+    if not alert_ids:
+        return {}
+    rows = session.execute(
+        select(NotificationLog.alert_id, func.max(NotificationLog.sent_at))
+        .where(
+            NotificationLog.alert_id.in_(alert_ids),
+            NotificationLog.channel == IN_APP_CHANNEL,
+        )
+        .group_by(NotificationLog.alert_id)
+    )
+    found: dict[int, datetime] = {}
+    for alert_id, sent_at in rows:
+        if alert_id is not None and sent_at is not None:
+            # An aggregate comes back as the column is stored: with no time zone.
+            found[alert_id] = sent_at if sent_at.tzinfo else sent_at.replace(tzinfo=UTC)
+    return found
+
+
+def _view(alert: Alert, last_notified_at: datetime | None) -> AlertView:
     """What evaluation needs of a stored alert, of whatever kind."""
     return AlertView(
         id=alert.id,
@@ -186,6 +216,7 @@ def _view(alert: Alert) -> AlertView:
         rearm_margin_pct=alert.rearm_margin_pct,
         cooldown_minutes=alert.cooldown_minutes,
         last_fired_at=alert.last_fired_at,
+        last_notified_at=last_notified_at,
         target_typed_at=alert.target_typed_at,
         target_known=alert.target_known,
     )
@@ -204,7 +235,11 @@ def _read_again(
     """
     with session_factory() as session:
         alert = session.get(Alert, alert_id)
-        view = None if alert is None else _view(alert)
+        view = (
+            None
+            if alert is None
+            else _view(alert, _last_notified(session, [alert.id]).get(alert.id))
+        )
         return view, split_today(session, ref, now, exchanges)
 
 

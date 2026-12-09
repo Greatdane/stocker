@@ -395,7 +395,8 @@ target is met:
 
 - the price has gone back across the target by a margin, a percentage of the
   target. That arms it again, and can happen at any time after the firing;
-- a number of minutes, the cooldown, has passed since it last fired.
+- a number of minutes, the cooldown, has passed since it last fired: since its
+  last notification was written.
 
 Both are 2% and 60 minutes unless you say otherwise: in the form, for that
 alert, or for every new alert under "New alerts" on the Settings page or with
@@ -428,7 +429,8 @@ apply to it: what it measures from, the previous close, changes once a day,
 and the first price of a later day arms it again. The day it fired on is the
 day its price was made on: a coin's price from 23:59:50 UTC that is first
 checked ten seconds into the next day fires for the day that has ended, and
-the first price of the new day arms the alert for the new day's own move.
+the first price of the new day arms the alert for the new day's own move. The
+cooldown still counts from the notification, not from the time of the price.
 
 ### An alert that follows your cost
 

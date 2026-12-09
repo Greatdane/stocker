@@ -44,6 +44,10 @@ class AlertView:
     rearm_margin_pct: Decimal = Decimal(2)
     cooldown_minutes: int = 60
     last_fired_at: datetime | None = None
+    # When its latest notification was written. The cooldown counts from it, or from
+    # ``last_fired_at`` when that is later or none is known: a move within a day that
+    # is told after midnight is fired at the time of its price, which is earlier.
+    last_notified_at: datetime | None = None
     # When the target was typed. None: the alert never "opened past" its target.
     target_typed_at: datetime | None = None
     # False while a target that follows the cost has no cost to follow.
@@ -152,10 +156,11 @@ def evaluate(
         return None
     if not alert.armed:
         return _rearm(alert, quote, zone)
+    told = _last_told(alert)
     if (
         alert.after_fire == "keep"
-        and alert.last_fired_at is not None
-        and now - alert.last_fired_at < timedelta(minutes=alert.cooldown_minutes)
+        and told is not None
+        and now - told < timedelta(minutes=alert.cooldown_minutes)
     ):
         return None
     if alert.kind == "pct_day":
@@ -168,6 +173,18 @@ def evaluate(
         return None
     opened_past = _opened_past(alert, quote, trading, split_today)
     return _fire(alert, quote, "opened_past" if opened_past else "target_reached", None)
+
+
+def _last_told(alert: AlertView) -> datetime | None:
+    """When the alert last told of a firing: what its cooldown counts from.
+
+    The later of its latest notification and ``last_fired_at``. They are the same
+    moment but for a move within a day told on a later day than its price was made
+    on, which is fired at the time of the price (``_day_it_is_of``): the notification
+    went out later, and the cooldown is a rest from notifications.
+    """
+    moments = [at for at in (alert.last_fired_at, alert.last_notified_at) if at is not None]
+    return max(moments, default=None)
 
 
 def _day_it_is_of(alert: AlertView, quote: Quote, now: datetime, zone: tzinfo) -> datetime | None:

@@ -2896,6 +2896,54 @@ async def test_a_coins_move_told_just_after_midnight_does_not_cost_the_new_day(
     assert first.sent_at == at("00:00:10", day=NEXT_DAY)
 
 
+async def test_the_cooldown_of_a_move_told_after_midnight_counts_from_its_notification(
+    market: Market,
+) -> None:
+    # G3 review M1: the price is from 23:01 and is first judged at 00:00:59. The firing
+    # is the 4th's, but the notification went out at 00:00:59, and the 60 minutes of the
+    # cooldown count from then: not from 23:01, which would let a second one out at 00:02.
+    coin = market.stock("ZZZC", mic=None, kind="crypto")
+    alert_id = moves_in_a_day(market, coin, after_fire="keep", cooldown_minutes=60)
+    stamped = at("23:01")
+
+    market.clock.moment = at("00:00:59", day=NEXT_DAY)
+    market.price("ZZZC", "94", prev="100", as_of=stamped)
+    told = await market.check()
+    assert market.alert_row(alert_id).last_fired_at == stamped
+    # The first price of the 5th, and the source still gives the close of the 3rd.
+    market.clock.moment = at("00:01:30", day=NEXT_DAY)
+    market.price("ZZZC", "94", prev="100")
+    armed = await market.check()
+    market.clock.moment = at("00:02", day=NEXT_DAY)
+    market.price("ZZZC", "94", prev="100")
+    a_minute_on = await market.check()
+    market.clock.moment = at("01:00:30", day=NEXT_DAY)
+    market.price("ZZZC", "88", prev="94")
+    inside = await market.check()
+    # 60 minutes after the notification: the 5th's own move, from the 4th's close.
+    market.clock.moment = at("01:01", day=NEXT_DAY)
+    market.price("ZZZC", "88", prev="94")
+    new_day = await market.check()
+    market.clock.moment = at("12:00", day=NEXT_DAY)
+    market.price("ZZZC", "80", prev="94")
+    later = await market.check()
+    # And the day after that it is armed and fires again.
+    market.clock.moment = at("09:00", day="2026-03-06")
+    market.price("ZZZC", "70", prev="80")
+    armed_again = await market.check()
+    third_day = await market.check()
+
+    checks = (told, armed, a_minute_on, inside, new_day, later, armed_again, third_day)
+    assert [check.fired for check in checks] == [1, 0, 0, 0, 1, 0, 0, 1]
+    assert [check.armed for check in checks] == [0, 1, 0, 0, 0, 0, 1, 0]
+    sent = [row.sent_at for row in log_rows(market.session_factory) if row.channel == "in_app"]
+    assert sent == [
+        at("00:00:59", day=NEXT_DAY),
+        at("01:01", day=NEXT_DAY),
+        at("09:00", day="2026-03-06"),
+    ]
+
+
 @pytest.mark.parametrize(
     "prev,price,fired,sentence",
     [

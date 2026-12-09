@@ -461,6 +461,19 @@ def test_a_move_told_after_midnight_counts_as_fired_on_the_day_of_its_price() ->
     assert isinstance(evaluate(waiting, quote(88, prev=94, as_of=first), first), Rearm)
 
 
+def test_the_cooldown_counts_from_the_latest_notification_when_that_is_later() -> None:
+    # G3 review M1: fired at the time of a price from 23:01, told at 00:00:59.
+    fired, told = utc("2026-03-04 23:01"), utc("2026-03-05 00:00:59")
+    armed = replace(moves(5, after_fire="keep", last_fired_at=fired), last_notified_at=told)
+    inside, after = utc("2026-03-05 00:02"), utc("2026-03-05 01:01")
+    assert evaluate(armed, quote(94, prev=100, as_of=inside), inside) is None
+    assert isinstance(evaluate(armed, quote(94, prev=100, as_of=after), after), Fire)
+    # With no notification known, or an older one, it counts from the firing.
+    for known in (None, utc("2026-03-04 22:00")):
+        by_firing = replace(armed, last_notified_at=known)
+        assert isinstance(evaluate(by_firing, quote(94, prev=100, as_of=inside), inside), Fire)
+
+
 def test_the_day_a_late_move_counts_on_is_the_exchanges_own() -> None:
     tokyo = ZoneInfo("Asia/Tokyo")
     stamped = utc("2026-03-04 14:59:50")  # 23:59:50 on the 4th in Tokyo
