@@ -670,7 +670,7 @@ async def test_editing_the_note_keeps_a_target_a_split_moved(
         },
         headers=HX,
     )
-    assert r.status_code == 200 and r.headers["HX-Retarget"] == "#stock-alerts"
+    assert r.status_code == 200 and f'id="stock-alert-row-{alert_id}"' in r.text
     (alert,) = alerts(db)
     assert (alert.threshold, alert.original_threshold) == (D("100"), D("300"))
     assert (alert.split_adjusted_through, alert.target_typed_at) == (date(2026, 3, 4), typed_at)

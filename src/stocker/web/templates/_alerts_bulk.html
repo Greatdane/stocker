@@ -2,8 +2,11 @@
   The form that deletes every alert that is ticked. The boxes are in the rows of the
   table and say that they belong to it (``form``). Refused, it is answered with
   itself and the sentence saying why: the rows, and what is ticked, stay as they are.
+  Done, it is answered with itself too, and the rows that went are taken out
+  (_alerts_changed.html). It says which stock is chosen to add an alert on, so that
+  the choice, read again, is still that one.
 #}
-<form id="alerts-bulk" class="bulk" method="post" action="/alerts/delete" hx-post="/alerts/delete" hx-target="this" hx-swap="outerHTML" hx-confirm="{{ _('Delete the selected alerts?') }}">
+<form id="alerts-bulk" class="bulk" method="post" action="/alerts/delete" hx-post="/alerts/delete" hx-include="#alert-add-stock" hx-target="this" hx-swap="outerHTML" hx-confirm="{{ _('Delete the selected alerts?') }}">
   {% if problem %}<p class="error" role="alert">{{ problem }}</p>{% endif %}
   <button class="act">{{ _("Delete the selected alerts") }}</button>
 </form>

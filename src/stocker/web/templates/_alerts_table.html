@@ -10,31 +10,21 @@
 
   While a price can move this part asks for its rows again, and each row of figures
   is sent to its own place (_alerts_refreshed.html): nothing that is open is touched.
-  A change that was stored is answered with this whole part, read again; the last
-  alert, deleted from its row, with the rows alone (_alerts_list.html), so that a form
-  open here to add another stays open.
+  An alert that was added is answered with this whole part, read again. What changes
+  or deletes alerts that are there is answered with no more than changed
+  (_alerts_changed.html): the row, the rows taken out, the sentence saying what was
+  done (_alerts_said.html) and the stocks an alert can be added on
+  (_alerts_picker.html), each in a place of its own, and the list alone
+  (_alerts_list.html) once no alert is left. So a form open here to add an alert, or
+  under another row to edit one, stays open.
 
   On a phone a row is a block, and each figure carries the name of its column.
 #}
 <div id="alerts-panel" class="holdings alerting"{% if refresh %} hx-get="/alerts/rows" hx-trigger="every {{ refresh }}s" hx-swap="none"{% endif %}>
-  {% if said %}<p class="said" role="status">{{ said }}</p>{% endif %}
+  {% include "_alerts_said.html" %}
   <div class="adder">
-    {% if followed %}
-    <form class="pick" method="get" action="/alerts/form" hx-get="/alerts/form" hx-target="next .alert-form" hx-swap="outerHTML">
-      <input type="hidden" name="where" value="alerts">
-      <label for="alert-add-stock">{{ _("Stock") }}</label>
-      <select class="input" id="alert-add-stock" name="instrument_id">
-        {% for stock in followed %}
-        <option value="{{ stock.id }}">{% trans name=stock.name, ticker=stock.ticker %}{{ name }} ({{ ticker }}){% endtrans %}</option>
-        {% endfor %}
-      </select>
-      <button class="btn">{{ _("Add an alert") }}</button>
-      <a class="act" href="/search">{{ _("Find another stock first") }}</a>
-    </form>
+    {% include "_alerts_picker.html" %}
     <div class="alert-form"></div>
-    {% else %}
-    <p><a class="act" href="/search">{{ _("Find a stock to add an alert on") }}</a></p>
-    {% endif %}
   </div>
   {% include "_alerts_list.html" %}
   <p class="more"><a class="act" href="/notifications/log">{{ _("Notification log") }}</a></p>

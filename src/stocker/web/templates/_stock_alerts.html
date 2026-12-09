@@ -6,11 +6,13 @@
 
   An alert is changed from its own row. "Edit" opens the form in the row's place, and
   "Add an alert" under the list; without scripts each is a page of its own. Whatever
-  changes an alert is answered with this whole part, read again (web/routes_alerts.py,
+  adds an alert is answered with this whole part, read again (web/routes_alerts.py,
   ``where``), and the chart, which draws the same targets, then asks for itself again.
-  Nothing here asks for itself. An alert that is deleted is answered with the list
-  alone (_stock_alerts_list.html), so that a form open under it to add another stays
-  open, with what was typed. All of the alerts are listed on the alerts page.
+  Nothing here asks for itself. What changes one alert from its row is answered with
+  that row and the track alone (_stock_alerts_changed.html), and the last alert that
+  is deleted with the list (_stock_alerts_list.html): a form open to add an alert, or
+  in another row to edit one, stays open, with what was typed. All of the alerts are
+  listed on the alerts page.
 #}
 <section id="stock-alerts" class="alerts-of"{% if oob %} hx-swap-oob="true"{% endif %}>
   <h2>{{ _("Alerts") }}</h2>

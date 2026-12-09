@@ -1669,7 +1669,7 @@ async def test_each_alert_can_be_changed_from_its_row(
     for wording in ("Pause", "Edit", "Delete", "Add an alert", "Manage alerts"):
         assert wording in text, wording
 
-    # The form opens in the row's own place, and what it saves is answered with the section.
+    # The form opens in the row's own place, and what it saves is answered with its row.
     form = await client.get(editing, headers=HX)
     assert form.status_code == 200 and 'value="76"' in form.text
     r = await client.post(
@@ -1691,9 +1691,13 @@ async def test_pausing_from_the_stock_page_keeps_its_line_on_the_chart(
         await client.get(f"/stocks/{wagen.id}")
         r = await client.post(f"/alerts/{one}/pause", data={"where": "stock"}, headers=HX)
         assert r.status_code == 200
-        assert r.headers["HX-Retarget"] == "#stock-alerts"
+        # Its row, for the place its button asked for, and the track for its own: not
+        # the section, so that a form open in it stays open.
+        assert "HX-Retarget" not in r.headers
         assert r.headers["HX-Trigger"] == "alerts-changed"
-        assert '<section id="stock-alerts"' in r.text and "<tr" not in r.text
+        assert r.text.lstrip().startswith(f'<div id="stock-alert-row-{one}"')
+        assert '<div id="stock-alerts-track" hx-swap-oob="true">' in r.text
+        assert '<section id="stock-alerts"' not in r.text and "<tr" not in r.text
         text = words(r.text)
         assert "Watch when it rises to €76.00 €6.64 away (9.57%) Paused" in text
         assert f'hx-post="/alerts/{one}/resume"' in r.text and "Resume" in text
@@ -1749,12 +1753,15 @@ async def test_deleting_from_the_stock_page_answers_with_its_alerts(
     with time_machine.travel(NOW, tick=False):
         r = await client.delete(f"/alerts/{one}?where=stock", headers=HX)
         assert r.status_code == 200 and r.headers["HX-Trigger"] == "alerts-changed"
-        # The track and the rows, not the section: what adds an alert is left alone.
-        assert r.headers["HX-Retarget"] == "#stock-alerts-list"
-        text = words(r.text)
-        assert "rises to €76.00" not in text and "Buy when it falls to €60.00" in text
+        # Its row is taken out and the track drawn again: no other row is sent, and
+        # nothing of what adds an alert.
+        assert "HX-Retarget" not in r.headers
+        assert r.text.lstrip().startswith('<div id="stock-alerts-track" hx-swap-oob="true">')
+        assert "stock-alert-row-" not in r.text and "<section" not in r.text
         assert alert_lines_of((await client.get(chart)).json()) == [("60", "Buy €60.00")]
         r = await client.delete(f"/alerts/{other}?where=stock", headers=HX)
+        # The last one: the track and the rows, which say there is none.
+        assert r.headers["HX-Retarget"] == "#stock-alerts-list"
         assert "There are no alerts on this." in words(r.text)
     # One that is not there is a 404 from here too, and from the Alerts page nothing changed.
     assert (await client.delete(f"/alerts/{one}?where=stock", headers=HX)).status_code == 404

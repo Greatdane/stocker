@@ -754,14 +754,31 @@ def _only_alerts(
 
 
 async def alerts_changed(
-    request: Request, instrument_id: int, *, list_only: bool = False
+    request: Request,
+    instrument_id: int,
+    *,
+    row: int | None = None,
+    edited: int | None = None,
+    deleted: bool = False,
 ) -> HTMLResponse:
     """What a change to the alerts of a stock is answered with on its own page, with
-    scripts on: its alerts, read after the change was written, for the place of the
-    old ones. A 404 for a stock that is not stored.
+    scripts on: read after the change was written. A 404 for a stock that is not stored.
 
-    ``list_only`` is for an alert that was deleted: the track and the rows alone, for
-    their own place, so that a form open under them to add an alert is left as it is.
+    An alert that was added is answered with all the alerts of the stock, for the
+    place of the old ones. What changes an alert that is there is answered with no
+    more than changed (_stock_alerts_changed.html), so that a form open to add an
+    alert, or to edit another, is left as it is, with what was typed:
+
+    - ``row``, an alert paused, resumed or switched back on: its row, for the place
+      of the old one, which is what its button asked for;
+    - ``edited``, an alert whose form was saved: the place of the form, empty again,
+      which is what the form asked for, and the row sent to its own place;
+    - ``deleted``: nothing, so that the row that asked is taken out.
+
+    With each goes the track, for its own place. When the alert is not among the rows
+    any more, and when the last one was deleted, the answer is the track and the rows
+    alone, for their place: it says there is none, and still holds nothing of what
+    adds an alert.
 
     Each target's distance is measured from the price the page asked for last, as it
     is remembered: no source is asked for a price for this. The answer names what
@@ -779,14 +796,25 @@ async def alerts_changed(
     alerts = await asyncio.to_thread(
         _only_alerts, request, asked.instrument, data.quotes.remembered(instrument_id), holdings
     )
-    if list_only:
-        page = render(request, "_stock_alerts_list.html", alerts=alerts)
-        page.headers["HX-Retarget"] = f"#{STOCK_ALERTS_LIST_ID}"
-    else:
+    one = row if row is not None else edited
+    changed = next((alert for alert in alerts.rows if alert.id == one), None)
+    if one is None and not deleted:
         page = render(request, "_stock_alerts.html", alerts=alerts)
         # The form asked for its own place, for what is refused. This is all the alerts.
         page.headers["HX-Retarget"] = f"#{STOCK_ALERTS_ID}"
-    page.headers["HX-Reswap"] = "outerHTML"
+        page.headers["HX-Reswap"] = "outerHTML"
+    elif (changed is None and not deleted) or not alerts.rows:
+        page = render(request, "_stock_alerts_list.html", alerts=alerts)
+        page.headers["HX-Retarget"] = f"#{STOCK_ALERTS_LIST_ID}"
+        page.headers["HX-Reswap"] = "outerHTML"
+    else:
+        page = render(
+            request,
+            "_stock_alerts_changed.html",
+            alerts=alerts,
+            alert=changed,
+            closes=edited is not None,
+        )
     page.headers["HX-Trigger"] = ALERTS_CHANGED
     return page
 

@@ -21,9 +21,15 @@ that of the page as it was read. With nothing left that can move, 286 says to st
 
 The form opens in place, on a stock's own page or on the Alerts page, and without
 scripts on a page of its own. It is sent and answered: nothing is stored before the
-server has said so. What was stored is answered with the part of the page the form
-was opened on, read again from the database; what is refused, with 422 and the form as
-it was typed, the sentence saying why beside its field.
+server has said so. An alert that was added is answered with the part of the page the
+form was opened on, read again from the database; what is refused, with 422 and the
+form as it was typed, the sentence saying why beside its field.
+
+What changes or deletes alerts that are there is answered with no more than changed:
+the row of the alert, the rows taken out, and the few parts that speak of all the
+alerts, each for its own place (``_changed`` here, ``routes_stock.alerts_changed`` on
+a stock's page). The form that adds an alert and a form open under another row are
+never in such an answer, so what was typed into one is not lost.
 
 An alert is on a stored stock: the form is opened for one, and reads its price, the
 cost of what is held of it and its year's range. Two questions are asked before a
@@ -50,6 +56,7 @@ from zoneinfo import ZoneInfo
 from fastapi import APIRouter, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse, Response
 from sqlalchemy import select
+from sqlalchemy.orm import Session
 
 from stocker.after_trade import alerts_follow
 from stocker.datalayer import DataLayer
@@ -205,6 +212,20 @@ class _Listed:
     refresh: int | None
 
 
+def _followed(session: Session) -> list[Followed]:
+    """The stocks an alert can be added on from the Alerts page: those followed, by name."""
+    followed_ids = followed_instrument_ids(session)
+    return sorted(
+        (
+            Followed(instrument.id, instrument.name, display_symbol(instrument))
+            for instrument in session.scalars(
+                select(Instrument).where(Instrument.id.in_(followed_ids))
+            )
+        ),
+        key=lambda stock: (stock.name.casefold(), stock.id),
+    )
+
+
 def _read(data: DataLayer, now: datetime, only: int | None) -> _Known:
     """For a worker thread: it reads the database, and the first reading of a calendar
     takes seconds. Every alert, or the one alert ``only``. No source is asked for anything."""
@@ -227,18 +248,7 @@ def _read(data: DataLayer, now: datetime, only: int | None) -> _Known:
             for instrument_id, ref in refs.items()
             if (factor := split_today(session, ref, now, data.exchanges)) is not None
         }
-        followed: list[Followed] = []
-        if only is None:
-            followed_ids = followed_instrument_ids(session)
-            followed = sorted(
-                (
-                    Followed(instrument.id, instrument.name, display_symbol(instrument))
-                    for instrument in session.scalars(
-                        select(Instrument).where(Instrument.id.in_(followed_ids))
-                    )
-                ),
-                key=lambda stock: (stock.name.casefold(), stock.id),
-            )
+        followed = _followed(session) if only is None else []
         known = _Known(
             alerts=alerts,
             instruments=instruments,
@@ -404,16 +414,15 @@ async def _listed(request: Request, only: int | None = None) -> _Listed:
     return _Listed(rows=_in_order(rows), followed=known.followed, refresh=refresh)
 
 
-def _shown(
-    listed: _Listed, *, said: str | None = None, problem: str | None = None
-) -> dict[str, Any]:
-    """What the templates of the list are given. ``said`` is what was just done, and
-    ``problem`` why deleting the ticked alerts was refused."""
+def _shown(listed: _Listed, *, problem: str | None = None) -> dict[str, Any]:
+    """What the templates of the list are given. ``problem`` is why deleting the ticked
+    alerts was refused. Nothing was just done, so nothing is said of it: that is sent
+    to its own place by what does something (``_changed``)."""
     return {
         "alerts": listed.rows,
         "followed": listed.followed,
         "refresh": listed.refresh,
-        "said": said,
+        "said": None,
         "problem": problem,
     }
 
@@ -592,23 +601,93 @@ def _store(request: Request, alert_id: int | None, new: NewAlert) -> None:
             edit_alert(session, alert_id, new, now)
 
 
-async def _panel(request: Request, said: str | None = None) -> HTMLResponse:
+async def _panel(request: Request) -> HTMLResponse:
     """The list of the Alerts page, read again, for the place of the old one: whatever
     asked for it asked for a smaller place, for what is refused."""
-    page = render(request, "_alerts_table.html", **_shown(await _listed(request), said=said))
+    page = render(request, "_alerts_table.html", **_shown(await _listed(request)))
     page.headers["HX-Retarget"] = f"#{PANEL_ID}"
     page.headers["HX-Reswap"] = "outerHTML"
     return page
 
 
-async def _saved(request: Request, instrument_id: int, where: Where) -> Response:
-    """Answer an alert that was stored with the part of the page its form was opened
-    on, read back after it. Without scripts, by sending the browser to that page."""
+@dataclass(frozen=True)
+class _Left:
+    """What is read after alerts were deleted, for what the Alerts page is answered with."""
+
+    # Whether any alert at all is left.
+    alerts: bool
+    followed: Sequence[Followed]
+
+
+def _left(session: Session) -> _Left:
+    return _Left(session.scalar(select(Alert.id).limit(1)) is not None, _followed(session))
+
+
+async def _changed(
+    request: Request,
+    *,
+    said: str | None = None,
+    left: _Left | None = None,
+    picked: int | None = None,
+    gone: Collection[int] = (),
+    edited: int | None = None,
+    bulk: bool = False,
+) -> HTMLResponse:
+    """What a change to alerts that are there is answered with on the Alerts page: no
+    more than changed, each part for its own place (_alerts_changed.html).
+
+    ``said`` is what was done, which takes the place of what was said before: nothing
+    does, when nothing is given. ``left`` is given when alerts were deleted: the stocks
+    an alert can be added on are sent again, ``picked`` still chosen, and the rows of
+    ``gone`` are taken out. With no alert left the list is answered instead, for its
+    own place, which says there is none. ``edited`` is an alert whose form was saved:
+    the place of the form is answered, empty, and the row of figures is sent to its
+    own. ``bulk`` is for the form that deletes the ticked alerts, which asked for its
+    own place: itself again.
+    """
+    emptied = left is not None and not left.alerts
+    row = None
+    if edited is not None:
+        # One deleted since it was saved has no row: only its form is closed.
+        row = next(iter((await _listed(request, only=edited)).rows), None)
+    page = render(
+        request,
+        "_alerts_changed.html",
+        said=said,
+        picker=left is not None,
+        followed=() if left is None else left.followed,
+        picked=picked,
+        gone=() if emptied else sorted(gone),
+        alert=row,
+        closes=edited is not None,
+        listed=emptied,
+        bulk=bulk and not emptied,
+        # The list, when it is answered, says there is no alert.
+        alerts=(),
+        problem=None,
+    )
+    if emptied:
+        page.headers["HX-Retarget"] = f"#{LIST_ID}"
+        page.headers["HX-Reswap"] = "outerHTML"
+    return page
+
+
+async def _saved(
+    request: Request, instrument_id: int, where: Where, edited: int | None = None
+) -> Response:
+    """Answer an alert that was stored. Without scripts, by sending the browser to the
+    page its form was opened on. With them, an alert that was added with that part of
+    the page, read back after it; one that was there (``edited``) with its own row
+    and what else speaks of it, so that every other form that is open stays open."""
     if not is_htmx(request):
         return see_other(back(instrument_id, where))
     if where == "stock":
-        return await routes_stock.alerts_changed(request, instrument_id)
-    return await _panel(request)
+        if edited is None:
+            return await routes_stock.alerts_changed(request, instrument_id)
+        return await routes_stock.alerts_changed(request, instrument_id, edited=edited)
+    if edited is None:
+        return await _panel(request)
+    return await _changed(request, edited=edited)
 
 
 async def _save(
@@ -733,7 +812,7 @@ async def _save(
         return _answer(request, gone, 422)
     # Its target may follow a cost: worked out again from what is held now.
     await alerts_follow(data, instrument.id)
-    return await _saved(request, instrument.id, where)
+    return await _saved(request, instrument.id, where, None if alert is None else alert.id)
 
 
 @router.post(ALERTS_PATH)
@@ -782,35 +861,44 @@ async def add(
     return await _save(request, stored, typed, _where(where), said)
 
 
-def _delete(request: Request, alert_ids: Collection[int]) -> int:
-    """For a worker thread: the one write that deletes alerts. How many there were."""
+def _delete(request: Request, alert_ids: Collection[int]) -> tuple[int, _Left]:
+    """For a worker thread: the one write that deletes alerts. How many there were, and
+    what is left."""
     with writing(request) as session:
-        return delete_alerts(session, alert_ids)
+        count = delete_alerts(session, alert_ids)
+        return count, _left(session)
 
 
-def _delete_one(request: Request, alert_id: int) -> tuple[int, bool] | None:
+def _delete_one(request: Request, alert_id: int) -> tuple[int, _Left] | None:
     """For a worker thread: the one write that deletes one alert. The stock it was on
-    and whether any alert at all is left, None for an alert that is not there."""
+    and what is left, None for an alert that is not there."""
     with writing(request) as session:
         alert = session.get(Alert, alert_id)
         if alert is None:
             return None
         instrument_id = alert.instrument_id
         delete_alerts(session, [alert_id])
-        left = session.scalar(select(Alert.id).limit(1)) is not None
-        return instrument_id, left
+        return instrument_id, _left(session)
 
 
 # Before the addresses of one alert: "delete" is no alert's id.
 @router.post(ALERTS_PATH + "/delete")
 async def delete_selected(
-    request: Request, alert: Annotated[list[str] | None, Form()] = None
+    request: Request,
+    alert: Annotated[list[str] | None, Form()] = None,
+    instrument_id: _Typed = "",
 ) -> Response:
     """Delete the alerts that are ticked. What they sent stays in the log.
 
     With none ticked nothing is deleted: 422, and the sentence saying so beside the
     button. To HTMX that is the button's form alone, so that no row and no open form
     is lost. An id of no alert, and of one deleted meanwhile, is passed over.
+
+    To HTMX what was deleted is answered with the button's form again, and beside it
+    (``_changed``) how many went, the row of each ticked alert taken out, and the
+    stocks an alert can be added on, with ``instrument_id`` still chosen: the one the
+    page had chosen. No row that is left is sent. With no alert left it is the list,
+    which says there is none.
     """
     ticked = {found for typed in alert or () if (found := _id(typed)) is not None}
     if not ticked:
@@ -819,7 +907,7 @@ async def delete_selected(
             return render(request, "_alerts_bulk.html", 422, problem=problem)
         shown = _shown(await _listed(request), problem=problem)
         return render(request, "alerts.html", 422, **shown)
-    count = await asyncio.to_thread(_delete, request, ticked)
+    count, left = await asyncio.to_thread(_delete, request, ticked)
     if not is_htmx(request):
         return see_other(ALERTS_PATH)
     if count:
@@ -828,7 +916,9 @@ async def delete_selected(
         )
     else:
         said = _("Those alerts were deleted already.")
-    return await _panel(request, said)
+    return await _changed(
+        request, said=said, left=left, picked=_id(instrument_id), gone=ticked, bulk=True
+    )
 
 
 @router.post(ALERTS_PATH + "/{alert_id}")
@@ -902,9 +992,8 @@ async def change_status(
     only from the status it starts from. A 404 for an alert that is not there.
 
     To HTMX the answer is the alert's row, read again, for the place of the old one.
-    From a stock's own page (``where``) it is all the alerts of that stock, read
-    again, as for an alert that was saved there: its track and the chart show the
-    targets that are waited for.
+    From a stock's own page (``where``) the track goes with the row, for its own
+    place, and the chart is told: both show the targets that are waited for.
     """
     changed = _id(alert_id)
     instrument_id = None
@@ -912,10 +1001,10 @@ async def change_status(
         instrument_id = await asyncio.to_thread(_set, request, changed, action)
     if changed is None or instrument_id is None:
         raise HTTPException(status_code=404)
-    if _where(where) == "stock":
-        return await _saved(request, instrument_id, "stock")
     if not is_htmx(request):
-        return see_other(ALERTS_PATH)
+        return see_other(back(instrument_id, _where(where)))
+    if _where(where) == "stock":
+        return await routes_stock.alerts_changed(request, instrument_id, row=changed)
     listed = await _listed(request, only=changed)
     if not listed.rows:
         # Deleted since it was changed: nothing takes the row's place.
@@ -924,16 +1013,22 @@ async def change_status(
 
 
 @router.delete(ALERTS_PATH + "/{alert_id}")
-async def delete_alert(request: Request, alert_id: str, where: str = "") -> Response:
+async def delete_alert(
+    request: Request, alert_id: str, where: str = "", instrument_id: str = ""
+) -> Response:
     """Delete an alert. A 404 for one that is not there, so that a delete sent twice
     brings nothing back. What it sent stays in the log.
 
+    Nothing takes the row's place, on either page, until the last alert goes: then the
+    answer is the list, which says there is none, in place of a table with no rows.
+
     From a stock's own page (``where``, in the address: a delete carries no form) the
-    answer is the track and the rows of that stock's alerts, read again. On the Alerts
-    page nothing takes the row's place, until the last alert goes: then the answer is
-    the list, which says there is none, in place of a table with no rows. Neither
-    answer holds the form that adds an alert: one that is open stays open, with what
-    was typed into it.
+    track of that stock's alerts goes with it, for its own place. On the Alerts page
+    (``_changed``) what was said of an earlier delete is taken away, and the stocks an
+    alert can be added on are sent again, since the stock may have been followed
+    through this alert alone; ``instrument_id`` is the one the page had chosen, and
+    stays chosen. No answer holds the form that adds an alert or another alert's row:
+    a form that is open stays open, with what was typed into it.
     """
     deleted = _id(alert_id)
     gone = None
@@ -941,12 +1036,9 @@ async def delete_alert(request: Request, alert_id: str, where: str = "") -> Resp
         gone = await asyncio.to_thread(_delete_one, request, deleted)
     if gone is None:
         raise HTTPException(status_code=404)
-    instrument_id, left = gone
-    if _where(where) == "stock" and is_htmx(request):
-        return await routes_stock.alerts_changed(request, instrument_id, list_only=True)
-    if not left and is_htmx(request):
-        page = render(request, "_alerts_list.html", **_shown(await _listed(request)))
-        page.headers["HX-Retarget"] = f"#{LIST_ID}"
-        page.headers["HX-Reswap"] = "outerHTML"
-        return page
-    return Response(status_code=200)
+    on_stock, left = gone
+    if not is_htmx(request):
+        return Response(status_code=200)
+    if _where(where) == "stock":
+        return await routes_stock.alerts_changed(request, on_stock, deleted=True)
+    return await _changed(request, left=left, picked=_id(instrument_id))

@@ -1,0 +1,21 @@
+{#
+  One alert on a stock's page: what it says and what can be done to it
+  (_stock_alerts_list.html, which this is a part of). The place its form opens in
+  stands after it, in the same row of the list, and is not a part of it: pausing an
+  alert, resuming it and switching it back on are answered with this alone, and an
+  edit that was saved sends it to its own place (``row_oob``), so that no other row
+  and no form that is open is touched (_stock_alerts_changed.html).
+#}
+{%- set one = "/alerts/%d"|format(alert.id) -%}
+{%- set editing = "/alerts/form?alert_id=%d&where=stock"|format(alert.id) -%}
+<div id="stock-alert-row-{{ alert.id }}" class="target-row"{% if row_oob %} hx-swap-oob="true"{% endif %}>
+  <p><span class="what">{{ alert.said }}</span> <span class="away">{{ alert.progress }}</span> <span class="status">{{ alert.status }}</span></p>
+  <div class="acts">
+    <form method="post" action="{{ one }}/{{ alert.action }}" hx-post="{{ one }}/{{ alert.action }}" hx-target="#stock-alert-row-{{ alert.id }}" hx-swap="outerHTML">
+      <input type="hidden" name="where" value="stock">
+      <button class="act">{% if alert.action == "pause" %}{{ _("Pause") }}{% elif alert.action == "resume" %}{{ _("Resume") }}{% else %}{{ _("Switch back on") }}{% endif %}</button>
+    </form>
+    <a class="act" href="{{ editing }}" hx-get="{{ editing }}" hx-target="#stock-alert-{{ alert.id }} .alert-form" hx-swap="outerHTML">{{ _("Edit") }}</a>
+    <button type="button" class="act" hx-delete="{{ one }}?where=stock" hx-target="#stock-alert-{{ alert.id }}" hx-swap="outerHTML" hx-confirm="{{ _('Delete this alert?') }}">{{ _("Delete") }}</button>
+  </div>
+</div>

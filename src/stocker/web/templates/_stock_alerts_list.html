@@ -1,32 +1,23 @@
 {#
   The alerts on a stock, without what adds one: the track, the sentence under it and a
-  row for each alert (_stock_alerts.html, which this is a part of). It is what an alert
-  deleted from its row is answered with (web/routes_alerts.py), for this place alone:
-  the form that adds an alert stands after it, and is not touched.
+  row for each alert (_stock_alerts.html, which this is a part of). It is what the
+  last alert, deleted from its row, is answered with (web/routes_alerts.py), for this
+  place alone: the form that adds an alert stands after it, and is not touched.
+
+  The track has a place of its own (_stock_alerts_track.html) and so has each row
+  (_stock_alert_row.html), with the place its form opens in after it. A change to one
+  alert is answered with those two (_stock_alerts_changed.html), and a delete that
+  leaves others takes the whole row of the list out: no other row is sent again, so a
+  form open in one stays open.
 #}
 {% import "_macros.html" as m %}
 <div id="stock-alerts-list">
-  {% if alerts.notice %}
-  <p class="left-out">{{ alerts.notice }}</p>
-  {% endif %}
-  {% if alerts.track %}
-  {% include "_alert_track.html" %}
-  {% endif %}
+  {% include "_stock_alerts_track.html" %}
   {% if alerts.rows %}
   <ul class="targets">
     {% for alert in alerts.rows %}
-    {%- set one = "/alerts/%d"|format(alert.id) -%}
-    {%- set editing = "/alerts/form?alert_id=%d&where=stock"|format(alert.id) %}
     <li id="stock-alert-{{ alert.id }}">
-      <p><span class="what">{{ alert.said }}</span> <span class="away">{{ alert.progress }}</span> <span class="status">{{ alert.status }}</span></p>
-      <div class="acts">
-        <form method="post" action="{{ one }}/{{ alert.action }}" hx-post="{{ one }}/{{ alert.action }}" hx-target="#stock-alerts" hx-swap="outerHTML">
-          <input type="hidden" name="where" value="stock">
-          <button class="act">{% if alert.action == "pause" %}{{ _("Pause") }}{% elif alert.action == "resume" %}{{ _("Resume") }}{% else %}{{ _("Switch back on") }}{% endif %}</button>
-        </form>
-        <a class="act" href="{{ editing }}" hx-get="{{ editing }}" hx-target="#stock-alert-{{ alert.id }} .alert-form" hx-swap="outerHTML">{{ _("Edit") }}</a>
-        <button type="button" class="act" hx-delete="{{ one }}?where=stock" hx-target="#stock-alerts-list" hx-swap="outerHTML" hx-confirm="{{ _('Delete this alert?') }}">{{ _("Delete") }}</button>
-      </div>
+      {% include "_stock_alert_row.html" %}
       <div class="alert-form"></div>
     </li>
     {% endfor %}

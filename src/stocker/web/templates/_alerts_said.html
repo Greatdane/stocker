@@ -1,0 +1,8 @@
+{#
+  What was just done on the Alerts page, said once the server has done it: how many
+  alerts were deleted (_alerts_table.html, which this is a part of). Its place is
+  always there, and empty when there is nothing to say. An answer that changes the
+  list sends what goes into it (``said_oob``): the new sentence, or nothing, so that a
+  sentence that no longer holds is taken away.
+#}
+<p id="alerts-said" class="said" role="status"{% if said_oob %} hx-swap-oob="innerHTML"{% endif %}>{% if said %}{{ said }}{% endif %}</p>

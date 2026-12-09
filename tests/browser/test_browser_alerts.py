@@ -1,6 +1,6 @@
 """Alerts in a real browser: the track, the question before a target already met, a
 fire that reaches the bell and the log, the log and the notifier forms on a phone, and
-what deleting the last alert leaves open.
+what changing or deleting an alert leaves open: every form but its own.
 
 Every price is made up (J12). The stocker checks its alerts every 30 seconds, and the
 fires here are real ones: nothing is written into its database from outside.
@@ -69,7 +69,7 @@ def _nowhere() -> str:
 
 
 def _alert_rows(page: Page) -> Locator:
-    return page.locator("#stock-alerts .targets li")
+    return page.locator("#stock-alerts .targets > li")
 
 
 @pytest.fixture(scope="module")
@@ -423,4 +423,147 @@ def test_deleting_the_last_alert_on_the_alerts_page_leaves_an_open_form_open(
     assert inside(page, form) and not scrolls_sideways(page)
     page.reload()
     assert page.locator("#alerts-list").inner_text().strip() == "No alerts yet."
+    assert page.problems == []
+
+
+# --- T9-M1: what is done to one alert leaves every other form open --------------------------
+
+
+@pytest.mark.parametrize("width", WIDTHS)
+def test_changing_an_alert_on_a_stocks_page_leaves_the_other_forms_open(
+    width: int, fresh_seeded: Stocker, chromium: Browser
+) -> None:
+    found = seed_of(fresh_seeded)
+    page = open_page(chromium, fresh_seeded, f"/stocks/{found.demo_a}", width=width)
+    # One that is met already, so that it fires and can be switched back on; three more.
+    add_alert(page, found.demo_a, direction="Rises to", price="95", confirm=True)
+    for price in ("110", "120", "130"):
+        add_alert(page, found.demo_a, direction="Rises to", price=price)
+    wait_for_fire(page, fresh_seeded, more_than=0)
+    page.reload()
+
+    def row(target: str) -> Locator:
+        return _alert_rows(page).filter(has_text=f"rises to {target}")
+
+    def the_forms_are_as_they_were() -> None:
+        assert adding.is_visible() and editing.is_visible()
+        assert adding.get_by_label("Price, in EUR", exact=True).input_value() == "140"
+        assert adding.get_by_label("Note to self", exact=True).input_value() == "Half of them"
+        assert editing.get_by_label("Note to self", exact=True).input_value() == "The rest"
+
+    # A form open to add an alert, and one open to edit the last of them.
+    adding = open_alert_form(page)
+    type_alert_price(page, adding, "140")
+    adding.get_by_label("Note to self", exact=True).fill("Half of them")
+    row("€130.00").get_by_role("link", name="Edit", exact=True).click()
+    editing = row("€130.00").locator(".alert-form form")
+    editing.wait_for()
+    editing.get_by_label("Note to self", exact=True).fill("The rest")
+
+    row("€110.00").get_by_role("button", name="Pause", exact=True).click()
+    row("€110.00").get_by_role("button", name="Resume", exact=True).wait_for()
+    answered(page)
+    assert "Paused" in row("€110.00").locator(".status").inner_text()
+    the_forms_are_as_they_were()
+    row("€110.00").get_by_role("button", name="Resume", exact=True).click()
+    row("€110.00").get_by_role("button", name="Pause", exact=True).wait_for()
+    answered(page)
+    the_forms_are_as_they_were()
+
+    assert "Fired" in row("€95.00").locator(".status").inner_text()
+    row("€95.00").get_by_role("button", name="Switch back on", exact=True).click()
+    row("€95.00").get_by_role("button", name="Pause", exact=True).wait_for()
+    answered(page)
+    the_forms_are_as_they_were()
+
+    # Deleted from another row than the one that is edited: only its own row goes.
+    row("€120.00").get_by_role("button", name="Delete", exact=True).click()
+    row("€120.00").wait_for(state="detached")
+    answered(page)
+    assert _alert_rows(page).count() == 3
+    assert page.locator("#stock-alerts-track svg line.target").count() == 3
+    the_forms_are_as_they_were()
+    assert inside(page, adding) and inside(page, editing) and not scrolls_sideways(page)
+
+    # The edit saves into its own row, and the form that adds is still as it was.
+    type_alert_price(page, editing, "135")
+    editing.get_by_role("button", name="Save alert", exact=True).click()
+    editing.wait_for(state="detached")
+    answered(page)
+    assert row("€135.00").count() == 1 and row("€130.00").count() == 0
+    assert adding.is_visible()
+    assert adding.get_by_label("Price, in EUR", exact=True).input_value() == "140"
+    assert adding.get_by_label("Note to self", exact=True).input_value() == "Half of them"
+    assert page.problems == []
+
+
+@pytest.mark.parametrize("width", WIDTHS)
+def test_changing_alerts_on_the_alerts_page_leaves_the_other_forms_open(
+    width: int, fresh_seeded: Stocker, chromium: Browser
+) -> None:
+    found = seed_of(fresh_seeded)
+    page = open_page(chromium, fresh_seeded, f"/stocks/{found.demo_a}", width=width)
+    for price in ("110", "120", "130"):
+        add_alert(page, found.demo_a, direction="Rises to", price=price)
+    page = open_page(chromium, fresh_seeded, "/alerts", width=width)
+    rows = page.locator('#alerts-list tbody[id^="alert-"]')
+    said = page.locator("#alerts-said")
+    stock = page.locator("#alerts-picker").get_by_label("Stock", exact=True)
+
+    def row(target: str) -> Locator:
+        # By its row of figures: a form open under it names other prices.
+        return rows.filter(has=page.locator('tr[id^="alert-row-"]', has_text=target))
+
+    def the_forms_are_as_they_were() -> None:
+        assert adding.is_visible() and editing.is_visible()
+        assert adding.get_by_label("Price, in GBP", exact=True).input_value() == "3"
+        assert adding.get_by_label("Note to self", exact=True).input_value() == "Half of them"
+        assert editing.get_by_label("Note to self", exact=True).input_value() == "The rest"
+        assert stock.input_value() == str(found.demo_b)
+
+    # A form open to add an alert on the other stock, and one open to edit the last row.
+    assert rows.count() == 3 and said.is_hidden()
+    stock.select_option(str(found.demo_b))
+    page.locator("#alerts-picker").get_by_role("button", name="Add an alert", exact=True).click()
+    adding = page.locator("#alerts-panel .adder > .alert-form form")
+    adding.wait_for()
+    type_alert_price(page, adding, "3")
+    adding.get_by_label("Note to self", exact=True).fill("Half of them")
+    row("€130.00").get_by_role("link", name="Edit", exact=True).click()
+    editing = row("€130.00").locator(".alert-form form")
+    editing.wait_for()
+    editing.get_by_label("Note to self", exact=True).fill("The rest")
+
+    row("€110.00").get_by_role("button", name="Pause", exact=True).click()
+    row("€110.00").get_by_role("button", name="Resume", exact=True).wait_for()
+    answered(page)
+    the_forms_are_as_they_were()
+
+    # The ticked one is deleted: its row goes, and the page says how many went.
+    row("€110.00").get_by_role("checkbox").check()
+    page.get_by_role("button", name="Delete the selected alerts", exact=True).click()
+    row("€110.00").wait_for(state="detached")
+    answered(page)
+    assert said.inner_text() == "1 alert was deleted." and inside(page, said)
+    assert rows.count() == 2
+    the_forms_are_as_they_were()
+
+    # One deleted from its row: that no longer says how many went before it.
+    row("€120.00").get_by_role("button", name="Delete", exact=True).click()
+    row("€120.00").wait_for(state="detached")
+    answered(page)
+    assert said.is_hidden() and said.inner_text() == ""
+    assert rows.count() == 1
+    the_forms_are_as_they_were()
+    assert inside(page, adding) and inside(page, editing) and not scrolls_sideways(page)
+
+    # The edit saves into its own row, and the form that adds is still as it was.
+    editing.get_by_role("button", name="Save alert", exact=True).click()
+    editing.wait_for(state="detached")
+    answered(page)
+    assert "The rest" in row("€130.00").inner_text()
+    assert adding.is_visible()
+    assert adding.get_by_label("Price, in GBP", exact=True).input_value() == "3"
+    assert adding.get_by_label("Note to self", exact=True).input_value() == "Half of them"
+    assert stock.input_value() == str(found.demo_b)
     assert page.problems == []

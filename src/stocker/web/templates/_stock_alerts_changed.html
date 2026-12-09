@@ -1,0 +1,22 @@
+{#
+  What a change to one alert is answered with on its stock's page
+  (web/routes_stock.py, ``alerts_changed``), when other alerts are left on it:
+
+  - paused, resumed or switched back on: its row, for the place of the old one;
+  - an edit that was saved (``closes``): the place its form was open in, empty again,
+    and its row sent to its own place;
+  - deleted (no ``alert``): nothing, so that its row of the list is taken out.
+
+  With each goes the track, sent to its own place: it draws the targets of them all.
+  No other row, and nothing of what adds an alert, is in the answer: a form that is
+  open elsewhere stays open, with what was typed into it.
+#}
+{% if closes %}<div class="alert-form"></div>
+{% elif alert %}{% include "_stock_alert_row.html" %}
+{% endif %}
+{% set track_oob = true %}
+{% include "_stock_alerts_track.html" %}
+{% if closes and alert %}
+{% set row_oob = true %}
+{% include "_stock_alert_row.html" %}
+{% endif %}

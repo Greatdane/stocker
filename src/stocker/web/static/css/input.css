@@ -928,7 +928,8 @@
   .targets li + li {
     border-block-start: 1px solid var(--color-rule);
   }
-  .targets li > p {
+  /* What an alert says: its row, before the place its form opens in. */
+  .targets .target-row > p {
     display: flex;
     flex-wrap: wrap;
     align-items: baseline;
@@ -1956,6 +1957,10 @@
   }
   .alerting > .said {
     padding: 0.625rem var(--spacing-pad) 0;
+  }
+  /* Its place is always there, for what an answer sends into it: nothing, until then. */
+  .alerting > .said:empty {
+    display: none;
   }
   /* What the alert is for, and that its target is reached: the two things read first. */
   .alerting .held b,

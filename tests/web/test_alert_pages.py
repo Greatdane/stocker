@@ -59,6 +59,37 @@ def row_of(html: str, alert_id: int) -> str:
     return words(found[0])
 
 
+def main_of(html: str) -> str:
+    """An answer without what it sends to other places: what goes where it was asked for.
+
+    Each such part stands at the end of the answer, by itself: from the first of them on.
+    """
+    found = re.search(r"<(?:div|p)\b[^>]*hx-swap-oob=|<template>", html)
+    return (html if found is None else html[: found.start()]).strip()
+
+
+def said_of(html: str) -> str:
+    """What an answer puts in the place of the sentence saying what was just done."""
+    found = re.search(
+        r'<p id="alerts-said" class="said" role="status" hx-swap-oob="innerHTML">([^<]*)</p>',
+        html,
+    )
+    assert found is not None, html
+    return unescape(found[1])
+
+
+def taken_out(html: str) -> list[int]:
+    """The alerts whose rows an answer takes out of the page."""
+    return [int(one) for one in re.findall(r'hx-swap-oob="delete:#alert-(\d+)"', html)]
+
+
+def picker_of(html: str) -> str:
+    """What an answer puts in the place of the choice of a stock to add an alert on."""
+    found = re.search(r'<div id="alerts-picker" hx-swap-oob="true">.*?\n</div>', html, re.DOTALL)
+    assert found is not None, html
+    return unescape(found[0])
+
+
 def stored_alerts(db: sessionmaker[Session]) -> list[Alert]:
     with db() as session:
         return list(session.scalars(select(Alert).order_by(Alert.id)))
@@ -542,11 +573,15 @@ async def test_deleting_deletes_and_the_log_stays(
     page = (await client.get("/alerts")).text
     # The row and the place a form opens under it go together.
     assert f'<tbody id="alert-{alert_id}">' in page
-    assert f'hx-delete="/alerts/{alert_id}" hx-target="closest tbody"' in page
+    assert (
+        f'hx-delete="/alerts/{alert_id}" hx-include="#alert-add-stock" hx-target="closest tbody"'
+        in page
+    )
     other = stored(db, wagen)
     r = await client.delete(f"/alerts/{other}", headers=HTMX)
     # Another alert is left: nothing takes the row's place.
-    assert r.status_code == 200 and r.text == "" and "HX-Retarget" not in r.headers
+    assert r.status_code == 200 and "HX-Retarget" not in r.headers
+    assert main_of(r.text) == ""
     r = await client.delete(f"/alerts/{alert_id}", headers=HTMX)
     # The last one: the list is answered, which says there is none, in place of
     # a table with a heading, no rows and a button that deletes what is ticked.
@@ -566,7 +601,7 @@ async def test_deleting_the_last_alert_answers_without_the_add_form(
     # On the stock's own page: the list and the track, and nothing of what adds an alert.
     alert_id = stored(db, wagen)
     page = unescape((await client.get(f"/stocks/{wagen.id}")).text)
-    assert f'hx-delete="/alerts/{alert_id}?where=stock" hx-target="#stock-alerts-list"' in page
+    assert f'hx-delete="/alerts/{alert_id}?where=stock" hx-target="#stock-alert-{alert_id}"' in page
     section = page[page.index('<section id="stock-alerts"') :]
     section = section[: section.index("</section>")]
     # The place the form opens in comes after the list, inside the section and outside the list.
@@ -594,7 +629,7 @@ async def test_deleting_the_last_alert_answers_without_the_add_form(
     assert (r.headers["HX-Retarget"], r.headers["HX-Reswap"]) == ("#alerts-list", "outerHTML")
     assert r.text.lstrip().startswith('<div id="alerts-list"') and "No alerts yet." in r.text
     assert 'class="alert-form"' not in r.text and 'id="alerts-panel"' not in r.text
-    assert "Add an alert" not in r.text and "<select" not in r.text
+    assert "Add an alert" not in main_of(r.text) and "<select" not in main_of(r.text)
     assert stored_alerts(db) == []
 
 
@@ -606,17 +641,37 @@ async def test_deleting_several_at_once(
     assert f'name="alert" value="{first}" form="alerts-bulk"' in page
     assert "Delete the selected alerts" in page
     r = await client.post("/alerts/delete", data={"alert": [str(first), str(third)]}, headers=HTMX)
-    assert r.status_code == 200 and r.headers["HX-Retarget"] == "#alerts-panel"
-    assert "2 alerts were deleted." in r.text and notes(r.text) == ["b"]
+    # The button's form for its own place, and each row that went taken out of its own:
+    # no row that is left is sent, so a form open under one stays open.
+    assert r.status_code == 200 and "HX-Retarget" not in r.headers
+    assert main_of(r.text).startswith('<form id="alerts-bulk"')
+    assert said_of(r.text) == "2 alerts were deleted."
+    assert taken_out(r.text) == [first, third]
+    assert "<tr" not in r.text and "<tbody" not in r.text
+    assert 'class="alert-form"' not in r.text and 'id="alerts-panel"' not in r.text
     assert [a.id for a in stored_alerts(db)] == [second]
-    # One, and without scripts: said for one, and the browser goes back to the page.
+    # The last one, with one that is no alert: the list, which says there is none.
     r = await client.post("/alerts/delete", data={"alert": [str(second), "999"]}, headers=HTMX)
-    assert "1 alert was deleted." in r.text and "No alerts yet." in r.text
+    assert (r.headers["HX-Retarget"], r.headers["HX-Reswap"]) == ("#alerts-list", "outerHTML")
+    assert main_of(r.text).startswith('<div id="alerts-list"') and "No alerts yet." in r.text
+    assert said_of(r.text) == "1 alert was deleted."
+    assert 'class="alert-form"' not in r.text and 'id="alerts-panel"' not in r.text
     assert stored_alerts(db) == []
+    # Without scripts the browser goes back to the page.
     gone = stored(db, wagen)
     r = await client.post("/alerts/delete", data={"alert": str(gone)})
     assert r.status_code == 303 and r.headers["location"] == "/alerts"
     assert stored_alerts(db) == []
+
+
+async def test_deleting_what_is_gone_already_takes_its_row_out(
+    client: AsyncClient, db: sessionmaker[Session], wagen: Instrument
+) -> None:
+    kept = stored(db, wagen)
+    r = await client.post("/alerts/delete", data={"alert": ["999"]}, headers=HTMX)
+    assert r.status_code == 200 and "HX-Retarget" not in r.headers
+    assert said_of(r.text) == "Those alerts were deleted already."
+    assert taken_out(r.text) == [999] and [a.id for a in stored_alerts(db)] == [kept]
 
 
 async def test_deleting_none_is_refused(
@@ -720,3 +775,175 @@ async def test_with_nothing_followed_the_page_sends_to_the_search(client: AsyncC
     assert "No alerts yet." in page and "<select" not in page
     assert '<a class="act" href="/search">Find a stock to add an alert on</a>' in page
     assert '<a class="act" href="/notifications/log">Notification log</a>' in page
+
+
+# --- only what must change is answered (T9-M1) -----------------------------------------------
+
+
+async def test_the_page_has_a_place_for_each_part_that_is_answered(
+    client: AsyncClient, db: sessionmaker[Session], wagen: Instrument
+) -> None:
+    alert_id = stored(db, wagen)
+    page = (await client.get("/alerts")).text
+    # Nothing was done yet: the place of the sentence is there, and empty.
+    assert '<p id="alerts-said" class="said" role="status"></p>' in page
+    # The choice of a stock has its own place, and the form opens outside it.
+    picker = page[page.index('<div id="alerts-picker">') :]
+    assert picker.index("</select>") < picker.index('<div class="alert-form"></div>')
+    assert picker.index('<div class="alert-form"></div>') < picker.index('<div id="alerts-list"')
+    # A delete says which stock is chosen, so that the choice is kept.
+    assert f'hx-delete="/alerts/{alert_id}" hx-include="#alert-add-stock"' in page
+    assert 'action="/alerts/delete" hx-post="/alerts/delete" hx-include="#alert-add-stock"' in page
+
+
+async def test_a_delete_clears_what_was_said_and_reads_the_stocks_again(
+    client: AsyncClient,
+    db: sessionmaker[Session],
+    add_stock: AddStock,
+    wagen: Instrument,
+) -> None:
+    held = add_stock("ZZZH", "Made-up Held")
+    bought(db, held, "1", "10")
+    other = add_stock("ZZZO", "Made-up Other")
+    stored(db, held)
+    on_wagen, on_other = stored(db, wagen), stored(db, other)
+    # Wagen was followed through its alert alone: it is no longer offered. The stock
+    # that was chosen is still the one chosen.
+    r = await client.delete(f"/alerts/{on_wagen}?instrument_id={other.id}", headers=HTMX)
+    assert r.status_code == 200 and "HX-Retarget" not in r.headers
+    assert main_of(r.text) == "" and said_of(r.text) == ""
+    picker = picker_of(r.text)
+    assert re.findall(r'<option value="(\d+)"( selected)?>', picker) == [
+        (str(held.id), ""),
+        (str(other.id), " selected"),
+    ]
+    assert "<tr" not in r.text and 'class="alert-form"' not in r.text
+    # The chosen stock is the one that goes: the first is chosen, as on a page read anew.
+    r = await client.delete(f"/alerts/{on_other}?instrument_id={other.id}", headers=HTMX)
+    assert re.findall(r'<option value="(\d+)"( selected)?>', picker_of(r.text)) == [
+        (str(held.id), "")
+    ]
+    # Several at once: the same, and what is chosen comes with the form.
+    more = stored(db, wagen)
+    r = await client.post(
+        "/alerts/delete", data={"alert": str(more), "instrument_id": str(held.id)}, headers=HTMX
+    )
+    assert re.findall(r'<option value="(\d+)"( selected)?>', picker_of(r.text)) == [
+        (str(held.id), " selected")
+    ]
+
+
+async def test_deleting_the_last_alert_of_the_last_stock_sends_to_the_search(
+    client: AsyncClient, db: sessionmaker[Session], wagen: Instrument
+) -> None:
+    alert_id = stored(db, wagen)
+    r = await client.delete(f"/alerts/{alert_id}?instrument_id={wagen.id}", headers=HTMX)
+    assert r.headers["HX-Retarget"] == "#alerts-list" and said_of(r.text) == ""
+    picker = picker_of(r.text)
+    assert "<select" not in picker and "Find a stock to add an alert on" in picker
+    # The place a form may be open in is not in it.
+    assert 'class="alert-form"' not in r.text
+
+
+async def test_an_edit_saved_on_the_alerts_page_answers_its_row_alone(
+    client: AsyncClient, db: sessionmaker[Session], wagen: Instrument
+) -> None:
+    alert_id, other = stored(db, wagen), stored(db, wagen, note="other")
+    edit = {"where": "alerts", "direction": "rises_to", "price": "80", "note": "changed"}
+    r = await client.post(f"/alerts/{alert_id}", data=edit, headers=HTMX)
+    # The form's own place, empty again; the row of figures to its place, by its id.
+    assert r.status_code == 200 and "HX-Retarget" not in r.headers
+    assert main_of(r.text) == '<div class="alert-form"></div>'
+    assert f'<template><tr id="alert-row-{alert_id}" hx-swap-oob="true">' in r.text
+    assert r.text.count("<tr") == 1 and notes(r.text) == ["changed"] and "€80.00" in r.text
+    assert said_of(r.text) == ""
+    assert 'id="alerts-panel"' not in r.text and 'id="alerts-list"' not in r.text
+    assert "<select" not in r.text and f"alert-row-{other}" not in r.text
+    assert [a.threshold for a in stored_alerts(db)] == [D("80"), D("76")]
+    # Without scripts the browser goes back to the page.
+    r = await client.post(f"/alerts/{alert_id}", data=edit | {"price": "81"})
+    assert r.status_code == 303 and r.headers["location"] == "/alerts"
+
+
+async def test_a_status_changed_on_a_stocks_page_answers_its_row_and_the_track(
+    client: AsyncClient, db: sessionmaker[Session], wagen: Instrument
+) -> None:
+    alert_id, other = stored(db, wagen), stored(db, wagen, threshold=D("90"))
+    page = unescape((await client.get(f"/stocks/{wagen.id}")).text)
+    pause = f"/alerts/{alert_id}/pause"
+    assert (
+        f'action="{pause}" hx-post="{pause}" hx-target="#stock-alert-row-{alert_id}" '
+        'hx-swap="outerHTML"' in page
+    )
+    # The row stands before the place its form opens in, not around it.
+    row = page[page.index(f'<li id="stock-alert-{alert_id}">') :]
+    row = row[: row.index("</li>")]
+    assert row.index(f'<div id="stock-alert-row-{alert_id}"') < row.index("Delete")
+    assert row.index("Delete") < row.index('<div class="alert-form"></div>')
+    assert page.count('<div id="stock-alerts-track">') == 1
+
+    async def change(action: str) -> str:
+        r = await client.post(f"/alerts/{alert_id}/{action}", data={"where": "stock"}, headers=HTMX)
+        assert r.status_code == 200 and "HX-Retarget" not in r.headers
+        assert r.headers["HX-Trigger"] == "alerts-changed"
+        assert r.text.lstrip().startswith(
+            f'<div id="stock-alert-row-{alert_id}" class="target-row">'
+        )
+        assert r.text.count('<div id="stock-alerts-track" hx-swap-oob="true">') == 1
+        assert r.text.count("hx-swap-oob") == 1 and "<svg" in r.text
+        # Nothing of another row, of the list around them or of what adds an alert.
+        assert f"stock-alert-row-{other}" not in r.text and "<li id" not in r.text
+        assert 'class="alert-form"' not in r.text and 'id="stock-alerts-list"' not in r.text
+        assert "<section" not in r.text and "Add an alert" not in r.text
+        return words(main_of(r.text))
+
+    assert "Paused Resume" in await change("pause")
+    assert "Active Pause" in await change("resume")
+    with db.begin() as session:
+        fired = session.get_one(Alert, alert_id)
+        fired.status, fired.armed, fired.last_fired_at = "fired", False, WEDNESDAY
+    assert "Active Pause" in await change("switch_on")
+    assert [(a.status, a.armed) for a in stored_alerts(db)] == [("active", True)] * 2
+    # Without scripts the browser goes back to the stock's page, at its alerts.
+    r = await client.post(pause, data={"where": "stock"})
+    assert r.status_code == 303 and r.headers["location"] == f"/stocks/{wagen.id}#stock-alerts"
+
+
+async def test_a_delete_on_a_stocks_page_takes_its_row_out_and_answers_the_track(
+    client: AsyncClient, db: sessionmaker[Session], wagen: Instrument
+) -> None:
+    alert_id, other = stored(db, wagen), stored(db, wagen, threshold=D("90"))
+    # The page it is deleted on: the track is measured from the price it showed.
+    await client.get(f"/stocks/{wagen.id}")
+    r = await client.delete(f"/alerts/{alert_id}?where=stock", headers=HTMX)
+    # Nothing takes the row's place; the track is drawn again, without its target.
+    assert r.status_code == 200 and "HX-Retarget" not in r.headers
+    assert r.headers["HX-Trigger"] == "alerts-changed"
+    assert main_of(r.text) == "" and r.text.count("hx-swap-oob") == 1
+    assert r.text.lstrip().startswith('<div id="stock-alerts-track" hx-swap-oob="true">')
+    assert "€90.00" in r.text and "€76.00" not in r.text
+    assert "<li id" not in r.text and 'class="alert-form"' not in r.text
+    assert [a.id for a in stored_alerts(db)] == [other]
+    # Without scripts a delete is answered with nothing, as it was.
+    r = await client.delete(f"/alerts/{other}?where=stock")
+    assert r.status_code == 200 and r.text == ""
+
+
+async def test_an_edit_saved_on_a_stocks_page_answers_its_row_and_the_track(
+    client: AsyncClient, db: sessionmaker[Session], wagen: Instrument
+) -> None:
+    alert_id, other = stored(db, wagen), stored(db, wagen, threshold=D("90"))
+    edit = {"where": "stock", "direction": "rises_to", "price": "80"}
+    r = await client.post(f"/alerts/{alert_id}", data=edit, headers=HTMX)
+    assert r.status_code == 200 and "HX-Retarget" not in r.headers
+    assert r.headers["HX-Trigger"] == "alerts-changed"
+    # The form's own place, empty again; the row and the track each to its place.
+    assert main_of(r.text) == '<div class="alert-form"></div>'
+    assert r.text.count('class="alert-form"') == 1
+    assert f'<div id="stock-alert-row-{alert_id}" class="target-row" hx-swap-oob="true">' in r.text
+    assert '<div id="stock-alerts-track" hx-swap-oob="true">' in r.text
+    assert r.text.count("hx-swap-oob") == 2 and "when it rises to €80.00" in words(r.text)
+    assert f"stock-alert-row-{other}" not in r.text and "<li id" not in r.text
+    assert "<section" not in r.text and 'id="stock-alerts-list"' not in r.text
+    r = await client.post(f"/alerts/{alert_id}", data=edit | {"price": "81"})
+    assert r.status_code == 303 and r.headers["location"] == f"/stocks/{wagen.id}#stock-alerts"

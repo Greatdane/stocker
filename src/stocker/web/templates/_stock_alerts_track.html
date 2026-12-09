@@ -1,0 +1,15 @@
+{#
+  The track of a stock's alerts and the sentence saying a price is of an earlier day,
+  in a place of their own (_stock_alerts_list.html, which this is a part of). Whatever
+  changes one alert from its row is answered with this for its own place
+  (``track_oob``, _stock_alerts_changed.html): the targets drawn are those of all the
+  alerts, and no row but the one that changed is sent.
+#}
+<div id="stock-alerts-track"{% if track_oob %} hx-swap-oob="true"{% endif %}>
+  {% if alerts.notice %}
+  <p class="left-out">{{ alerts.notice }}</p>
+  {% endif %}
+  {% if alerts.track %}
+  {% include "_alert_track.html" %}
+  {% endif %}
+</div>

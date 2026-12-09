@@ -1,0 +1,25 @@
+{#
+  The choice of a stock to add an alert on, on the Alerts page: every stock that is
+  followed, or the way to the search when none is (_alerts_table.html, which this is a
+  part of). The form it opens stands after it, outside this place: when an alert is
+  deleted the stocks are read again and sent here (``picker_oob``), since a stock may
+  have been followed through that alert alone, and a form that is open stays open.
+  ``picked`` is the stock that was chosen when the delete was asked for: still chosen.
+#}
+<div id="alerts-picker"{% if picker_oob %} hx-swap-oob="true"{% endif %}>
+  {% if followed %}
+  <form class="pick" method="get" action="/alerts/form" hx-get="/alerts/form" hx-target="next .alert-form" hx-swap="outerHTML">
+    <input type="hidden" name="where" value="alerts">
+    <label for="alert-add-stock">{{ _("Stock") }}</label>
+    <select class="input" id="alert-add-stock" name="instrument_id">
+      {% for stock in followed %}
+      <option value="{{ stock.id }}"{% if stock.id == picked %} selected{% endif %}>{% trans name=stock.name, ticker=stock.ticker %}{{ name }} ({{ ticker }}){% endtrans %}</option>
+      {% endfor %}
+    </select>
+    <button class="btn">{{ _("Add an alert") }}</button>
+    <a class="act" href="/search">{{ _("Find another stock first") }}</a>
+  </form>
+  {% else %}
+  <p><a class="act" href="/search">{{ _("Find a stock to add an alert on") }}</a></p>
+  {% endif %}
+</div>

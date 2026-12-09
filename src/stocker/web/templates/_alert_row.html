@@ -41,6 +41,6 @@
     </form>
     {% endif %}
     {% if "edit" in alert.can %}<a class="act" href="{{ editing }}" hx-get="{{ editing }}" hx-target="#alert-{{ alert.id }} .alert-form" hx-swap="outerHTML">{{ _("Edit") }}</a>{% endif %}
-    {% if "delete" in alert.can %}<button type="button" class="act" hx-delete="{{ one }}" hx-target="closest tbody" hx-swap="outerHTML" hx-confirm="{{ _('Delete this alert?') }}">{{ _("Delete") }}</button>{% endif %}
+    {% if "delete" in alert.can %}<button type="button" class="act" hx-delete="{{ one }}" hx-include="#alert-add-stock" hx-target="closest tbody" hx-swap="outerHTML" hx-confirm="{{ _('Delete this alert?') }}">{{ _("Delete") }}</button>{% endif %}
   </div></td>
 </tr>

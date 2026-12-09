@@ -1,0 +1,32 @@
+{#
+  What a change to the alerts is answered with on the Alerts page, beside what goes
+  where it was asked for (web/routes_alerts.py), each part sent to its own place:
+
+  - the sentence saying what was done, or nothing in its place;
+  - the choice of a stock to add an alert on, read again (``picker``);
+  - for each alert in ``gone``, its row and the row under it taken out of the table;
+  - the row of figures of ``alert``, one that was edited. A row is a part of a table,
+    so it is sent in a template, which HTMX takes it out of.
+
+  What goes where it was asked for comes first: the list when no alert is left
+  (``listed``), the form that deletes the ticked ones (``bulk``), the empty place of a
+  form that was saved (``closes``), or nothing. No row that did not change and no form
+  that is open is in the answer.
+#}
+{% if listed %}{% include "_alerts_list.html" %}
+{% elif bulk %}{% include "_alerts_bulk.html" %}
+{% elif closes %}<div class="alert-form"></div>
+{% endif %}
+{% set said_oob = true %}
+{% include "_alerts_said.html" %}
+{% if picker %}
+{% set picker_oob = true %}
+{% include "_alerts_picker.html" %}
+{% endif %}
+{% for alert_id in gone %}
+<div hx-swap-oob="delete:#alert-{{ alert_id }}"></div>
+{% endfor %}
+{% if alert %}
+{% set oob = true %}
+<template>{% include "_alert_row.html" %}</template>
+{% endif %}
