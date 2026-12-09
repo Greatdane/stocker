@@ -185,7 +185,12 @@ class Disposal:
 
     # The sell.
     trade: Trade
-    # What it took, oldest acquisition first. By average cost a ``Pooled``.
+    # What it took, oldest acquisition first. By average cost a ``Pooled``, and reading
+    # it works this sell's parts out again from the sells before it: the work grows
+    # with the history, and reading every sell's grows faster than the trades do. A
+    # sum over a sell's parts belongs along the pool, as ``gains.realised_gain`` does
+    # it; a reader that needs every row of every sell should be given a method that
+    # goes through the pool once, not a loop over this.
     matched: Sequence[Slice]
 
     @property

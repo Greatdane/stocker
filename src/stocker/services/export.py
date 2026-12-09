@@ -349,6 +349,8 @@ def export_data(
     names = {row.id: row.name for row in portfolios}
     # Within a day the buys come before the sells, then the order they were stored in:
     # the order a file is brought in by, so that the file written after is this one.
+    # It is ``lots.place`` and then the id, as ``lots.in_order`` has it, said again in
+    # SQL: a change to either is a change to both, and a test holds them together.
     trades = list(
         session.scalars(
             select(Transaction)

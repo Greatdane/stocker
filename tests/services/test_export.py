@@ -26,6 +26,7 @@ from stocker.db.models import (
     Setting,
 )
 from stocker.db.session import LOCAL_USER_ID, ensure_local_user
+from stocker.domain.lots import in_order
 from stocker.scheduler import jobs
 from stocker.secrets import seal
 from stocker.services import (
@@ -40,6 +41,7 @@ from stocker.services import (
 )
 from stocker.services.alerts import NewAlert
 from stocker.services.export import CSV_COLUMNS, as_text_cell, export_data, trades_csv
+from stocker.services.trades import as_trade
 from stocker.services.user_settings import AlertDefaults
 
 # H19's clock.
@@ -684,6 +686,35 @@ def test_trades_are_listed_by_day_with_a_days_sells_last(
         ("2026-01-09", "buy", "61"),
         ("2026-01-09", "sell", "60"),
     ]
+
+
+def test_trades_are_listed_in_the_order_a_position_is_built_in(
+    session: Session, settings: Settings
+) -> None:
+    # The export says the order in SQL; ``lots.in_order`` is where it is said for the
+    # maths. Buys, sells and a "Received" on shared days, stored out of order: each
+    # has a price of its own to be known by.
+    isa = portfolio(session, "ISA")
+    zzze = _zzze(session)
+    rows = [
+        trade(session, isa, zzze, side, date(2026, 1, day), quantity, price)
+        for side, day, quantity, price in (
+            ("buy", 9, 20, 50),
+            ("buy", 5, 20, 51),
+            ("sell", 9, 5, 52),
+            ("buy", 9, 1, 53),
+            ("sell", 5, 2, 54),
+            ("received", 9, 3, 55),
+            ("sell", 9, 4, 56),
+            ("received", 5, 1, 57),
+            ("sell", 12, 1, 58),
+            ("buy", 12, 1, 59),
+        )
+    ]
+    [only] = export_data(session, settings, with_secrets=False, now=NOW)["portfolios"]
+    built = in_order([as_trade(row) for row in rows])
+    assert [Decimal(one["price"]) for one in only["trades"]] == [one.price for one in built]
+    assert [one.price for one in built] == [51, 57, 54, 50, 53, 55, 52, 56, 59, 58]
 
 
 def test_instruments_are_numbered_in_the_order_they_were_stored(
