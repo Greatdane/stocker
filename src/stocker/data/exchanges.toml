@@ -22,7 +22,8 @@
 #
 # To add or change an exchange, put an entry of the same shape in a file named
 # exchanges.toml in the data directory. It replaces the whole entry here that
-# has the same MIC.
+# has the same MIC, except the days closed every year, which it keeps unless it
+# gives its own closed_yearly: an empty [MIC.closed_yearly] closes none.
 #
 # Berlin (XBER) and the Philippines (XPHS) are left out because Yahoo lists
 # nothing on them, and Cairo (XCAI) because what Yahoo lists there cannot be

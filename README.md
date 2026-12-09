@@ -981,15 +981,16 @@ calendar.
 You can give days to an exchange whose opening hours are unknown too: the
 days you name are then known, and every other day stays unknown.
 
+If `calendars.toml` cannot be read, or anything in it is not a date or a pair
+of times with the end after the start, stocker ignores the whole file, uses
+the calendars alone, and says so once in its log, naming the fault. A section
+for a code stocker does not know is skipped with a warning, and the rest is
+used.
+
 stocker closes Bucharest on 6 and 7 January itself. They have been public
 holidays in Romania since 2024, and the library has them as trading days.
 Hours you give one of those days in `calendars.toml` open it, as they open
 any closed day.
-
-If the file cannot be read, or anything in it is not a date or a pair of times
-with the end after the start, stocker ignores the whole file, uses the
-calendars alone, and says so once in its log, naming the fault. A section for a
-code stocker does not know is skipped with a warning, and the rest is used.
 
 ## Data sources
 

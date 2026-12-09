@@ -386,6 +386,29 @@ def test_a_day_stocker_closes_is_not_known_past_the_calendars_end(
     assert calendars.status("XBSE", at("2031-01-06 10:00")).unknown == "calendar_ended"
 
 
+BUCHAREST_OF_THE_USERS = (
+    '[XBSE]\nname = "Bucharest"\ncountry = "RO"\ntimezone = "Europe/Bucharest"\n'
+    'currency = "RON"\ncalendar = "XBSE"\n'
+)
+
+
+def test_a_users_own_entry_for_bucharest_is_still_closed_on_6_january(tmp_path: Path) -> None:
+    (tmp_path / "exchanges.toml").write_text(BUCHAREST_OF_THE_USERS, encoding="utf-8")
+    calendars = CalendarService(load_exchange_table(tmp_path), tmp_path, CLOCK)
+    assert calendars.status("XBSE", at("2027-01-06 10:00")).state == "holiday"
+    assert calendars.status("XBSE", at("2027-01-07 10:00")).state == "holiday"
+
+
+def test_a_users_own_entry_with_an_empty_table_of_closed_days_opens_them(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "exchanges.toml").write_text(
+        BUCHAREST_OF_THE_USERS + "[XBSE.closed_yearly]\n", encoding="utf-8"
+    )
+    calendars = CalendarService(load_exchange_table(tmp_path), tmp_path, CLOCK)
+    assert calendars.status("XBSE", at("2027-01-06 10:00")).state == "open"
+
+
 def test_a_users_own_entry_for_the_exchange_closes_a_day_every_year(tmp_path: Path) -> None:
     (tmp_path / "exchanges.toml").write_text(
         '[XWAR]\nname = "Warsaw"\ncountry = "PL"\ntimezone = "Europe/Warsaw"\n'

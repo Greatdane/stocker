@@ -525,7 +525,9 @@ were removed for failing that test:
 To add an exchange, or to change one, you do not need to change stocker. Put
 an entry of the same shape in a file named `exchanges.toml` in the data
 folder (`data/exchanges.toml`) and restart. It replaces the whole bundled
-entry with the same code. For example:
+entry with the same code, except the days closed every year, which it keeps
+unless it gives its own `closed_yearly` (an empty `[XBSE.closed_yearly]`
+table closes none). For example:
 
 ```toml
 [XBER]

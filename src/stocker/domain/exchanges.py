@@ -207,8 +207,10 @@ class ExchangeTable:
 def load_exchange_table(data_dir: Path | None = None) -> ExchangeTable:
     """The bundled exchanges, with the user's own entries from ``data_dir`` over them.
 
-    An entry in the user's file replaces the bundled entry with the same MIC
-    whole, or adds a new exchange. A user file that cannot be used is reported
+    An entry in the user's file replaces the bundled entry with the same MIC,
+    or adds a new exchange. It replaces the whole bundled entry, except the days
+    closed every year, which it keeps unless it gives its own ``closed_yearly``:
+    an empty table there closes none. A user file that cannot be used is reported
     in the log and left out altogether. Raises ``ExchangeTableError`` if the
     bundled file itself is broken.
     """
@@ -225,7 +227,7 @@ def load_exchange_table(data_dir: Path | None = None) -> ExchangeTable:
         _report_ignored(path, f"it cannot be read ({type(error).__name__})")
         return table
     try:
-        own = _parse(text, str(path))
+        own = _parse(text, str(path), {exchange.mic: exchange for exchange in bundled})
         merged = {exchange.mic: exchange for exchange in (*bundled, *own)}
         return _table(merged.values(), str(path))
     except ExchangeTableError as error:
@@ -281,21 +283,33 @@ def _check(exchange: Exchange) -> None:
             )
 
 
-def _parse(text: str, source: str) -> list[Exchange]:
-    """The entries of an exchange file. ``source`` names the file in an error."""
+def _parse(
+    text: str, source: str, replaced: Mapping[str, Exchange] = MappingProxyType({})
+) -> list[Exchange]:
+    """The entries of an exchange file. ``source`` names the file in an error.
+
+    ``replaced`` holds, by MIC, the entries this file's take the place of: an entry
+    that says nothing of the days closed every year keeps those of the one it replaces.
+    """
     try:
         document = tomllib.loads(text)
     except tomllib.TOMLDecodeError as error:
         raise ExchangeTableError(f"{source}: not valid TOML: {error}") from error
     try:
-        return [_exchange(mic, entry) for mic, entry in document.items()]
+        return [_exchange(mic, entry, replaced.get(mic)) for mic, entry in document.items()]
     except ExchangeTableError as error:
         raise ExchangeTableError(f"{source}: {error}") from error
 
 
-def _exchange(mic: str, entry: Any) -> Exchange:
+def _exchange(mic: str, entry: Any, replaced: Exchange | None = None) -> Exchange:
     where = f"[{mic}]"
     table = _a_table(entry, where, _EXCHANGE_KEYS)
+    closed_yearly: Mapping[tuple[int, int], int]
+    if "closed_yearly" in table:
+        closed_yearly = _closed_yearly(table["closed_yearly"], f"[{mic}.closed_yearly]")
+    else:
+        # Not said: a day the bundled entry closes stays closed. An empty table opens it.
+        closed_yearly = {} if replaced is None else replaced.closed_yearly
     calendar = table.get("calendar")
     if calendar is not None:
         calendar = _a_string(table, "calendar", where)
@@ -317,7 +331,7 @@ def _exchange(mic: str, entry: Any) -> Exchange:
         calendar=calendar,
         short_name=short_name,
         symbols=symbols,
-        closed_yearly=_closed_yearly(table.get("closed_yearly", {}), f"[{mic}.closed_yearly]"),
+        closed_yearly=closed_yearly,
     )
 
 

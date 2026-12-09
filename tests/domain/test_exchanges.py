@@ -222,7 +222,7 @@ def test_user_file_adds_and_replaces(tmp_path: Path) -> None:
     added = table.get("XZZZ")
     assert added is not None and added.calendar is None
     assert table.from_symbol("yfinance", "ZZZT.ZZ", "ZZZ") == ("XZZZ", "ZZZT")
-    # The entry is replaced whole: what the user's entry leaves out is gone.
+    # The entry is replaced: what the user's entry leaves out is gone.
     replaced = table.get("XLON")
     assert replaced is not None
     assert (replaced.name, replaced.calendar, dict(replaced.symbols)) == (
@@ -391,6 +391,41 @@ def test_a_users_entry_can_close_a_day_every_year(tmp_path: Path) -> None:
     assert not added.closed_every_year_on(date(2024, 12, 24))
     assert added.closed_every_year_on(date(2028, 2, 29))
     assert not added.closed_every_year_on(date(2028, 2, 28))
+
+
+BUCHAREST_RENAMED = (
+    '[XBSE]\nname = "Bucharest, renamed"\ncountry = "RO"\ntimezone = "Europe/Bucharest"\n'
+    'currency = "RON"\ncalendar = "XBSE"\n'
+)
+
+
+def test_a_users_entry_that_names_no_closed_days_keeps_the_bundled_ones(tmp_path: Path) -> None:
+    (tmp_path / OVERRIDE_FILE).write_text(BUCHAREST_RENAMED)
+    renamed = load_exchange_table(tmp_path).get("XBSE")
+    assert renamed is not None
+    # Everything else the entry leaves out is gone, as for any exchange.
+    assert (renamed.name, renamed.short_name, dict(renamed.symbols)) == (
+        "Bucharest, renamed",
+        None,
+        {},
+    )
+    assert dict(renamed.closed_yearly) == {(1, 6): 2024, (1, 7): 2024}
+
+
+def test_a_users_entry_with_its_own_closed_days_replaces_the_bundled_ones(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / OVERRIDE_FILE).write_text(
+        BUCHAREST_RENAMED + '[XBSE.closed_yearly]\n"01-24" = 2026\n'
+    )
+    own = load_exchange_table(tmp_path).get("XBSE")
+    assert own is not None and dict(own.closed_yearly) == {(1, 24): 2026}
+
+
+def test_a_users_entry_with_an_empty_table_of_closed_days_has_none(tmp_path: Path) -> None:
+    (tmp_path / OVERRIDE_FILE).write_text(BUCHAREST_RENAMED + "[XBSE.closed_yearly]\n")
+    reopened = load_exchange_table(tmp_path).get("XBSE")
+    assert reopened is not None and dict(reopened.closed_yearly) == {}
 
 
 def test_the_days_closed_every_year_cannot_be_changed_after_loading() -> None:
