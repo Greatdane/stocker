@@ -6,7 +6,7 @@ exchange was trading at the quote's own time, the exchange's time zone and
 the splits that take effect today.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta, tzinfo
 from decimal import Decimal
 from fractions import Fraction
@@ -68,6 +68,10 @@ class Fire:
     moved: Decimal | None = None
     # Set by the job when the split guard gave up: the stock's splits were not checked.
     unchecked_splits: bool = False
+    # The moment the firing counts from, when that is not the moment it is recorded: the
+    # time of the price, for a move within a day that is told on a later day than its
+    # price was made on. None: it counts from when it is recorded.
+    counts_from: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -156,11 +160,31 @@ def evaluate(
         return None
     if alert.kind == "pct_day":
         moved = _moved(alert.threshold, quote, split_today)
-        return None if moved is None else _fire(alert, quote, "moved_in_a_day", moved)
+        if moved is None:
+            return None
+        fire = _fire(alert, quote, "moved_in_a_day", moved)
+        return replace(fire, counts_from=_day_it_is_of(alert, quote, now, zone))
     if not target_met(alert.direction, alert.threshold, quote.price):
         return None
     opened_past = _opened_past(alert, quote, trading, split_today)
     return _fire(alert, quote, "opened_past" if opened_past else "target_reached", None)
+
+
+def _day_it_is_of(alert: AlertView, quote: Quote, now: datetime, zone: tzinfo) -> datetime | None:
+    """The moment a day's move that ``quote`` fires counts from, if that is not ``now``.
+
+    A move is of the day its price was made on. An alert that keeps alerting waits,
+    once fired, for a price of a later day than the one it fired on (``_rearm``). So
+    when a price from just before midnight is first judged just after it, the firing
+    is the old day's and counts from the time of the price: were it to count from now,
+    the alert would have fired on the new day, and would wait the whole of it out
+    without measuring its move. A coin, which trades through midnight in UTC, is what
+    this happens to. None in every other case.
+    """
+    if alert.after_fire != "keep":
+        return None
+    made = quote.as_of.astimezone(zone).date()
+    return quote.as_of if made < now.astimezone(zone).date() else None
 
 
 def _rearm(alert: AlertView, quote: Quote, zone: tzinfo) -> Rearm | None:
@@ -169,6 +193,7 @@ def _rearm(alert: AlertView, quote: Quote, zone: tzinfo) -> Rearm | None:
         # Once a day at the exchange: the previous close it measures from changes then.
         # The day is the one the price was made on, not the one it is judged on: a price
         # from just before midnight, judged just after, still measures from the old close.
+        # And the day it fired on is the day of the price that fired it (``_day_it_is_of``).
         fired = alert.last_fired_at
         made = quote.as_of.astimezone(zone).date()
         again = fired is None or made > fired.astimezone(zone).date()

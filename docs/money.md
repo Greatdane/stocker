@@ -425,7 +425,10 @@ on does arm it.
 An alert on a move within a day that keeps alerting fires at most once a day,
 by the day at the share's exchange, or in UTC for a coin. The margin does not
 apply to it: what it measures from, the previous close, changes once a day,
-and the first price of a later day arms it again.
+and the first price of a later day arms it again. The day it fired on is the
+day its price was made on: a coin's price from 23:59:50 UTC that is first
+checked ten seconds into the next day fires for the day that has ended, and
+the first price of the new day arms the alert for the new day's own move.
 
 ### An alert that follows your cost
 

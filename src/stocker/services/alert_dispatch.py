@@ -279,7 +279,8 @@ def record_fire(
 
     All in one committed transaction. An alert that is spent by firing becomes
     "fired". One that keeps alerting stays active and is no longer armed: it waits
-    for ``rearm``.
+    for ``rearm``. It is fired at ``now``, or at ``fire.counts_from`` when the fire
+    names an earlier moment; its entry is written at ``now`` either way.
 
     Raises ``AlreadyFired`` if the alert is not active and armed any more, or follows a
     cost that is not known any more (everything was sold since it was judged), and
@@ -319,7 +320,9 @@ def record_fire(
             alert.armed = False
         else:
             alert.status = "fired"
-        alert.last_fired_at = now
+        # A day's move told on a later day than its price was made on is fired on the
+        # day of that price, and never later than now.
+        alert.last_fired_at = now if fire.counts_from is None else min(now, fire.counts_from)
         entry = NotificationLog(
             alert_id=alert.id,
             instrument_id=instrument.id,

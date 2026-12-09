@@ -2832,6 +2832,70 @@ async def test_a_days_move_that_keeps_alerting_fires_once_a_day(market: Market) 
     assert market.alert_row(alert_id).status == "active"
 
 
+NEXT_DAY = "2026-03-05"
+
+
+async def test_a_coins_move_told_just_before_midnight_fires_once_and_the_new_day_once(
+    market: Market,
+) -> None:
+    # T8a-m2. A coin's day is the day in UTC.
+    coin = market.stock("ZZZC", mic=None, kind="crypto")
+    alert_id = moves_in_a_day(market, coin, after_fire="keep", cooldown_minutes=0)
+    stamped = at("23:59:50")
+
+    market.clock.moment = at("23:59:55")
+    market.price("ZZZC", "94", prev="100", as_of=stamped)
+    told = await market.check()
+    # The same price, seen again once the day has turned: it is still the 4th's.
+    market.clock.moment = at("00:00:10", day=NEXT_DAY)
+    same_price = await market.check()
+    # The first price of the 5th, from the 4th's close of 94.
+    market.clock.moment = at("00:00:30", day=NEXT_DAY)
+    market.price("ZZZC", "88", prev="94")
+    armed = await market.check()
+    new_day = await market.check()
+    market.clock.moment = at("12:00", day=NEXT_DAY)
+    market.price("ZZZC", "80", prev="94")
+    later = await market.check()
+
+    checks = (told, same_price, armed, new_day, later)
+    assert [check.fired for check in checks] == [1, 0, 0, 1, 0]
+    assert [check.armed for check in checks] == [0, 0, 1, 0, 0]
+    assert market.causes() == ["moved_in_a_day", "moved_in_a_day"]
+    assert market.alert_row(alert_id).last_fired_at == at("00:00:30", day=NEXT_DAY)
+
+
+async def test_a_coins_move_told_just_after_midnight_does_not_cost_the_new_day(
+    market: Market,
+) -> None:
+    # T8a-m2: the price is from ten seconds before midnight UTC and is first judged ten
+    # seconds after it. The firing is of the 4th, so the 5th still has its own.
+    coin = market.stock("ZZZC", mic=None, kind="crypto")
+    alert_id = moves_in_a_day(market, coin, after_fire="keep", cooldown_minutes=0)
+    stamped = at("23:59:50")
+
+    market.clock.moment = at("00:00:10", day=NEXT_DAY)
+    market.price("ZZZC", "94", prev="100", as_of=stamped)
+    told = await market.check()
+    assert market.alert_row(alert_id).last_fired_at == stamped
+    same_price = await market.check()
+    market.clock.moment = at("00:00:30", day=NEXT_DAY)
+    market.price("ZZZC", "88", prev="94")
+    armed = await market.check()
+    new_day = await market.check()
+    market.clock.moment = at("12:00", day=NEXT_DAY)
+    market.price("ZZZC", "80", prev="94")
+    later = await market.check()
+
+    checks = (told, same_price, armed, new_day, later)
+    assert [check.fired for check in checks] == [1, 0, 0, 1, 0]
+    assert [check.armed for check in checks] == [0, 0, 1, 0, 0]
+    assert market.causes() == ["moved_in_a_day", "moved_in_a_day"]
+    (first, _first_sent, _second, _second_sent) = log_rows(market.session_factory)
+    # The notification itself is of the moment it was written.
+    assert first.sent_at == at("00:00:10", day=NEXT_DAY)
+
+
 @pytest.mark.parametrize(
     "prev,price,fired,sentence",
     [

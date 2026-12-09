@@ -413,6 +413,42 @@ def test_the_day_is_the_one_the_price_was_made_on_not_the_one_it_is_judged_on() 
     assert isinstance(evaluate(waiting, quote(110, prev=100, as_of=judged), judged), Rearm)
 
 
+def test_a_move_told_after_midnight_counts_as_fired_on_the_day_of_its_price() -> None:
+    # T8a-m2: a coin's price from ten seconds before midnight UTC, first judged ten seconds
+    # after it. The firing is of the 4th, the day of its price, and counts from that price.
+    stamped = utc("2026-03-04 23:59:50")
+    judged = utc("2026-03-05 00:00:10")
+    keeps = moves(5, after_fire="keep")
+    late = evaluate(keeps, quote(94, prev=100, as_of=stamped), judged)
+    assert isinstance(late, Fire) and late.counts_from == stamped
+    # Judged on the day it was made, it counts from when it is recorded, as ever.
+    for made, seen in ((stamped, utc("2026-03-04 23:59:55")), (judged, judged)):
+        on_its_day = evaluate(keeps, quote(94, prev=100, as_of=made), seen)
+        assert isinstance(on_its_day, Fire) and on_its_day.counts_from is None
+    # An alert that firing spends waits for no day, and neither does one on a price.
+    spent = evaluate(moves(5), quote(94, prev=100, as_of=stamped), judged)
+    assert isinstance(spent, Fire) and spent.counts_from is None
+    price = evaluate(rises(90, after_fire="keep"), quote(94, as_of=stamped), judged)
+    assert isinstance(price, Fire) and price.counts_from is None
+
+    # So the alert waits for a price of the 5th, and the first one arms it: no day is lost.
+    waiting = replace(keeps, armed=False, last_fired_at=late.counts_from)
+    assert evaluate(waiting, quote(94, prev=100, as_of=stamped), judged) is None
+    first = utc("2026-03-05 00:00:30")
+    assert isinstance(evaluate(waiting, quote(88, prev=94, as_of=first), first), Rearm)
+
+
+def test_the_day_a_late_move_counts_on_is_the_exchanges_own() -> None:
+    tokyo = ZoneInfo("Asia/Tokyo")
+    stamped = utc("2026-03-04 14:59:50")  # 23:59:50 on the 4th in Tokyo
+    judged = utc("2026-03-04 15:00:10")  # 00:00:10 on the 5th in Tokyo
+    keeps = moves(5, after_fire="keep")
+    in_utc = evaluate(keeps, quote(94, prev=100, as_of=stamped), judged)
+    in_tokyo = evaluate(keeps, quote(94, prev=100, as_of=stamped), judged, zone=tokyo)
+    assert isinstance(in_utc, Fire) and in_utc.counts_from is None
+    assert isinstance(in_tokyo, Fire) and in_tokyo.counts_from == stamped
+
+
 def test_a_days_move_never_fired_and_not_armed_is_armed_again() -> None:  # ruling 126(b)
     waiting = moves(5, after_fire="keep", armed=False)
     assert evaluate(waiting, quote(100, prev=100), NOW) == Rearm(

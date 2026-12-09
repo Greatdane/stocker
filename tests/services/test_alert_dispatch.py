@@ -524,6 +524,31 @@ def day_move(session: Session, user: User) -> Alert:
     return add_day_move(session, add_made_up(session, "ZZZD", "Made-up Day Co"))
 
 
+def test_a_firing_counts_from_the_moment_its_fire_says(session: Session, user: User) -> None:
+    # T8a-m2: a move told just after midnight is fired on the day of its price.
+    stamped = datetime(2026, 3, 4, 23, 59, 50, tzinfo=UTC)
+    recorded = datetime(2026, 3, 5, 0, 0, 10, tzinfo=UTC)
+    alert = add_day_move(session, add_made_up(session, "ZZZD", "Made-up Day Co"))
+    alert.after_fire = "keep"
+    session.commit()
+    fire = dataclasses.replace(
+        fired(alert, "94.90", "moved_in_a_day", DOWN, as_of=stamped), counts_from=stamped
+    )
+    entry = record_fire(session, fire, recorded, LOCALE, source_name="Fake")
+    session.refresh(alert)
+    assert (alert.armed, alert.last_fired_at) == (False, stamped)
+    # The notification is of the moment it was written.
+    assert entry.sent_at == recorded
+
+
+def test_a_firing_that_says_nothing_counts_from_now(session: Session, day_move: Alert) -> None:
+    record_fire(
+        session, fired(day_move, "94.90", "moved_in_a_day", DOWN), FIRED, LOCALE, source_name="Fake"
+    )
+    session.refresh(day_move)
+    assert day_move.last_fired_at == FIRED
+
+
 # As ``alert_eval`` hands a move over: equal to -5.1, and written with many zeros.
 DOWN = Decimal("-5.100000000000000000000000000000")
 UP = Decimal("6.000000000000000000000000000000")
