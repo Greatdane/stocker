@@ -37,7 +37,7 @@ from stocker.services.backup import BackupError, BackupInfo
 from stocker.services.import_plan import ImportRefused, plan_from_file
 from stocker.services.import_write import Imported
 from stocker.web import routes_settings, uploads
-from stocker.web.pages import is_htmx, locale_of, see_other, writing
+from stocker.web.pages import QueryNumber, is_htmx, locale_of, see_other, writing
 from stocker.web.results import Results
 
 logger = logging.getLogger(__name__)
@@ -130,7 +130,7 @@ def download_export(
 
 
 @router.get(TRADES_CSV_PATH)
-def download_trades(request: Request, portfolio: int | None = None) -> Response:
+def download_trades(request: Request, portfolio: QueryNumber | None = None) -> Response:
     """Answer with the trades, of one portfolio or of all, as a CSV file for the
     browser to save. A 404 for a portfolio that is not there."""
     state = request.app.state

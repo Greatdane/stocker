@@ -33,6 +33,9 @@ def _plain_digits(written: object) -> object:
 # The type of a number in the path of a route. An ``int`` alone is read as Python reads
 # one: with an underline between digits (1_0 for 10), a sign, and spaces round it.
 PathNumber = Annotated[int, BeforeValidator(_plain_digits)]
+# The type of a number after the question mark of an address: the same rule, so that
+# ?portfolio=1_0 is no more portfolio 10 than /holdings/1_0 is.
+QueryNumber = PathNumber
 
 
 def is_htmx(request: Request) -> bool:

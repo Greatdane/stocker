@@ -56,7 +56,16 @@ from stocker.services.portfolios import (
 )
 from stocker.web import holdings_view
 from stocker.web.holdings_view import By, HoldingRow, Names
-from stocker.web.pages import PathNumber, data_of, is_htmx, locale_of, render, see_other, writing
+from stocker.web.pages import (
+    PathNumber,
+    QueryNumber,
+    data_of,
+    is_htmx,
+    locale_of,
+    render,
+    see_other,
+    writing,
+)
 from stocker.web.stock_view import TradesAt, trade_rows
 
 router = APIRouter()
@@ -192,7 +201,7 @@ def address(portfolio: int | None, by: By) -> str:
 
 @router.get("/holdings")
 async def holdings_page(
-    request: Request, portfolio: int | None = None, by: By = DEFAULT_BY
+    request: Request, portfolio: QueryNumber | None = None, by: By = DEFAULT_BY
 ) -> HTMLResponse:
     """The holdings of one portfolio, or of all. A 404 for a portfolio that is not there."""
     return await _page(request, portfolio, by, strict=True)
@@ -402,7 +411,7 @@ async def holding_trades(
     request: Request,
     portfolio_id: PathNumber,
     instrument_id: PathNumber,
-    shown: int | None = None,
+    shown: QueryNumber | None = None,
     by: By = DEFAULT_BY,
 ) -> HTMLResponse:
     """The trades behind one row: those of one stock in one portfolio, the newest first.

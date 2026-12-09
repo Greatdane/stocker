@@ -60,6 +60,7 @@ from stocker.web.alert_form import STOCK_ALERTS_ID, STOCK_ALERTS_LIST_ID
 from stocker.web.chart_data import DEFAULT_RANGE, ChartData, Kind, Range, chart_data, chart_view
 from stocker.web.pages import (
     PathNumber,
+    QueryNumber,
     data_of,
     is_htmx,
     locale_of,
@@ -105,7 +106,7 @@ ALERTS_CHANGED = "alerts-changed"
 
 _RangeAsked = Annotated[Range, Query(alias="range")]
 # How many times the key figures have asked for themselves again already.
-_Tries = Annotated[int, Query(alias="try", ge=0)]
+_Tries = Annotated[QueryNumber, Query(alias="try", ge=0)]
 # A field of a form, as it was typed. One that was not sent is empty.
 _Typed = Annotated[str, Form()]
 # The number of a portfolio, as a form carries the one its page shows.
@@ -488,8 +489,8 @@ async def stock_page(
     range_: _RangeAsked = DEFAULT_RANGE,
     kind: Kind = "line",
     volume: bool = False,
-    compare: int | None = None,
-    portfolio: int | None = None,
+    compare: QueryNumber | None = None,
+    portfolio: QueryNumber | None = None,
 ) -> HTMLResponse:
     """The stock's page. Which range, whether candles and whether the volume pane is
     shown are the address's to say, so that each is a link and none is a setting, and
@@ -508,7 +509,7 @@ async def stock_page(
 
 @router.get("/stocks/{instrument_id}/position")
 async def stock_position(
-    request: Request, instrument_id: PathNumber, portfolio: int | None = None
+    request: Request, instrument_id: PathNumber, portfolio: QueryNumber | None = None
 ) -> HTMLResponse:
     """Your position alone, for the switch between portfolios: the part of the page it
     is put in the place of. The dividends of that portfolio come with it, to their own
@@ -552,8 +553,8 @@ async def stock_chart(
     request: Request,
     instrument_id: PathNumber,
     range_: _RangeAsked = DEFAULT_RANGE,
-    compare: int | None = None,
-    portfolio: int | None = None,
+    compare: QueryNumber | None = None,
+    portfolio: QueryNumber | None = None,
 ) -> JSONResponse:
     """What the chart is drawn from. Every price is a decimal string: only the
     browser, to draw, makes a number of one."""

@@ -70,6 +70,7 @@ from stocker.web import routes_holdings, routes_stock
 from stocker.web.holdings_view import By
 from stocker.web.pages import (
     PathNumber,
+    QueryNumber,
     data_of,
     is_htmx,
     locale_of,
@@ -226,7 +227,7 @@ def _instrument(request: Request, instrument_id: int) -> Instrument | None:
 @router.get("/trades/close")
 async def day_close(
     request: Request,
-    instrument: int,
+    instrument: QueryNumber,
     day: Annotated[str, Query(alias="date")] = "",
     trade_date: str = "",
 ) -> HTMLResponse:
@@ -486,8 +487,8 @@ def _answer(
 @router.get("/trades/new")
 async def new_trade(
     request: Request,
-    instrument: int | None = None,
-    portfolio: int | None = None,
+    instrument: QueryNumber | None = None,
+    portfolio: QueryNumber | None = None,
     origin: str = "",
     slot: str = "",
     shown: str = "",
