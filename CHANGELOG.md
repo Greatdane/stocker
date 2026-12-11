@@ -21,7 +21,7 @@ The first release.
 - "Open" means the regular session everywhere. The overnight session that Nasdaq, NYSE Arca, Cboe EDGX, MEMX and 24X began on 6 December 2026 changes neither the status shown nor when an alert is judged, and when this was written (December 2026), Yahoo Finance had no overnight prices.
 - A password every page asks for once it is set, and access tokens for reading notifications from a script.
 - A backup and its restore, a JSON export and its import, and trades brought in from a CSV file.
-- An image for amd64 and arm64, `ghcr.io/greatdane/stocker:0.1.0` and `:0.1`, that runs as a user other than root, and a template for Unraid.
+- An image for amd64 and arm64, `ghcr.io/greatdane/stocker:0.1.0` and `:0.1`, that runs as a user other than root and listens on port 7865, and a template for Unraid.
 
 ### Known limits
 

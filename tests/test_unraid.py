@@ -103,7 +103,7 @@ def test_the_template_is_well_formed_and_names_a_versioned_image() -> None:
     assert text_of("Registry") == f"{REPOSITORY}/pkgs/container/stocker"
     assert text_of("Support") == REPOSITORY and text_of("Project") == REPOSITORY
     assert text_of("Category") == "Tools: Productivity:"
-    assert text_of("WebUI") == "http://[IP]:[PORT:8080]/"
+    assert text_of("WebUI") == "http://[IP]:[PORT:7865]/"
     assert text_of("TemplateURL") == f"{RAW}stocker.xml"
     assert text_of("Icon") == f"{RAW}stocker.png"
     assert text_of("Network") == "bridge"
@@ -150,8 +150,8 @@ def test_the_data_folder_and_the_port_are_the_images() -> None:
     exposed = re.search(r"^EXPOSE (\d+)$", dockerfile, flags=re.MULTILINE)
     assert volume and exposed
     (port,) = configs("Port")
-    assert port.get("Target") == exposed[1] == "8080"
-    assert port.get("Default") == port.text == "8080"
+    assert port.get("Target") == exposed[1] == "7865"
+    assert port.get("Default") == port.text == "7865"
     assert port.get("Mode") == "tcp"
     (path,) = configs("Path")
     assert path.get("Target") == volume[1] == "/data"

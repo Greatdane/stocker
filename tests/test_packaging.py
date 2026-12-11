@@ -618,11 +618,11 @@ def run_docker_check(
     return done, calls.read_text().splitlines()
 
 
-@pytest.mark.parametrize("arguments", [("stocker:check", "8080"), ("stocker:check", "08080")])
-def test_the_docker_check_refuses_port_8080(tmp_path: Path, arguments: tuple[str, ...]) -> None:
-    done, calls = run_docker_check(tmp_path, *arguments)
+@pytest.mark.parametrize("port", ["8080", "08080", "7865", "07865"])
+def test_the_docker_check_refuses_port_8080_and_stockers_own(tmp_path: Path, port: str) -> None:
+    done, calls = run_docker_check(tmp_path, "stocker:check", port)
     assert done.returncode == 2
-    assert "8080" in done.stderr and done.stdout == ""
+    assert port.lstrip("0") in done.stderr and done.stdout == ""
     assert calls == []
 
 
@@ -704,7 +704,7 @@ def test_the_docker_check_hands_compose_nothing_of_the_shell_it_is_run_from(
 def test_the_docker_check_never_publishes_port_8080_or_asks_a_real_source() -> None:
     script = DOCKER_CHECK.read_text()
     code = "\n".join(line for line in script.splitlines() if not line.lstrip().startswith("#"))
-    assert not re.search(r"(^|[\s\"':])8080:", code)
+    assert not re.search(r"(^|[\s\"':])(8080|7865):", code)
     for word in ("docker push", "docker login", "docker pull", "system prune", "yfinance"):
         assert word not in code, word
     # Every container it starts is on the made-up prices.

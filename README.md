@@ -66,22 +66,22 @@ forward it on your router, and do not put it behind a public address.
 mkdir -p data && chmod 700 data
 sudo chown 1000:1000 data    # Linux only, see "The data folder" below
 docker run -d --name stocker --restart unless-stopped \
-  -p 8080:8080 -v "$PWD/data":/data ghcr.io/greatdane/stocker:0.1.0
+  -p 7865:7865 -v "$PWD/data":/data ghcr.io/greatdane/stocker:0.1.0
 ```
 
-Then open <http://localhost:8080>, or `http://<your server's address>:8080`
+Then open <http://localhost:7865>, or `http://<your server's address>:7865`
 from another device. That is the command for a home server: any device on
 your network can open stocker. On a single machine, where only the computer
 it runs on should reach it, publish the port on that computer alone:
 
 ```bash
 docker run -d --name stocker --restart unless-stopped \
-  -p 127.0.0.1:8080:8080 -v "$PWD/data":/data ghcr.io/greatdane/stocker:0.1.0
+  -p 127.0.0.1:7865:7865 -v "$PWD/data":/data ghcr.io/greatdane/stocker:0.1.0
 ```
 
-If port 8080 is already used on the machine, change the number before
-`:8080` in either command, for example `-p 8765:8080` or
-`-p 127.0.0.1:8765:8080`, and open <http://localhost:8765> (on Unraid, set
+If port 7865 is already used on the machine, change the number before
+`:7865` in either command, for example `-p 7999:7865` or
+`-p 127.0.0.1:7999:7865`, and open <http://localhost:7999> (on Unraid, set
 "Web page port" in the template instead).
 
 ### With Docker Compose
@@ -99,8 +99,8 @@ nothing. It offers two ways to publish the port. Use one:
 
 | Line in `docker-compose.yml` | Use it for | Who can open stocker |
 |---|---|---|
-| `"8080:8080"` (the default) | A home server | Any device on your network |
-| `"127.0.0.1:8080:8080"` | A single machine | Only the computer it runs on |
+| `"7865:7865"` (the default) | A home server | Any device on your network |
+| `"127.0.0.1:7865:7865"` | A single machine | Only the computer it runs on |
 
 ### On Unraid
 
@@ -381,8 +381,8 @@ a market it shows is open, or may be.
 The notifications the bell lists can be read as JSON:
 
 ```
-curl http://localhost:8080/api/v1/notifications
-curl "http://localhost:8080/api/v1/notifications?since=2026-03-04T14:40:00Z"
+curl http://localhost:7865/api/v1/notifications
+curl "http://localhost:7865/api/v1/notifications?since=2026-03-04T14:40:00Z"
 ```
 
 The answer is a list, the newest first, of at most a hundred. With `since`,
@@ -396,7 +396,7 @@ access token, and answers `401` without one:
 
 ```
 curl -H "Authorization: Bearer stk_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" \
-  http://localhost:8080/api/v1/notifications
+  http://localhost:7865/api/v1/notifications
 ```
 
 That token is made up (a real one is `stk_` and 43 letters, digits, `-` and
@@ -484,7 +484,7 @@ All of them are optional.
 | `STOCKER_PROVIDER` | `yfinance` | Where prices come from. `fake` is for trying stocker out without Yahoo Finance: it knows three made-up stocks and nothing else, `DEMO.A` (always 100 euros), `DEMO.B` (always 2.50 pounds) and `DEMO-USD` (always 25,000 dollars). Each has a made-up previous close as well (98 euros, 2.55 pounds and 24,750 dollars), so every day shows the same day's change. |
 | `STOCKER_SCHEDULER_ENABLED` | `true` | Set to `false` to stop checking alerts, and to stop the fetching of splits, dividends and price history that stocker otherwise does by itself once a day. Notifications waiting to be sent, the notice of a split that a page fetched among them, are sent only while it is `true`. The pages still work. |
 | `STOCKER_HOST` | `127.0.0.1` (`0.0.0.0` in the image) | The address stocker listens on. Outside Docker the default lets only the computer it runs on reach it; `0.0.0.0` lets other devices in. In Docker leave it alone, and choose who can reach stocker where you publish the port. |
-| `STOCKER_PORT` | `8080` | The port stocker listens on. In Docker leave it alone and change the first number of the published port instead, for example `-p 9000:8080`. |
+| `STOCKER_PORT` | `7865` | The port stocker listens on. In Docker leave it alone and change the first number of the published port instead, for example `-p 9000:7865`. |
 | `STOCKER_QUOTE_BATCH_SIZE` | `50` | The most symbols stocker asks a price source about in one request, from `1` to `200`. |
 | `STOCKER_QUOTE_CACHE_SECONDS` | `60` | A price younger than this many seconds is used again instead of being fetched. `0` fetches every time. |
 | `STOCKER_FX_LIVE_CACHE_SECONDS` | `900` | The same for a current exchange rate. |
@@ -502,7 +502,7 @@ All of them are optional.
 | `STOCKER_PAGE_REFRESH_SECONDS` | `120` | How often, in seconds, a page left open asks for its prices again. Asking again does not by itself send a request to a price source: a price younger than `STOCKER_QUOTE_CACHE_SECONDS` is used as it is. The least it can be is `30`. |
 | `STOCKER_FUNDAMENTALS_REFRESH_HOURS` | `24` | How long, in hours, a stock's market value and price to earnings are kept before their source is asked for them again. They are asked for only when the stock's page is opened: at most one request in that many hours for each stock whose page you open, and none for a stock you never open. The least it can be is `1`. |
 | `STOCKER_NOTIFY_TIMEOUT_SECONDS` | `30` | How long, in seconds, one try at sending a notification may take before it counts as failed and is tried again later. From `1` to `50`: the first new try comes about a minute after a failed one, two at most, and a try must be over by then. What is waiting is sent every minute, and at the end of each check of the alerts. |
-| `STOCKER_PUBLIC_URL` | none | The address your browser reaches stocker at, for example `https://stocks.example.net` or `http://192.168.1.20:8080`: `http://` or `https://`, the host, a port if it needs one, and nothing after it. A link in a notification starts with it. Without it a webhook is sent a link that is only a path, and a push carries no link. |
+| `STOCKER_PUBLIC_URL` | none | The address your browser reaches stocker at, for example `https://stocks.example.net` or `http://192.168.1.20:7865`: `http://` or `https://`, the host, a port if it needs one, and nothing after it. A link in a notification starts with it. Without it a webhook is sent a link that is only a path, and a push carries no link. |
 | `STOCKER_PASSWORD` | none | One password that every page then asks for: a page opened without it goes to a sign-in page, and back to where it was going once the password is typed. Each page then has a "Sign out". At least 8 characters, taken exactly as written, spaces and all. Unset or blank: no password, and no login. Only the sign-in page, the stylesheets and scripts under `/static/`, the colours of the chosen theme at `/chrome/look.css`, and `/healthz` are answered without it. After 5 wrong passwords from one address within 5 minutes, nothing typed from that address is looked at, the right password included, until fewer than 5 are that recent. Behind a reverse proxy every browser has the proxy's address, so they are counted together, and one person's wrong tries make everyone wait. Set this or `STOCKER_PASSWORD_HASH`, never both: stocker does not start with both. |
 | `STOCKER_PASSWORD_HASH` | none | The same, without the password itself being written down: set it to exactly what `stocker password hash` prints. That command reads the password from standard input, never from the command line. The hash has no `$` in it, so a compose file takes it as it is. |
 | `STOCKER_SESSION_DAYS` | `30` | How many days a browser stays signed in once the password is typed. From `1` to `365`. Changing the password signs every browser out; "Sign out" signs out the one browser it is pressed in. The cookie that keeps a browser signed in is sent only over https when the page was reached over https, or through an `https://` `STOCKER_PUBLIC_URL`; reached at another address over plain http, it is sent over that. |
@@ -518,7 +518,7 @@ STOCKER_SECRET_KEY=a long passphrase of your own
 
 Those four are the ones `docker-compose.yml` hands on to stocker. Any other
 variable of the table needs a line of its own under `environment:` in that
-file, for example `STOCKER_PUBLIC_URL: http://192.168.1.20:8080`: in `.env`
+file, for example `STOCKER_PUBLIC_URL: http://192.168.1.20:7865`: in `.env`
 alone it never reaches stocker.
 
 With plain Docker, pass each one with `-e`, for example

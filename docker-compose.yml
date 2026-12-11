@@ -17,10 +17,10 @@ services:
     restart: unless-stopped
     ports:
       # Home server: other devices on your network can open it.
-      - "8080:8080"
+      - "7865:7865"
       # Single machine: only this computer can open it. To use this one,
       # remove the line above and uncomment the line below.
-      # - "127.0.0.1:8080:8080"
+      # - "127.0.0.1:7865:7865"
     volumes:
       # The database lives here. Keep the directory closed to other users, and
       # on Linux give it to user 1000, which stocker runs as:

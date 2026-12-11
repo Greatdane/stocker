@@ -57,14 +57,14 @@ README = """\
 
 ```bash
 docker run -d --name stocker --restart unless-stopped \\
-  -p 8080:8080 -v "$PWD/data":/data ghcr.io/greatdane/stocker:{tag}
+  -p 7865:7865 -v "$PWD/data":/data ghcr.io/greatdane/stocker:{tag}
 ```
 
 On one machine:
 
 ```bash
 docker run -d --name stocker --restart unless-stopped \\
-  -p 127.0.0.1:8080:8080 -v "$PWD/data":/data ghcr.io/greatdane/stocker:{tag}
+  -p 127.0.0.1:7865:7865 -v "$PWD/data":/data ghcr.io/greatdane/stocker:{tag}
 ```
 """
 

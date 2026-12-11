@@ -49,7 +49,7 @@ def test_serve_runs_one_worker_on_this_machine_only(
     assert uvicorn_calls == [
         (
             ("stocker.main:create_app",),
-            {"factory": True, "host": "127.0.0.1", "port": 8080, "workers": 1, "reload": False},
+            {"factory": True, "host": "127.0.0.1", "port": 7865, "workers": 1, "reload": False},
         )
     ]
 
@@ -72,7 +72,7 @@ def test_dev_listens_on_this_machine_only_by_default(
 ) -> None:
     cli.main(["dev"])
     ((_, kwargs),) = uvicorn_calls
-    assert (kwargs["host"], kwargs["port"]) == ("127.0.0.1", 8080)
+    assert (kwargs["host"], kwargs["port"]) == ("127.0.0.1", 7865)
 
 
 def test_dev_adds_reload(uvicorn_calls: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> None:

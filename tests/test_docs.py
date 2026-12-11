@@ -518,7 +518,7 @@ def test_the_readme_and_the_money_doc_say_open_is_the_regular_session_in_the_us(
 def test_the_readmes_port_sentence_does_not_part_the_command_from_what_it_is_for() -> None:
     said = " ".join(README.read_text().split())
     assert "from another device. That is the command for a home server" in said
-    assert "If port 8080 is already used on the machine" in said
+    assert "If port 7865 is already used on the machine" in said
 
 
 def test_the_changelog_names_the_single_closed_days_and_the_overnight_session() -> None:
@@ -992,11 +992,11 @@ def test_the_readme_has_both_run_commands_and_the_warning() -> None:
     image = "ghcr.io/greatdane/stocker:0.1.0"
     assert (
         "docker run -d --name stocker --restart unless-stopped "
-        f'-p 8080:8080 -v "$PWD/data":/data {image}'
+        f'-p 7865:7865 -v "$PWD/data":/data {image}'
     ) in commands
     assert (
         "docker run -d --name stocker --restart unless-stopped "
-        f'-p 127.0.0.1:8080:8080 -v "$PWD/data":/data {image}'
+        f'-p 127.0.0.1:7865:7865 -v "$PWD/data":/data {image}'
     ) in commands
     assert "never expose the port to the internet" in _flowing(README)
     # The published image comes first, then Compose, then building it yourself.

@@ -11,7 +11,8 @@
 # logged in to. Every container is started with --pull=never, and Compose with
 # pull_policy: never, so an image that is not here is an error, never a download.
 # PORT is the port on 127.0.0.1 that stocker is published on (8765 unless told).
-# 8080 is refused: it is the port a stocker in use is on.
+# 7865 is refused: it is stocker's own port, the one a stocker in use is on. 8080 is
+# refused too: other programs are on it on many machines.
 #
 # DOCKER_CHECK_ROWS names the rows to run, separated by spaces: "1 2 3 4". Left
 # unset, all ten run. They run in order, whatever order they are named in.
@@ -63,7 +64,8 @@ case "$IMAGE" in -*) refuse "\"$IMAGE\" is not the name of an image" ;; esac
 case "$PORT" in '' | *[!0-9]*) refuse "the port has to be a number, not \"$PORT\"" ;; esac
 [ "${#PORT}" -le 6 ] || refuse "there is no port $PORT"
 PORT=$((10#$PORT))
-[ "$PORT" -ne 8080 ] || refuse "port 8080 is refused: a stocker in use is on it. Give another."
+[ "$PORT" -ne 7865 ] || refuse "port 7865 is refused: a stocker in use is on it. Give another."
+[ "$PORT" -ne 8080 ] || refuse "port 8080 is refused: another program may be on it. Give another."
 [ "$PORT" -ge 1 ] && [ "$PORT" -le 65535 ] || refuse "there is no port $PORT"
 
 ROWS=${DOCKER_CHECK_ROWS-$ALL_ROWS}
@@ -254,7 +256,7 @@ start_main() {
     MADE_CONTAINERS="$MADE_CONTAINERS $MAIN"
     quiet docker run -d --pull=never --name "$MAIN" --restart unless-stopped \
         -e STOCKER_PROVIDER=fake \
-        -p "127.0.0.1:$PORT:8080" -v "$PWD/data":/data "$IMAGE" || return 1
+        -p "127.0.0.1:$PORT:7865" -v "$PWD/data":/data "$IMAGE" || return 1
     MAIN_STATE=up
 }
 
@@ -295,8 +297,8 @@ compose() {
 }
 
 # The README's Compose commands, in a copy of docker-compose.yml that is not changed.
-# The file beside it moves the port off 8080 and asks for the made-up prices: the
-# repository's own file publishes 8080 and hands on no STOCKER_PROVIDER.
+# The file beside it moves the port off 7865 and asks for the made-up prices: the
+# repository's own file publishes 7865 and hands on no STOCKER_PROVIDER.
 start_compose() {
     case "$COMPOSE_STATE" in
         up) return 0 ;;
@@ -310,7 +312,7 @@ start_compose() {
 services:
   stocker:
     pull_policy: never
-    ports: !override ["127.0.0.1:$PORT:8080"]
+    ports: !override ["127.0.0.1:$PORT:7865"]
     environment: {STOCKER_PROVIDER: fake}
 EOF
     export STOCKER_IMAGE="$IMAGE"
@@ -441,7 +443,7 @@ row_4() {
 row_5() {
     need_compose || return 1
     wait_until 60 answers || fail "/healthz did not answer within 60 s" || return 1
-    [ "$(compose port stocker 8080 2>>"$LOG")" = "127.0.0.1:$PORT" ] ||
+    [ "$(compose port stocker 7865 2>>"$LOG")" = "127.0.0.1:$PORT" ] ||
         fail "the port is not published on 127.0.0.1:$PORT alone" || return 1
     sends_to_setup || fail "/ is not open before a password is set" || return 1
 

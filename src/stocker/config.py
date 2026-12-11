@@ -27,7 +27,7 @@ class Settings(BaseSettings):
     # The address and port ``stocker serve`` listens on. This machine only, unless told
     # otherwise: there is no login. The container image sets the host to 0.0.0.0.
     host: str = "127.0.0.1"
-    port: int = Field(default=8080, ge=1, le=65535)
+    port: int = Field(default=7865, ge=1, le=65535)
     # How many symbols go into one request to a provider.
     quote_batch_size: int = Field(default=50, ge=1, le=200)
     # A quote younger than this is not fetched again.
@@ -80,7 +80,7 @@ class Settings(BaseSettings):
     # try, and a try still running by then would be made a second time.
     notify_timeout_seconds: int = Field(default=30, ge=1, le=50)
     # Where a browser reaches stocker from outside, as ``https://stocks.example.net`` or
-    # ``http://192.168.1.20:8080``: a scheme and a host, a port if it needs one, and no
+    # ``http://192.168.1.20:7865``: a scheme and a host, a port if it needs one, and no
     # slash at the end. It is what a link in a notification starts with. Unset, a
     # webhook's link is a path and a push has no link.
     public_url: str | None = None
@@ -129,7 +129,7 @@ class Settings(BaseSettings):
             raise ValueError(
                 "The public address is a scheme and a host, with a port if it needs one "
                 "and nothing after it, like https://stocks.example.net or "
-                "http://192.168.1.20:8080."
+                "http://192.168.1.20:7865."
             )
         return address
 

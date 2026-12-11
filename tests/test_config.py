@@ -47,7 +47,7 @@ def test_settings_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
     assert s.locale == "en_GB"
     assert s.scheduler_enabled is True
     assert s.host == "127.0.0.1"
-    assert s.port == 8080
+    assert s.port == 7865
     assert s.quote_batch_size == 50
     assert s.quote_cache_seconds == 60
     assert s.fx_live_cache_seconds == 900
